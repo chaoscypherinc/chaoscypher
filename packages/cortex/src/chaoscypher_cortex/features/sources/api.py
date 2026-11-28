@@ -1066,7 +1066,8 @@ async def edit_source_tags(
     ``add`` adds, ``remove`` takes away (a tag the source lacks is a no-op),
     ``replace`` makes the list the whole set (``[]`` clears it). Every name is
     checked by the tag rule (422); ``replace`` with ``add`` or ``remove`` is a
-    422; a result over 32 tags is a 400; an unknown source is a 404.
+    422; a ``replace`` over 32 tags, or an ``add``/``remove`` that would raise
+    the count past 32, is a 400; an unknown source is a 404.
     """
     tags = service.edit_source_tags(
         source_id, add=edit.add, remove=edit.remove, replace=edit.replace

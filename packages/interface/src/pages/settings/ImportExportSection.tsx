@@ -214,7 +214,7 @@ export default function ImportExportSection({
                     }
                   />
                 }
-                label="Workflows - Automated processes and triggers"
+                label="Workflows - Trigger rows only (no workflow definitions; not imported)"
               />
               <FormControlLabel
                 control={

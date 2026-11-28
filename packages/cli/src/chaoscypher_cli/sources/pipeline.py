@@ -284,7 +284,8 @@ class SourcePipeline:
             packs: The packs to extract with, on the floor every source has
                 (``[]`` the floor alone). Every name must be a registered pack
                 (``DomainStack.resolve``); refused with ``domain`` set too.
-            tags: Tags the uploaded document gets (added to its own on a re-add).
+            tags: Tags the uploaded document gets (added to the existing
+                document's own on a ``skip_duplicates`` hit).
             summary: The uploaded document's summary (``None`` keeps it).
 
         Returns:

@@ -87,7 +87,7 @@ def _seed_source_with_tasks(
     )
     adapter.create_extraction_job(job_id=job_id, source_id=source_id, database_name="default")
     adapter.update_extraction_job(job_id, {"extraction_config": '{"node_templates_formatted": ""}'})
-    adapter.update_extraction_job(job_id, {"status": "in_progress"})
+    adapter.update_extraction_job(job_id, {"status": "running"})
 
     task_ids = []
     for task_id, chunk_id, chunk_index in chunk_specs:
@@ -257,7 +257,7 @@ async def test_zero_chunks_zero_failures_commits_empty(
     sqlite_adapter.update_extraction_job(
         job_id, {"extraction_config": '{"node_templates_formatted": ""}'}
     )
-    sqlite_adapter.update_extraction_job(job_id, {"status": "in_progress"})
+    sqlite_adapter.update_extraction_job(job_id, {"status": "running"})
 
     service = ChunkExtractionOperationsService(source_repository=sqlite_adapter)
     graph_repo = GraphRepository(sqlite_adapter.session, "default")

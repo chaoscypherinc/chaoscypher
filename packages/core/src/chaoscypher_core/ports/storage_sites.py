@@ -108,6 +108,10 @@ class SiteStorageProtocol(Protocol):
         """Delete the site row (its pages' ``site_id`` is set to NULL); False when absent."""
         ...
 
+    def delete_all_sites(self, database_name: str) -> int:
+        """Delete every site row in the database (its pages' ``site_id`` set to NULL); the count."""
+        ...
+
     def list_site_pages(self, site_id: str, database_name: str) -> list[SitePageRecord]:
         """Return every page of the site, gone ones included."""
         ...

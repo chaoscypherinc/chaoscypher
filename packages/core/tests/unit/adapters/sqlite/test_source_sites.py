@@ -121,6 +121,31 @@ def test_deleting_a_site_keeps_its_pages_unlinked(
     assert source["site_id"] is None
 
 
+def test_deleting_every_site_keeps_the_pages_unlinked_and_other_databases_alone(
+    sqlite_adapter: SqliteAdapter, tmp_path: Path
+) -> None:
+    _site(sqlite_adapter, "site-1")
+    _site(sqlite_adapter, "site-2")
+    _page(sqlite_adapter, tmp_path, "p1", "https://docs.example.com/a", "site-1")
+    sqlite_adapter.create_site(
+        site_id="site-other",
+        database_name="other",
+        url="https://x.example.com",
+        title="x.example.com",
+        status=SiteStatus.IMPORTED,
+        options=None,
+    )
+
+    assert sqlite_adapter.delete_all_sites(DB) == 2
+
+    assert sqlite_adapter.list_sites(DB, page=1, page_size=10) == ([], 0)
+    assert sqlite_adapter.delete_all_sites(DB) == 0
+    assert sqlite_adapter.get_site("site-other", "other") is not None
+    source = sqlite_adapter.get_source("p1", DB)
+    assert source is not None
+    assert source["site_id"] is None
+
+
 def test_restaging_a_page_rewrites_its_file_and_sends_it_back_to_pending(
     sqlite_adapter: SqliteAdapter, tmp_path: Path
 ) -> None:

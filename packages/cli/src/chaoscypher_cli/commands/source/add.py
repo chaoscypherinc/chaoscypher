@@ -470,13 +470,17 @@ def _show_batch_summary(
     help="With --site: import without asking, once it has shown what it found.",
 )
 @tag_option(
-    "Tag the document (repeatable: --tag alpha --tag beta); on a re-add the tags "
-    "are added to its own. With --site every page gets them, a refresh's new pages too."
+    "Tag the document (repeatable: --tag alpha --tag beta); with --skip-duplicates, "
+    "a document already there gets them added to its own. With --site every page "
+    "gets them, a refresh's new pages too."
 )
 @click.option(
     "--summary",
     default=None,
-    help="The document's one-line summary (replaces the old one on a re-add; not with --site).",
+    help=(
+        "The document's one-line summary (with --skip-duplicates, replaces the "
+        "summary of a document already there; not with --site)."
+    ),
 )
 def add(
     files_or_ids: tuple[str, ...],

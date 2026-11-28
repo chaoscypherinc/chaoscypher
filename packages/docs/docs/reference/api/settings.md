@@ -1125,7 +1125,7 @@ curl -X POST http://localhost/api/v1/settings/reset/source_processing
 }
 ```
 
-**Deletes:** Every source (committed ones included) with its chunks and citations, the nodes and edges only sources attest, staged document chunks, entity embeddings, chunk extraction jobs and tasks, uploaded import files directory.
+**Deletes:** Every source (committed ones included) with its chunks and citations, the nodes and edges only sources attest, staged document chunks, entity embeddings, chunk extraction jobs and tasks. The `imports_directory_deleted` flag reports whether the database's legacy `imports/` folder was removed; files you uploaded (staged under `databases/<db>/sources/`) are not deleted by this reset — the worker's orphaned-file sweep removes them later, for the active database.
 
 **Preserves:** Person-made nodes and edges, workflows, tools, triggers, conversations.
 
@@ -1158,7 +1158,7 @@ curl -X POST http://localhost/api/v1/settings/reset/knowledge
 }
 ```
 
-The reset runs on the background worker. Poll `GET /api/v1/queue/tasks/{task_id}/result` for the statistics payload (`status`, `message`, `sources_deleted`, `chunks_deleted`, `nodes_deleted`, `edges_deleted`, `templates_deleted`, `imports_directory_deleted` — a boolean for whether the imports directory was removed — and `search_indices_cleared`, a boolean).
+The reset runs on the background worker. Poll `GET /api/v1/queue/tasks/{task_id}/result` for the statistics payload (`status`, `message`, `sources_deleted`, `chunks_deleted`, `nodes_deleted`, `edges_deleted`, `templates_deleted`, `imports_directory_deleted` — a boolean for whether the legacy `imports/` folder was removed; uploaded files under `databases/<db>/sources/` are not deleted by this reset, the worker's orphaned-file sweep removes them later, for the active database — and `search_indices_cleared`, a boolean).
 
 **Deletes:** Import history and file records, discovery sessions and AI suggestions, knowledge graph (nodes, edges, templates), document sources (sources, chunks, citations, tags), search indices (full-text and vector).
 
@@ -1203,7 +1203,7 @@ curl -X POST http://localhost/api/v1/settings/reset/all \
 
 The reset runs on the background worker. Poll `GET /api/v1/queue/tasks/{task_id}/result` for the statistics payload (`status`, `action`, `workflows_created`, `system_tools_created`, `triggers_created`).
 
-**Deletes:** Entire `app.db` file (including all knowledge graph nodes, edges, templates, search indices, queue history), and uploaded import files.
+**Deletes:** Entire `app.db` file (including all knowledge graph nodes, edges, templates, search indices, queue history) and the database's legacy `imports/` folder. Uploaded files under `databases/<db>/sources/` are left on disk.
 
 **Recreates:** Fresh database with system defaults, system tools (40+), default workflows (3), default triggers (2).
 

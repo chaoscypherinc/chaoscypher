@@ -6,6 +6,15 @@
 System-wide constants used across features.
 """
 
+INCLUDE_WORKFLOWS_HELP = (
+    "Include workflow trigger rows only (no workflow definitions or steps); the importer skips them"
+)
+"""What a CCX export's ``include_workflows`` option puts in the package, as every surface that
+offers it says so (the API's query description, the CLI's ``--workflows`` help). The
+``chaoscypher.workflows`` graph is built from trigger rows only and ChaosCypher's own importer
+skips it (ccx-format.md § 10); the docs and the web label are pinned to the same fact by
+``test_public_docs_guards``."""
+
 # Queue names
 SOURCE_ROW_FILTERING_MODE = "balanced"
 """The extraction filtering mode a source row carries when nothing set one: the default the

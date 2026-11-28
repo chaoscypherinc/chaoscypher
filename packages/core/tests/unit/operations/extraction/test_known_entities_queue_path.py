@@ -91,7 +91,7 @@ def _seed_job(adapter: SqliteAdapter, **snapshot: Any) -> None:
     adapter.update_extraction_job(
         _JOB, {"extraction_config": json.dumps({"node_templates_formatted": "", **snapshot})}
     )
-    adapter.update_extraction_job(_JOB, {"status": "in_progress"})
+    adapter.update_extraction_job(_JOB, {"status": "running"})
     for index in range(4):
         adapter.create_chunk(
             {

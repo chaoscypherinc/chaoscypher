@@ -117,7 +117,8 @@ class TagService:
 
         Raises:
             TagRuleError: a tag breaks the rule, ``replace`` comes with
-                ``add``/``remove``, or the result would be over the cap.
+                ``add``/``remove``, ``replace`` is over the cap, or ``add``/``remove``
+                would raise the count past it.
             NotFoundError: no source has ``source_id``.
             ValidationError: ``source_id`` is a memory.
 

@@ -525,7 +525,7 @@ class TestConfirmLowConfidencePath:
 
 
 class TestConfirmExtractionConfirmedAtAlreadySet:
-    """When extraction_confirmed_at is already set, the second update_file call is skipped."""
+    """When extraction_confirmed_at is already set, the confirm write leaves it alone (write-once)."""
 
     def test_confirmed_at_already_set_skips_timestamp_update(self) -> None:
         runner = CliRunner()
@@ -538,8 +538,7 @@ class TestConfirmExtractionConfirmedAtAlreadySet:
                 result = runner.invoke(confirm_cmd, ["if_awaitsrc1234", "--yes", "--quiet"])
 
         assert result.exit_code == 0, result.output
-        # Only the first update_file call (domain + status flip) should have been made,
-        # NOT a second call with extraction_confirmed_at.
+        # The confirm write carries the domain + status flip but no new stamp.
         calls = svc.ctx.storage_adapter.update_file.call_args_list
         confirmed_at_calls = [c for c in calls if "extraction_confirmed_at" in str(c)]
         assert len(confirmed_at_calls) == 0
@@ -565,11 +564,15 @@ class TestConfirmNoRankingFallback:
 
         assert result.exit_code == 0, result.output
         # "medical" should have been persisted as the forced packs
-        svc.ctx.storage_adapter.update_file.assert_any_call(
-            "if_awaitsrc1234",
-            database_name="default",
-            updates={"forced_packs": ["medical"], "status": "indexed"},
-        )
+        # One write carries the packs, the INDEXED flip and the confirmation stamp.
+        (write,) = [
+            c
+            for c in svc.ctx.storage_adapter.update_file.call_args_list
+            if "status" in c.kwargs.get("updates", {})
+        ]
+        assert write.args == ("if_awaitsrc1234",)
+        assert write.kwargs["updates"]["forced_packs"] == ["medical"]
+        assert write.kwargs["updates"]["status"] == "indexed"
 
 
 class TestConfirmAllSuccessfulReturn:

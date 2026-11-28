@@ -3,8 +3,8 @@ slug: obsidian-vault-to-mounted-package
 title: "From an Obsidian Vault to a Knowledge Package Your Assistant Can Mount — in 15 Minutes"
 authors: [denis]
 tags: [integrations, graphrag, selfhosted, tutorials]
-date: 2026-10-20
-draft: true
+date: 2026-11-27
+draft: false
 description: Zip an Obsidian vault, build a knowledge graph from it, export the whole thing as one .ccx package, and mount it into Claude Code with a single command — answers cite the note they came from.
 ---
 

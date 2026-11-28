@@ -204,6 +204,40 @@ def test_cap_applies_to_the_result(integration_adapter: SqliteAdapter) -> None:
     assert "new-1" not in _all_tags(integration_adapter)
 
 
+def _over_the_cap(adapter: SqliteAdapter, source_id: str, count: int) -> list[str]:
+    """Give the document ``count`` tags past the edit path, as a pre-0.7 database can hold."""
+    names = [f"t{i:02d}" for i in range(count)]
+    tag_ids = [get_or_create_tag(adapter, DB, name)["id"] for name in names]
+    adapter.add_source_tags(source_id, tag_ids, DB)
+    return names
+
+
+def test_an_edit_that_shrinks_a_document_over_the_cap_is_allowed(
+    integration_adapter: SqliteAdapter,
+) -> None:
+    _source(integration_adapter, "doc-a")
+    forty = _over_the_cap(integration_adapter, "doc-a", 40)
+
+    after_remove = edit_source_tags(integration_adapter, DB, "doc-a", remove=["t00"])
+    after_swap = edit_source_tags(integration_adapter, DB, "doc-a", add=["new-1"], remove=["t01"])
+
+    assert after_remove == forty[1:]
+    assert after_swap == sorted(["new-1", *forty[2:]])
+
+
+def test_an_edit_that_grows_a_document_over_the_cap_is_refused(
+    integration_adapter: SqliteAdapter,
+) -> None:
+    _source(integration_adapter, "doc-a")
+    forty = _over_the_cap(integration_adapter, "doc-a", 40)
+
+    with pytest.raises(TagRuleError) as exc_info:
+        edit_source_tags(integration_adapter, DB, "doc-a", add=["new-1"])
+
+    assert exc_info.value.message == ("a document can carry at most 32 tags; this would give it 41")
+    assert source_tag_names(integration_adapter, "doc-a") == forty
+
+
 def test_removing_a_tag_the_document_lacks_is_a_no_op(integration_adapter: SqliteAdapter) -> None:
     _source(integration_adapter, "doc-a")
     _source(integration_adapter, "doc-b")

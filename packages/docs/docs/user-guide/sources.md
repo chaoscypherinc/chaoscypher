@@ -354,14 +354,14 @@ Tags group documents: `research`, `project:alpha`, `q3_notes`. Each tag has a na
 
 - A tag is trimmed and lower-cased first, so `Research` and ` research ` are the tag `research`.
 - After that it must use only `a-z`, `0-9`, `:`, `_` and `-`, start with a letter or digit, and be at most 64 characters long. A tag that does not fit is refused, never quietly changed: `tag "Work Docs" is not allowed: use a-z, 0-9, ':', '_' or '-', starting with a letter or digit, at most 64 characters`.
-- A document carries at most 32 tags. A change that would give it more is refused, and nothing is changed: `a document can carry at most 32 tags; this would give it 33`.
+- A document carries at most 32 tags. A change that would give it more is refused, and nothing is changed: `a document can carry at most 32 tags; this would give it 33`. A document that already carries more (tags from before 0.7.0) keeps them: removing tags from it always works, adding more than you remove is refused, and a replacement list still takes at most 32.
 - The same tag given twice counts once.
 
-**Adding a document again.** Tags given when you add a document that is already there (a skipped duplicate, an MCP re-add) are **added to** its tags. To make them the whole list, use `replace_tags` (MCP) or edit the tags directly (`chaoscypher source tag … --replace`, `PATCH /api/v1/sources/{id}/tags`).
+**Adding a document again.** Tags given when you add a document that is already there are **added to** its tags when the add skips duplicates (`--skip-duplicates`, `skip_duplicates`); without it, the same content is added as a second document carrying only the new tags. To make them the whole list, use `replace_tags` (MCP) or edit the tags directly (`chaoscypher source tag … --replace`, `PATCH /api/v1/sources/{id}/tags`).
 
 **Imported packages.** A package's keywords become the document's tags. A keyword the rule refuses is skipped with a warning in the import's result, as are keywords past the 32 cap.
 
-**Tags from before 0.7.0.** Migration `0026` renames every existing tag to fit the rule: it lower-cases the name and turns each run of other characters into one `-` (`Work Docs` becomes `work-docs`). Tags that then share a name are merged into the oldest one, which keeps its colour. When it would change any tag, the migration waits for your confirmation and lists every rename and merge first: run `chaoscypher db migrate status` to see them, then apply it from the upgrade page or with `chaoscypher db migrate apply` (MCP clients see the same list in `upgrade_status`). A database whose tags already fit the rule upgrades without asking.
+**Tags from before 0.7.0.** Migration `0026` renames every existing tag to fit the rule: it lower-cases the name and turns each run of other characters into one `-` (`Work Docs` becomes `work-docs`). Tags that then share a name are merged into the oldest one, which keeps its colour. The migration does not trim a document that carries more than 32 tags; remove the ones it does not need (see the cap above). When it would change any tag, the migration waits for your confirmation and lists every rename and merge first: run `chaoscypher db migrate status` to see them, then apply it from the upgrade page or with `chaoscypher db migrate apply` (MCP clients see the same list in `upgrade_status`). A database whose tags already fit the rule upgrades without asking.
 
 <Tabs>
 <TabItem value="web-ui" label="Web UI">

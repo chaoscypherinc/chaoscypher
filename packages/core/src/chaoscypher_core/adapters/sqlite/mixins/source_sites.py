@@ -21,7 +21,7 @@ import structlog
 from sqlalchemy import func
 from sqlalchemy import update as sqla_update
 from sqlalchemy.orm import load_only
-from sqlmodel import col, select
+from sqlmodel import col, delete, select
 
 from chaoscypher_core.adapters.sqlite.mixin_base import SqliteMixinBase
 from chaoscypher_core.adapters.sqlite.models import SourceRow, SourceSiteRow
@@ -238,6 +238,28 @@ class SourceSitesMixin(SqliteMixinBase):
         self.session.delete(row)
         self._maybe_commit()
         return True
+
+    def delete_all_sites(self, database_name: str) -> int:
+        """Delete every site row in *database_name* (the bulk resets); their pages stay, unlinked.
+
+        Returns:
+            Number of site rows deleted.
+        """
+        self._ensure_connected()
+        # As in delete_site: the unlink holds on a connection with foreign keys off.
+        self.session.execute(
+            sqla_update(SourceRow)
+            .where(
+                col(SourceRow.database_name) == database_name,
+                col(SourceRow.site_id).is_not(None),
+            )
+            .values(site_id=None, site_gone_at=None)
+        )
+        result = self.session.exec(
+            delete(SourceSiteRow).where(col(SourceSiteRow.database_name) == database_name)
+        )
+        self._maybe_commit()
+        return int(result.rowcount or 0)
 
     def list_site_pages(self, site_id: str, database_name: str) -> list[SitePageRecord]:
         """Return every page of the site, gone ones included, oldest first."""

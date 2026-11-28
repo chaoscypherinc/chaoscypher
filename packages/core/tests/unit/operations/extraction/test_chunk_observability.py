@@ -172,7 +172,7 @@ async def test_extract_chunk_handler_increments_truncated_counter(
         job_id, {"extraction_config": '{"node_templates_formatted": ""}'}
     )
     # Move job from "pending" to "processing" so the handler doesn't skip it.
-    sqlite_adapter.update_extraction_job(job_id, {"status": "in_progress"})
+    sqlite_adapter.update_extraction_job(job_id, {"status": "running"})
 
     service = ChunkExtractionOperationsService(source_repository=sqlite_adapter)
 
@@ -265,7 +265,7 @@ async def test_extract_chunk_handler_increments_aborted_counter(
     sqlite_adapter.update_extraction_job(
         job_id, {"extraction_config": '{"node_templates_formatted": ""}'}
     )
-    sqlite_adapter.update_extraction_job(job_id, {"status": "in_progress"})
+    sqlite_adapter.update_extraction_job(job_id, {"status": "running"})
 
     service = ChunkExtractionOperationsService(source_repository=sqlite_adapter)
 
@@ -356,7 +356,7 @@ async def test_post_commit_failure_keeps_chunk_completed(
     sqlite_adapter.update_extraction_job(
         job_id, {"extraction_config": '{"node_templates_formatted": ""}'}
     )
-    sqlite_adapter.update_extraction_job(job_id, {"status": "in_progress"})
+    sqlite_adapter.update_extraction_job(job_id, {"status": "running"})
 
     service = ChunkExtractionOperationsService(source_repository=sqlite_adapter)
 

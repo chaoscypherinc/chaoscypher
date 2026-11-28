@@ -77,8 +77,8 @@ chaoscypher source add document.pdf --database research
 | `--resume` | `-r` | Interactive picker for resuming pending files |
 | `--site` | | Import every page of the docs site at the one URL given, as one site. See [Import a Docs Site](#import-a-docs-site). |
 | `--yes` | | With `--site`: import without asking, once it has shown what it found. |
-| `--tag TAG` | | Tag the document; repeat for several. Follows the [tag rule](../../user-guide/sources.md#tags); a refused tag prints the rule's message and nothing is added. On a re-add the tags are added to the document's own. With `--site`, every page carries them, including pages a later `source site refresh` finds; re-adding an imported site with `--tag` adds the tags to all its pages. |
-| `--summary TEXT` | | The document's one-line summary, used instead of a model-written one; it replaces the old one on a re-add. Refused with `--site` (`Error: a site's pages do not share one summary`). |
+| `--tag TAG` | | Tag the document; repeat for several. Follows the [tag rule](../../user-guide/sources.md#tags); a refused tag prints the rule's message and nothing is added. With `--skip-duplicates`, a document already there (the same content) gets the tags added to its own; without it, adding the same file again creates a second document carrying only the new tags. With `--site`, every page carries them, including pages a later `source site refresh` finds; re-adding an imported site with `--tag` adds the tags to all its pages. |
+| `--summary TEXT` | | The document's one-line summary, used instead of a model-written one; with `--skip-duplicates` it replaces the summary of a document already there. Refused with `--site` (`Error: a site's pages do not share one summary`). |
 
 `--tag` and `--summary` cannot be combined with resuming a file (`--resume` or a file ID): a resumed run adds nothing new, so they are refused rather than dropped.
 
@@ -426,7 +426,7 @@ chaoscypher source tag if_a1b2c3d4e5f6 --clear
 | `--clear` | | Remove every tag from the document |
 | `--database DATABASE` | `-d` | Database name (default: the current database) |
 
-Every tag follows the [tag rule](../../user-guide/sources.md#tags), and the result may hold at most 32 tags. It prints the tags after the change:
+Every tag follows the [tag rule](../../user-guide/sources.md#tags), and a document may carry at most 32: `--replace` takes at most 32, and `--add`/`--remove` may not raise the count past 32 (a document already over it from before 0.7.0 can still drop tags). It prints the tags after the change:
 
 ``` { .text .no-copy }
 Tags of if_a1b2c3d4e5f6: q3, research
@@ -436,7 +436,7 @@ or `Tags of if_a1b2c3d4e5f6: none`. A refusal prints one `Error:` line and exits
 
 - `--replace` or `--clear` with `--add` or `--remove`: `Error: replace sets the whole list; it cannot be combined with add or remove`
 - `--clear` with `--replace`: `Error: --clear cannot be combined with --replace`
-- a tag the rule refuses, or a result over 32 tags, with the rule's message.
+- a tag the rule refuses, a `--replace` list over 32 tags, or an `--add`/`--remove` that would raise the count past 32, with the rule's message.
 
 ---
 

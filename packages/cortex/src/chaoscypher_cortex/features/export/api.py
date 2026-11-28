@@ -15,6 +15,7 @@ from typing import Annotated
 from fastapi import APIRouter, Body, Depends, File, Query, UploadFile, status
 
 from chaoscypher_core.app_config import Settings, get_settings
+from chaoscypher_core.constants import INCLUDE_WORKFLOWS_HELP
 from chaoscypher_core.operations.export_operations_service import (
     ExportOperationsService,
 )
@@ -61,9 +62,7 @@ async def create_export(
     export_service: Annotated[ExportService, Depends(get_export_service)],
     include_templates: bool = Query(True, description="Include user templates in export"),
     include_knowledge: bool = Query(True, description="Include knowledge nodes and edges"),
-    include_workflows: bool = Query(
-        True, description="Include workflow nodes, steps, and triggers"
-    ),
+    include_workflows: bool = Query(True, description=INCLUDE_WORKFLOWS_HELP),
     include_sources: bool = Query(True, description="Include document sources and metadata"),
     include_embeddings: bool = Query(
         False, description="Include embedding vectors (for same-model migration)"
@@ -76,7 +75,7 @@ async def create_export(
     **Query Parameters:**
     - `include_templates`: Include user-created templates
     - `include_knowledge`: Include knowledge graph nodes and edges
-    - `include_workflows`: Include workflows and triggers
+    - `include_workflows`: Include workflow trigger rows only (the importer skips them)
     - `include_sources`: Include document sources and metadata
     - `include_embeddings`: Include embedding vectors (for same-model migration)
 
@@ -91,7 +90,7 @@ async def create_export(
     **Export Contents:**
     - Templates: User-created node/edge templates
     - Knowledge: All knowledge graph nodes and edges
-    - Workflows: Workflow definitions, steps, and triggers
+    - Workflows: Workflow trigger rows only (no definitions or steps; the importer skips them)
     - Sources: Document sources with chunks and metadata
     """
     check_disk_space(Path(str(get_settings().data_dir)))

@@ -495,6 +495,11 @@ class SourceLifecycleMixin(SqliteMixinBase):
                     SourceRow.forced_domain,
                     SourceRow.forced_packs,
                     SourceRow.extraction_packs,
+                    # Domain confirmation gate: `source confirm` reads the
+                    # proposal and the write-once stamp off this dict.
+                    SourceRow.confirmation_required,
+                    SourceRow.extraction_confirmed_at,
+                    SourceRow.detection_proposal,
                     SourceRow.commit_started_at,
                     SourceRow.commit_completed_at,
                     SourceRow.commit_nodes_created,

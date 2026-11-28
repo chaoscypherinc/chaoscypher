@@ -214,19 +214,21 @@ def _confirm_one(
                 console.print("[dim]Cancelled.[/dim]")
                 return False
 
-    # Persist the forced packs + flip back to INDEXED in one update; write-once
-    # extraction_confirmed_at so a re-dispatch never re-parks.
+    # Persist the forced packs, the flip back to INDEXED and the write-once
+    # extraction_confirmed_at in ONE update, so a re-dispatch never re-parks and
+    # no failure can leave the source flipped out of the queue without its stamp.
+    # The column is a DateTime: the adapter's type guard refuses an ISO string.
+    updates: dict[str, Any] = {
+        "forced_packs": list(packs_of_name(chosen) or ()),
+        "status": SourceStatus.INDEXED,
+    }
+    if source.get("extraction_confirmed_at") is None:
+        updates["extraction_confirmed_at"] = datetime.now(UTC)
     service.ctx.storage_adapter.update_file(
         source_id,
         database_name=service.ctx.database_name,
-        updates={"forced_packs": list(packs_of_name(chosen) or ()), "status": SourceStatus.INDEXED},
+        updates=updates,
     )
-    if source.get("extraction_confirmed_at") is None:
-        service.ctx.storage_adapter.update_file(
-            source_id,
-            database_name=service.ctx.database_name,
-            updates={"extraction_confirmed_at": datetime.now(UTC).isoformat()},
-        )
 
     if not quiet:
         effective_depth = depth or source.get("extraction_depth") or "full"

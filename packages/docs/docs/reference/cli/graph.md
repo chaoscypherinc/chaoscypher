@@ -749,7 +749,7 @@ chaoscypher graph package export [OPTIONS]
 | `--templates/--no-templates` | | `--templates` | Include templates |
 | `--knowledge/--no-knowledge` | | `--knowledge` | Include knowledge nodes and edges |
 | `--lenses/--no-lenses` | | `--lenses` | Include lens definitions |
-| `--workflows/--no-workflows` | | `--workflows` | Include workflows |
+| `--workflows/--no-workflows` | | `--workflows` | Include workflow trigger rows only (no workflow definitions or steps); the importer skips them |
 | `--sources/--no-sources` | | `--sources` | Include sources, chunks and citations (`sources.jsonl` + full text) so answers stay traceable after import or mount |
 | `--embeddings/--no-embeddings` | | `--no-embeddings` | Include embedding vectors (only useful when the importing database uses the same embedding model) |
 | `--lens-id <id>` | | — | Export only a specific lens by ID |
@@ -814,7 +814,7 @@ chaoscypher graph package load PACKAGE [OPTIONS]
 | `--merge/--replace` | | `--replace` | Default `--replace`: every import creates fresh, fully self-contained templates; entities and edges are upserted by IRI, so re-importing the same package updates rows in place instead of duplicating them (incoming wins). Pass `--merge` to reuse local templates that share a name with a packaged template. |
 | `--templates/--no-templates` | | `--templates` | Import templates |
 | `--knowledge/--no-knowledge` | | `--knowledge` | Import knowledge nodes and edges |
-| `--workflows/--no-workflows` | | `--workflows` | Import workflows |
+| `--workflows/--no-workflows` | | `--workflows` | Read the package's workflow trigger rows; they are skipped with a warning (workflows do not round-trip through CCX — see [CCX format § 10](../ccx-format.md#10-producer-notes-chaoscypher)) |
 | `--sources/--no-sources` | | `--sources` | Import sources, chunks and citations, then index them for search |
 | `--database` | `-d` | current database | Database name |
 

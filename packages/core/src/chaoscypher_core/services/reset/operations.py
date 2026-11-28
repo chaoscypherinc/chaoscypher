@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.services.reset.data_reset import DataResetService
+from chaoscypher_core.services.reset.data_reset import DataResetService, delete_every_source
 from chaoscypher_core.services.reset.database_reset import DatabaseResetService
 from chaoscypher_core.services.reset.graph_cleanup import GraphCleanupService
 from chaoscypher_core.services.reset.workflow_system_reset import (
@@ -31,7 +31,8 @@ def _delete_source_data(database_name: str, stats: dict[str, object]) -> None:
     """Delete all source-related data in correct FK order.
 
     Removes source tags, citations, chunks, extraction artifacts,
-    and source rows within a single session transaction.
+    source rows and imported docs-site rows within a single session
+    transaction.
 
     Args:
         database_name: Target database name.
@@ -40,7 +41,6 @@ def _delete_source_data(database_name: str, stats: dict[str, object]) -> None:
 
     """
     from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
-    from chaoscypher_core.repo_factories import get_transaction_graph_repository
 
     adapter = get_sqlite_adapter(database_name=database_name)
     try:
@@ -65,10 +65,7 @@ def _delete_source_data(database_name: str, stats: dict[str, object]) -> None:
                 adapter.clear_all_embeddings()
                 adapter.clear_all_extraction_tasks()
                 adapter.clear_all_extraction_jobs()
-                # graph_*.source_id is ON DELETE SET NULL (#795): release the
-                # sources from the graph before their rows go.
-                get_transaction_graph_repository(adapter, database_name).release_all_sources()
-                adapter.delete_all_sources(database_name=database_name)
+                delete_every_source(adapter, database_name)
 
                 stats["sources_deleted"] = sources_count
                 stats["chunks_deleted"] = chunks_count
@@ -142,7 +139,10 @@ def _reset_knowledge_graph(database_name: str, stats: dict[str, object]) -> None
 async def _delete_import_files(
     settings: Settings, database_name: str, stats: dict[str, object]
 ) -> None:
-    """Delete the uploaded import files directory for *database_name*.
+    """Delete the legacy ``imports/`` folder for *database_name*.
+
+    Uploads are staged under ``sources/``, not here, and are not removed by
+    the reset (the worker's orphan-file sweep reaps them).
 
     Derives the path from ``database_name`` — ``settings.database_dir``
     resolves to the CURRENT database, which may differ from the reset

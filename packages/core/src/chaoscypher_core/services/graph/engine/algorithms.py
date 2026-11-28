@@ -215,9 +215,9 @@ def calculate_betweenness_centrality(nodes: list[Any], edges: list[Any]) -> dict
 def calculate_clustering_coefficient(nodes: list[Any], edges: list[Any]) -> dict[str, Any]:
     """Calculate clustering coefficient.
 
-    Measures how much nodes tend to cluster together. Uses rustworkx
-    for adjacency building and frozenset optimization for triangle
-    counting.
+    Measures how much nodes tend to cluster together. Triangles are counted
+    by set intersection (C-level), not a Python loop over neighbour pairs,
+    which is quadratic in a hub's degree.
 
     Args:
         nodes: List of node objects.
@@ -245,12 +245,13 @@ def calculate_clustering_coefficient(nodes: list[Any], edges: list[Any]) -> dict
             clustering[node.id] = 0.0
             continue
 
-        # Count edges between neighbors
-        edges_between = 0
-        for i, neighbor1 in enumerate(neighbors):
-            for neighbor2 in neighbors[i + 1 :]:
-                if neighbor2 in adjacency_sets[neighbor1]:
-                    edges_between += 1
+        # Count edges between distinct neighbours: each is seen from both ends,
+        # and a neighbour's self-loop is not an edge to another neighbour.
+        neighbor_set = adjacency_sets[node.id]
+        edges_between = (
+            sum(len(neighbor_set & adjacency_sets[u]) - (u in adjacency_sets[u]) for u in neighbors)
+            // 2
+        )
 
         # Clustering coefficient
         max_edges = k * (k - 1) / 2

@@ -3,6 +3,8 @@
 
 """Both bulk resets release every source from the graph before deleting the source rows (#795).
 
+They delete the imported docs-site rows with them (``delete_every_source``).
+
 ``graph_*.source_id`` is ``ON DELETE SET NULL``: deleting the source rows takes
 no graph rows with them. Without the release, every source-attested node and
 edge would survive the reset with no home and no member.
@@ -64,6 +66,10 @@ def _assert_released_before_deleted(adapter: MagicMock) -> None:
     # inside the one transaction the source rows are deleted in
     assert calls.index("transaction().__enter__") < calls.index("graph.release_all_sources")
     assert calls.index("delete_all_sources") < calls.index("transaction().__exit__")
+    # The imported docs sites go with their pages, in the same transaction: a
+    # site row left behind keeps refusing a re-import as "already imported".
+    assert calls.count("delete_all_sites") == 1
+    assert calls.index("delete_all_sites") < calls.index("transaction().__exit__")
 
 
 def test_knowledge_reset_releases_sources_before_deleting_them(adapter: MagicMock) -> None:

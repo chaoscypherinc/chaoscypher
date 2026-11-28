@@ -24,6 +24,27 @@ from chaoscypher_core.repo_factories import get_transaction_graph_repository
 logger = structlog.get_logger(__name__)
 
 
+def delete_every_source(adapter: Any, database_name: str) -> None:
+    """Release every source from the graph, then delete the source and site rows.
+
+    The one step both bulk resets (Reset Source Processing, Reset Knowledge)
+    take inside their transaction. ``graph_*.source_id`` is ``ON DELETE SET
+    NULL`` (#795), so the sources are released from the graph before their
+    rows go; the imported docs sites go with their pages, so a site imported
+    before the reset is not left behind empty (and still refusing a
+    re-import as "already imported").
+
+    Args:
+        adapter: The SQLite adapter, inside its ``transaction()``.
+        database_name: Target database name.
+
+    """
+    get_transaction_graph_repository(adapter, database_name).release_all_sources()
+    adapter.delete_all_sources(database_name=database_name)
+    sites_deleted = adapter.delete_all_sites(database_name)
+    logger.info("deleted_source_sites", count=sites_deleted)
+
+
 class DataResetService:
     """Reset service for data storage components.
 
@@ -48,8 +69,9 @@ class DataResetService:
         - Chunk extraction tasks
         - Chunk extraction jobs
         - The graph rows only sources attest (the membership release)
-        - Source files
-        - Uploaded import files directory
+        - Source rows and imported docs-site rows
+        - The legacy ``imports/`` folder (files staged under ``sources/``
+          are not removed here; the worker's orphan-file sweep reaps them)
 
         Returns:
             Dictionary with reset statistics
@@ -93,11 +115,9 @@ class DataResetService:
                 adapter.delete_extraction_jobs(database_name=self.database_name)
                 logger.info("deleted_chunk_extraction_jobs", count=jobs_count)
 
-                # 5. Release every source from the graph (#795: graph_*.source_id
-                # is ON DELETE SET NULL, so the source rows take no graph rows),
-                # then delete the source files
-                get_transaction_graph_repository(adapter, self.database_name).release_all_sources()
-                adapter.delete_all_sources(database_name=self.database_name)
+                # 5. Release every source from the graph, then delete the
+                # source rows and the sites they were imported with
+                delete_every_source(adapter, self.database_name)
                 logger.info("deleted_source_files", count=source_processing_count)
 
                 stats["source_files_deleted"] = source_processing_count
@@ -108,7 +128,7 @@ class DataResetService:
         finally:
             adapter.disconnect()
 
-        # Delete uploaded import files directory. Derive the path from
+        # Delete the legacy imports/ folder (not where uploads are staged). Derive the path from
         # self.database_name — settings.database_dir resolves to the
         # CURRENT database, which may differ from the reset target.
         try:

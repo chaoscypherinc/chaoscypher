@@ -2401,7 +2401,7 @@ Every name follows the [tag rule](../../user-guide/sources.md#tags).
 
 | Status | Description |
 |--------|-------------|
-| `400` | The result would carry more than 32 tags (`a document can carry at most 32 tags; this would give it 33`), or the source is a memory (memories carry no tags) |
+| `400` | A `replace` list over 32 tags, or an `add`/`remove` that would raise the count past 32 (`a document can carry at most 32 tags; this would give it 33`), or the source is a memory (memories carry no tags) |
 | `404` | Source not found |
 | `422` | A name breaks the tag rule, or `replace` is sent with `add` or `remove` (`replace sets the whole list; it cannot be combined with add or remove`) |
 

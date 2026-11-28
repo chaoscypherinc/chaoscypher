@@ -338,7 +338,7 @@ Every document can carry tags and a one-line summary, so an agent can see what i
 |----------|------|-------------|
 | `tags` | string[] | Tags for the document. On a re-add (`skip_duplicates` hitting the same content) they are **added to** its tags. |
 | `replace_tags` | bool | Default `false`. `true` makes `tags` the whole set; `[]` with it clears them. |
-| `summary` | string | The document's one-line summary, used instead of a model-written one. A summary given again replaces the old one; leaving it out keeps it. |
+| `summary` | string | The document's one-line summary, used instead of a model-written one. On a `skip_duplicates` hit it replaces the existing document's summary; leaving it out keeps it. |
 
 The reply gains `tags`, sorted: with `wait: true` they are the document's tags after the call (a new document, a skipped duplicate, or one parked at `awaiting_confirmation`); with `wait: false` they are the tags you sent, checked and normalised. Tags and summary are checked before any file is read or any row is written, and a refusal answers:
 

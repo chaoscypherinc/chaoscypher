@@ -879,14 +879,11 @@ _SOURCE_DELETE_CALLERS = {
         "_delete_source_impl",
         "delete_source_db",
     ): _RELEASES_FIRST,
+    # Both bulk resets (reset_source_processing_history, _delete_source_data)
+    # delete through this one helper.
     (
         "core/src/chaoscypher_core/services/reset/data_reset.py",
-        "reset_source_processing_history",
-        "delete_all_sources",
-    ): _RELEASES_FIRST,
-    (
-        "core/src/chaoscypher_core/services/reset/operations.py",
-        "_delete_source_data",
+        "delete_every_source",
         "delete_all_sources",
     ): _RELEASES_FIRST,
     (

@@ -53,7 +53,7 @@ class ExportService:
         Args:
             include_templates: Include user-created templates
             include_knowledge: Include knowledge graph nodes and edges
-            include_workflows: Include workflows and triggers
+            include_workflows: Include workflow trigger rows only (the importer skips them)
             include_sources: Include document sources and metadata
             include_embeddings: Include embedding vectors in export
 

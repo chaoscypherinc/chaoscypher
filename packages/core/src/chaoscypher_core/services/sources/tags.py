@@ -423,8 +423,9 @@ def edit_source_tags(
 
     The whole edit (reading the current tags, the cap check on the result and
     every write) is one ``storage.write_locked()`` transaction, holding the
-    writer lock from its first read: the cap applies to the result, another
-    writer's edit waits and then reads this one's, and an edit that is
+    writer lock from its first read: the cap applies to the result of an edit
+    that raises the count (a document already over it can always shed tags),
+    another writer's edit waits and then reads this one's, and an edit that is
     refused or fails part-way changes nothing.
 
     Returns:
@@ -432,7 +433,8 @@ def edit_source_tags(
 
     Raises:
         TagRuleError: ``replace`` with ``add`` or ``remove``, a tag breaks the
-            rule, or the result would be over the cap.
+            rule, ``replace`` is over the cap, or ``add``/``remove`` would
+            raise the count past it.
         NotFoundError: no document has ``source_id``.
         ValidationError: ``source_id`` is a memory.
         ConflictError: another writer created one of the new tags while this
@@ -454,7 +456,11 @@ def edit_source_tags(
         require_taggable_source(storage, database_name, source_id)
         current = source_tag_names(storage, source_id)
         result = [n for n in dict.fromkeys([*current, *adding]) if n not in removing]
-        ensure_tag_count(len(result))
+        # Only an edit that raises the count can break the cap: a document
+        # already past it (tags from before 0.7.0, which migration 0026 kept)
+        # must still be able to shed tags one at a time.
+        if len(result) > len(current):
+            ensure_tag_count(len(result))
         added = [n for n in adding if n not in removing and n not in current]
         if added:
             tag_ids = [t["id"] for t in get_or_create_tags(storage, database_name, added)]

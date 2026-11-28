@@ -37,6 +37,14 @@
   for ``DELETE /sources/{id}`` while the user guide and the code said otherwise.
 * The Templates API reference's ``PropertyType`` table lists every member, in
   order (0.7.1: the MCP schema's hand-copied list had fallen six members behind).
+* Every surface that offers a CCX export's workflows says they are trigger rows
+  only (``INCLUDE_WORKFLOWS_HELP``): the Exports reference's contents table, the
+  CLI reference and the web checkbox still promised "workflow definitions" after
+  the guides were corrected (2026-11).
+* A tag or summary given to ``source add`` reaches a document already there only
+  with ``--skip-duplicates``; the CLI reference said it did "on a re-add".
+* The reset endpoints do not claim to delete uploaded files: they never did (the
+  ``imports/`` folder they remove is not where uploads are staged).
 """
 
 from __future__ import annotations
@@ -46,6 +54,7 @@ from pathlib import Path
 
 import pytest
 
+from chaoscypher_core.constants import INCLUDE_WORKFLOWS_HELP
 from chaoscypher_core.mcp import get_tools
 from chaoscypher_core.models import PropertyType
 from chaoscypher_core.services.quality.counters import QualityCounter
@@ -275,3 +284,44 @@ def test_the_templates_reference_lists_every_property_type() -> None:
     section = _read(_DOCS / "reference" / "api" / "templates.md").split("### PropertyType", 1)[1]
     rows = re.findall(r"^\| `([a-z_]+)` \|", section.split("\n### ", 1)[0], re.MULTILINE)
     assert rows == [t.value for t in PropertyType]
+
+
+_TRIGGER_ROWS_ONLY = "trigger rows only"
+
+
+def test_every_ccx_workflows_option_says_it_carries_trigger_rows_only() -> None:
+    """A user backing up through CCX must not believe the file holds their workflows."""
+    assert _TRIGGER_ROWS_ONLY in INCLUDE_WORKFLOWS_HELP
+    exports = _read(_DOCS / "reference" / "api" / "exports.md")
+    graph_cli = _read(_DOCS / "reference" / "cli" / "graph.md")
+    export_cli, load_cli = graph_cli.split("### Load (Import)", 1)
+    export_cli = export_cli.split("### Export", 1)[1]
+    rows = [
+        *re.findall(r"^\| `include_workflows` \|.*$", exports, re.MULTILINE),
+        *re.findall(r"^\| \*\*Workflows\*\* \|.*$", exports, re.MULTILINE),
+        *re.findall(r"^\| `--workflows/--no-workflows` \|.*$", export_cli, re.MULTILINE),
+    ]
+    assert len(rows) == 3, rows
+    # The load side reads them only to skip them.
+    [load_row] = re.findall(r"^\| `--workflows/--no-workflows` \|.*$", load_cli, re.MULTILINE)
+    assert "skipped" in load_row, load_row
+    label = _read(
+        _ROOT / "packages" / "interface" / "src" / "pages" / "settings" / "ImportExportSection.tsx"
+    )
+    [checkbox] = re.findall(r'label="(Workflows[^"]*)"', label)
+    offenders = [r for r in [*rows, checkbox] if _TRIGGER_ROWS_ONLY not in r.lower()]
+    assert not offenders, offenders
+
+
+def test_source_add_labels_reach_an_existing_document_only_with_skip_duplicates() -> None:
+    page = _read(_DOCS / "reference" / "cli" / "sources.md")
+    add_section = page.split("## Add Sources", 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\| `--(?:tag TAG|summary TEXT)` \|.*$", add_section, re.MULTILINE)
+    assert len(rows) == 2, rows
+    assert all("--skip-duplicates" in row for row in rows), rows
+    assert "on a re-add" not in page.lower()
+
+
+def test_the_reset_reference_does_not_promise_to_delete_uploaded_files() -> None:
+    page = _read(_DOCS / "reference" / "api" / "settings.md")
+    assert "uploaded import files" not in page

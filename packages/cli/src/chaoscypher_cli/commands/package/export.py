@@ -4,7 +4,7 @@
 """Package export command - Export knowledge graph to .ccx file.
 
 Exports the knowledge graph to a CCX (Chaos Cypher eXchange) package
-file containing templates, nodes, edges, lenses, and workflows.
+file containing templates, nodes, edges, lenses, and workflow trigger rows.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from rich.table import Table
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.utils.console import print_caught_error
+from chaoscypher_core.constants import INCLUDE_WORKFLOWS_HELP
 
 
 if TYPE_CHECKING:
@@ -37,7 +38,11 @@ console = Console()
     help="Include knowledge nodes and edges (default: yes)",
 )
 @click.option("--lenses/--no-lenses", default=True, help="Include lens definitions (default: yes)")
-@click.option("--workflows/--no-workflows", default=True, help="Include workflows (default: yes)")
+@click.option(
+    "--workflows/--no-workflows",
+    default=True,
+    help=f"{INCLUDE_WORKFLOWS_HELP} (default: yes)",
+)
 @click.option(
     "--sources/--no-sources",
     default=True,

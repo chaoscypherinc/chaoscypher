@@ -42,10 +42,16 @@ def _labels(*, site: bool) -> dict[str, dict]:
     A site's pages do not share a summary, so ``add_site`` has none.
     """
     what = "every page of the site" if site else "the document"
+    # A site already imported is retagged on every add_site; a document only
+    # on a skip_duplicates hit (without it the same content is a new document).
+    already = (
+        "Where the site is already imported"
+        if site
+        else "With skip_duplicates, where the same content is already imported,"
+    )
     props: dict[str, dict] = {
         "tags": tag_list_schema(
-            f"Tags for {what}. Where it is already imported they are added to its "
-            "tags, unless replace_tags is true."
+            f"Tags for {what}. {already} they are added to its tags, unless replace_tags is true."
         ),
         "replace_tags": {
             "type": "boolean",
@@ -57,7 +63,8 @@ def _labels(*, site: bool) -> dict[str, dict]:
         props["summary"] = {
             "type": "string",
             "description": (
-                'A one-line summary of the document, replacing any it has ("" clears it). '
+                "A one-line summary of the document; with skip_duplicates, where the "
+                'same content is already imported, it replaces that summary ("" clears it). '
                 "Omit to keep it, or to let the server's model write one at import."
             ),
         }

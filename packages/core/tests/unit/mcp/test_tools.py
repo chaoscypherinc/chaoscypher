@@ -110,6 +110,17 @@ class TestToolDefinitions:
             assert props["tags"]["type"] == "array"
             assert props["match"]["enum"] == ["any", "all"]
 
+    def test_add_document_labels_say_the_merge_needs_skip_duplicates(self):
+        """Only a skip_duplicates hit relabels an existing document; without it the
+        same content becomes a second document, so the schema names the flag.
+        """
+        by_name = {t.name: t for t in TOOL_DEFINITIONS}
+        add = by_name["add_document"].input_schema["properties"]
+        assert "skip_duplicates" in add["tags"]["description"]
+        assert "skip_duplicates" in add["summary"]["description"]
+        site = by_name["add_site"].input_schema["properties"]
+        assert "skip_duplicates" not in site["tags"]["description"]
+
     def test_every_tag_list_states_the_tag_rule(self):
         rule = (
             "lower-case a-z, 0-9, ':', '_' or '-', starting with a letter or digit, "

@@ -3,8 +3,8 @@ slug: graph-plus-vector-22-local-models
 title: "What the Graph Adds to Local RAG: 22 Models, Three Retrievals, One Novel"
 authors: [denis]
 tags: [graphrag, rag, ollama, selfhosted]
-date: 2026-10-21
-draft: true
+date: 2026-11-27
+draft: false
 description: We asked 22 local models the same questions three ways — plain vector RAG, hybrid keyword + vector search, and graph + vector — and published every row. Here is what the graph changed, how we measured it, and where the result stops.
 ---
 

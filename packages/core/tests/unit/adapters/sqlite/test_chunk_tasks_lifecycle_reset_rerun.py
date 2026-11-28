@@ -308,6 +308,30 @@ def test_rerun_completion_reclaims_finalize(sqlite_adapter: SqliteAdapter, tmp_p
     assert rerun["completed"] == 1
 
 
+@pytest.mark.parametrize("finished", ["completed", "failed"])
+def test_reset_reopens_the_job_as_running_so_active_job_reads_see_it(
+    sqlite_adapter: SqliteAdapter, tmp_path: Path, finished: str
+) -> None:
+    """The reopened job carries a lifecycle status the active-job read recognises.
+
+    Regression: the rerun wrote ``in_progress``, which no reader knows —
+    ``get_active_extraction_job``, cancel and orphan recovery all key on
+    ``("pending", "running")`` — so a rerun whose enqueue failed left the
+    source ``extracting`` with no job any recovery or cancel path could find.
+    """
+    seed = _seed_committed_source(sqlite_adapter, tmp_path)
+    sqlite_adapter.update_extraction_job(seed["job_id"], {"status": finished})
+
+    sqlite_adapter.reset_chunk_task_for_rerun(task_id=seed["task_id"], source_id=seed["source_id"])
+
+    active = sqlite_adapter.get_active_extraction_job(
+        source_id=seed["source_id"], database_name="default"
+    )
+    assert active is not None
+    assert active["id"] == seed["job_id"]
+    assert active["status"] == "running"
+
+
 # --- The snapshot keeps every column of the try; the wipe resets every one (audit wave 6) ---
 
 # Task columns a rerun deliberately does not copy into the history: the

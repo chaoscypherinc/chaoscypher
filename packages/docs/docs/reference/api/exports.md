@@ -66,7 +66,7 @@ curl -X POST "http://localhost/api/v1/exports?include_templates=true&include_kno
 |-----------|-----------------|
 | **Templates** | User-created node and edge templates |
 | **Knowledge** | All knowledge graph nodes and edges |
-| **Workflows** | Workflow definitions, steps, and triggers |
+| **Workflows** | Workflow trigger rows only — not workflow definitions or steps, and the importer skips them; see [CCX format § 10](../ccx-format.md#10-producer-notes-chaoscypher) |
 | **Sources** | Document sources with chunks and metadata. Each source record carries its tags as `keywords` and its one-line summary as `abstract` (omitted when it has none); see [CCX format](../ccx-format.md). |
 | **Embeddings** | Embedding vectors for nodes and chunks (opt-in, excluded by default to reduce file size) |
 

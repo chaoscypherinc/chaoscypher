@@ -247,6 +247,8 @@ chunking:
 | `small_chunk_overlap` | `150` | Characters of overlap between consecutive chunks (~16%). Prevents entities from being split across chunk boundaries. |
 | `group_size` | `4` | How many small chunks are grouped together for a single LLM extraction call. Higher = more context per call (better relationship discovery); lower = faster and cheaper. |
 
+Three pairs must agree, or the settings refuse to load with an error naming the pair: `small_chunk_overlap` must be below `small_chunk_size`, `small_chunk_size` must not exceed `max_chunk_size` (raise `max_chunk_size`, an advanced knob below, when you raise the chunk size past 1100), and `group_overlap` must be below `group_size`.
+
 <details>
 <summary>Advanced chunking knobs</summary>
 

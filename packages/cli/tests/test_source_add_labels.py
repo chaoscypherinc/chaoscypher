@@ -98,6 +98,28 @@ def test_upload_file_readd_adds_tags_to_the_existing_document(
     assert _summary(service, first) == "Later."
 
 
+def test_upload_file_readd_without_skip_duplicates_is_a_second_document(
+    service: CLISourceProcessingService, doc: Path
+) -> None:
+    first = _upload_file(service, doc, tags=["alpha"])
+    second = _upload_file(service, doc, tags=["gamma"])
+
+    assert second != first
+    assert source_tag_names(service.ctx.storage_adapter, first) == ["alpha"]
+    assert source_tag_names(service.ctx.storage_adapter, second) == ["gamma"]
+
+
+@pytest.mark.parametrize("option", ["tags", "summary"])
+def test_the_re_add_help_names_skip_duplicates(option: str) -> None:
+    """The merge into an existing document happens only with --skip-duplicates; the help says so."""
+    from chaoscypher_cli.commands.source.add import add
+
+    [param] = [p for p in add.params if p.name == option]
+    help_text = getattr(param, "help", "") or ""
+    assert "--skip-duplicates" in help_text
+    assert "re-add" not in help_text
+
+
 def test_upload_file_refuses_a_bad_tag_before_any_row(
     service: CLISourceProcessingService, doc: Path
 ) -> None:

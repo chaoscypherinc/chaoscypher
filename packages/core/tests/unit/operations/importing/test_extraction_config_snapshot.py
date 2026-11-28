@@ -410,7 +410,7 @@ async def test_chunk_handler_uses_snapshot_temperature_and_max_tokens(
             "snapshot_version": 2,
         }
         adapter.update_extraction_job(
-            "j1", {"extraction_config": json.dumps(snapshot), "status": "in_progress"}
+            "j1", {"extraction_config": json.dumps(snapshot), "status": "running"}
         )
 
         service = ChunkExtractionOperationsService(source_repository=adapter)

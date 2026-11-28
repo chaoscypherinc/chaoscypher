@@ -840,14 +840,18 @@ class ChunkTasksLifecycleMixin(ExtractionJobQueryBase):
         # handler short-circuits when ``job.status in (completed, failed,
         # cancelled)`` — after a finalize cycle the job is ``completed``,
         # so the re-enqueued OP_EXTRACT_CHUNK would skip without doing
-        # anything. Reset to ``in_progress`` so the rerun chunk actually
+        # anything. Reset to ``running`` so the rerun chunk actually
         # runs. Surfaced by the in-process pipeline integration test
-        # ``test_journey_chunk_rerun_preserves_graph``.
+        # ``test_journey_chunk_rerun_preserves_graph``. It must be a status
+        # of the job lifecycle (pending → running → completed / failed /
+        # cancelled): the active-job read, cancel and orphan recovery all
+        # key on ``("pending", "running")``, so any other word hides the
+        # reopened job from every one of them.
         self.session.execute(
             sqla_update(ChunkExtractionJob)
             .where(ChunkExtractionJob.id == task.job_id)
             .where(ChunkExtractionJob.status.in_(("completed", "failed")))
-            .values(status="in_progress")
+            .values(status="running")
         )
         # 7. Un-count the prior outcome and release the one-shot finalize
         # claim. Otherwise the rerun's completion pushes completed+failed

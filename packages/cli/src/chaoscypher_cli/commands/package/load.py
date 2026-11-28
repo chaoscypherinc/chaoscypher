@@ -4,7 +4,8 @@
 """Package load command - Import a .ccx package file.
 
 Imports a CCX (Chaos Cypher eXchange) package file into the
-knowledge graph, including templates, nodes, edges, and workflows.
+knowledge graph, including templates, nodes, edges and sources (a
+package's workflow trigger rows are skipped with a warning).
 """
 
 from __future__ import annotations
@@ -43,7 +44,14 @@ console = Console()
     default=True,
     help="Import knowledge nodes and edges (default: yes)",
 )
-@click.option("--workflows/--no-workflows", default=True, help="Import workflows (default: yes)")
+@click.option(
+    "--workflows/--no-workflows",
+    default=True,
+    help=(
+        "Read the package's workflow trigger rows; they are skipped with a warning, "
+        "since workflows do not round-trip through CCX (default: yes)"
+    ),
+)
 @click.option(
     "--sources/--no-sources",
     default=True,

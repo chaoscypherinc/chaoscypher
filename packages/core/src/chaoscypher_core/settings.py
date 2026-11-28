@@ -3605,6 +3605,38 @@ class ChunkingSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="after")
+    def _sizes_are_consistent(self) -> ChunkingSettings:
+        """Refuse field combinations the chunker cannot honour, at load time.
+
+        Each field is bounded on its own, but three pairs must also agree,
+        and each disagreement used to surface only at chunking time:
+        ``small_chunk_size`` above ``max_chunk_size`` made the hard cap cut
+        every chunk and drop its tail (silent text loss); an overlap not
+        below its size made LangChain raise (small chunks) or gave the
+        grouping window a zero or negative step (every import failed, or
+        stored no chunks).
+        """
+        problems = []
+        if self.small_chunk_overlap >= self.small_chunk_size:
+            problems.append(
+                f"small_chunk_overlap ({self.small_chunk_overlap}) must be below "
+                f"small_chunk_size ({self.small_chunk_size})"
+            )
+        if self.small_chunk_size > self.max_chunk_size:
+            problems.append(
+                f"small_chunk_size ({self.small_chunk_size}) must not exceed "
+                f"max_chunk_size ({self.max_chunk_size}); raise max_chunk_size with it"
+            )
+        if self.group_overlap >= self.group_size:
+            problems.append(
+                f"group_overlap ({self.group_overlap}) must be below group_size ({self.group_size})"
+            )
+        if problems:
+            msg = "chunking: " + "; ".join(problems)
+            raise ValueError(msg)
+        return self
+
 
 # ============================================================================
 # Embedding Settings
