@@ -2247,10 +2247,12 @@ class MigrationsSettings(BaseModel):
     auto_apply_destructive: bool = Field(
         default_factory=_env_auto_apply_destructive,
         description=(
-            "When true (default), startup auto-applies ALL pending migrations "
+            "When true (default), startup auto-applies pending migrations "
             "including destructive (tier=manual) ones, after a verified backup. "
             "When false, safe/data-changing migrations still auto-apply but "
-            "destructive ones gate to the maintenance flow. Env override: "
+            "destructive ones gate to the maintenance flow. Either way a "
+            "migration that lists changes to the data first (0026's tag "
+            "renames) waits for confirmation. Env override: "
             "CHAOSCYPHER_AUTO_APPLY_DESTRUCTIVE (0/false/no/off disables)."
         ),
     )

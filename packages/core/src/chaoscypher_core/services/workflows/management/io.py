@@ -17,6 +17,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -146,8 +147,10 @@ class WorkflowPortabilityService:
     def _serialize_steps(self, steps: list[WorkflowStepDict]) -> list[dict[str, Any]]:
         """Serialize workflow steps to portable format.
 
-        Excludes database-specific fields (id, workflow_id, created_at, etc.)
-        Sorted by step_number for consistent ordering.
+        Excludes database-specific fields (workflow_id, created_at, etc.).
+        Keeps each step's ``id`` as its export key: ``depends_on`` and
+        ``{{steps.<id>...}}`` references name it, and import maps it onto the
+        new step's id. Sorted by step_number for consistent ordering.
 
         Args:
             steps: List of step dicts from storage
@@ -159,6 +162,7 @@ class WorkflowPortabilityService:
         steps_data = []
         for step in sorted(steps, key=lambda s: s.get("step_number", 0)):
             step_dict = {
+                "id": step.get("id"),
                 "step_number": step.get("step_number"),
                 "name": step.get("name"),
                 "description": step.get("description"),
@@ -445,9 +449,11 @@ class WorkflowPortabilityService:
         }
         self.repository.create_workflow_statistics(stats_dict)
 
-        # Create steps
+        # Create steps. Each gets a new id; a step's references to its siblings
+        # (``depends_on``, ``{{steps.<id>...}}``) move to the new ids with it.
+        new_ids = {s["id"]: generate_id() for s in steps_data if s.get("id")}
         for step_data in steps_data:
-            step_id = generate_id()
+            step_id = new_ids.get(step_data.get("id") or "") or generate_id()
 
             step_dict = {
                 "id": step_id,
@@ -457,11 +463,11 @@ class WorkflowPortabilityService:
                 "description": step_data.get("description"),
                 "tool_type": step_data["tool_type"],
                 "tool_id": step_data["tool_id"],
-                "configuration": step_data.get("configuration", {}),
-                "condition": step_data.get("condition"),
+                "configuration": _remap_step_refs(step_data.get("configuration", {}), new_ids),
+                "condition": _remap_step_refs(step_data.get("condition"), new_ids),
                 "retry_on_failure": step_data.get("retry_on_failure", False),
                 "timeout_seconds": step_data.get("timeout_seconds"),
-                "depends_on": step_data.get("depends_on", []),
+                "depends_on": [new_ids.get(d, d) for d in step_data.get("depends_on") or []],
                 "continue_on_error": step_data.get("continue_on_error", False),
                 "thinking_mode": step_data.get("thinking_mode"),
                 "created_at": now,
@@ -471,3 +477,20 @@ class WorkflowPortabilityService:
             self.repository.create_workflow_step(step_dict)
 
         return workflow_id
+
+
+_STEP_REF = re.compile(r"(\{\{\s*steps\.)([^.}\s]+)")
+
+
+def _remap_step_refs(value: Any, new_ids: dict[str, str]) -> Any:
+    """``value`` with every ``{{steps.<old id>...}}`` naming its new id instead.
+
+    Walks dicts and lists; a reference to an id outside ``new_ids`` is kept.
+    """
+    if isinstance(value, str):
+        return _STEP_REF.sub(lambda m: m.group(1) + new_ids.get(m.group(2), m.group(2)), value)
+    if isinstance(value, dict):
+        return {key: _remap_step_refs(item, new_ids) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_remap_step_refs(item, new_ids) for item in value]
+    return value

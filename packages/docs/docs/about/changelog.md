@@ -12,6 +12,21 @@ Entries from June 2026 onward are grouped by release so you can map them to the 
 
 ### November 2026
 
+#### v0.7.3 (2026-11-28)
+
+##### Fixes
+
+- **Confirming extraction works on a parked source.** `chaoscypher source confirm` and the matching API call no longer fail on a source that is parked awaiting confirmation.
+- **Chunking settings refuse impossible pairs.** A chunk size and overlap that cannot work together are now rejected when the settings are saved, instead of failing later during an import. See [Configuration](../getting-started/configuration.md).
+- **Re-running chunks reopens their jobs as running.** A chunk re-run now resets its job to running, so progress shows correctly.
+- **Reset, export and re-add wording and limits.** The reset docs and site rows, the export workflow wording, removing a tag from a document over the tag cap, `source re-add` help text and clustering speed are corrected.
+- **Re-extract and semantic dedup no longer block the server.** Re-extracting a source and semantic de-duplication run off the event loop, so the rest of the app stays responsive while they work. Source scopes in tool searches are handled as sets.
+- **Summary and keyword tag-scope checks are pinned by tests.**
+
+##### Dependencies
+
+- **Security gate fixes.** `dnspython` 2.9.2 and `soupsieve` 4.0 clear the advisories that turned the security gate red. The interface's minor and patch dependency group and `wrangler` (docs-site tooling) are updated.
+
 #### v0.7.2 (2026-11-06)
 
 ##### Features
@@ -56,7 +71,7 @@ Entries from June 2026 onward are grouped by release so you can map them to the 
 ##### Behavior changes
 
 - **Migration 0026 renames tags to fit the rule, and may ask first.** Each existing tag is lower-cased and every run of other characters becomes one `-` (`Work Docs` → `work-docs`); tags that then share a name are merged into the oldest, which keeps its colour. A tag name is now unique within its database, and deleting a document deletes its tag assignments. When it would change any tag, 0026 waits for confirmation and lists every rename and merge: in `chaoscypher db migrate status`, on the upgrade page, in MCP `upgrade_status`, and in the `hold` list of each row of `GET /api/v1/upgrade/pending` (which also gains `first_build`). Apply it from the upgrade page or with `chaoscypher db migrate apply`. A database whose tags already fit applies it without asking.
-- **Upgrading a composition: `compose build --no-clean` onto a pre-0.7 build may need 0026 confirmed first.** A composed database built before 0.7 whose tags do not fit the rule holds migration 0026 like any other database, so a `--no-clean` build onto it stops until the renames are confirmed. Confirm them on the composed database with `chaoscypher compose run chaoscypher db migrate apply` (it lists every rename and merge first), then build. A clean build (the default) replaces the composed database and is unaffected.
+- **Upgrading a composition: `compose build --no-clean` onto a pre-0.7 build may need 0026 confirmed first.** A composed database built before 0.7 whose tags do not fit the rule holds migration 0026 like any other database, so a `--no-clean` build onto it stops until the renames are confirmed. Confirm them on the composed database: `chaoscypher compose run chaoscypher db migrate status` lists every rename and merge, then `chaoscypher compose run -- chaoscypher db migrate apply --yes` applies them; then build. (Up to v0.7.2, `compose run` shows a command's output only after it exits, so an apply without `--yes` waits on a confirmation you cannot see, and `--yes` needs the `--` before the command.) A clean build (the default) replaces the composed database and is unaffected.
 - **`chaoscypher upgrade` asks before a data-changing or held migration.** It lists each such migration and every change a held one lists, then asks; scripts pass `--yes`. A new database is built without asking.
 - **A tag created through the API is normalised.** `POST /api/v1/sources/tags` with `Research` creates (or returns the existing) `research`; a name the rule refuses is a `422`, and renaming onto a name another tag has is a `409`. A bad tag is a `422` in a JSON body and a `400` in a query string or form field.
 

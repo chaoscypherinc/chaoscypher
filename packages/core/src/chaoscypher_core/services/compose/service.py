@@ -525,7 +525,8 @@ class ComposeService:
     ) -> int:
         """Run a command in the composition context.
 
-        Sets up environment variables and runs the specified command.
+        Sets up environment variables and runs the specified command with
+        this process's stdin, stdout and stderr.
 
         Args:
             config: Composition configuration.
@@ -552,19 +553,11 @@ class ComposeService:
         full_env = os.environ.copy()
         full_env.update(env)
 
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            env=full_env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        stdout, stderr = await proc.communicate()
-
-        if stdout:
-            sys.stdout.buffer.write(stdout)
-        if stderr:
-            sys.stderr.buffer.write(stderr)
+        # The child shares this terminal: its output streams as it runs and an
+        # interactive command (a y/N prompt) is answerable. Piping it showed
+        # nothing until the child exited, so a prompt waited unseen.
+        proc = await asyncio.create_subprocess_exec(*command, env=full_env)
+        await proc.wait()
 
         return proc.returncode or 0
 

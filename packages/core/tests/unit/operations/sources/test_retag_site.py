@@ -8,8 +8,10 @@ Real migrated database; the site's pages are source rows naming it.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -18,7 +20,7 @@ from chaoscypher_core.adapters.sqlite.engine import evict_engine
 from chaoscypher_core.database.migrations.runner import upgrade_to_head
 from chaoscypher_core.exceptions import ConflictError
 from chaoscypher_core.models import SiteStatus, SourceStatus
-from chaoscypher_core.operations.sources.site_runs import retag_site
+from chaoscypher_core.operations.sources.site_runs import begin_site_refresh, retag_site
 from chaoscypher_core.services.sources.tags import (
     TagRuleError,
     edit_source_tags,
@@ -124,3 +126,46 @@ def test_retag_site_is_refused_while_a_run_is_live(adapter: SqliteAdapter) -> No
 
     assert _site_tags(adapter) == ["alpha"]
     assert all(source_tag_names(adapter, p) == ["alpha"] for p in pages)
+
+
+def test_a_refresh_started_during_a_retag_waits_for_it_and_sees_its_tags(
+    adapter: SqliteAdapter, tmp_path: Path
+) -> None:
+    """Two adapters on one file (two processes): a refresh queued at the retag's live-run
+    check cannot slip in before the retag's lock; it waits, and the run it starts reads
+    the new tags. With the check outside ``write_locked()`` the refresh lands first and
+    the run's pages miss ``beta``.
+    """
+    pages = _site_with_pages(adapter)
+    other = SqliteAdapter(str(tmp_path / "app.db"), database_name=DB)
+    other.connect()
+    seen: dict[str, object] = {}
+
+    def refresh() -> None:
+        begin_site_refresh(other, SITE, DB)
+        site = other.get_site(SITE, DB)
+        assert site is not None
+        seen["tags"] = list((site["options"] or {}).get("tags") or [])
+
+    racer = threading.Thread(target=refresh)
+    real = adapter.get_site
+
+    def at_the_live_run_check(*args: Any, **kwargs: Any) -> Any:
+        site = real(*args, **kwargs)
+        if not racer.is_alive() and not seen:
+            racer.start()
+            # Without the lock the refresh finishes here; with it, it waits.
+            racer.join(timeout=0.5)
+        return site
+
+    adapter.get_site = at_the_live_run_check  # type: ignore[method-assign]
+    try:
+        after = retag_site(adapter, SITE, DB, tags=["beta"], replace_tags=False)
+        racer.join(timeout=30)
+    finally:
+        other.disconnect()
+
+    assert not racer.is_alive()
+    assert after == ["alpha", "beta"]
+    assert seen == {"tags": ["alpha", "beta"]}
+    assert all(source_tag_names(adapter, p) == ["alpha", "beta"] for p in pages)

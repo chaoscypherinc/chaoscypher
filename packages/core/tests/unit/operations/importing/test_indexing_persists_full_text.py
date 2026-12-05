@@ -217,3 +217,49 @@ async def test_run_indexing_skips_full_text_when_preserve_toggle_off(
         "full_text must stay NULL when preserve_original_text_for_citations is "
         f"off (got {full_text!r})"
     )
+
+
+@pytest.mark.asyncio
+async def test_run_indexing_stores_the_chunks_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sqlite_adapter: SqliteAdapter,
+    prepared_source_id: str,
+) -> None:
+    """A real ``ChunkingService`` with the adapter as its repository: one chunk write.
+
+    ``create_chunks`` stores on its own when it has a repository, and the handler
+    stores again under the task's database; the handler now opts out of the first.
+    """
+    from chaoscypher_core.utils.chunk import ChunkingService
+
+    _wire_handler_stubs(monkeypatch, "One sentence of upload text. " * 20)
+    engine_settings = EngineSettings(paths=PathSettings(data_dir=str(tmp_path)))
+    settings = MagicMock()
+    settings.priorities.background = 50
+    settings.data_dir = str(tmp_path)
+
+    writes: list[int] = []
+    real = sqlite_adapter.store_chunks_and_groups
+
+    def counted(*args: object, **kwargs: object) -> object:
+        writes.append(1)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite_adapter, "store_chunks_and_groups", counted)
+
+    await indexing_handler._run_indexing(
+        file_id=prepared_source_id,
+        file_info={"filename": "doc.txt", "filepath": str(tmp_path / "doc.txt")},
+        filepath=str(tmp_path / "doc.txt"),
+        analysis_depth="full",
+        enable_normalization=False,
+        enable_vision=False,
+        adapter=sqlite_adapter,
+        chunking_service=ChunkingService(engine_settings, repository=sqlite_adapter),
+        engine_settings=engine_settings,
+        settings=settings,
+        database_name="default",
+    )
+
+    assert len(writes) == 1

@@ -514,7 +514,7 @@ class TestRun:
         service = ComposeService()
 
         proc = MagicMock()
-        proc.communicate = AsyncMock(return_value=(b"out", b"err"))
+        proc.wait = AsyncMock(return_value=7)
         proc.returncode = 7
 
         with patch.object(
@@ -525,12 +525,29 @@ class TestRun:
         assert code == 7
 
     @pytest.mark.asyncio
+    async def test_the_child_shares_this_terminal(self, tmp_path: Path) -> None:
+        """No pipes: an interactive child's prompt shows, and it reads this stdin."""
+        config = _config(tmp_path)
+        service = ComposeService()
+
+        proc = MagicMock()
+        proc.wait = AsyncMock(return_value=0)
+        proc.returncode = 0
+        spawn = AsyncMock(return_value=proc)
+
+        with patch.object(service_mod.asyncio, "create_subprocess_exec", spawn):
+            await service.run(config, ["chaoscypher", "db", "migrate", "apply"])
+
+        kwargs = spawn.await_args.kwargs
+        assert not {"stdin", "stdout", "stderr"} & kwargs.keys()
+
+    @pytest.mark.asyncio
     async def test_none_returncode_maps_to_zero(self, tmp_path: Path) -> None:
         config = _config(tmp_path)
         service = ComposeService()
 
         proc = MagicMock()
-        proc.communicate = AsyncMock(return_value=(b"", b""))
+        proc.wait = AsyncMock(return_value=None)
         proc.returncode = None
 
         with patch.object(

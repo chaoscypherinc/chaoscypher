@@ -68,6 +68,7 @@ from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter
 )
 from chaoscypher_core.services.sources.management.re_extraction import force_re_extract
 from chaoscypher_core.services.stage_progress import StageName
+from chaoscypher_core.utils.sampling import evenly_spaced_indices
 
 
 if TYPE_CHECKING:
@@ -551,8 +552,8 @@ class ExtractionOrchestrator:
         if total == 0:
             return set()
         sample_size = min(self.engine.settings.analysis.quick_sample_size, total)
-        step = max(1, total // sample_size)
-        return set(sorted(all_indices)[::step][:sample_size])
+        ordered = sorted(all_indices)
+        return {ordered[i] for i in evenly_spaced_indices(total, sample_size)}
 
     async def get_tasks(self, source_id: str, force: bool = False) -> dict[str, Any]:
         """Get extraction planning metadata for an indexed source.

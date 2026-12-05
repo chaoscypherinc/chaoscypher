@@ -720,6 +720,7 @@ class CLISourceProcessingService:
                     full_text=text,
                     analysis_depth=depth,
                     location_index=cli_location_index or None,
+                    store=False,  # stored once, below, under this database
                 )
             )
 

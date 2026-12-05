@@ -290,6 +290,8 @@ Execute a one-off command with the composition's environment variables set. The 
 chaoscypher compose run [OPTIONS] COMMAND...
 ```
 
+`run`'s own options (`--config`) go before the command; everything from the command's first word on is passed to the command, so `chaoscypher compose run chaoscypher db migrate apply --yes` hands `--yes` to `db migrate apply`. The command shares your terminal: its output appears as it runs, and a command that asks a question (a y/N confirmation) can be answered.
+
 ### Injected environment variables
 
 | Variable | Value |

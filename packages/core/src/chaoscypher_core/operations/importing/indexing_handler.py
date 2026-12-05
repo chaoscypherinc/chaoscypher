@@ -1045,6 +1045,7 @@ async def _run_indexing(
             analysis_depth=analysis_depth,
             original_text=original_text_for_citations,
             location_index=merged_location_index or None,
+            store=False,  # stored once, below, under this task's database
         )
 
         chunking_service.store_chunks(chunking_result, database_name=database_name)

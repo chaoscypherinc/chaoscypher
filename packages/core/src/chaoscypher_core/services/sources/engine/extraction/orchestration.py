@@ -38,6 +38,7 @@ from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter
     split_into_sentences,
 )
 from chaoscypher_core.utils.id import generate_id
+from chaoscypher_core.utils.sampling import evenly_spaced_indices
 
 
 if TYPE_CHECKING:
@@ -459,8 +460,8 @@ def apply_depth_strategy(
 ) -> list[dict[str, Any]]:
     """Filter hierarchical groups based on extraction depth.
 
-    Uses even-distribution sampling (every Nth group) for ``quick`` depth
-    to ensure representative coverage across the document.
+    Uses :func:`evenly_spaced_indices` for ``quick`` depth, so the sample
+    runs from the first group to the last.
 
     Args:
         groups: Full list of hierarchical groups.
@@ -491,9 +492,7 @@ def apply_depth_strategy(
         # "full" → use all groups
         return groups
 
-    step = max(1, total // sample_size)
-    selected_indices = list(range(0, total, step))[:sample_size]
-    return [groups[i] for i in selected_indices]
+    return [groups[i] for i in evenly_spaced_indices(total, sample_size)]
 
 
 # ---------------------------------------------------------------------------

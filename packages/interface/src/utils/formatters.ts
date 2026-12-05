@@ -221,6 +221,26 @@ export function formatAbsoluteDate(date: Date): string {
   return date.toLocaleString();
 }
 
+const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * Parse a property value detected as a date.
+ *
+ * A date-only value ("2026-03-15") is a calendar date, so it becomes local
+ * midnight of that day; `new Date("2026-03-15")` reads it as UTC midnight,
+ * which shows as the previous evening for viewers west of UTC.
+ * @param value - An ISO 8601 date or date-time string
+ * @returns The Date, and whether the value carried no time
+ */
+export function parsePropertyDate(value: string): { date: Date; dateOnly: boolean } {
+  const match = DATE_ONLY_PATTERN.exec(value);
+  if (match) {
+    const [, year, month, day] = match;
+    return { date: new Date(Number(year), Number(month) - 1, Number(day)), dateOnly: true };
+  }
+  return { date: new Date(value), dateOnly: false };
+}
+
 /**
  * Truncate a URL for display, preserving domain and path tail.
  * @param url - The URL to truncate

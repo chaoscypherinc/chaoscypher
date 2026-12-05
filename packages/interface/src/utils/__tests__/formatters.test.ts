@@ -16,6 +16,7 @@ import {
   formatNumber,
   formatRelativeDate,
   formatAbsoluteDate,
+  parsePropertyDate,
   truncateUrl,
   truncateText,
   cleanTypeName,
@@ -448,6 +449,29 @@ describe('formatAbsoluteDate', () => {
   it('returns the same as date.toLocaleString()', () => {
     const d = new Date('2026-05-25T12:00:00Z');
     expect(formatAbsoluteDate(d)).toBe(d.toLocaleString());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parsePropertyDate
+// ---------------------------------------------------------------------------
+describe('parsePropertyDate', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('keeps a date-only value on its calendar day west of UTC', () => {
+    vi.stubEnv('TZ', 'America/New_York');
+    const { date, dateOnly } = parsePropertyDate('2026-03-15');
+    expect(dateOnly).toBe(true);
+    expect([date.getFullYear(), date.getMonth(), date.getDate()]).toEqual([2026, 2, 15]);
+    expect(date.getHours()).toBe(0);
+  });
+
+  it('parses a date-time value as the instant it names', () => {
+    const { date, dateOnly } = parsePropertyDate('2026-03-15T12:30:00Z');
+    expect(dateOnly).toBe(false);
+    expect(date.toISOString()).toBe('2026-03-15T12:30:00.000Z');
   });
 });
 

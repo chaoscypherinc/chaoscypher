@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 import structlog
 
 from chaoscypher_core.utils.id import generate_id
+from chaoscypher_core.utils.sampling import evenly_spaced_indices
 
 
 if TYPE_CHECKING:
@@ -1185,8 +1186,7 @@ class ChunkingService:
             if sample_size >= len(all_groups):
                 selected_groups = all_groups
             else:
-                step = max(1, len(all_groups) // sample_size)
-                indices = list(range(0, len(all_groups), step))[:sample_size]
+                indices = evenly_spaced_indices(len(all_groups), sample_size)
                 selected_groups = [all_groups[i] for i in indices]
 
         else:  # 'full'
@@ -1255,9 +1255,7 @@ class ChunkingService:
             sample_size = min(self.quick_mode_max_groups, len(all_groups))
             if sample_size >= len(all_groups):
                 return all_groups
-            step = max(1, len(all_groups) // sample_size)
-            indices = list(range(0, len(all_groups), step))[:sample_size]
-            return [all_groups[i] for i in indices]
+            return [all_groups[i] for i in evenly_spaced_indices(len(all_groups), sample_size)]
 
         # 'full' — all groups
         return all_groups

@@ -56,13 +56,14 @@ The CLI is a complete install, not a client for a server. It keeps its own datab
 chaoscypher setup --provider ollama
 ```
 
-The wizard asks how much VRAM your GPU has and picks a matching preset of chat and extraction models, then tests the connection to Ollama at `http://localhost:11434`. When it finishes it prints a **Configuration Complete** panel listing the **Chat Model** and **Extraction Model** it chose.
+The wizard tests the connection to Ollama at `http://localhost:11434`, then asks how much VRAM your GPU has and picks a matching preset of chat and extraction models. Near the end it asks **Configure embedding provider?** — press Enter to keep the default, and embeddings run on Ollama too. When it finishes it prints a **Configuration Complete** panel listing the **Chat Model**, **Extraction Model** and **Embedding Model** it chose.
 
-Setup does not download models. Pull the two it names:
+Setup does not download models. Pull the three it names:
 
 ```bash
 ollama pull <chat model from the panel>
 ollama pull <extraction model from the panel>
+ollama pull <embedding model from the panel>
 ```
 
 Then confirm everything is reachable:
@@ -71,11 +72,11 @@ Then confirm everything is reachable:
 chaoscypher health
 ```
 
-Embeddings need no extra step: by default they are generated on the CPU by a local sentence-transformers model, with no API key and no Ollama model involved.
+Indexing needs that embedding model: it is what makes a paper searchable in Step 2. The panel names it: `qwen3-embedding:4b` unless you chose another.
 
 Setup is not optional. On a fresh install, any command that would need a model — `source add`, `chat` — stops and offers to run the wizard first; in a script or CI job it exits with a message telling you to run `chaoscypher setup`. Doing it up front saves that detour.
 
-*In plain terms: one command picks local models that fit your GPU, you pull them, and `health` tells you whether it all connects.*
+*In plain terms: one command picks local models that fit your GPU, you pull the three it names, and `health` tells you whether it all connects.*
 
 ## Step 2 — Feed it the folder (a few minutes of typing, then wait)
 
@@ -185,7 +186,7 @@ flowchart LR
   E --> G["chat<br/>tool calls → cited answer"]
 ```
 
-The chat is not one retrieval step followed by one generation step. The model is given tools — search nodes, search chunks, follow a node's edges, find a path between two nodes, GraphRAG search — and decides which to call, in a loop, until it can answer. That is why a question like "which papers share a benchmark" works: it needs the graph to connect papers through an entity they both mention, and the text to quote what each one says about it.
+The chat is not one retrieval step followed by one generation step. The model is given tools — search nodes, search chunks, follow a node's edges, walk a path out from a node, GraphRAG search — and decides which to call, in a loop, until it can answer. That is why a question like "which papers share a benchmark" works: it needs the graph to connect papers through an entity they both mention, and the text to quote what each one says about it.
 
 Chat tools run without asking by default. If you want to approve anything that would write to the graph, set `chaoscypher config set chat.tool_approval ask-on-write`; read-only tools still run on their own.
 
@@ -197,7 +198,7 @@ Chat tools run without asking by default. If you want to approve anything that w
 # 1. Install (Python 3.14)
 pipx install chaoscypher-cli
 
-# 2. Point at Ollama, then pull the two models the summary names
+# 2. Point at Ollama, then pull the three models the summary names
 chaoscypher setup --provider ollama
 chaoscypher health
 

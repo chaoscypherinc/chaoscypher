@@ -37,6 +37,7 @@ import {
   formatNumber,
   formatRelativeDate,
   formatAbsoluteDate,
+  parsePropertyDate,
   truncateUrl,
   truncateText,
 } from '../utils/formatters';
@@ -110,9 +111,9 @@ function PropertyValue({
 
   // Date
   if (valueType === 'date') {
-    const date = new Date(value as string);
+    const { date, dateOnly } = parsePropertyDate(value as string);
     return (
-      <Tooltip title={formatAbsoluteDate(date)} arrow>
+      <Tooltip title={dateOnly ? date.toLocaleDateString() : formatAbsoluteDate(date)} arrow>
         <Typography variant="body2" component="span" sx={{ cursor: 'help' }}>
           {formatRelativeDate(date)}
         </Typography>

@@ -948,6 +948,16 @@ class TestRunCommandMeta:
         result = runner.invoke(run, ["--help"])
         assert "config" in result.output.lower()
 
+    def test_options_after_the_command_belong_to_the_command(self, tmp_path: Path) -> None:
+        """``--yes`` after the command's first word reaches the command, not ``compose run``."""
+        config_file = tmp_path / "my.yaml"
+        config_file.write_text("name: x\n")
+        ctx = run.make_context(
+            "run", ["-c", str(config_file), "chaoscypher", "db", "migrate", "apply", "--yes"]
+        )
+        assert ctx.params["config"] == str(config_file)
+        assert ctx.params["command"] == ("chaoscypher", "db", "migrate", "apply", "--yes")
+
 
 # ---------------------------------------------------------------------------
 # down command

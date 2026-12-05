@@ -113,7 +113,7 @@ Resolution rules:
 - **Dot-notation paths** can reach into nested objects and index into lists with numeric segments — `{{steps.step_1.output.nodes.0}}` returns the first node.
 - **Types are preserved** when a parameter is exactly one reference: `"{{inputs.count}}"` resolves to the number `5`, not the string `"5"`. Mixed content like `"Count: {{inputs.count}}"` renders as a string.
 - **Unresolvable paths resolve to null** (empty string inside mixed content) instead of failing the step — double-check your step IDs if a value comes through empty.
-- Step outputs are keyed strictly by **step ID** — not step name or number. List a workflow's steps (`GET /api/v1/workflows/{id}/steps`) to find each step's `id`. Step IDs are regenerated when a workflow is imported, so re-check `{{steps.*}}` references after an import.
+- Step outputs are keyed strictly by **step ID** — not step name or number. List a workflow's steps (`GET /api/v1/workflows/{id}/steps`) to find each step's `id`. Step IDs are regenerated when a workflow is imported or duplicated; references between its steps (`depends_on` and `{{steps.*}}`) move to the new IDs with them. An older export file that lists no step `id`s keeps its references as written, so re-check them after importing one.
 
 ### Workflow Execution
 

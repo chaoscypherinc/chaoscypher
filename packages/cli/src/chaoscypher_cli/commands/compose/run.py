@@ -22,8 +22,10 @@ from chaoscypher_cli.utils.console import get_console, print_error
 from chaoscypher_core.services.compose import ComposeConfig, ComposeError, ComposeService
 
 
-@click.command()
-@click.argument("command", nargs=-1, required=True)
+# Everything from the command's first word on belongs to the command, so
+# ``compose run chaoscypher db migrate apply --yes`` passes ``--yes`` on.
+@click.command(context_settings={"allow_interspersed_args": False, "ignore_unknown_options": True})
+@click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
 @click.option(
     "--config",
     "-c",
