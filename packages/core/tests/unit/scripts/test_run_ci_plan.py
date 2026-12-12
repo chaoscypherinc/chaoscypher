@@ -250,4 +250,7 @@ def test_make_security_runs_the_security_step_instead_of_restating_it():
     assert (
         "pip-audit" not in recipe and "npm audit" not in recipe and "npm_audit_gate" not in recipe
     )
-    assert any("pip-audit" in cmd for cmd, _ in _RUN_CI._STEPS["security"])
+    assert any("scripts/pip_audit_gate.py" in cmd for cmd, _ in _RUN_CI._STEPS["security"])
+    assert not any("--ignore-vuln" in cmd for cmd, _ in _RUN_CI._STEPS["security"]), (
+        "acknowledged advisories live in pip_audit_gate.ACKNOWLEDGED, where they expire"
+    )

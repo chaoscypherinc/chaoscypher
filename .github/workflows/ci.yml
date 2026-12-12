@@ -405,7 +405,7 @@ jobs:
 
       - name: Dependency audits (Python + frontend + docs)
         # Single source of truth: the `security` step of scripts/run_ci.py
-        # (pip-audit ignore-list, interface strict high+ audit, docs
+        # (pip-audit expiring-acknowledgement gate, interface strict high+ audit, docs
         # fixable-only gate). This job used to restate that policy inline and
         # drifted from it twice in one day (#402/#404/#405) — invoke the
         # runner instead of mirroring it.

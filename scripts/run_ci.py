@@ -197,22 +197,13 @@ _STEPS: dict[str, list[Command] | str] = {
         ),
     ],
     "security": [
-        # The one list of ignored Python advisories (`make security` runs this
-        # step rather than restating it, #902 item 2):
-        # PYSEC-2022-42969: ReDoS in `py.path.svnwc`. `py` is a transitive dev
-        # dep via `interrogate` (docstring coverage). Neither interrogate nor
-        # this project use svnwc, so the affected code path is unreachable and
-        # the package has no upstream fix. Re-evaluate when interrogate drops
-        # its `py` dependency.
-        # PYSEC-2026-3740 (GHSA-8mgp-746c-j5xp): nltk's model save/load helpers
-        # open caller-controlled paths outside its path sandbox. nltk is a
-        # transitive dep of llama-index-core, the CLI's benchmark extra, which
-        # never calls those helpers. nltk 3.10.4 fixes it: drop this ignore
-        # once that bump (#894) is on main.
-        (
-            "uv run pip-audit --ignore-vuln PYSEC-2022-42969 --ignore-vuln PYSEC-2026-3740",
-            None,
-        ),
+        # Python advisories: the one list of acknowledged (reviewed, no fix yet)
+        # advisories lives in scripts/pip_audit_gate.py. Each acknowledgement
+        # expires on its own: the gate fails when a fix is published or the
+        # advisory disappears, so no ignore outlives its reason (the nltk
+        # PYSEC-2026-3740 ignore sat six weeks past its fix). `make security`
+        # runs this step rather than restating it (#902 item 2).
+        ("uv run python scripts/pip_audit_gate.py", None),
         # interface compiles into the shipped bundle, so its production deps
         # stay strict via --omit=dev. The full tree (incl. devDependencies-only
         # tooling) runs through the actionability gate instead of the plain
