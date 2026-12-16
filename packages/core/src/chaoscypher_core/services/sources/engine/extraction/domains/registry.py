@@ -203,6 +203,28 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
         """The names of every registered domain, sorted."""
         return sorted(self._plugins)
 
+    def recipe_domain_names(self, domain: str | None = None) -> list[str]:
+        """The domains a recipe sweeps: the floor, every detectable pack, and ``domain``'s packs.
+
+        The one reading of "every domain a corpus can be extracted with" that
+        the recipes hash (``benchmark.extraction_recipe``,
+        ``registered_name_conventions``). A pack with no ``detection`` (the
+        memory pack ``personal``) is never proposed for a document, so it is
+        swept only when ``domain`` names it (a forced ``--domain personal``
+        run); adding such a pack moves no other recipe. ``domain`` is one
+        name or a packs label (``historical+literary``), read as
+        :func:`stored_name_packs` reads it; a name not registered is left out.
+
+        Returns:
+            Domain names, sorted.
+        """
+        chosen = {FLOOR_NAME, *stored_name_packs(domain)}
+        return sorted(
+            name
+            for name, plugin in self._plugins.items()
+            if name in chosen or "detection" in (getattr(plugin, "config", None) or {})
+        )
+
     def load_errors(self) -> dict[str, str]:
         """Why each refused domain config was refused, by its name (the file stem when unnamed)."""
         return dict(self._load_errors)

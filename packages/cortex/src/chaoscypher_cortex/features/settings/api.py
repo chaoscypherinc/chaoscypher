@@ -470,7 +470,7 @@ async def get_embedding_models(_: CurrentUsername) -> EmbeddingModelsResponse:
     - Populate embedding model selection dropdowns in UI
     - Auto-fill dimensions when a curated model is selected
     """
-    from chaoscypher_core.adapters.embedding.registry import (
+    from chaoscypher_core.embedding_registry import (
         CLOUD_EMBEDDING_MODELS,
         CURATED_EMBEDDING_MODELS,
     )

@@ -176,3 +176,18 @@ def test_the_commit_stores_which_aliases_were_given_and_never_embeds_it() -> Non
     node = SimpleNamespace(label=entity["name"], properties=stored)
     assert node_embedding_text(node) == entity_to_embedding_text(entity)
     assert "Annette |" not in node_embedding_text(node).split("Also known as:")[0]
+
+
+def test_a_memory_facts_name_flag_is_never_embedded() -> None:
+    """A fact's node embeds as its phrase: the named-as-written flag is no text of it."""
+    from chaoscypher_core.services.sources.engine.deduplication.embedding_generator import (
+        entity_to_embedding_text,
+    )
+    from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
+        NAMED_AS_WRITTEN_KEY,
+    )
+
+    props = {NAMED_AS_WRITTEN_KEY: True}
+    node = SimpleNamespace(label="tree nuts", properties=props)
+    assert node_embedding_text(node) == "tree nuts"
+    assert entity_to_embedding_text({"name": "tree nuts", "properties": props}) == "tree nuts"

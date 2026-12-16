@@ -649,6 +649,18 @@ RECIPE_SAMPLES: tuple[RecipeSample, ...] = (
         "[CHUNK C0 | visit.txt]\n[S1] The steward's son married Márfa lately and keeps the "
         "mill ledger for her uncle. [S2] Andrew rode past.\n",
     ),
+    RecipeSample(
+        "s70_a_month_read_off_a_date",
+        {
+            "band": "factual_single_hop",
+            "question": "When did I move to Bristol?",
+            "gold_entities": ["June"],
+            "gold_answer": "In June 2026.",
+            "answer_terms": ["June"],
+        },
+        "You moved to Bristol in June 2026.",
+        "[user 2026-06-03]\n  User: We've moved to Bristol!\n",
+    ),
 )
 """The fixed samples :func:`scorer_recipe` scores; the golden test pins each verdict."""
 

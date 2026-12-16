@@ -9,6 +9,7 @@ and relationships into permanent graph nodes and edges.
 Extracted from commit_service.py for SRP compliance.
 """
 
+import asyncio
 import base64
 import dataclasses
 import hashlib
@@ -129,7 +130,8 @@ def _citation_metadata(
 
     Returns:
         ``{"sent_ref", "sentences"}`` where ``sentences`` lists each cited
-        sentence's ``text``, ``chunk_id`` and chunk-local ``local_index``;
+        sentence's ``text``, ``chunk_id`` and chunk-local ``local_index``, plus its
+        ``role`` when the evidence has one (a memory fact's ``context`` sentence);
         ``None`` when there is neither.
     """
     if not sent_ref and not evidence:
@@ -141,6 +143,7 @@ def _citation_metadata(
                 "text": e.get("text"),
                 "chunk_id": e.get("chunk_id"),
                 "local_index": e.get("local_index"),
+                **({"role": e["role"]} if e.get("role") else {}),
             }
             for e in evidence
         ],
@@ -397,6 +400,8 @@ class SourceCommitService:
         reload_callback: Callable[[], None] | None = None,
         retry_policy: RetryPolicyPort | None = None,
         embedding_provider: EmbeddingProviderProtocol | None = None,
+        *,
+        identity_pass_in_thread: bool = False,
     ):
         """Initialize import commit service.
 
@@ -415,6 +420,15 @@ class SourceCommitService:
                 ``settings`` on first use when omitted
                 (:func:`~chaoscypher_core.adapters.embedding.embedding_provider_for`,
                 so None with vector search off).
+            identity_pass_in_thread: Run the post-commit identity pass
+                (:meth:`_resolve_identities`: it reads the whole graph) in a
+                worker thread, off the caller's event loop. Only for a caller
+                whose session is its own task's (the queue worker's
+                ``session_scope()``, which ``asyncio.to_thread`` carries into
+                the thread): nothing else then uses that session while the
+                pass runs. A session shared with other work on the loop (the
+                hosted MCP server's one engine) must stay on the loop, since a
+                SQLAlchemy session is not safe to use from two threads at once.
 
         """
         from chaoscypher_core.utils.retry import DbLockRetryPolicy
@@ -430,6 +444,7 @@ class SourceCommitService:
         self._retry_policy: RetryPolicyPort = retry_policy or DbLockRetryPolicy()
         self._embedding_provider: EmbeddingProviderProtocol | None = embedding_provider
         self._embedding_provider_resolved: bool = embedding_provider is not None
+        self._identity_pass_in_thread = identity_pass_in_thread
         # Adapter reference for transaction() context manager.
         # At all production call sites, source_repository IS the SqliteAdapter
         # which implements both SourceStorageProtocol and the local
@@ -1452,11 +1467,13 @@ class SourceCommitService:
         reembedded = 0
         packs: tuple[str, ...] = ()
         failed = False
-        try:
-            packs = self._graph_packs(file_id)
+
+        def run_pass() -> tuple[str, ...]:
+            """The blocking part of the pass: the whole-graph read, the merges, the joins."""
+            graph_packs = self._graph_packs(file_id)
             resolve_graph(
                 self.graph_repository,
-                conventions=conventions_of_packs(packs, self.settings),
+                conventions=conventions_of_packs(graph_packs, self.settings),
                 search=self.search_repository,
                 scope=scope,
                 report=report,
@@ -1468,6 +1485,13 @@ class SourceCommitService:
                 search=self.search_repository,
                 report=report,
             )
+            return graph_packs
+
+        try:
+            if self._identity_pass_in_thread:
+                packs = await asyncio.to_thread(run_pass)
+            else:
+                packs = run_pass()
         except Exception:
             # the merge groups that committed before the failure are in the graph (and
             # out of the index): their kept nodes are still re-embedded below

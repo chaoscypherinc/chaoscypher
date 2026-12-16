@@ -7,7 +7,7 @@ Defines Protocol for graph data access (nodes, edges, templates).
 Main app implements this via an adapter class that wraps its GraphRepository.
 """
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 
@@ -28,6 +28,38 @@ if TYPE_CHECKING:
         TemplateCreate,
         TemplateUpdate,
     )
+
+
+class _HasId(Protocol):
+    """A listed row: a node or an edge, read by its id."""
+
+    @property
+    def id(self) -> str:
+        """The row's id, the key pages are read by."""
+        ...
+
+
+def pages_by_id[T: _HasId](
+    fetch: Callable[[str], Sequence[T]], page_size: int
+) -> Iterator[Sequence[T]]:
+    """Every page of a listing in id order, each read after the last id of the one before.
+
+    ``fetch(after_id)`` is one ``list_nodes``/``list_edges`` call with
+    ``after_id=after_id, limit=page_size`` (and any other filter). The one way
+    a whole-graph or whole-scope read pages: by keyset, so each page starts
+    at the primary key where the last ended. Paged by ``skip``, every page
+    re-read (and, with no planner statistics, re-sorted) every row before it,
+    and the identity pass's whole-graph read after every commit grew with the
+    square of the graph.
+    """
+    after_id = ""
+    while True:
+        page = fetch(after_id)
+        if page:
+            yield page
+        if len(page) < page_size:
+            return
+        after_id = page[-1].id
 
 
 class GraphRepositoryProtocol(Protocol):
@@ -71,6 +103,7 @@ class GraphRepositoryProtocol(Protocol):
         include_disabled_sources: bool = False,
         minimal: bool = False,
         include_embedding: bool = True,
+        after_id: str | None = None,
     ) -> list[Node]:
         """List all nodes, optionally filtered by template, source, and enabled status.
 
@@ -84,6 +117,9 @@ class GraphRepositoryProtocol(Protocol):
             include_embedding: If True (default), embeddings are loaded with the
                 nodes. Display/list callers that never read embeddings should pass
                 False to avoid loading and serializing them. Ignored when minimal=True.
+            after_id: Keyset cursor: only nodes whose id sorts after it (``""``
+                for the first page). Pages are in id order; a read of every page
+                goes through :func:`pages_by_id`, never ``skip``.
 
         Returns:
             List of Node objects (empty list if none found)
@@ -517,6 +553,7 @@ class GraphRepositoryProtocol(Protocol):
         include_disabled_sources: bool = False,
         minimal: bool = False,
         with_nodes: bool = False,
+        after_id: str | None = None,
     ) -> list[Edge] | list[EdgeWithNodes]:
         """List edges, optionally filtered by source/target node or source document.
 
@@ -530,6 +567,9 @@ class GraphRepositoryProtocol(Protocol):
             minimal: If True, only load essential fields
             with_nodes: If True, batch-load source_node and target_node for each edge
                         and return EdgeWithNodes instances.
+            after_id: Keyset cursor: only edges whose id sorts after it (``""``
+                for the first page). Pages are in id order; a read of every page
+                goes through :func:`pages_by_id`, never ``skip``.
 
         Returns:
             List of Edge objects, or EdgeWithNodes when with_nodes=True.

@@ -24,6 +24,7 @@ import type {
   UrlImportResponse,
   SourceTagFilter,
 } from '../../types';
+import { ACTIVE_PROCESSING_STATUSES } from '../../types';
 
 /** The Add Source dialog's choices, as a URL import (or a site import) takes them. */
 interface UrlImportChoices {
@@ -170,7 +171,7 @@ function appendPacks(formData: FormData, packs: string[] | null | undefined): vo
  */
 export function mapSourceToUnified(s: SourceSummary): UnifiedSource {
   const isActive = s.status === 'committed';
-  const isProcessing = ['indexing', 'vision_pending', 'extracting', 'mcp_extracting', 'committing'].includes(s.status);
+  const isProcessing = ACTIVE_PROCESSING_STATUSES.has(s.status);
   const stage: 'queued' | 'processing' | 'active' = isActive
     ? 'active'
     : isProcessing

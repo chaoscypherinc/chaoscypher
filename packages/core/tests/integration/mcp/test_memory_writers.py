@@ -126,7 +126,8 @@ def test_a_long_lived_server_sees_another_processes_memory(
 ) -> None:
     """Server A recalls nothing, B remembers Paris, A finds it; B moves her to Vienna, A sees it.
 
-    The Paris memory is both the first find and the fact Vienna supersedes (spec § 3.6).
+    Recall prints the dated chats (spec 2026-12-15 § 10): A finds B's Paris chat, then the
+    later Vienna chat dated after it.
     """
     d = str(tmp_path)
     where = Call("recall", {"query": "Where does Lise live?"})
@@ -138,9 +139,9 @@ def test_a_long_lived_server_sees_another_processes_memory(
     run.assert_clean()
     nothing, found, moved = (r.text for r in run.results[0])
     assert "Lise" not in nothing
-    assert "located_in Paris" in found
-    assert "located_in Vienna" in moved
-    assert "located_in Paris" not in moved
+    assert "[bob 2026-10-20]\n  User: Lise Bolkonskaya lives in Paris." in found
+    assert "Vienna" not in found
+    assert "[bob 2026-10-21]\n  User: Lise Bolkonskaya moved to Vienna." in moved
 
 
 def test_a_write_blocked_past_the_busy_timeout_is_an_error_not_a_hang(

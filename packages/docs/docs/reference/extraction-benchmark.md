@@ -540,7 +540,7 @@ Every result row pins:
 - `benchmark_version` — the harness version (currently `2.0`).
 - `dataset_version` — bumps when a dataset's corpus or domain template
   changes.
-- `scorer_version` — currently `8`.
+- `scorer_version` — currently `10`.
 - `seed` and `temperature` — deterministic decoding parameters.
 - `thinking` and `thinking_honoured` — whether thinking mode was requested,
   and (Ollama only, measured by a probe before the run) whether the model

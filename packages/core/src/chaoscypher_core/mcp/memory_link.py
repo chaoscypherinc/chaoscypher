@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -36,10 +36,11 @@ import structlog
 
 from chaoscypher_core.adapters.sqlite.engine import get_engine
 from chaoscypher_core.adapters.sqlite.repos.memory_link import LinkRow, MemoryLinkRepository
-from chaoscypher_core.exceptions import DataIntegrityError
+from chaoscypher_core.exceptions import DataIntegrityError, FactAnswerUnusable
 from chaoscypher_core.mcp.memory_seed import MemorySeed, build_seed
 from chaoscypher_core.models import MemoryLinkState, SourceErrorStage
 from chaoscypher_core.policy import SECONDS_PER_DAY
+from chaoscypher_core.services.sources.engine.extraction.domains.packs import packs_choice
 from chaoscypher_core.utils.id import generate_hex_id
 from chaoscypher_core.utils.logging.privacy import (
     log_failure,
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
     from chaoscypher_core.bootstrap import Engine
     from chaoscypher_core.mcp.memory_relink import RelinkReport
+    from chaoscypher_core.services.sources.engine.extraction.memory_facts import FactRequest
     from chaoscypher_core.settings import EngineSettings
 
 logger = structlog.get_logger(__name__)
@@ -122,6 +124,29 @@ def extraction_model_configured(settings: EngineSettings) -> bool:
     return bool(settings.llm.chat_provider)
 
 
+def configured_memory_packs(engine: Engine) -> tuple[str, ...]:
+    """The packs ``mcp.memory.packs`` names, each checked against the engine's domain registry.
+
+    The one reading of the setting: the server checks it when it starts, and ``remember``
+    reads it when it stores a memory (the row keeps it, so a relink reads the row instead).
+
+    Raises:
+        InvalidPacksError: A name is malformed or is no registered pack.
+    """
+    from chaoscypher_core.services.sources.engine.extraction.domains.factory import (
+        get_domain_registry,
+    )
+    from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
+        requested_packs,
+    )
+    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
+
+    packs = requested_packs(engine.settings.mcp.memory.packs, where="mcp.memory.packs") or ()
+    registry = get_domain_registry(engine.settings, database_name=engine.database_name)
+    DomainStack.resolve(registry, packs)
+    return packs
+
+
 def new_claim_token() -> str:
     """A fresh claim token: one per link attempt."""
     return generate_hex_id()
@@ -155,11 +180,15 @@ async def _heartbeat(repo: MemoryLinkRepository, source_id: str, token: str) -> 
 
 
 def _stored_text(engine: Engine, source_id: str, full_text: str | None) -> str:
-    """The memory's text: the kept one, else its stored chunks' joined."""
+    """The memory's text: the kept one, else its stored chunks' joined.
+
+    Chunks are joined by line breaks, never spaces: a chat's turns are lines, and a space
+    would run one speaker's line into the next.
+    """
     if full_text:
         return full_text
     chunks, _ = engine.storage_adapter.get_chunks_by_source(source_id, page_size=1000)
-    return " ".join(str(c.get("content") or "") for c in chunks)
+    return "\n".join(str(c.get("content") or "") for c in chunks)
 
 
 def _by(engine: Engine, row: LinkRow) -> str:
@@ -167,19 +196,48 @@ def _by(engine: Engine, row: LinkRow) -> str:
     return row.memory_by or engine.settings.mcp.memory.default_by
 
 
-def _seed(engine: Engine, row: LinkRow, about: Sequence[str]) -> MemorySeed:
+def _seed(engine: Engine, row: LinkRow) -> MemorySeed:
     """What the memory's extraction is offered, read once per link: names, scope, templates.
 
-    Read on the event loop: the reads use the engine's own storage session, which is not
-    one a worker thread may share.
+    The ``about`` names are the row's, so every link of the memory, a relink included,
+    offers the names it was remembered with. Read on the event loop: the reads use the
+    engine's own storage session, which is not one a worker thread may share.
     """
     return build_seed(
         engine,
         _stored_text(engine, row.id, row.full_text),
-        about,
+        row.about,
         _by(engine, row),
         scope=row.memory_scope,
         exclude_source=row.id,
+    )
+
+
+def _fact_request(engine: Engine, row: LinkRow, seed: MemorySeed) -> FactRequest | None:
+    """What the fact extractor reads for a memory with packs; None for one without."""
+    if not row.packs:
+        return None
+    from chaoscypher_core.services.sources.engine.extraction.memory_facts import (
+        FactRequest as Request,
+    )
+
+    by = _by(engine, row)
+    # whole names only (a node's label, never an alias or a name word), the user's own apart
+    people = tuple(
+        dict.fromkeys(
+            n.label
+            for n in seed.nodes
+            if n.entity_type == "Person" and n.label and n.label.casefold() != by.casefold()
+        )
+    )
+    return Request(
+        text=_stored_text(engine, row.id, row.full_text),
+        by=by,
+        packs=row.packs,
+        instructions=row.instructions,
+        people=people,
+        check=engine.settings.mcp.memory.check_facts,
+        attempt=row.recovery_attempts,
     )
 
 
@@ -196,7 +254,6 @@ async def link_memory(
     source_id: str,
     *,
     token: str | None = None,
-    about: Sequence[str] = (),
     include_empty: bool = False,
 ) -> LinkOutcome:
     """Link one memory into the graph and record the outcome on its row.
@@ -206,14 +263,13 @@ async def link_memory(
         source_id: The memory's source id.
         token: The claim token to link under (``remember`` writes its row already
             claimed with one); None makes a fresh one.
-        about: Names the memory is about, offered first in its seed.
         include_empty: Also relink a memory that linked with no facts.
 
     Returns:
         The outcome; the row holds the matching state.
     """
     with private_text():  # every log of the link, down to the commit, may quote the memory
-        return await _link(engine, source_id, token=token, about=about, include_empty=include_empty)
+        return await _link(engine, source_id, token=token, include_empty=include_empty)
 
 
 async def _link(
@@ -221,7 +277,6 @@ async def _link(
     source_id: str,
     *,
     token: str | None,
-    about: Sequence[str],
     include_empty: bool,
 ) -> LinkOutcome:
     """:func:`link_memory`'s body, run inside ``private_text()``."""
@@ -234,7 +289,7 @@ async def _link(
             return await _not_claimed(repo, source_id, include_empty=include_empty)
         stage.claimed = True
         beat = asyncio.create_task(_heartbeat(repo, source_id, token))
-        outcome = await _link_claimed(engine, repo, source_id, token, stage, about=about)
+        outcome = await _link_claimed(engine, repo, source_id, token, stage)
     except asyncio.CancelledError:
         await asyncio.to_thread(repo.release, source_id, token)
         raise
@@ -333,8 +388,6 @@ async def _link_claimed(
     source_id: str,
     token: str,
     stage: _Stage,
-    *,
-    about: Sequence[str],
 ) -> LinkOutcome:
     """Steps 2 to 5 under a held claim. ``FAILED`` means: record a failure at ``stage``."""
     engine.expire_cached_rows()  # the commit reads what the claim wrote on its own session
@@ -348,27 +401,38 @@ async def _link_claimed(
         return LinkOutcome.NO_MODEL if marked else await _lost(repo, source_id)
     if not row.commit_complete:
         stage.value = SourceErrorStage.EXTRACTION
-        seed = _seed(engine, row, about)
+        seed = _seed(engine, row)
 
         def on_progress(step: str, _result: Any) -> None:
             """Move the failure stage on once extraction is done."""
             if step == "extraction":  # extracted and finalized: the commit is next
                 stage.value = SourceErrorStage.COMMIT
 
-        result = await engine.extract_and_commit(
-            source_id,
-            seed=seed.records(_by(engine, row)),
-            offered_nodes=seed.attach_ids,
-            offered_types=seed.templates,
-            forced_domain="generic",
-            strict=True,
-            on_progress=on_progress,
-        )
+        try:
+            result = await engine.extract_and_commit(
+                source_id,
+                seed=seed.records(_by(engine, row)),
+                offered_nodes=seed.attach_ids,
+                offered_types=seed.templates,
+                # the packs the memory was stored under, never the settings now
+                forced_domain=packs_choice(row.packs),
+                strict=True,
+                on_progress=on_progress,
+                instructions=row.instructions,
+                facts=_fact_request(engine, row, seed),
+            )
+        except FactAnswerUnusable as error:
+            # a failed link's fact counts are kept too (its retries), then it fails as before
+            if error.counts is not None:
+                await asyncio.to_thread(repo.set_fact_counts, source_id, token, error.counts)
+            raise
+        if result.fact_counts is not None:
+            await asyncio.to_thread(repo.set_fact_counts, source_id, token, result.fact_counts)
         followups_complete = result.followups_complete
     else:
         stage.value = SourceErrorStage.AFTER_COMMIT
         followups_complete = await engine.commit_service.finish_memory(
-            source_id, join=_seed(engine, row, about).attach_ids
+            source_id, join=_seed(engine, row).attach_ids
         )
     if not followups_complete:
         # memory_linked_at stays NULL: the next link runs finish_memory
@@ -426,13 +490,11 @@ class MemoryLinker:
         self._sweep.add_done_callback(_log_sweep_end)
         return self._sweep
 
-    def spawn(
-        self, source_id: str, *, token: str, about: Sequence[str] = ()
-    ) -> asyncio.Task[LinkOutcome]:
+    def spawn(self, source_id: str, *, token: str) -> asyncio.Task[LinkOutcome]:
         """Start linking ``source_id`` under ``token``; the task is kept until it is done."""
         # the link marks its own logs private; the task's context does not carry the caller's
         task = asyncio.create_task(
-            link_memory(self._engine, source_id, token=token, about=about),
+            link_memory(self._engine, source_id, token=token),
             context=outside_private_text(),
         )
         self._tasks.add(task)
@@ -458,6 +520,7 @@ __all__ = [
     "LinkOutcome",
     "LinkView",
     "MemoryLinker",
+    "configured_memory_packs",
     "extraction_model_configured",
     "link_db",
     "link_memory",

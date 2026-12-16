@@ -244,7 +244,7 @@ async def _orphan_files_cleanup_loop(
 ) -> None:
     """Periodic cleanup of orphaned source files in the staging directory.
 
-    Runs on a fixed interval (default 24h, configured via
+    Runs at start, then on a fixed interval (default 24h, configured via
     ``SourceRecoverySettings.orphan_files_cleanup_interval_seconds``),
     removing ``staging_dir/<source_id>/`` directories with no matching
     ``SourceRow.id`` whose mtime is older than ``retention_days`` ago.
@@ -272,10 +272,6 @@ async def _orphan_files_cleanup_loop(
     from chaoscypher_core.services.sources.orphan_files import cleanup_orphan_source_files
 
     while True:
-        try:
-            await asyncio.sleep(interval_seconds)
-        except asyncio.CancelledError:
-            return
         try:
             retention_seconds = retention_days * 86400
             # Per-pass session scope: the sweep touches adapter.session inside
@@ -318,6 +314,12 @@ async def _orphan_files_cleanup_loop(
                 error_type=type(exc).__name__,
                 error_message=str(exc),
             )
+        # Pass first, then sleep: a worker restarted more often than the
+        # interval still runs every pass.
+        try:
+            await asyncio.sleep(interval_seconds)
+        except asyncio.CancelledError:
+            return
 
 
 async def _orphan_task_cleanup_loop(
@@ -328,7 +330,7 @@ async def _orphan_task_cleanup_loop(
 ) -> None:
     """Periodic cleanup of orphaned chunk extraction tasks.
 
-    Runs on a fixed interval (default 24h, configured via
+    Runs at start, then on a fixed interval (default 24h, configured via
     ``SourceRecoverySettings.orphan_task_cleanup_interval_seconds``),
     deleting chunk tasks in status='orphaned' whose created_at is
     older than ``retention_days`` ago. Orphaned tasks are created by
@@ -345,10 +347,6 @@ async def _orphan_task_cleanup_loop(
         interval_seconds: Sleep between passes.
     """
     while True:
-        try:
-            await asyncio.sleep(interval_seconds)
-        except asyncio.CancelledError:
-            return
         try:
             older_than_seconds = retention_days * 86400
             # Per-pass session scope (inherited into the worker thread via
@@ -378,6 +376,12 @@ async def _orphan_task_cleanup_loop(
                 error_type=type(exc).__name__,
                 error_message=str(exc),
             )
+        # Pass first, then sleep: a worker restarted more often than the
+        # interval still runs every pass.
+        try:
+            await asyncio.sleep(interval_seconds)
+        except asyncio.CancelledError:
+            return
 
 
 async def _health_monitor_loop(

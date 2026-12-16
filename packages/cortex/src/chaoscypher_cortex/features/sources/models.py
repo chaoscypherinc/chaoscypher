@@ -20,6 +20,7 @@ from chaoscypher_core.operations.sources.url_import_options import url_upload_op
 from chaoscypher_core.ports.types import FilteringMode
 from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import DomainRole
 from chaoscypher_core.services.sources.tags import (
+    TagEditNames,
     TagName,
     TagNames,
     as_pydantic_error,
@@ -319,11 +320,16 @@ class SourceTagsEdit(BaseModel):
 
     Every name goes through the tag rule. ``replace`` makes the list the whole
     set (``[]`` clears it) and cannot be combined with ``add`` or ``remove``.
+
+    The lists are ``TagEditNames``, not ``TagNames``: the 32-tag cap is on the
+    document's tags *after* the edit, which Core's ``edit_source_tags`` checks
+    (a 400). Capping a list here refused a ``remove`` of 33 names, which can
+    only lower the count, and answered an over-cap ``replace`` with a 422.
     """
 
-    add: TagNames = Field(default_factory=list)
-    remove: TagNames = Field(default_factory=list)
-    replace: TagNames | None = None
+    add: TagEditNames = Field(default_factory=list)
+    remove: TagEditNames = Field(default_factory=list)
+    replace: TagEditNames | None = None
 
     @model_validator(mode="after")
     def _one_kind_of_edit(self) -> SourceTagsEdit:

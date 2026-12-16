@@ -1596,6 +1596,9 @@ class StructuredExtractor:
             # one token, then dropped with its key (a string that ended before
             # the cut is kept — it may well be complete).
             logger.info("structured_extraction_closing_incomplete_string")
+            # A cut right after an escape backslash would escape the closing quote.
+            if (len(text) - len(text.rstrip("\\"))) % 2:
+                text = text[:-1]
             text += '"'
         value_tail = r'"[^"]*"' if in_string else r'[^,}\]"\s][^,}\]"]*'
         # A value cut mid-token (`"b": tru`, or the cut string) goes with its key;
@@ -1611,6 +1614,10 @@ class StructuredExtractor:
             # an item left with nothing in it (`, {`), then a comma left dangling
             text = re.sub(r",\s*[{\[]\s*$", "", trimmed)
             text = re.sub(r",(\s*[}\]]?)$", r"\1", text)
+        elif not in_string:
+            # Nothing was cut mid-token, but the cut fell right after a comma
+            # (`{"a": 1,`): closing after it would leave a trailing comma.
+            text = re.sub(r",\s*$", "", text)
         unclosed, _ = _json_structure(text)
         if unclosed:
             closers = "".join("}" if opener == "{" else "]" for opener in reversed(unclosed))

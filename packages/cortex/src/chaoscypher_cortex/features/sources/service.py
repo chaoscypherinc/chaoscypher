@@ -75,7 +75,7 @@ _SYSTEM_TEMPLATE_NAMES: dict[str, str] = {
 }
 
 # Maps an in-flight SourceStatus to the human-readable error_message
-# that abort_processing persists. The target status is always
+# that abort_processing persists. Its keys are the statuses abort accepts. The target status is always
 # SourceStatus.ERROR (handled inside abort_processing's adapter call)
 # so it is no longer carried here. None = no message override.
 _ABORT_TRANSITIONS: dict[str, str | None] = {
@@ -100,6 +100,44 @@ _ABORT_STAGE_MAP: dict[str, SourceErrorStage] = {
     SourceStatus.EXTRACTING: SourceErrorStage.EXTRACTION,
     SourceStatus.COMMITTING: SourceErrorStage.COMMIT,
 }
+
+# Statuses the Re-extract action accepts: the source has indexed chunks to
+# re-run extraction from. ERROR is accepted only when the failed stage came
+# after indexing (``_REEXTRACTABLE_ERROR_STAGES``); an indexing / url_fetch /
+# unknown failure has no (or partial) chunks and belongs to Retry, which
+# restarts at PENDING. The interface's ``REEXTRACTABLE_STATUSES``
+# (``packages/interface/src/types/source.ts``) is pinned to this set.
+REEXTRACTABLE_STATUSES: frozenset[SourceStatus] = frozenset(
+    {
+        SourceStatus.INDEXED,
+        SourceStatus.EXTRACTING,
+        SourceStatus.MCP_EXTRACTING,
+        SourceStatus.EXTRACTED,
+        SourceStatus.COMMITTING,
+        SourceStatus.COMMITTED,
+        SourceStatus.ERROR,
+    }
+)
+_REEXTRACTABLE_ERROR_STAGES: frozenset[SourceErrorStage] = frozenset(
+    {SourceErrorStage.EXTRACTION, SourceErrorStage.COMMIT, SourceErrorStage.AFTER_COMMIT}
+)
+
+
+def _decode_failed_stage(source: dict[str, Any]) -> tuple[str, SourceErrorStage | None]:
+    """Return an errored source's failed stage: the raw value and its decoded enum.
+
+    ``recovery_exhausted`` resolves to ``last_failed_stage`` (audit decision
+    #M) so callers see the pre-exhaustion stage. An unknown / legacy / empty
+    value decodes to ``None``. Shared by Retry (where to resume) and
+    Re-extract (whether chunks exist to re-extract from).
+    """
+    raw_stage = source.get("error_stage") or ""
+    if raw_stage == SourceErrorStage.RECOVERY_EXHAUSTED.value:
+        raw_stage = source.get("last_failed_stage") or ""
+    try:
+        return raw_stage, SourceErrorStage(raw_stage)
+    except ValueError:
+        return raw_stage, None
 
 
 class SourceService:
@@ -1081,15 +1119,11 @@ class SourceService:
             raise ValueError(msg)
 
         current_status = file_info.get("status")
-        processing_statuses = {
-            SourceStatus.PENDING,
-            SourceStatus.INDEXING,
-            SourceStatus.VISION_PENDING,
-            SourceStatus.EXTRACTING,
-            SourceStatus.COMMITTING,
-        }
 
-        if current_status not in processing_statuses:
+        # The abortable statuses are _ABORT_TRANSITIONS' keys (the interface's
+        # STOPPABLE_STATUSES is pinned to them). MCP_EXTRACTING is not one: an
+        # MCP client drives it, and the MCP banner's Reset handles it.
+        if current_status not in _ABORT_TRANSITIONS:
             # Edge case: source is COMMITTED but a per-page vision retry is still
             # in flight (user clicked "Retry N failed" on the vision panel then
             # immediately clicked Stop). The source status never left COMMITTED
@@ -1721,14 +1755,8 @@ class SourceService:
         # Audit fix #C2 (combined with _ABORT_STAGE_MAP translation in abort_processing).
         # Audit decision #M: when exhausted, consult last_failed_stage so we
         # resume at the correct pre-exhaustion stage rather than PENDING.
-        raw_stage = source.get("error_stage") or ""
-        if raw_stage == SourceErrorStage.RECOVERY_EXHAUSTED.value:
-            raw_stage = source.get("last_failed_stage") or ""
-
-        try:
-            error_stage = SourceErrorStage(raw_stage)
-        except ValueError:
-            error_stage = None  # unknown / legacy value → fall through to PENDING
+        # An unknown / legacy value decodes to None → falls through to PENDING.
+        raw_stage, error_stage = _decode_failed_stage(source)
 
         if error_stage is SourceErrorStage.COMMIT:
             new_status = SourceStatus.EXTRACTED
@@ -1819,16 +1847,19 @@ class SourceService:
           - COMMITTED → run ``force_re_extract`` (deletes the source's
             graph artifacts atomically with the row reset, then dispatches
             the analysis task).
-          - ERROR (after any post-INDEXING stage) → reset row to INDEXED,
-            clear commit_payload, dispatch.
+          - ERROR whose failed stage (``recovery_exhausted`` resolved to
+            ``last_failed_stage``) is extraction / commit / after_commit →
+            reset row to INDEXED, clear commit_payload, dispatch.
           - INDEXED, EXTRACTED, EXTRACTING, MCP_EXTRACTING, COMMITTING →
             forcibly reset to INDEXED, clear commit_payload, clear active
             job pointer, dispatch. (Cancellation of an actively-running
             extraction job row is F53 — for now we only clear the pointer;
             the handler will discover its slot has been reassigned and
             no-op out.)
-          - PENDING / INDEXING → reject; the source has no extraction
-            artifacts to re-run yet.
+          - Anything else (PENDING, INDEXING, VISION_PENDING,
+            AWAITING_CONFIRMATION, or ERROR from indexing / url_fetch /
+            an unknown stage) → reject; there are no complete chunks to
+            re-extract from (Retry restarts an errored one at PENDING).
 
         Args:
             source_id: Source file ID to re-extract.
@@ -1863,19 +1894,34 @@ class SourceService:
             raise NotFoundError("Source", source_id)
 
         source_status = source.get("status", "")
-        # Re-extract is only meaningful once indexing has produced chunks.
-        # Reject anything before INDEXED — there is no extraction artifact
-        # to discard yet, and a normal triggerExtraction is the right path.
-        ineligible_statuses = {SourceStatus.PENDING, SourceStatus.INDEXING}
-        if source_status in ineligible_statuses:
+        # Re-extract is only meaningful once indexing has produced chunks:
+        # an allowlist, so a status added later (or VISION_PENDING /
+        # AWAITING_CONFIRMATION, which sit before extraction with their own
+        # tasks or gate in flight) is refused rather than forced to INDEXED.
+        if source_status not in REEXTRACTABLE_STATUSES:
             msg = (
-                "Cannot re-extract a source that hasn't been indexed yet "
-                f"(status={source_status!r})."
+                "Cannot re-extract a source that hasn't been indexed and "
+                f"released for extraction (status={source_status!r})."
             )
             raise ValidationError(
                 msg,
                 details={"code": "SOURCE_NOT_INDEXED"},
             )
+        if source_status == SourceStatus.ERROR:
+            # An indexing / url_fetch / unknown failure left no (or partial)
+            # chunks: forcing INDEXED would send the source to analysis, which
+            # fails with error_stage=extraction and so erases the stage Retry
+            # needs to restart at PENDING. Same decode Retry uses.
+            raw_stage, failed_stage = _decode_failed_stage(source)
+            if failed_stage not in _REEXTRACTABLE_ERROR_STAGES:
+                msg = (
+                    "Cannot re-extract a source that failed before indexing "
+                    f"finished (error_stage={raw_stage!r}); use Retry instead."
+                )
+                raise ValidationError(
+                    msg,
+                    details={"code": "SOURCE_NOT_INDEXED"},
+                )
 
         if source.get("is_paused"):
             raise ConflictError(

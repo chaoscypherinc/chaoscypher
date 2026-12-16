@@ -80,7 +80,7 @@ Returns:
 | `edge_type_constraints` | `dict[str, dict[str, list[str]]] \| None` |  |
 | `filtering_config` | `FilteringConfig \| None` |  |
 
-#### `finalize_distributed_extraction(raw_entities: list[dict[str, Any]], raw_relationships: list[dict[str, Any]], generate_embeddings: bool = True, file_info: dict[str, Any] | None = None, detected_domain: str | None = None, forced_domain: str | None = None, *, edge_type_constraints: dict[str, dict[str, list[str]]] | None = None, filtering_config: FilteringConfig | None = None) -> dict[str, Any]`
+#### `finalize_distributed_extraction(raw_entities: list[dict[str, Any]], raw_relationships: list[dict[str, Any]], generate_embeddings: bool = True, file_info: dict[str, Any] | None = None, detected_domain: str | None = None, forced_domain: str | None = None, *, edge_type_constraints: dict[str, dict[str, list[str]]] | None = None, filtering_config: FilteringConfig | None = None, semantic_dedup: bool = True) -> dict[str, Any]`
 
 Finalize extraction from pre-extracted chunk results.
 
@@ -114,6 +114,8 @@ Args:
         CLI extraction path threads this in so its pipeline matches
         the Cortex/Neuron worker path; the standalone `Engine`-level
         callers run filters upstream and pass `None` here.
+    semantic_dedup: Run the semantic deduplication pass when the settings ask
+        for it; False (a memory's facts) merges exact names only.
 
 Returns:
     Dictionary with:
@@ -135,6 +137,7 @@ Returns:
 | `forced_domain` | `str \| None` |  |
 | `edge_type_constraints` | `dict[str, dict[str, list[str]]] \| None` |  |
 | `filtering_config` | `FilteringConfig \| None` |  |
+| `semantic_dedup` | `bool` |  |
 
 #### `from_engine(engine: Any) -> ExtractionService`
 
@@ -2203,7 +2206,7 @@ transaction repository shares); the search repository opens a connection per
 call. A session with unflushed changes (a call still running in this process)
 is left alone: expiring would drop them.
 
-#### `extract_and_commit(source_id: str, *, seed: Sequence[Mapping[str, Any]] = (), offered_nodes: Collection[str] = (), offered_types: Sequence[OfferedType] = (), forced_domain: str | None = None, groups: Sequence[Mapping[str, Any]] | None = None, small_chunks: Sequence[Mapping[str, Any]] | None = None, filename: str | None = None, strict: bool = False, on_progress: ProgressCallback | None = None) -> ProcessingResult`
+#### `extract_and_commit(source_id: str, *, seed: Sequence[Mapping[str, Any]] = (), offered_nodes: Collection[str] = (), offered_types: Sequence[OfferedType] = (), forced_domain: str | None = None, groups: Sequence[Mapping[str, Any]] | None = None, small_chunks: Sequence[Mapping[str, Any]] | None = None, filename: str | None = None, strict: bool = False, on_progress: ProgressCallback | None = None, instructions: Sequence[str] = (), facts: FactRequest | None = None) -> ProcessingResult`
 
 Extract, finalize and commit a stored source: stages 3 to 5 of `process_document`.
 
@@ -2226,9 +2229,20 @@ Args:
     strict: Raise `chaoscypher_core.exceptions.ExtractionIncomplete`
         when the model failed on any group (a memory's link).
     on_progress: Called with `("extraction", result)` before the commit.
+    instructions: A memory's per-call lines on what to keep, added to the
+        prompt's guidance; empty (the default) leaves the prompt byte-identical.
+    facts: A memory with packs: extracted by the fact extractor
+        (`extraction.memory_facts`) instead of the document extractor, its
+        records finalized unfiltered and without semantic merging. None (every
+        document, and a memory without packs) leaves stage 3 as it is.
 
 Returns:
-    The created node, edge and template ids, and `followups_complete`.
+    The created node, edge and template ids, `followups_complete`, and the
+    fact extractor's counts when `facts` was given.
+
+Raises:
+    FactAnswerUnusable: The fact extractor got no usable answer (nothing is
+        committed).
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -2242,6 +2256,8 @@ Returns:
 | `filename` | `str \| None` |  |
 | `strict` | `bool` |  |
 | `on_progress` | `ProgressCallback \| None` |  |
+| `instructions` | `Sequence[str]` |  |
+| `facts` | `FactRequest \| None` |  |
 
 #### `get_edge(edge_id: str) -> Edge`
 

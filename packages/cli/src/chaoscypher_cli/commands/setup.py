@@ -33,12 +33,12 @@ from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
 
 from chaoscypher_cli.utils.console import print_caught_error
-from chaoscypher_core.adapters.embedding.registry import (
+from chaoscypher_core.app_config import Settings, get_config_manager, get_settings
+from chaoscypher_core.embedding_registry import (
     CURATED_EMBEDDING_MODELS,
     get_curated_dimensions,
     get_default_model,
 )
-from chaoscypher_core.app_config import Settings, get_config_manager, get_settings
 from chaoscypher_core.settings import EmbeddingSettings
 from chaoscypher_core.settings import LLMSettings as _CoreLLMSettings
 
@@ -96,6 +96,9 @@ class WizardState(BaseModel):
     # the index's dimensions change only with the embedding model.
     configured_embedding_model: str | None = None
     configured_vector_dimensions: int | None = None
+    # The operator's own Ollama instance list (empty on a factory default):
+    # the wizard edits one URL in it and writes the rest back untouched.
+    ollama_instances: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _seed_wizard_state(settings: Settings) -> WizardState:
@@ -115,6 +118,7 @@ def _seed_wizard_state(settings: Settings) -> WizardState:
     # through to the prompt default. Otherwise seed plain localhost.
     if "ollama_instances" in llm.model_fields_set:
         s.ollama_url = llm.primary_ollama_url
+        state.ollama_instances = [inst.model_dump() for inst in llm.ollama_instances]
     else:
         s.ollama_url = "http://localhost:11434"
     s.ollama_chat_model = llm.ollama_chat_model
@@ -133,12 +137,18 @@ def _seed_wizard_state(settings: Settings) -> WizardState:
     return state
 
 
-def _wizard_updates(state: WizardState) -> dict[str, Any]:
-    """Translate wizard state into a core-schema settings.yaml update dict."""
-    llm_updates: dict[str, Any] = {"chat_provider": state.llm.provider}
+def _ollama_instances_update(state: WizardState) -> list[dict[str, Any]]:
+    """The instance list to save: the operator's own, with the prompted URL set.
 
-    if state.llm.provider == "ollama":
-        llm_updates["ollama_instances"] = [
+    A saved list replaces the stored one whole, so writing a single fresh
+    ``default`` entry deleted every other instance on a re-run and left
+    ``embedding.ollama_instance_id`` naming one that no longer existed. The
+    URL the wizard asked about is the primary's (the first enabled instance,
+    as ``LLMSettings.primary_ollama_url`` reads it); only that entry's URL
+    changes.
+    """
+    if not state.ollama_instances:
+        return [
             {
                 "id": "default",
                 "name": "Default",
@@ -147,6 +157,23 @@ def _wizard_updates(state: WizardState) -> dict[str, Any]:
                 "healthy": True,
             }
         ]
+    instances = [dict(inst) for inst in state.ollama_instances]
+    primary = next((inst for inst in instances if inst.get("enabled", True)), instances[0])
+    primary["base_url"] = state.llm.ollama_url
+    return instances
+
+
+def _mask_api_key(key: str) -> str | None:
+    """A key's first 8 and last 4 characters, or None when that would show most of it."""
+    return f"{key[:8]}...{key[-4:]}" if len(key) > 12 else None
+
+
+def _wizard_updates(state: WizardState) -> dict[str, Any]:
+    """Translate wizard state into a core-schema settings.yaml update dict."""
+    llm_updates: dict[str, Any] = {"chat_provider": state.llm.provider}
+
+    if state.llm.provider == "ollama":
+        llm_updates["ollama_instances"] = _ollama_instances_update(state)
         llm_updates["ollama_chat_model"] = state.llm.ollama_chat_model
         llm_updates["ollama_extraction_model"] = state.llm.ollama_extraction_model
         llm_updates["ollama_vision_model"] = state.llm.ollama_vision_model
@@ -662,7 +689,7 @@ def _configure_cloud_provider_interactive(
     console.print(f"\n[bold cyan]{provider_info['name']} Configuration[/bold cyan]\n")
 
     if existing_key:
-        masked = f"{existing_key[:8]}...{existing_key[-4:]}"
+        masked = _mask_api_key(existing_key) or "(set)"
         console.print(f"[dim]Found existing API key: {masked}[/dim]")
         if not Confirm.ask("Use existing key?", default=True):
             existing_key = None
@@ -783,7 +810,7 @@ def _configure_embedding_interactive(state: WizardState) -> None:
     Args:
         state: Wizard state to update in place.
     """
-    from chaoscypher_core.adapters.embedding.registry import (
+    from chaoscypher_core.embedding_registry import (
         CLOUD_EMBEDDING_MODELS,
         CURATED_EMBEDDING_MODELS,
     )
@@ -948,21 +975,21 @@ def _show_summary(state: WizardState) -> None:
             "Extraction Model", state.llm.openai_extraction_model or "[dim]same as chat[/dim]"
         )
         key = state.llm.openai_api_key.get_secret_value() if state.llm.openai_api_key else ""
-        table.add_row("API Key", f"{key[:8]}...{key[-4:]}" if len(key) > 12 else "[dim]set[/dim]")
+        table.add_row("API Key", _mask_api_key(key) or "[dim]set[/dim]")
     elif state.llm.provider == "anthropic":
         table.add_row("Chat Model", state.llm.anthropic_chat_model)
         table.add_row(
             "Extraction Model", state.llm.anthropic_extraction_model or "[dim]same as chat[/dim]"
         )
         key = state.llm.anthropic_api_key.get_secret_value() if state.llm.anthropic_api_key else ""
-        table.add_row("API Key", f"{key[:8]}...{key[-4:]}" if len(key) > 12 else "[dim]set[/dim]")
+        table.add_row("API Key", _mask_api_key(key) or "[dim]set[/dim]")
     elif state.llm.provider == "gemini":
         table.add_row("Chat Model", state.llm.gemini_chat_model)
         table.add_row(
             "Extraction Model", state.llm.gemini_extraction_model or "[dim]same as chat[/dim]"
         )
         key = state.llm.gemini_api_key.get_secret_value() if state.llm.gemini_api_key else ""
-        table.add_row("API Key", f"{key[:8]}...{key[-4:]}" if len(key) > 12 else "[dim]set[/dim]")
+        table.add_row("API Key", _mask_api_key(key) or "[dim]set[/dim]")
 
     # Embedding provider info
     table.add_row("", "")  # Separator

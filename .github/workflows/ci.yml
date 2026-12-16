@@ -11,6 +11,13 @@ on:
   push:
     branches:
       - main
+  # Daily on main's tip (12:15Z, before the 13:08Z metrics collector reads it). A dependency
+  # advisory published after main's last push turns only PR runs red: main read green from
+  # 2026-11-14 to 11-19 while every PR failed `security`, so the merge train's red-main fix
+  # (`routine/main-red-*`) never opened. scripts/ci_changes.py has no range for a scheduled run, so
+  # it runs every job. Pinned by packages/core/tests/unit/scripts/test_ci_config_guards.py.
+  schedule:
+    - cron: "15 12 * * *"
 
 permissions:
   contents: read

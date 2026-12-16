@@ -20,7 +20,7 @@ When a source extracts with a pack, the pack:
 4. **Rescues types** -- type aliases and rescue keywords map what the model wrote onto its subtypes and the core types.
 5. **Tunes extraction** -- a filtering preset, extraction limits at or above the floor's, exclusions, name conventions and quality scores.
 
-Chaos Cypher ships the floor and 18 built-in packs, including `technical`, `scientific`, `legal`, `medical`, `news`, `literary` and `investigation`.
+Chaos Cypher ships the floor and the built-in packs, including `technical`, `scientific`, `legal`, `medical`, `news`, `literary`, `investigation` and `personal` (see [the table](../user-guide/domains.md#packs)).
 
 ## The JSON-LD Pack File Format
 
@@ -577,6 +577,8 @@ A pack's `templates` block holds `edge_templates` only: relationship labels the 
 
 A relationship whose endpoints its label refuses is kept, flagged `type_mismatch`; one whose label no relationship type answers to is kept as `related_to`, flagged `unmatched_label` (every extraction plan runs the check strict).
 
+**In a memory.** A memory stored with a pack (`mcp.memory.packs`) is read fact by fact: the model is offered the pack's `edge_templates` by `name` and `description`, plus the floor's labels for people, places, work and things, and the pack's `examples.relationship_examples` as worked examples. A fact's object takes the label's first `target_types` entry as its type (a person's name is a `Person`). Write each description as the test of whether a sentence states the fact. A pack cannot take a floor label away. A later fact closes an earlier one only on the built-in single-valued labels (`lives_in`, `employee_of`, ...): a pack's own labels keep every value. See [Memories with packs](../user-guide/memory.md#memories-with-packs).
+
 ### Additional Optional Fields
 
 | Field | Type | Description |
@@ -647,7 +649,7 @@ For detailed filter-by-filter behavior of each preset, see [Architecture > Entit
 | `lenient` | biographical, historical |
 | `minimal` | news |
 
-The floor's preset is `balanced`; the `literary` pack names none and takes the floor's. A source with two packs takes their preset when they name the same one (or only one names one), else the floor's.
+The floor's preset is `balanced`; the `literary` and `personal` packs name none and take the floor's. A source with two packs takes their preset when they name the same one (or only one names one), else the floor's.
 
 ### A Preset With Optional Overrides
 

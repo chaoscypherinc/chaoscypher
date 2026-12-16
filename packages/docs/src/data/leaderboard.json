@@ -1,5 +1,5 @@
 {
- "generated": "2026-10-24",
+ "generated": "2026-12-15",
  "last_run": "2026-10-21",
  "thinking": "off",
  "chat_thinking": "on",
@@ -29715,8 +29715,8 @@
   "overrides": [],
   "findings": [],
   "dropped_models": [],
-  "scorer_version": 9,
-  "scorer_recipe": "8dea0cdb06aa",
+  "scorer_version": 10,
+  "scorer_recipe": "009310cda29b",
   "fixture_sha256": "4677a14ff992c6a2727d1afc772ca3cd7381710baae4160cc4f6581ba27ba039"
  }
 }

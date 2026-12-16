@@ -110,6 +110,32 @@ async def test_retrieves_top_k_headed_chunks_ranked_by_similarity(tmp_path: Path
 
 
 @pytest.mark.asyncio
+async def test_documents_are_split_one_by_one_and_top_k_is_a_parameter(tmp_path: Path) -> None:
+    """Each document its own LlamaIndex Document: no chunk spans two; ``top_k`` sets the count."""
+    notes = [
+        "Natasha danced at the ball in Moscow.",
+        "Pierre inherited the fortune of Count Bezukhov.",
+        "Dolokhov drank the rum on the window ledge.",
+        "Prince Andrei lay wounded at Austerlitz.",
+        "Anna Pavlovna held a reception in July.",
+    ]
+    retrieve = await build_naive_retriever(
+        _spec(tmp_path),
+        EngineSettings(),
+        embed_model=_WordHashEmbedding(),
+        documents=notes,
+        corpus_name="notes.txt",
+        top_k=3,
+    )
+    chunks = await retrieve("Who drank rum on the window ledge?")
+    assert len(chunks) == 3
+    assert chunks[0]["original_content"] == notes[2]
+    assert all(c["original_content"] in notes for c in chunks)  # never two notes in one chunk
+    ready = json.loads((tmp_path / "index" / "naive-ollama_fake-embedder" / READY_FILE).read_text())
+    assert ready["documents"] == 5
+
+
+@pytest.mark.asyncio
 async def test_a_ready_index_is_loaded_and_only_the_question_is_embedded(tmp_path: Path) -> None:
     """The second build finds READY and embeds nothing until a question is asked."""
     await _build(tmp_path)

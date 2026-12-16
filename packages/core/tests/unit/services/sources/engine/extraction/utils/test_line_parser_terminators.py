@@ -75,3 +75,20 @@ def test_unescaped_pipe_inside_a_name_is_still_rejected() -> None:
         "E|Rostov | Bolkonsky & Sons|Organization||1.0|S1|a firm"
     )
     assert entities == []
+
+
+@pytest.mark.parametrize(
+    ("line", "description"),
+    [
+        ("E|Napoleon|Person|1.0|S1|a general|", "a general"),  # no aliases field, terminator
+        ("E|Napoleon|Person|1.0|S1||", ""),  # no aliases field, empty description, terminator
+        ("E|Napoleon|Person|1.0|S1|a \\| b", "a | b"),  # an escaped pipe is text
+    ],
+)
+def test_entity_line_one_field_short_still_loses_its_terminator(
+    line: str, description: str
+) -> None:
+    """The field count cannot see the terminator of a line with no aliases field; the anchor can."""
+    entities, _r, _p = parse_extraction_output(line)
+
+    assert [(e["name"], e["description"]) for e in entities] == [("Napoleon", description)]

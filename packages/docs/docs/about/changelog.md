@@ -10,6 +10,50 @@ description: Release-by-release history of Chaos Cypher features, fixes, and bre
 
 Entries from June 2026 onward are grouped by release so you can map them to the version you are running — check yours with `chaoscypher --version` (CLI) or the container image tag.
 
+### December 2026
+
+#### v0.8.0 (2026-12-16)
+
+##### Breaking changes
+
+- **`recall` answers with dated memories, not fact cards.** Recall is now plain search: semantic and keyword search over the stored memories, with no graph search and no model call, so a memory answers from the moment it is stored. Each memory comes back whole, dated and in its own words (the user's lines, plus a question of the assistant's that a short reply answered), then up to three passages from documents and packs. The entity cards, grouped lists, chains, the `Notes:` block and the whole-store digest are gone from recall's answer. Use `facts` (below) for one name's history and `digest` for what changed. See [Memory — Asking](../user-guide/memory.md#asking).
+- **`recall` drops the `ids` argument, and `as_of` now leaves out the memories said after a date** instead of showing the facts as they stood then. Recall no longer shows node or edge ids; read them with `get_node_edges`.
+- **The memory reading tools take `scope` as a list.** `recall`, `list_memories`, `digest` and `facts` read the union of the listed scopes (`scope=["you", "you/conversations"]`). A single name not in a list, an empty list or a blank name is refused rather than read as every scope; wrap an existing `scope="work"` as `scope=["work"]`. Under a scope list no author, date or sentence from an unlisted scope is shown. `remember` still files a memory under one scope; a blank scope now means no scope. See [Memory — Asking](../user-guide/memory.md#asking).
+- **Memory tools answer with up to 6,000 characters by default** (`mcp.memory.result_chars`, was 1,600). Lower it for a client with a small context window.
+
+##### Features
+
+- **`facts` memory tool: one name's history.** `facts(about?, label?, scope?, more?)` lists the facts about a name that hold now and the ones a later memory replaced, each with its dates, the sentence it came from and the `forget` handles of the memories that state it. It is in the `memory` profile, in read mode. See [Memory — History](../user-guide/memory.md#history).
+- **`remember` names the new memory's handle.** The answer carries the memory's `forget` handle, at least 12 characters and unique across every scope.
+- **A dedicated fact extractor for memories with packs.** A memory stored with domain packs (`mcp.memory.packs`) is read as a chat, speaker by speaker, one fact at a time: words only the assistant said, a bare reply and a negated statement do not become the user's facts, and a second model call checks each fact against its sentence (`mcp.memory.check_facts`, default on). See [Memory — Memories with packs](../user-guide/memory.md#memories-with-packs).
+- **A built-in `personal` pack for memory**, with labels for likes, home and work, personal details, health, money and beliefs. It is never picked for a document by detection; choose it with `mcp.memory.packs: [personal]`. See [Extraction Domains](../user-guide/domains.md).
+- **Per-call `instructions` for `remember`**: up to 10 short lines that guide the extraction of that one memory.
+- **Link later.** `mcp.memory.link_on_remember: false` stores a memory and leaves it pending, so a timer running `chaoscypher memory relink` links it later (for example, every night). See [When linking has to wait](../user-guide/memory.md#when-linking-has-to-wait).
+- **New memory settings:** `mcp.memory.recall_chunks` (24, how many memory chunks recall's search returns) and `mcp.memory.secret_check` (default on; turn it off when your caller already masks secrets). See [MCP settings](../user-guide/mcp.md).
+- **An Ollama behind an API key.** Set `OLLAMA_API_KEY` for the server and its workers; chat and extraction calls send it as a bearer token. See [Configuration](../getting-started/configuration.md).
+
+##### Fixes
+
+- **Queued chat no longer crashes with more than one Ollama instance configured.** Re-running `chaoscypher setup` for Ollama keeps the extra instances instead of deleting them, an embedding model spelled `bge-m3:latest` is recognised, a short stored API key is never printed in full, and a JSON reply cut right after a comma is repaired correctly.
+- **Scheduled backups and Neuron's daily cleanups survive restarts**, so an install restarted more often than the interval still runs them.
+- **Site import and refresh.** One malformed link no longer ends a whole site discovery, a failed child sitemap no longer marks live pages as gone, and the URL fetcher keeps cookies apart between sites that share an address.
+- **Sources.** `chaoscypher source add` accepts `.tar.gz`, as the docs say; source and site listings no longer crash on a title containing markup characters; removing tags from a document over the tag cap works; re-extracting a source after an indexing error no longer breaks it; the Sources menu no longer offers Stop or Pause where the server refuses them.
+- **Performance.** Citation offsets are recomputed off the worker's event loop without the redundant rescan, the identity pass reads the graph in keyset pages, and two API endpoints no longer block the event loop.
+- **Packages.** A CCX export never writes a node property under a reserved key, imported chunks keep their sentence offsets, and the package importer recognises the same embedding model however it is spelled.
+
+##### Dependencies
+
+- The interface's minor and patch dependency group and `wrangler` (docs-site tooling) are updated.
+
+##### Migrations
+
+- Revisions applied on upgrade: `0027_memory_instructions`, `0028_memory_fact_counts`, `0029_memory_about`, all applied automatically.
+- Destructive operations: no. Each adds one nullable column to `sources`.
+- Expected auto-backup size: about the size of your database; the migrations add no data.
+- Any migration marked `NEEDS_CONFIRMATION`: no.
+
+> **Before upgrading, let the queue go idle.** Stop new submissions and wait until `/api/v1/queue/stats` reports 0 pending tasks on every queue, then swap the image. This release changes no queue payloads. Draining first is still the safe default, because the worker cannot negotiate payload versions yet.
+
 ### November 2026
 
 #### v0.7.3 (2026-11-28)

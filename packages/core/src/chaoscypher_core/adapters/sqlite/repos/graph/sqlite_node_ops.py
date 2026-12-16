@@ -29,6 +29,7 @@ from chaoscypher_core.adapters.sqlite.utils import (
     entity_to_dict,
     id_batches,
     json_property_is_true,
+    page_by_id,
 )
 from chaoscypher_core.models import Node, NodeCreate, NodePosition, NodeUpdate
 
@@ -420,6 +421,7 @@ class NodeOperationsMixin(MembershipOperationsMixin):
         include_disabled_sources: bool = False,
         minimal: bool = False,
         include_embedding: bool = True,
+        after_id: str | None = None,
     ) -> list[Node]:
         """List all nodes, optionally filtered by template, source, and enabled status.
 
@@ -437,12 +439,16 @@ class NodeOperationsMixin(MembershipOperationsMixin):
                      converter from touching it, avoiding a lazy SELECT per row
                      (N+1) plus the wasted payload. Ignored when minimal=True
                      (minimal never loads embeddings).
+            after_id: Keyset cursor: only nodes whose id sorts after it
+                (``""`` for the first page). A whole-graph read pages with it
+                (:func:`~chaoscypher_core.ports.graph.pages_by_id`), never
+                with ``skip`` (:func:`~chaoscypher_core.adapters.sqlite.utils.page_by_id`).
 
         Returns:
             List of nodes matching the filters
 
         """
-        statement = select(GraphNode).where(GraphNode.database_name == self.database_name)
+        statement = select(GraphNode)
 
         # Apply load_only to exclude large columns (embedding BLOB, properties JSON)
         if minimal:
@@ -494,7 +500,15 @@ class NodeOperationsMixin(MembershipOperationsMixin):
         if not include_disabled_sources:
             statement = statement.where(_NODE_VISIBLE)
 
-        statement = statement.order_by(GraphNode.id).offset(skip).limit(limit)
+        statement = page_by_id(
+            statement,
+            GraphNode,
+            database_name=self.database_name,
+            skip=skip,
+            limit=limit,
+            after_id=after_id,
+            narrowed=template_id is not None or source_ids is not None,
+        )
         rows = self.session.execute(statement.add_columns(_NODE_MEMBERS)).all()
 
         if minimal:

@@ -200,3 +200,42 @@ def test_for_edges_reads_a_batch_and_for_chunk_reads_the_chunks_source(
         "memory", "alice", None, date(2026, 10, 20), None, None, chunk_id="c_mem"
     )
     assert tag(prov.for_chunk("c_doc")) == "[doc War and Peace]"
+
+
+def test_a_chunk_whose_source_row_is_gone_has_no_provenance(world: SimpleNamespace) -> None:
+    prov = GraphProvenance(world.engine)
+    prov._sources["mem"] = None  # its row deleted while the search ran
+    assert prov.for_chunk("c_mem") is None
+    assert prov.for_chunk("no_such_chunk") is None
+
+
+def test_a_memory_text_is_its_kept_text_else_its_chunks_in_order_without_overlap(
+    world: SimpleNamespace,
+) -> None:
+    kept = world.session.get(SourceRow, "new")
+    assert kept is not None
+    kept.full_text = "User: The whole chat, as remembered."
+    world.session.add(kept)
+    world.session.add_all(
+        [
+            DocumentChunk(
+                id="c_old_1",
+                database_name=DB,
+                source_id="old",
+                chunk_index=1,
+                content="Anna is kind. User: Anna moved to Paris.",
+            ),
+            DocumentChunk(
+                id="c_old_0",
+                database_name=DB,
+                source_id="old",
+                chunk_index=0,
+                content="User: I met Anna. Anna is kind.",
+            ),
+        ]
+    )
+    world.session.commit()
+    prov = GraphProvenance(world.engine)
+    assert prov.memory_text("new") == "User: The whole chat, as remembered."
+    assert prov.memory_text("old") == "User: I met Anna. Anna is kind. User: Anna moved to Paris."
+    assert prov.memory_text("gone") is None

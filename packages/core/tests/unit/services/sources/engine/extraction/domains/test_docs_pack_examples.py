@@ -37,7 +37,10 @@ PAGES = (
 )
 
 _JSON_BLOCK = re.compile(r"```json\n(.*?)\n```", re.DOTALL)
-_ROW = re.compile(r"^\| \*\*(\w+)\*\* \| [^|]+ \| (\d+) \(e\.g\. [^)]*\) \| (\d+) \| ([^|]+) \|$")
+_ROW = re.compile(
+    r"^\| \*\*(\w+)\*\* \| [^|]+ \| (\d+)( \(e\.g\. [^)]*\))? \| (\d+) \| ([^|]+) \|$"
+)
+"""A built-in pack's row: name, subtype count, its "(e.g. ...)" examples, labels, preset."""
 
 
 def _pack_examples(page: str) -> list[dict[str, Any]]:
@@ -83,6 +86,8 @@ def test_the_built_in_pack_table_is_the_shipped_packs() -> None:
     for name, config in shipped.items():
         row = rows[name]
         assert int(row[2]) == len(config.get("subtypes", [])), name
-        assert int(row[3]) == len(config["templates"].get("edge_templates", [])), name
+        # examples whenever there is a subtype to show (only personal has none)
+        assert (row[3] is not None) == bool(config.get("subtypes")), name
+        assert int(row[4]) == len(config["templates"].get("edge_templates", [])), name
         preset = config.get("extraction_filtering_mode")
-        assert row[4].strip() == (f"`{preset}`" if preset else "the floor's"), name
+        assert row[5].strip() == (f"`{preset}`" if preset else "the floor's"), name

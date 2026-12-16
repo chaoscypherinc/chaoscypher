@@ -101,6 +101,8 @@ llm:
       base_url: http://my-ollama-host:11434
 ```
 
+An Ollama behind an API key: there is no setting for the key. Set the `OLLAMA_API_KEY` environment variable for the server and its workers. The chat and extraction calls then send it as a bearer token. Embedding through Ollama and the Ollama health checks do not send it yet.
+
 For multi-GPU setups, add additional instances and the load balancer will
 distribute requests across them:
 
@@ -594,8 +596,8 @@ mcp:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `mode` | `read` | Tool access level. `read` exposes 26 read tools (search/query, `list_nodes`, `list_documents`, the memory read tools and the self-benchmark tools). `write` exposes all 46 tools — adding 20 write-only tools for create, update, delete, document tagging, document and site import, and client-driven extraction. |
-| `profile` | `full` | The served tool profile. `full` is every tool of the mode; `memory` is the memory tools (`recall`, `list_memories` and `digest` in read mode, plus `remember` and `forget` in write mode), the short list an agent memory client needs. |
+| `mode` | `read` | Tool access level. `read` exposes 27 read tools (search/query, `list_nodes`, `list_documents`, the memory read tools and the self-benchmark tools). `write` exposes all 47 tools — adding 20 write-only tools for create, update, delete, document tagging, document and site import, and client-driven extraction. |
+| `profile` | `full` | The served tool profile. `full` is every tool of the mode; `memory` is the memory tools (`recall`, `list_memories`, `digest` and `facts` in read mode, plus `remember` and `forget` in write mode), the short list an agent memory client needs. |
 | `tools` | `[]` | An allowlist of tool names narrowing the profile. Empty serves the whole profile; a name that is not a registered tool, or not in the chosen profile, is a configuration error; in read mode a write-only name is not served. |
 | `auto_extract` | `false` | Automatically run entity extraction after indexing documents uploaded via MCP. |
 

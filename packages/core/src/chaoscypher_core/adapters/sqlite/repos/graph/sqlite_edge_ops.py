@@ -30,6 +30,7 @@ from chaoscypher_core.adapters.sqlite.utils import (
     id_batches,
     json_property_is_true,
     json_property_path,
+    page_by_id,
 )
 from chaoscypher_core.exceptions import NotFoundError
 from chaoscypher_core.models import Edge, EdgeCreate, EdgeUpdate, EdgeWithNodes
@@ -341,6 +342,7 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         include_disabled_sources: bool = False,
         minimal: bool = False,
         with_nodes: bool = False,
+        after_id: str | None = None,
     ) -> list[Edge] | list[EdgeWithNodes]:
         """List all edges, optionally filtered by source/target node, source doc, and enabled status.
 
@@ -356,13 +358,17 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
             with_nodes: If True, batch-load source_node and target_node for each edge
                         in a single IN-query and return EdgeWithNodes instances.
                         Eliminates the O(N) get_node()-in-a-loop antipattern.
+            after_id: Keyset cursor: only edges whose id sorts after it
+                (``""`` for the first page). A whole-graph read pages with it
+                (:func:`~chaoscypher_core.ports.graph.pages_by_id`), never
+                with ``skip`` (:func:`~chaoscypher_core.adapters.sqlite.utils.page_by_id`).
 
         Returns:
             List of edges matching the filters.  When with_nodes=True, each
             element is an EdgeWithNodes with .source_node and .target_node set.
 
         """
-        statement = select(GraphEdge).where(GraphEdge.database_name == self.database_name)
+        statement = select(GraphEdge)
 
         # Apply load_only to control column projection
         if minimal:
@@ -394,7 +400,17 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         if not include_disabled_sources:
             statement = self._from_enabled_sources(statement)
 
-        statement = statement.order_by(GraphEdge.id).offset(skip).limit(limit)
+        statement = page_by_id(
+            statement,
+            GraphEdge,
+            database_name=self.database_name,
+            skip=skip,
+            limit=limit,
+            after_id=after_id,
+            narrowed=(
+                source_node_id is not None or target_node_id is not None or source_ids is not None
+            ),
+        )
         db_edges = self.session.exec(statement).all()
 
         if minimal:

@@ -12,6 +12,7 @@ PATCH  /api/v1/nodes/{id}/position - Update position
 POST   /api/v1/nodes/batch - Batch operations.
 """
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
@@ -269,7 +270,9 @@ async def get_node_citations(
     **Errors:**
     - 404: Node not found
     """
-    return node_service.get_node_citations(
+    # Sync DB reads + response building: keep them off the event loop.
+    return await asyncio.to_thread(
+        node_service.get_node_citations,
         node_id=node_id,
         page=page,
         page_size=page_size,

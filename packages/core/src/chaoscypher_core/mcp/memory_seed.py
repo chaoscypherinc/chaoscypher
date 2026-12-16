@@ -68,11 +68,15 @@ def all_sources(engine: Engine, source_type: str | None = None) -> list[dict[str
         page += 1
 
 
-def memory_rows(engine: Engine, scope: str | None = None) -> list[dict[str, Any]]:
-    """The memory source rows (every memory tool's and the pack export's read), newest first by ``valid_from`` then ``created_at``; ``scope`` filters."""
+def memory_rows(engine: Engine, scopes: frozenset[str] | None = None) -> list[dict[str, Any]]:
+    """The memory source rows (every memory tool's and the pack export's read), newest first by ``valid_from`` then ``created_at``.
+
+    ``scopes`` keeps the memories filed under one of them, each matched exactly; None keeps
+    every memory. A set, never a bare string, so a scope name is never read as its letters.
+    """
     rows = all_sources(engine, MEMORY_SOURCE_TYPE)
-    if scope is not None:
-        rows = [r for r in rows if r.get("memory_scope") == scope]
+    if scopes is not None:
+        rows = [r for r in rows if r.get("memory_scope") in scopes]
     return sorted(
         rows,
         key=lambda r: (str(r.get("valid_from") or ""), str(r.get("created_at") or "")),
@@ -80,20 +84,25 @@ def memory_rows(engine: Engine, scope: str | None = None) -> list[dict[str, Any]
     )
 
 
-def node_by_label(engine: Engine, name: str) -> Node | None:
-    """The node whose label is ``name`` (case and accents folded), or None.
+def nodes_by_label(engine: Engine, name: str) -> list[Node]:
+    """The nodes whose label is ``name`` (case and accents folded), untyped ones first.
 
-    A node with no type (one a person made) is preferred to a typed one of the same
-    name: a memory's own twin of a person's node never hides it.
+    A node with no type (one a person made) comes before a typed one of the same name:
+    a memory's own twin of a person's node never hides it. Search order otherwise.
     """
     hits = engine.search_repository.keyword_search(name, limit=10, item_type="node")
     ids = [h for h, _ in hits]
     if not ids:
-        return None
+        return []
     wanted = fold(name)
     nodes = engine.graph_repository.get_nodes_batch(ids, include_embedding=False)
     matches = [n for n in nodes if fold(n.label) == wanted]
-    return next((n for n in matches if not n.entity_type), matches[0] if matches else None)
+    return [n for n in matches if not n.entity_type] + [n for n in matches if n.entity_type]
+
+
+def node_by_label(engine: Engine, name: str) -> Node | None:
+    """The first of :func:`nodes_by_label`: the node whose label is ``name``, or None."""
+    return next(iter(nodes_by_label(engine, name)), None)
 
 
 class ScopeSetting(StrEnum):
@@ -188,7 +197,7 @@ def _scope_part(
     named = _named_nodes(engine, scope, limit, part)
     room = limit - len(named)
     attested: list[Node] = []
-    ids = [r["id"] for r in memory_rows(engine, scope) if r["id"] != exclude_source]
+    ids = [r["id"] for r in memory_rows(engine, frozenset({scope})) if r["id"] != exclude_source]
     if room > 0 and ids:
         graph = engine.graph_repository
         # room plus the names already taken: the room fills unless several attested

@@ -92,6 +92,10 @@ chaoscypher memory relink
 # Link from a timer of your own instead of at server start
 # (with mcp.memory.relink_on_start: false in the settings), ten at a time
 chaoscypher memory relink --limit 10
+
+# Link every night only: with mcp.memory.link_on_remember: false and
+# mcp.memory.relink_on_start: false, remember stores and the timer links
+chaoscypher memory relink
 ```
 
 See [When linking has to wait](../../user-guide/memory.md#when-linking-has-to-wait).

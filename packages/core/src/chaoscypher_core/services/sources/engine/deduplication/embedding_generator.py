@@ -20,6 +20,7 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
     ATTESTED_NAMES_KEY,
     GIVEN_ALIASES_KEY,
     MERGED_NAMES_KEY,
+    NAMED_AS_WRITTEN_KEY,
     node_description,
 )
 
@@ -57,6 +58,10 @@ _NODE_TEXT_FIELDS = frozenset(
 """Properties that are the entity's aliases (``aliases_given`` is which of them were given,
 ``merged_names`` which a merge folded in, ``attested_names`` which the corpus writes) or
 description, not its ``properties``."""
+
+_NOT_EMBEDDED = frozenset({NAMED_AS_WRITTEN_KEY})
+"""Entity properties that say how a name was made, never what the entity is: an entity and
+its node embed without them, so a memory fact's ``tree nuts`` embeds as ``tree nuts``."""
 
 
 def node_embedding_text(node: Any, max_length: int | None = None) -> str:
@@ -150,21 +155,29 @@ def entity_to_embedding_text(entity: dict[str, Any], max_length: int | None = No
 
     # Add property values if there's still room
     if remaining_chars > 50:
-        properties = entity.get("properties", {})
-        for value in properties.values():
-            if isinstance(value, str) and value.strip():
-                if len(value) < remaining_chars:
-                    parts.append(value)
-                    remaining_chars -= len(value) + 3
-            elif isinstance(value, (int, float, bool)):
-                str_val = str(value)
-                if len(str_val) < remaining_chars:
-                    parts.append(str_val)
-                    remaining_chars -= len(str_val) + 3
-            if remaining_chars <= 50:
-                break
+        parts.extend(_property_texts(entity.get("properties", {}), remaining_chars))
 
     return " | ".join(parts)
+
+
+def _property_texts(properties: dict[str, Any], remaining_chars: int) -> list[str]:
+    """The property values an entity embeds, in order, while ``remaining_chars`` leaves room."""
+    texts: list[str] = []
+    for key, value in properties.items():
+        if key in _NOT_EMBEDDED:
+            continue
+        if isinstance(value, str) and value.strip():
+            if len(value) < remaining_chars:
+                texts.append(value)
+                remaining_chars -= len(value) + 3
+        elif isinstance(value, (int, float, bool)):
+            str_val = str(value)
+            if len(str_val) < remaining_chars:
+                texts.append(str_val)
+                remaining_chars -= len(str_val) + 3
+        if remaining_chars <= 50:
+            break
+    return texts
 
 
 def l2_normalize_embeddings(

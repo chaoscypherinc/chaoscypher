@@ -54,7 +54,11 @@ def repo(tmp_path: Path) -> Generator[GraphRepository]:
 
 
 def _service(
-    repo: GraphRepository, provider: object, source_row: dict[str, object] | None = None
+    repo: GraphRepository,
+    provider: object,
+    source_row: dict[str, object] | None = None,
+    *,
+    in_thread: bool = False,
 ) -> SourceCommitService:
     settings = EngineSettings()
     settings.graph.resolve_identities = True
@@ -70,6 +74,7 @@ def _service(
         search_repository=MagicMock(),
         settings=settings,
         embedding_provider=provider,  # type: ignore[arg-type]
+        identity_pass_in_thread=in_thread,
     )
 
 
@@ -88,6 +93,39 @@ async def test_the_pass_merges_and_reembeds_the_kept_node(repo: GraphRepository)
         "Anna Pávlovna Schérer"
     )
     assert anna.embedding == [0.1, 0.2, 0.3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_thread", [True, False])
+async def test_the_pass_leaves_the_loop_only_when_the_caller_says_so(
+    repo: GraphRepository, in_thread: bool
+) -> None:
+    """The whole-graph read runs in a worker thread for a task-scoped caller, on the loop otherwise.
+
+    It reads the whole graph on every commit: on the queue worker's loop it stalled every
+    other handler and the heartbeat. A caller whose session is shared with other work on
+    the loop (the hosted MCP server) keeps it on the loop.
+    """
+    import threading
+
+    from chaoscypher_core.services.graph import resolution
+
+    loop_thread = threading.get_ident()
+    seen: list[int] = []
+    real = resolution.resolve_graph
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    provider = SimpleNamespace(
+        batch_embed=AsyncMock(return_value=SimpleNamespace(embeddings=[[0.1, 0.2, 0.3]]))
+    )
+    with patch.object(resolution, "resolve_graph", spy):
+        assert await _service(repo, provider, in_thread=in_thread)._resolve_identities("file-1")
+    assert len(seen) == 1
+    assert (seen[0] != loop_thread) is in_thread
+    assert repo.get_node("mlle") is None  # the merge stood either way
 
 
 @pytest.mark.asyncio

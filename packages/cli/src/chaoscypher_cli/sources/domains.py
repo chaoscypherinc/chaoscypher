@@ -54,6 +54,7 @@ DOMAIN_NAMES: tuple[str, ...] = (
     "intelligence",
     "investigation",
     "reference",
+    "personal",
 )
 
 # The packs: every builtin plugin but the floor (``generic``), which every

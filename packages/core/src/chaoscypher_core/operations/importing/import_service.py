@@ -1212,6 +1212,9 @@ class ImportOperationsService:
                 # Reuse the worker-cached provider: a per-task provider reloads
                 # the local embedding model on every commit that creates templates.
                 embedding_provider=self.indexing_service.embedding_service,
+                # The queue worker gives each dispatch its own session
+                # (``session_scope()``), so the identity pass may leave the loop.
+                identity_pass_in_thread=True,
             )
 
             # Payload-clear atomicity is owned by ``SourceCommitService``:

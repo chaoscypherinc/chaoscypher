@@ -354,6 +354,34 @@ class ExtractionIncomplete(ChaosCypherException):
         self.groups = groups
 
 
+class FactAnswerUnusable(ChaosCypherException):
+    """A memory's fact extractor got no usable answer, even after its one retry.
+
+    An extraction answer is unusable when it holds no fact line and no ``NONE``, or did not
+    finish cleanly, twice. The link fails, when every window of the chat failed, and is
+    tried again later. The message names the step and the reason only, never the text or
+    the answer.
+    """
+
+    def __init__(self, step: str, reason: str = "no readable answer"):
+        """Initialize the instance.
+
+        Args:
+            step: ``extraction`` or ``check``.
+            reason: Why the last answer could not be read (``finish_reason length``).
+
+        """
+        super().__init__(
+            f"The fact {step} gave no usable answer ({reason}).",
+            code="FACT_ANSWER_UNUSABLE",
+            details={"step": step, "reason": reason},
+        )
+        self.step = step
+        self.reason = reason
+        self.counts: dict[str, object] | None = None
+        """What the extraction did before it failed (``FactCounts.record``), kept on the row."""
+
+
 class LLMNotVerifiedError(ChaosCypherException):
     """User-initiated action refused because the LLM provider has not been verified.
 

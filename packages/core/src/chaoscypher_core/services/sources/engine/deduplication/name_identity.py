@@ -1507,6 +1507,37 @@ of the source's known entities (``known_entities.KnownEntities.guard``, spec
 joined by ``; ``. Written by the pipeline (:data:`PIPELINE_WRITTEN_KEYS`),
 never something the text says of the entity."""
 
+NAMED_AS_WRITTEN_KEY = "named_as_written"
+"""Stored node property: a memory fact's node, named by the person's own phrase (``True`` exactly).
+
+Written by the memory fact extractor (``extraction.memory_facts.records``) on every node it
+makes: the user, the people and each object ("tree nuts", "bike budget 800 euros"). Such a
+node is one entity with another only under the same whole name, case aside: the identity
+resolver never merges it with a node of another name, by name words, alias or title
+(``graph.resolution.plan.plan_merges``), so no fact's text lands on, or renames, another node.
+"""
+
+
+def is_named_as_written(properties: Mapping[str, Any] | None) -> bool:
+    """Whether stored properties carry :data:`NAMED_AS_WRITTEN_KEY`: ``True`` exactly."""
+    return pipeline_flag(properties, NAMED_AS_WRITTEN_KEY)
+
+
+GENERIC_FACT_TYPES: tuple[str, ...] = ("Concept", "Object")
+"""The memory fact object types that say least, least first: any other type is more specific."""
+
+
+def fact_type_rank(entity_type: str) -> int:
+    """How specific a memory fact node's type is: a generic type ranks below every other.
+
+    One name is one node (review item 13): the fact extractor and the resolver's survivor
+    keep the most specific type its facts give it ("Porto" liked and lived in: Location).
+    """
+    if entity_type in GENERIC_FACT_TYPES:
+        return GENERIC_FACT_TYPES.index(entity_type)
+    return len(GENERIC_FACT_TYPES)
+
+
 REFERENT_UNEVIDENCED_KEY = "referent_unevidenced"
 """Entity property (and stored node property): the name guard found the record's known name unevidenced.
 
@@ -1572,6 +1603,7 @@ PIPELINE_WRITTEN_KEYS: frozenset[str] = frozenset(
         EXCLUDED_BY_KEY,
         ALIAS_CROSSED_KNOWN_KEY,
         REFERENT_UNEVIDENCED_KEY,
+        NAMED_AS_WRITTEN_KEY,
     }
 )
 """The entity properties the pipeline's flags write (each flag and the companions beside it): none
@@ -2013,6 +2045,9 @@ class NameRecord:
     description: str = ""
     """What the entity's or node's description says (:func:`record_description`): never evidence,
     only what orders two records otherwise alike (:func:`record_order_key`)."""
+    as_written: bool = False
+    """Named by a person's own phrase (:data:`NAMED_AS_WRITTEN_KEY`): one entity with another
+    record only under the same whole name, case aside (:func:`plan_name_pairs`)."""
 
 
 MERGED_NAMES_KEY = "merged_names"
@@ -2106,7 +2141,14 @@ def name_record(item: Mapping[str, Any]) -> NameRecord:
         descriptors=record_descriptors(item),
         merged=record_merged_names(item),
         description=record_description(item),
+        as_written=pipeline_flag(item, NAMED_AS_WRITTEN_KEY)
+        or is_named_as_written(item.get("properties")),
     )
+
+
+def _apart_as_written(a: NameRecord, b: NameRecord) -> bool:
+    """Whether a record named as written keeps ``a`` and ``b`` apart: not one whole name."""
+    return (a.as_written or b.as_written) and fold(a.label) != fold(b.label)
 
 
 def record_descriptors(item: Mapping[str, Any]) -> tuple[str, ...]:
@@ -2721,8 +2763,23 @@ class NameIndex:
     # -- pairwise ---------------------------------------------------------------
 
     def _same_type(self, i: int, j: int) -> bool:
-        """Records ``i`` and ``j`` may be compared: one core type (always, when the index is untyped)."""
-        return not self._typed or self._p[i].type == self._p[j].type
+        """Records ``i`` and ``j`` may be compared: one core type (always, when the index is untyped).
+
+        Two records named as written (memory facts) under one whole name are compared across
+        types unless one names a person: "Porto" liked (a Concept) and lived in (a Location)
+        is one node (review item 13, 2026-12-14).
+        """
+        if not self._typed or self._p[i].type == self._p[j].type:
+            return True
+        ri, rj = self.records[i], self.records[j]
+        persons = self.conventions.person_types or UNIVERSAL_PERSON_TYPES
+        return (
+            ri.as_written
+            and rj.as_written
+            and fold(core_type_key(ri.type)) not in persons
+            and fold(core_type_key(rj.type)) not in persons
+            and self._p[i].folded == self._p[j].folded
+        )
 
     def pair(self, i: int, j: int) -> _Pair | None:
         """Pairwise evidence that records ``i`` and ``j`` are one entity (no holder guard)."""
@@ -3341,7 +3398,7 @@ def plan_name_pairs(
     found: list[tuple[int, tuple[Any, ...], tuple[Any, ...], int, int, _Pair]] = []
     for i in range(len(records)):
         for j in sorted(index.candidates(i)):
-            if j <= i:
+            if j <= i or _apart_as_written(index.records[i], index.records[j]):
                 continue
             pr = index.stands_pair(i, j)
             if pr is not None:
@@ -3389,12 +3446,14 @@ __all__ = [
     "EVIDENCE_REASON_KEY",
     "EXCLUDED_BY_KEY",
     "EXCLUDED_NAME_KEY",
+    "GENERIC_FACT_TYPES",
     "GIVEN_ALIASES_KEY",
     "INVERSE_OF_KEY",
     "JUSTIFICATIONS_KEY",
     "LOW_PLAUSIBILITY_KEY",
     "MERGED_NAMES_KEY",
     "MIN_STEM",
+    "NAMED_AS_WRITTEN_KEY",
     "NAME_RECORD_KEYS",
     "NODE_DESCRIPTION_KEYS",
     "ORPHAN_KEY",
@@ -3446,6 +3505,7 @@ __all__ = [
     "edge_justifications",
     "edge_walk_weight",
     "evidence_aliases",
+    "fact_type_rank",
     "fold",
     "has_possessive",
     "identity_word",
@@ -3453,6 +3513,7 @@ __all__ = [
     "is_bare_role",
     "is_descriptor",
     "is_doubted_record",
+    "is_named_as_written",
     "is_orphan_record",
     "is_reference_record",
     "is_referent_unevidenced",

@@ -297,8 +297,11 @@ class LLMProvider:
         logger.info("chat_completion_executing", message_count=len(messages))
         _start = time.monotonic()
 
-        # Extract enable_thinking from kwargs or metadata
-        enable_thinking = kwargs.get("enable_thinking", False)
+        # Extract enable_thinking from kwargs or metadata. Popped, not read: the
+        # load-balancer call below passes it by name beside **kwargs, and a copy
+        # left in kwargs is a duplicate keyword argument (TypeError on every
+        # queued chat with more than one Ollama instance).
+        enable_thinking = kwargs.pop("enable_thinking", False)
         if not enable_thinking and "metadata" in kwargs:
             enable_thinking = kwargs["metadata"].get("thinking_enabled", False)
 

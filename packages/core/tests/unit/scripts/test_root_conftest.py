@@ -97,6 +97,7 @@ def test_auto_follows_the_quota(
     _write(tmp_path, "self", "0::/\n")
     monkeypatch.setattr(root_conftest, "_CGROUP", tmp_path)
     monkeypatch.setattr(root_conftest, "_SELF_CGROUP", tmp_path / "self")
+    monkeypatch.setattr(root_conftest, "_MEMINFO", tmp_path / "no-meminfo")
     monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
     assert request.config.hook.pytest_xdist_auto_num_workers(config=request.config) == 1
 
@@ -111,6 +112,7 @@ def test_no_quota_and_the_env_override_defer_to_xdist(
     _write(tmp_path, "self", "0::/\n")
     monkeypatch.setattr(root_conftest, "_CGROUP", tmp_path)
     monkeypatch.setattr(root_conftest, "_SELF_CGROUP", tmp_path / "self")
+    monkeypatch.setattr(root_conftest, "_MEMINFO", tmp_path / "no-meminfo")
     monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
     hook = request.config.hook.pytest_xdist_auto_num_workers
     assert hook(config=request.config) == len(os.sched_getaffinity(0))

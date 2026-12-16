@@ -70,7 +70,7 @@ Place custom tool plugins in `data/plugins/tools/`.
 
 Extraction domains configure how entities and relationships are extracted from different types of content. Each domain is a `.jsonld` file — no Python code required.
 
-**Built-in domains:** biographical, cybersecurity, design, educational, financial, generic, historical, intelligence, investigation, legal, literary, medical, news, philosophical, political, reference, scientific, technical, theological.
+**Built-in domains:** biographical, cybersecurity, design, educational, financial, generic, historical, intelligence, investigation, legal, literary, medical, news, personal, philosophical, political, reference, scientific, technical, theological.
 
 The floor (`generic`) defines the core entity types and relationship labels; each pack adds subtypes of the core types, extra relationship labels, detection rules, LLM guidance, quality scoring, extraction limits at or above the floor's, and name conventions for deduplication. A pack never declares node templates (see [Building Domains](../developer-guide/building-domains.md)).
 

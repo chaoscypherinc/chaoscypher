@@ -43,7 +43,7 @@ Extraction options:
 Available packs: auto (default), generic (the floor alone), technical,
 scientific, medical, legal, financial, news, educational, biographical,
 historical, literary, philosophical, political, theological, cybersecurity,
-design, intelligence, investigation, reference
+design, intelligence, investigation, reference, personal
 
 Resuming:
     chaoscypher source add --resume            # Interactive picker

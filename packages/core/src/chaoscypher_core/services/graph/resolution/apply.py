@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.models import Edge, EdgeCreate, EdgeUpdate, Node, NodeCreate, NodeUpdate
+from chaoscypher_core.ports.graph import pages_by_id
 from chaoscypher_core.services.graph.memory.supersession import (
     recompute_single_valued,
     single_valued_labels,
@@ -252,23 +253,20 @@ def distinct_readings(
 
 
 def load_graph(repo: GraphRepositoryProtocol) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Every node and edge of the graph, paged, without embeddings."""
-    nodes: list[dict[str, Any]] = []
-    skip = 0
-    while True:
-        page = repo.list_nodes(skip=skip, limit=PAGE, include_embedding=False)
-        nodes.extend(node_record(n) for n in page)
-        if len(page) < PAGE:
-            break
-        skip += PAGE
-    edges: list[dict[str, Any]] = []
-    skip = 0
-    while True:
-        edge_page = repo.list_edges(skip=skip, limit=PAGE)
-        edges.extend(edge_record(e) for e in edge_page)
-        if len(edge_page) < PAGE:
-            break
-        skip += PAGE
+    """Every node and edge of the graph, paged by id (:func:`pages_by_id`), without embeddings."""
+    nodes = [
+        node_record(n)
+        for page in pages_by_id(
+            lambda after: repo.list_nodes(after_id=after, limit=PAGE, include_embedding=False),
+            PAGE,
+        )
+        for n in page
+    ]
+    edges = [
+        edge_record(e)
+        for page in pages_by_id(lambda after: repo.list_edges(after_id=after, limit=PAGE), PAGE)
+        for e in page
+    ]
     return nodes, edges
 
 
@@ -358,22 +356,16 @@ def _edges_of(repo: GraphRepositoryProtocol, node_id: str) -> list[Edge]:
     the node, and a kept-node edge it did not read would be written twice.
     """
     edges: list[Edge] = []
-    for outgoing in (True, False):
-        skip = 0
-        while True:
-            page = (
-                repo.list_edges(
-                    source_node_id=node_id, skip=skip, limit=PAGE, include_disabled_sources=True
-                )
-                if outgoing
-                else repo.list_edges(
-                    target_node_id=node_id, skip=skip, limit=PAGE, include_disabled_sources=True
-                )
-            )
+    for fetch in (
+        lambda after: repo.list_edges(
+            source_node_id=node_id, after_id=after, limit=PAGE, include_disabled_sources=True
+        ),
+        lambda after: repo.list_edges(
+            target_node_id=node_id, after_id=after, limit=PAGE, include_disabled_sources=True
+        ),
+    ):
+        for page in pages_by_id(fetch, PAGE):
             edges.extend(page)
-            if len(page) < PAGE:
-                break
-            skip += PAGE
     # a loop on the node is read from both ends: it is one edge, moved once
     return list({e.id: e for e in edges}.values())
 

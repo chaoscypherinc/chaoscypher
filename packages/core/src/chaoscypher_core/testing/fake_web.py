@@ -26,6 +26,7 @@ import pytest
 
 import chaoscypher_core.adapters.web.search as search_mod
 from chaoscypher_core.services.sources.web import CrawlThrottle
+from chaoscypher_core.settings import WebSettings
 from chaoscypher_core.utils import url_safety
 
 
@@ -117,7 +118,9 @@ def fake_site(monkeypatch: pytest.MonkeyPatch) -> FakeSite:
         return []
 
     monkeypatch.setattr(url_safety, "_resolve_all", _resolve_all)
-    client = httpx.AsyncClient(transport=httpx.MockTransport(site.handler), follow_redirects=False)
+    client = search_mod.build_client(
+        WebSettings().fetch_timeout_seconds, transport=httpx.MockTransport(site.handler)
+    )
     monkeypatch.setattr(search_mod, "_client", client)
     return site
 

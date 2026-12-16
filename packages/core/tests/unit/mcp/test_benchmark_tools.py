@@ -80,8 +80,7 @@ def test_start_schema_offers_every_registered_suite_and_a_reference() -> None:
 def test_benchmark_tool_count_is_unchanged() -> None:
     """Suites are an argument, not new tools: five benchmark tools among the registry's."""
     names = [t.name for t in TOOL_DEFINITIONS]
-    assert sum(1 for n in names if n in BENCHMARK_TOOLS) == 5
-    assert len(names) == 46
+    assert sum(1 for n in names if n in BENCHMARK_TOOLS) == 5  # the total: test_tools.py
 
 
 def _engine(mode: str) -> MagicMock:

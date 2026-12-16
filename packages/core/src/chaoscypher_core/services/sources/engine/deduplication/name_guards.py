@@ -677,6 +677,13 @@ NOT_GUARDS: dict[str, str] = {
     "_profiles_apart": "composes _clash and _given_apart over groups",
     "_apart": "composes _clash and _given_apart",
     "NameIndex._same_type": "the typed switch, not a name guard",
+    "_apart_as_written": (
+        "the memory fact path's whole-name rule: only records named as written (memory facts, "
+        "never a document's) reach it, and no recipe builds such a record, so neither recipe "
+        "can move with it; pinned by test_name_rule_callers' as-written cases"
+    ),
+    "is_named_as_written": "a flag reader (pipeline_flag of NAMED_AS_WRITTEN_KEY)",
+    "fact_type_rank": "a memory fact node's type order (the survivor's type), not a name rule",
     "NameIndex.pair": "a cache of NameIndex._pair",
     "NameIndex._pair": "composes the registered pairwise guards",
     "NameIndex.apart": "composes _apart and the merged names",

@@ -98,3 +98,40 @@ def id_batches(ids: Sequence[str] | None) -> Iterator[list[str] | None]:
     unique = list(dict.fromkeys(ids))
     for start in range(0, len(unique), SQL_IN_BATCH):
         yield unique[start : start + SQL_IN_BATCH]
+
+
+def page_by_id(
+    statement: Any,
+    model: Any,
+    *,
+    database_name: str,
+    skip: int,
+    limit: int,
+    after_id: str | None,
+    narrowed: bool,
+) -> Any:
+    """``statement`` scoped to ``database_name``, in id order, one page of it: a listing's tail.
+
+    ``after_id`` is a keyset cursor (``id > after_id``): each page starts at
+    the primary key where the last ended (:func:`chaoscypher_core.ports.graph.pages_by_id`),
+    where an ``OFFSET`` page re-read, and with no statistics re-sorted, every
+    row before it, so a whole-graph read by offset grew with the square of
+    the graph. A cursor read with no ``narrowed`` filter (no other indexed
+    predicate, such as a node or a template) is a scan in id order: its
+    database predicate is written ``database_name || ''`` so no
+    ``database_name`` index can serve it (one database per file: that
+    index narrows nothing), leaving the primary key to give the order and
+    the cursor with no ``TEMP B-TREE`` sort, whatever ``ANALYZE`` has
+    recorded. A narrowed read keeps the indexable form: its own index finds
+    the few rows and sorting them is cheap.
+    """
+    column = model.database_name
+    in_database = (
+        column.concat("") == database_name
+        if after_id is not None and not narrowed
+        else column == database_name
+    )
+    statement = statement.where(in_database)
+    if after_id is not None:
+        statement = statement.where(model.id > after_id)
+    return statement.order_by(model.id).offset(skip).limit(limit)

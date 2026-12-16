@@ -57,6 +57,7 @@ import numpy as np
 import structlog
 
 from chaoscypher_core.constants import is_system_template_id
+from chaoscypher_core.embedding_registry import same_embedding_model
 from chaoscypher_core.exceptions import DataIntegrityError, ValidationError
 from chaoscypher_core.models import (
     MEMORY_SOURCE_TYPE,
@@ -79,6 +80,9 @@ from chaoscypher_core.services.package.importer.core_types import (
     bundle_packs,
 )
 from chaoscypher_core.services.package.importer.models import ImportOptions, ImportStats
+from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter import (
+    split_into_sentences_with_offsets,
+)
 from chaoscypher_core.services.sources.labels import clean_summary
 from chaoscypher_core.services.sources.tags import (
     TagRuleError,
@@ -1685,6 +1689,7 @@ class CcxImporter:
         if ccx_iri:
             chunk_iri_to_id[ccx_iri] = chunk_id
 
+        content = chunk.get("content") or ""
         chunk_data: dict[str, Any] = {
             "id": chunk_id,
             "database_name": database_name,
@@ -1694,10 +1699,15 @@ class CcxImporter:
             # matches the source. A running import counter would re-number
             # chunks and silently lose their position.
             "chunk_index": self._chunk_index_from_iri(ccx_iri, stats.chunks_imported),
-            "content": chunk.get("content") or "",
+            "content": content,
             "char_start": chunk.get("char_start"),
             "char_end": chunk.get("char_end"),
             "status": "committed",
+            # Sentence offsets are derived data (the canonical splitter over
+            # the chunk's content, as the chunker and the backfills compute
+            # them) and the package does not carry them: recompute, so the
+            # cited-sentence highlight has spans to slice on this side too.
+            "chunk_metadata": {"sentence_offsets": split_into_sentences_with_offsets(content)},
         }
         # Idempotency: a chunk row keyed on the deterministic id already
         # present means a prior import created it — skip the duplicate insert
@@ -1749,17 +1759,15 @@ class CcxImporter:
         and chunks already ``embedded_at``-stamped, skips re-embedding, and just
         pushes the restored vectors into the search index.
         """
-        from chaoscypher_core.app_config import get_settings
-
         descriptor = next(
             (d for d in pkg.embeddings() if d.get("included") and d.get("path")), None
         )
         if descriptor is None:
             return
 
-        settings = get_settings()
+        settings = self._engine_settings()
         if (
-            descriptor.get("model") != settings.embedding.model
+            not same_embedding_model(str(descriptor.get("model", "")), settings.embedding.model)
             or int(descriptor.get("dimensions", 0)) != settings.search.vector_dimensions
         ):
             stats.embeddings_need_regeneration = True

@@ -156,6 +156,19 @@ def is_memory_source(row: Mapping[str, Any] | object) -> bool:
     return getattr(row, "source_type", None) == MEMORY_SOURCE_TYPE
 
 
+def scope_name(value: object) -> str | None:
+    """A memory scope's name as every path files and reads it: the string without its outer spaces.
+
+    The one rule for a scope name (``remember``'s ``scope``, each name the reading tools
+    take, a pack import's ``memoryScope``), so a name filed with a stray space is read by
+    the same name. None for a blank or for a value that is no string; each caller decides
+    what that means (``remember``: no scope; the reading tools: refused).
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
 class TagMatch(StrEnum):
     """How a set of filter tags matches a document's tags.
 
@@ -881,6 +894,13 @@ class ProcessingResult(BaseModel):
     tags: list[str] = Field(
         default_factory=list, description="The document's tags after this call, sorted"
     )
+    fact_counts: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "A memory with packs: what its fact extraction did (facts proposed, kept, "
+            "dropped by reason, retries). None for everything else."
+        ),
+    )
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1067,6 +1087,7 @@ __all__ = [
     "TokenUsage",
     "ToolResult",
     "is_memory_source",
+    "scope_name",
 ]
 
 

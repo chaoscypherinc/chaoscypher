@@ -110,6 +110,7 @@ async def extract_entities_from_groups(
     offered_types: Sequence[OfferedType] = (),
     small_chunks: Sequence[Mapping[str, Any]] = (),
     strict: bool = False,
+    instructions: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Extract entities from hierarchical chunk groups using the AI pipeline.
 
@@ -140,6 +141,8 @@ async def extract_entities_from_groups(
         strict: Raise when the model failed on any group, instead of going on
             with what the other groups gave (a memory's link: a failing model is
             a failed link, not a memory with no facts).
+        instructions: A memory's per-call lines on what to keep, an additive prompt
+            part; empty leaves the prompts as they are.
 
     Returns:
         Dictionary with entities, relationships, cached_embeddings,
@@ -166,7 +169,7 @@ async def extract_entities_from_groups(
     # Step 1: Extract entities and relationships (with domain detection)
     ai_extractor = AIEntityExtractor(settings)
     extraction_result = await ai_extractor.extract_from_chunks(
-        chunks, file_info, seed=seed, offered_types=offered_types
+        chunks, file_info, seed=seed, offered_types=offered_types, instructions=instructions
     )
     failed_groups = int(extraction_result.get("chunk_failures") or 0)
     if strict and failed_groups:
@@ -402,6 +405,7 @@ async def run_deduplication(
     source_id: str | None = None,
     database_name: str | None = None,
     precomputed_embeddings: list[list[float]] | None = None,
+    semantic_dedup: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any], dict[str, Any]]:
     """Deduplicate entities, remap relationships, resolve names.
 
@@ -439,6 +443,8 @@ async def run_deduplication(
             ``entities`` to avoid re-embedding. Passed through to
             :meth:`EntityProcessor.deduplicate_entities_semantic`. When
             ``None``, the dedup service computes embeddings itself.
+        semantic_dedup: Run the semantic pass after the exact one when the settings ask
+            for it; False (a memory's facts) runs the exact pass alone.
 
     Returns:
         Tuple of (deduplicated_entities, remapped_relationships,
@@ -525,7 +531,7 @@ async def run_deduplication(
 
     # Then run semantic dedup on survivors — catches synonyms/variants
     # that exact matching misses (e.g., different spellings, abbreviations)
-    if dedup_mode == "semantic" and embedding_service is not None:
+    if semantic_dedup and dedup_mode == "semantic" and embedding_service is not None:
         logger.info(
             "deduplication_semantic",
             threshold=dedup_threshold,

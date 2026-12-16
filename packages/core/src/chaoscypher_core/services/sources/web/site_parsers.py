@@ -91,6 +91,22 @@ def plain_title(text: str, max_chars: int) -> str:
     return f"{cut}\u2026"
 
 
+def _resolved(base_url: str, href: str) -> str | None:
+    """*href* as an absolute URL, or ``None`` for one that cannot be parsed.
+
+    ``urljoin`` raises ``ValueError`` for a malformed authority
+    (``http://[oops/x`` is an "Invalid IPv6 URL"). One bad link on a page is
+    skipped like any other link that names no page; it must not end the
+    discovery of the whole site.
+    """
+    try:
+        url = urljoin(base_url, href)
+        urlsplit(url)
+    except ValueError:
+        return None
+    return url
+
+
 def parse_llms_txt(text: str, base_url: str) -> tuple[str, list[tuple[str, str]]]:
     """Read an llms.txt file: its H1 title and its links, ``.md`` spelling preferred.
 
@@ -116,8 +132,8 @@ def parse_llms_txt(text: str, base_url: str) -> tuple[str, list[tuple[str, str]]
     position: dict[str, int] = {}
     for match in _MD_LINK_RE.finditer(text):
         link_text, href = match.group(1).strip(), match.group(2)
-        url = urljoin(base_url, href)
-        if urlsplit(url).scheme not in {"http", "https"}:
+        url = _resolved(base_url, href)
+        if url is None or urlsplit(url).scheme not in {"http", "https"}:
             continue
         if urlsplit(url).path.rsplit("/", 1)[-1] in _LLMS_FILE_NAMES:
             continue
@@ -150,7 +166,7 @@ def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def parse_sitemap(body: bytes, *, max_bytes: int) -> tuple[list[str], list[str]]:
+def parse_sitemap(body: bytes, *, max_bytes: int) -> tuple[list[str], list[str]] | None:
     """Read a sitemap or a sitemap index (plain or gzipped XML).
 
     Args:
@@ -159,23 +175,25 @@ def parse_sitemap(body: bytes, *, max_bytes: int) -> tuple[list[str], list[str]]
 
     Returns:
         ``(page_urls, child_sitemap_urls)`` — a ``<urlset>`` fills the first,
-        a ``<sitemapindex>`` the second. Anything else (HTML, junk, a gzip
-        body past the cap) yields two empty lists.
+        a ``<sitemapindex>`` the second; an empty sitemap yields two empty
+        lists. ``None`` when the body is not a readable sitemap (HTML, junk,
+        truncated XML, a gzip body past the cap), so a caller can tell a
+        document it could not read from one that lists nothing.
     """
     if body.startswith(_GZIP_MAGIC):
         inflated = _inflate(body, max_bytes)
         if inflated is None:
-            return [], []
+            return None
         body = inflated
     try:
         # Python's bundled expat (2.4+) refuses entity-expansion bombs and
         # ElementTree never fetches external entities; the body is size-capped.
         root = ElementTree.fromstring(body)  # noqa: S314 - see the comment above
     except ElementTree.ParseError:
-        return [], []
+        return None
     kind = _local_name(root.tag)
     if kind not in {"urlset", "sitemapindex"}:
-        return [], []
+        return None
     locs = [
         (element.text or "").strip()
         for element in root.iter()
@@ -202,8 +220,9 @@ def parse_html_links(body: bytes, base_url: str) -> tuple[str, list[str]]:
     links: list[str] = []
     for anchor in soup.find_all("a", href=True):
         href = anchor.get("href")
-        if isinstance(href, str) and href.strip():
-            links.append(urljoin(base_url, href.strip()))
+        url = _resolved(base_url, href.strip()) if isinstance(href, str) and href.strip() else None
+        if url is not None:
+            links.append(url)
     return title, links
 
 

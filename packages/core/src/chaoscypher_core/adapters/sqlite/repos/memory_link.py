@@ -32,6 +32,7 @@ from chaoscypher_core.models import (
     SourceErrorStage,
     is_memory_source,
 )
+from chaoscypher_core.services.sources.engine.extraction.domains.packs import forced_packs_of
 
 
 if TYPE_CHECKING:
@@ -55,6 +56,9 @@ class LinkRow:
     memory_by: str | None
     memory_scope: str | None
     created_at: datetime | None
+    packs: tuple[str, ...] = ()  # the packs it was stored under (``mcp.memory.packs`` then)
+    instructions: tuple[str, ...] = ()  # the lines it was remembered with (``instructions``)
+    about: tuple[str, ...] = ()  # the names it was remembered as about (``about``)
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -79,6 +83,12 @@ def _link_row(row: SourceRow, *, with_text: bool) -> LinkRow:
         memory_by=row.memory_by,
         memory_scope=row.memory_scope,
         created_at=_aware(row.created_at),
+        packs=forced_packs_of(
+            {"forced_packs": row.forced_packs, "forced_domain": row.forced_domain}
+        )
+        or (),
+        instructions=tuple(row.memory_instructions or ()),
+        about=tuple(row.memory_about or ()),
     )
 
 
@@ -98,6 +108,10 @@ _LINK_COLUMNS = (
     SourceRow.memory_by,
     SourceRow.memory_scope,
     SourceRow.created_at,
+    SourceRow.forced_packs,
+    SourceRow.forced_domain,
+    SourceRow.memory_instructions,
+    SourceRow.memory_about,
 )
 
 
@@ -210,6 +224,10 @@ class MemoryLinkRepository:
         }
         return self._update(_held(source_id, token), values)
 
+    def set_fact_counts(self, source_id: str, token: str, counts: dict[str, Any]) -> bool:
+        """Keep what this link's fact extraction did (``memory_fact_counts``)."""
+        return self._update(_held(source_id, token), {"memory_fact_counts": counts})
+
     def read_link_row(self, source_id: str) -> LinkRow | None:
         """One memory's link columns and its text, or None when the row is gone."""
         with Session(self._engine) as session:
@@ -223,13 +241,13 @@ class MemoryLinkRepository:
         database_name: str,
         *,
         source_ids: Collection[str] | None = None,
-        scope: str | None = None,
+        scopes: frozenset[str] | None = None,
     ) -> list[LinkRow]:
         """The memory rows of ``database_name``, oldest first, without their text.
 
-        ``source_ids`` narrows to those rows (a page of a listing); ``scope`` to one
-        scope's memories (None: every memory, as ``memory_rows`` reads it), read in SQL
-        so a large scope never becomes an id list past SQLite's variable limit.
+        ``source_ids`` narrows to those rows (a page of a listing); ``scopes`` to the
+        memories of those scopes (None: every memory, as ``memory_rows`` reads it), read in
+        SQL so a large scope never becomes an id list past SQLite's variable limit.
         """
         statement = (
             select(SourceRow)
@@ -240,7 +258,7 @@ class MemoryLinkRepository:
         )
         if source_ids is not None:
             statement = statement.where(col(SourceRow.id).in_(list(source_ids)))
-        if scope is not None:
-            statement = statement.where(col(SourceRow.memory_scope) == scope)
+        if scopes is not None:
+            statement = statement.where(col(SourceRow.memory_scope).in_(sorted(scopes)))
         with Session(self._engine) as session:
             return [_link_row(row, with_text=False) for row in session.exec(statement)]

@@ -10,13 +10,15 @@ HTTP endpoint is a thin shim over the service method tested here.
 
 from __future__ import annotations
 
+import re
 import threading
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from chaoscypher_cortex.features.sources.service import SourceService
+from chaoscypher_cortex.features.sources.service import REEXTRACTABLE_STATUSES, SourceService
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +311,97 @@ class TestReextractSource:
             await service.reextract_source("src-1")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("prior_status", ["vision_pending", "awaiting_confirmation"])
+    async def test_pre_extraction_status_rejected(self, prior_status: str) -> None:
+        """VISION_PENDING / AWAITING_CONFIRMATION are refused, not forced to INDEXED.
+
+        Vision tasks (or the domain-confirmation gate) are still in flight;
+        a forced INDEXED would race them. Only the allowlist re-extracts.
+        """
+        from chaoscypher_core.exceptions import ValidationError
+
+        adapter = MagicMock()
+        engine = MagicMock()
+        engine.get_source.return_value = _source_dict(status=prior_status)
+        service = _make_service(adapter=adapter, engine_service=engine)
+
+        with pytest.raises(ValidationError), _patched_provider():
+            await service.reextract_source("src-1")
+
+        adapter.reset_to_indexed_for_re_extract.assert_not_called()
+        adapter.reset_for_retry.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error_stage", "last_failed_stage"),
+        [
+            ("indexing", None),
+            ("url_fetch", None),
+            (None, None),
+            ("legacy-unknown", None),
+            ("recovery_exhausted", "indexing"),
+        ],
+    )
+    async def test_error_before_indexing_finished_rejected(
+        self, error_stage: str | None, last_failed_stage: str | None
+    ) -> None:
+        """An indexing-stage ERROR has no chunks: refuse, leave it for Retry.
+
+        Forcing INDEXED would run analysis on no chunks, which fails with
+        error_stage=extraction and erases the stage Retry needs to restart
+        at PENDING.
+        """
+        from chaoscypher_core.exceptions import ValidationError
+
+        adapter = MagicMock()
+        engine = MagicMock()
+        engine.get_source.return_value = _source_dict(
+            status="error", error_stage=error_stage, last_failed_stage=last_failed_stage
+        )
+        service = _make_service(adapter=adapter, engine_service=engine)
+
+        with pytest.raises(ValidationError) as exc_info, _patched_provider():
+            await service.reextract_source("src-1")
+
+        assert "retry" in str(exc_info.value).lower()
+        adapter.reset_for_retry.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error_stage", "last_failed_stage"),
+        [
+            ("extraction", None),
+            ("commit", None),
+            ("after_commit", None),
+            ("recovery_exhausted", "extraction"),
+        ],
+    )
+    async def test_error_after_indexing_is_re_extracted(
+        self, error_stage: str, last_failed_stage: str | None
+    ) -> None:
+        """An ERROR from extraction / commit / after_commit (exhaustion resolved) re-extracts."""
+        adapter = MagicMock()
+        engine = MagicMock()
+        engine.get_source.side_effect = [
+            _source_dict(
+                status="error", error_stage=error_stage, last_failed_stage=last_failed_stage
+            ),
+            _source_dict(status="indexed"),
+        ]
+        service = _make_service(adapter=adapter, engine_service=engine)
+
+        with (
+            patch("chaoscypher_cortex.features.sources.service.queue_utils") as mock_queue,
+            patch("chaoscypher_cortex.features.sources.service.event_bus"),
+            _patched_provider(),
+        ):
+            mock_queue.queue_import_analysis = AsyncMock(return_value="t1")
+            await service.reextract_source("src-1")
+
+        adapter.reset_for_retry.assert_called_once()
+        mock_queue.queue_import_analysis.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_missing_source_raises_404(self) -> None:
         from chaoscypher_core.exceptions import NotFoundError
 
@@ -476,3 +569,17 @@ class TestReextractPerCallOverrides:
         file_info = mock_queue.queue_import_analysis.call_args.kwargs["file_info"]
         assert "filtering_mode" not in file_info
         assert file_info["content_filtering"] is True
+
+
+INTERFACE_SOURCE_TYPES = (
+    Path(__file__).resolve().parents[5] / "interface" / "src" / "types" / "source.ts"
+)
+
+
+@pytest.mark.unit
+def test_the_interface_offers_re_extract_on_the_same_statuses() -> None:
+    """One allowlist in two languages: the interface's ``REEXTRACTABLE_STATUSES`` is the service's."""
+    source = INTERFACE_SOURCE_TYPES.read_text(encoding="utf-8")
+    table = source[source.index("export const REEXTRACTABLE_STATUSES") :]
+    table = table[: table.index("]);")]
+    assert set(re.findall(r"'([a-z_]+)'", table)) == {str(s) for s in REEXTRACTABLE_STATUSES}

@@ -26,7 +26,7 @@ def _install_transport(
     monkeypatch: pytest.MonkeyPatch, handler: httpx.MockTransport
 ) -> httpx.AsyncClient:
     """Put a client on a fake transport into the module-level cache."""
-    client = httpx.AsyncClient(transport=handler, follow_redirects=False)
+    client = _search_mod.build_client(WebSettings().fetch_timeout_seconds, transport=handler)
     monkeypatch.setattr(_search_mod, "_client", client)
     monkeypatch.setattr(_search_mod, "resolve_pinned_ip", lambda *a, **kw: _PINNED_IP)
     return client

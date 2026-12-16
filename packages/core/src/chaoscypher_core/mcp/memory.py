@@ -11,8 +11,8 @@ is plain text sized for a small model: what was remembered, what it linked, the 
 from __future__ import annotations
 
 import asyncio
-from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Iterable
+from collections import defaultdict
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -26,24 +26,37 @@ from chaoscypher_core.mcp.memory_link import (
     LinkOutcome,
     LinkView,
     MemoryLinker,
+    configured_memory_packs,
     link_repository,
     link_view,
     new_claim_token,
 )
+from chaoscypher_core.mcp.memory_relink import not_linked_line
 from chaoscypher_core.mcp.memory_seed import all_sources, memory_rows, node_by_label
 from chaoscypher_core.mcp.provenance import GraphProvenance
 from chaoscypher_core.mcp.secrets import looks_like_secret
-from chaoscypher_core.models import MEMORY_SOURCE_TYPE, MemoryLinkState, is_memory_source
+from chaoscypher_core.models import (
+    MEMORY_SOURCE_TYPE,
+    MemoryLinkState,
+    is_memory_source,
+    scope_name,
+)
+from chaoscypher_core.policy import (
+    MEMORY_INSTRUCTION_LINE_MAX_LENGTH,
+    MEMORY_INSTRUCTION_LINES_MAX,
+)
 from chaoscypher_core.services.graph.memory.supersession import (
     recompute_single_valued,
     single_valued_labels,
 )
+from chaoscypher_core.services.sources.engine.extraction.domains.packs import packs_choice
 from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
     EMPTY_RELATION_VOCABULARY,
 )
 from chaoscypher_core.services.workflows.tools.engine.memory_render import (
     EMPTY_RECALL,
     INDENT,
+    PASSAGE_LIMIT,
     SENTENCE_CHARS,
     Provenance,
     cut_on_word,
@@ -72,6 +85,8 @@ FAILED_LINE = "Not linked yet: the model failed. Kept as a note; it links later.
 NO_MODEL_LINE = (
     "Not linked yet: no extraction model is set up. Kept as a note; it links once one is."
 )
+LATER_LINE = "Not linked yet: linking runs later. Kept as a note."
+"""``remember``'s line when ``mcp.memory.link_on_remember`` is off: stored, left pending."""
 NOT_STORED = "Not stored: the database is busy. Try again."
 GONE_LINE = "Forgotten before it was linked."
 
@@ -85,7 +100,7 @@ def _session(engine: Engine) -> Any:
     return session
 
 
-def _answer(text: str, *, error: bool = False) -> CallToolResult:
+def text_answer(text: str, *, error: bool = False) -> CallToolResult:
     """One text block as the tool result, flagged as an error when ``error``."""
     return CallToolResult(content=[TextContent(type="text", text=text)], isError=error)
 
@@ -97,9 +112,37 @@ def _parse_date(value: str | None) -> date | None:
     return date.fromisoformat(value)
 
 
-def remembered_line(by: str, valid_from: date, text: str) -> str:
-    """The receipt's first line: ``Remembered [by DATE] "TEXT"``."""
-    return f'Remembered [{by} {valid_from.isoformat()}] "{cut_on_word(text, SENTENCE_CHARS)}"'
+SCOPES_REFUSED = "scope must be a list of scope names, at least one"
+SCOPE_REFUSED = "scope must be a scope name (a string)"
+
+
+def parse_scopes(args: Mapping[str, Any]) -> frozenset[str] | None | str:
+    """A reading tool's ``scope``: the scopes it reads, None (omitted) for every scope, or the refusal.
+
+    The one reading of the argument (``recall``, ``list_memories``, ``digest``, ``facts``):
+    a list of names, each matched exactly, the memories of any of them read together. A
+    scope only ever narrows: an empty list, a blank name or a bare string is refused
+    (:data:`SCOPES_REFUSED`), never read as every scope.
+    """
+    value = args.get("scope")
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value:
+        return SCOPES_REFUSED
+    names = [scope_name(v) for v in value]
+    if any(name is None for name in names):
+        return SCOPES_REFUSED
+    return frozenset(n for n in names if n is not None)  # as remember filed them (scope_name)
+
+
+def remembered_line(by: str, valid_from: date, text: str, handle: str) -> str:
+    """The receipt's first line: ``Remembered [by DATE] "TEXT" (memory HANDLE)``.
+
+    ``handle`` is the memory's forget handle (:func:`memory_handle` over every memory), so
+    the caller can forget or replace what it just stored; ``facts`` notes handles the same way.
+    """
+    quoted = cut_on_word(text, SENTENCE_CHARS)
+    return f'Remembered [{by} {valid_from.isoformat()}] "{quoted}" (memory {handle})'
 
 
 BOTH_KEPT = "Both kept."
@@ -200,6 +243,31 @@ class MemoryArgs:
     scope: str | None
     valid_from: date
     about: tuple[str, ...]
+    instructions: tuple[str, ...] = ()
+
+
+INSTRUCTIONS_REFUSED = "instructions must be a list of short lines"
+
+
+def _instructions(value: object) -> tuple[str, ...] | None:
+    """``remember``'s ``instructions``: the non-blank lines, ``()`` for none; None when malformed.
+
+    Each line's whitespace, newlines included, is collapsed to single spaces, so a line stays
+    one bullet of the prompt. More than :data:`MEMORY_INSTRUCTION_LINES_MAX` lines, or a line
+    longer than :data:`MEMORY_INSTRUCTION_LINE_MAX_LENGTH` once collapsed, is malformed:
+    refused whole, never cut.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return None
+    lines = tuple(" ".join(v.split()) for v in value)
+    lines = tuple(line for line in lines if line)
+    if len(lines) > MEMORY_INSTRUCTION_LINES_MAX or any(
+        len(line) > MEMORY_INSTRUCTION_LINE_MAX_LENGTH for line in lines
+    ):
+        return None
+    return lines
 
 
 def parse_memory_args(args: dict[str, Any], settings: EngineSettings) -> MemoryArgs | str:
@@ -207,17 +275,27 @@ def parse_memory_args(args: dict[str, Any], settings: EngineSettings) -> MemoryA
     text = str(args.get("text") or "").strip()
     if not text:
         return "text is required"
-    kind = looks_like_secret(text)
+    kind = looks_like_secret(text) if settings.mcp.memory.secret_check else None
     if kind is not None:
         return f"Not stored: this looks like a {kind}. Memories never hold keys or passwords."
     try:
         valid_from = _parse_date(args.get("valid_from")) or datetime.now(UTC).date()
     except ValueError:
         return "valid_from must be YYYY-MM-DD"
+    instructions = _instructions(args.get("instructions"))
+    if instructions is None:
+        return INSTRUCTIONS_REFUSED
+    # an empty or blank scope is no scope (a model fills an optional argument with ""),
+    # anything but a string is refused; a name keeps no outer spaces (scope_name)
+    raw_scope = args.get("scope")
+    if raw_scope is not None and not isinstance(raw_scope, str):
+        return SCOPE_REFUSED
+    scope = scope_name(raw_scope)
     return MemoryArgs(
+        instructions=instructions,
         text=text,
         by=str(args.get("by") or settings.mcp.memory.default_by),
-        scope=args.get("scope") or None,
+        scope=scope,
         valid_from=valid_from,
         about=tuple(a.strip() for a in str(args.get("about") or "").split(",") if a.strip()),
     )
@@ -254,46 +332,44 @@ def link_suffix(view: LinkView, attempts: int) -> str:
     }[view]
 
 
-def not_linked_line(views: Iterable[LinkView]) -> str | None:
-    """``digest``'s count of the memories not linked yet, or None when there are none."""
-    counts = Counter(views)
-    waiting = sum(n for v, n in counts.items() if v not in (LinkView.LINKED, LinkView.LINKED_EMPTY))
-    if not waiting:
-        return None
-    return (
-        f"Not linked yet: {waiting} ({counts[LinkView.NO_MODEL]} no model, "
-        f"{counts[LinkView.FAILED]} failed, {counts[LinkView.INTERRUPTED]} interrupted)"
-    )
-
-
-def _link_views(
+def link_views(
     engine: Engine,
     *,
     source_ids: Collection[str] | None = None,
-    scope: str | None = None,
+    scopes: frozenset[str] | None = None,
 ) -> dict[str, tuple[LinkView, int]]:
     """Each memory's link view and failed-attempt count, read on a fresh session."""
     now = datetime.now(UTC)
     rows = link_repository(engine).link_rows(
-        engine.database_name, source_ids=source_ids, scope=scope
+        engine.database_name, source_ids=source_ids, scopes=scopes
     )
     return {row.id: (link_view(row, now), row.recovery_attempts) for row in rows}
 
 
 async def _store(engine: Engine, parsed: MemoryArgs, source_id: str, token: str) -> bool:
-    """Store the memory, its row written already claimed; False when no row was written.
+    """Store the memory, its row written already claimed by ``token``; False when no row was written.
 
-    The row carries the text (``full_text``), so a store that fails after the row is
-    written is not lost: the link chunks it again from the kept text.
+    The claim keeps a relink off the row while it is stored: a relink in that window would
+    chunk and index it alongside the store. The row carries the text (``full_text``), so a
+    store that fails after the row is written is not lost: the link chunks it again from the
+    kept text. It carries the packs too (``mcp.memory.packs`` now), so every link of it
+    extracts with the same packs.
     """
+    packs = configured_memory_packs(engine)
+    claim: dict[str, Any] = {
+        "memory_link_state": MemoryLinkState.LINKING.value,
+        "memory_link_claim": token,
+        "last_activity_at": datetime.now(UTC),
+    }
     fields = {
+        "forced_packs": list(packs),
+        "memory_instructions": list(parsed.instructions) or None,
+        "memory_about": list(parsed.about) or None,
         "memory_by": parsed.by,
         "memory_scope": parsed.scope,
         "valid_from": parsed.valid_from.isoformat(),
         "full_text": parsed.text,
-        "memory_link_state": MemoryLinkState.LINKING.value,
-        "memory_link_claim": token,
-        "last_activity_at": datetime.now(UTC),
+        **claim,
     }
     try:
         await engine.process_document(
@@ -301,7 +377,7 @@ async def _store(engine: Engine, parsed: MemoryArgs, source_id: str, token: str)
             source_id=source_id,
             filename=f"memory-{source_id[:8]}.txt",
             auto_confirm=True,
-            forced_domain="generic",
+            forced_domain=packs_choice(packs),
             source_type=MEMORY_SOURCE_TYPE,
             source_fields=fields,
             extract=False,
@@ -314,10 +390,26 @@ async def _store(engine: Engine, parsed: MemoryArgs, source_id: str, token: str)
     return True
 
 
+async def _release_after_store(engine: Engine, source_id: str, token: str) -> None:
+    """Release the store's claim to ``pending`` (link-later); a failure is logged, never raised.
+
+    The memory is stored either way: its answer must still say so. An unreleased claim
+    goes stale (``CLAIM_STALE_SECONDS``) and the next relink takes the row over.
+    """
+    try:
+        await asyncio.to_thread(link_repository(engine).release, source_id, token)
+    except Exception as error:
+        log_failure(logger, "memory_claim_not_released", error, source_id=source_id)
+
+
 async def handle_remember(
     engine: Engine, args: dict[str, Any], settings: EngineSettings, linker: MemoryLinker
 ) -> CallToolResult:
-    """Store one memory, link it while the wait lasts, and answer with what it linked or why not."""
+    """Store one memory, link it while the wait lasts, and answer with what it linked or why not.
+
+    With ``mcp.memory.link_on_remember`` off the memory is stored pending and not linked
+    here: ``chaoscypher memory relink`` (or the start-up sweep) links it later.
+    """
     with private_text():  # a failure's log may quote the memory
         return await _remember(engine, args, settings, linker)
 
@@ -328,13 +420,25 @@ async def _remember(
     """:func:`handle_remember`'s body, run inside ``private_text()``."""
     parsed = parse_memory_args(args, settings)
     if isinstance(parsed, str):
-        return _answer(parsed, error=True)
+        return text_answer(parsed, error=True)
     source_id = generate_hex_id()
+    link_now = settings.mcp.memory.link_on_remember
     token = new_claim_token()
-    if not await _store(engine, parsed, source_id, token):
-        return _answer(NOT_STORED, error=True)
-    first = remembered_line(parsed.by, parsed.valid_from, parsed.text)
-    task = linker.spawn(source_id, token=token, about=parsed.about)
+    try:
+        stored = await _store(engine, parsed, source_id, token)
+    finally:
+        if not link_now:  # stored or not, the row (if any) goes back to pending for a relink
+            await _release_after_store(engine, source_id, token)
+    if not stored:
+        return text_answer(NOT_STORED, error=True)
+    # over every memory of every scope, as forget resolves it: never ambiguous to forget,
+    # and long enough to stay so while it is kept (REMEMBERED_HANDLE_MIN)
+    ids = [r["id"] for r in memory_rows(engine)]
+    handle = memory_handle(source_id, ids, minimum=REMEMBERED_HANDLE_MIN)
+    first = remembered_line(parsed.by, parsed.valid_from, parsed.text, handle)
+    if not link_now:  # link_on_remember off: a relink links it later
+        return text_answer(cut_to_budget([first, LATER_LINE], settings.mcp.memory.result_chars))
+    task = linker.spawn(source_id, token=token)
     try:
         outcome = await asyncio.wait_for(
             asyncio.shield(task), timeout=settings.mcp.memory.wait_seconds
@@ -347,7 +451,7 @@ async def _remember(
         log_failure(logger, "memory_link_raised", error, source_id=source_id)
         outcome = LinkOutcome.FAILED
     lines = [first, *link_status_lines(engine, source_id, outcome)]
-    return _answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
+    return text_answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
 
 
 # ----------------------------------------------------------------------------
@@ -356,6 +460,11 @@ async def _remember(
 
 NOTHING_YET = "Nothing remembered yet."
 DIGEST_DAYS = 7
+
+
+def nothing_about(name: str) -> str:
+    """The answer about a name nothing is remembered of (``list_memories``, ``facts``)."""
+    return f"Nothing remembered about {name}."
 
 
 def _other_sources(engine: Engine) -> list[str]:
@@ -392,26 +501,28 @@ async def handle_list_memories(
     engine: Engine, args: dict[str, Any], settings: EngineSettings
 ) -> CallToolResult:
     """What was remembered, newest first: ``[by DATE] "text"`` per memory."""
-    scope = args.get("scope") or None
+    scopes = parse_scopes(args)
+    if isinstance(scopes, str):
+        return text_answer(scopes, error=True)
     about = str(args.get("about") or "").strip()
     limit = max(1, min(50, int(args.get("limit") or 10)))
-    rows = memory_rows(engine, scope)
+    rows = memory_rows(engine, scopes)
     if about:
         node = node_by_label(engine, about)
         members = set(engine.graph_repository.node_members(node.id)) if node is not None else set()
         rows = [r for r in rows if r["id"] in members]
         if not rows:
-            return _answer(f"Nothing remembered about {about}.")
+            return text_answer(nothing_about(about))
     if not rows:
-        return _answer(NOTHING_YET)
+        return text_answer(NOTHING_YET)
     listed = rows[:limit]
-    views = await asyncio.to_thread(_link_views, engine, source_ids=[r["id"] for r in listed])
+    views = await asyncio.to_thread(link_views, engine, source_ids=[r["id"] for r in listed])
     lines = [  # a memory another process forgot between the two reads is left out
         f'{_memory_tag(r)} "{_memory_text(engine, r["id"])}"' + link_suffix(*views[r["id"]])
         for r in listed
         if r["id"] in views
     ]
-    return _answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
+    return text_answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
 
 
 def _since(args: dict[str, Any]) -> date | str:
@@ -424,15 +535,18 @@ def _since(args: dict[str, Any]) -> date | str:
         return "since must be YYYY-MM-DD"
 
 
-def digest_lines(engine: Engine, scope: str | None, since: date) -> list[str]:
-    """The digest: the window's memories and facts, what was replaced, what was forgotten."""
-    prov = GraphProvenance(engine)
+def digest_lines(engine: Engine, scopes: frozenset[str] | None, since: date) -> list[str]:
+    """The digest: the window's memories and facts, what was replaced, what was forgotten.
+
+    With ``scopes``, a fact's ``by``, dates and sentence come from those scopes' memories
+    only (``GraphProvenance(only=...)`` over their union), and a replaced fact no memory of
+    them states is left out: another scope's words never show in their digest.
+    """
+    in_scope = memory_rows(engine, scopes)
+    scoped = {r["id"] for r in in_scope} if scopes is not None else None
+    prov = GraphProvenance(engine, only=scoped)
     graph = engine.graph_repository
-    rows = [
-        r
-        for r in memory_rows(engine, scope)
-        if str(r.get("created_at") or "")[:10] >= since.isoformat()
-    ]
+    rows = [r for r in in_scope if str(r.get("created_at") or "")[:10] >= since.isoformat()]
     added: dict[str, list[str]] = defaultdict(list)
     facts = 0
     for row in rows:
@@ -461,6 +575,8 @@ def digest_lines(engine: Engine, scope: str | None, since: date) -> list[str]:
     replaced: list[str] = []
     for row in rows:
         for closed in graph.edges_closed_by(row["id"]):
+            if scoped is not None and scoped.isdisjoint(graph.edge_members(closed.id)):
+                continue
             nodes = {
                 n.id: n.label
                 for n in graph.get_nodes_batch(
@@ -484,7 +600,7 @@ def digest_lines(engine: Engine, scope: str | None, since: date) -> list[str]:
     forgotten = count_forgotten(_session(engine), engine.database_name, since.isoformat())
     lines.append(f"Forgotten: {forgotten}")
     # every memory of the scope, not only the window's: the line reports a present state
-    waiting = not_linked_line(view for view, _ in _link_views(engine, scope=scope).values())
+    waiting = not_linked_line(view for view, _ in link_views(engine, scopes=scopes).values())
     if waiting is not None:
         lines.append(waiting)
     return lines
@@ -496,9 +612,12 @@ async def handle_digest(
     """What a window added: ``Since DATE: N memories, M facts added.`` and the facts."""
     since = _since(args)
     if isinstance(since, str):
-        return _answer(since, error=True)
-    lines = digest_lines(engine, args.get("scope") or None, since)
-    return _answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
+        return text_answer(since, error=True)
+    scopes = parse_scopes(args)
+    if isinstance(scopes, str):
+        return text_answer(scopes, error=True)
+    lines = digest_lines(engine, scopes, since)
+    return text_answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
 
 
 async def handle_recall(
@@ -507,41 +626,73 @@ async def handle_recall(
     settings: EngineSettings,
     executor: ToolExecutorService,
 ) -> CallToolResult:
-    """The graph's answer in its shape (spec decision 4): cards, grouped lists, chains, notes."""
+    """The dated chats plain search finds, then the documents' passages (spec 2026-12-15 § 10).
+
+    Plain search is the semantic and keyword search over the chunks
+    (``hybrid_retrieval``): no graph search and no model call, so a memory is recalled
+    from the moment it is stored, linked or not. It runs twice: over the memories in the
+    asked scopes (``scope``, a list; every scope when omitted) said by ``as_of`` (``mcp.memory.recall_chunks`` chunks), so neither a
+    document nor a later chat takes a chat's place, and over the documents and packs
+    (:data:`PASSAGE_LIMIT` chunks). The query is the person's words: it runs inside
+    :func:`private_text`, so a log line of the search withholds it.
+    """
     query = str(args.get("query") or "").strip()
     if not query:
-        return _answer("query is required", error=True)
-    scope = args.get("scope") or None
+        return text_answer("query is required", error=True)
     try:
         as_of = _parse_date(args.get("as_of"))
     except ValueError:
-        return _answer("as_of must be YYYY-MM-DD", error=True)
-    if scope is None:
-        if not memory_rows(engine) and not _other_sources(engine):
-            return _answer(EMPTY_RECALL)
-        source_ids = None  # the whole graph: every memory and every document
-    else:
-        source_ids = [r["id"] for r in memory_rows(engine, scope)] + _other_sources(engine)
-        if not source_ids:
-            return _answer(EMPTY_RECALL)
-    handlers = executor.graphrag_handlers
-    with handlers.lever_scope():
-        result = await handlers.retrieve_shaped(query, source_ids=source_ids, router="rules")
-    global_text = None
-    if result.get("retrieval_stats", {}).get("shape") == "global":
-        global_text = "\n".join(
-            digest_lines(engine, scope, datetime.now(UTC).date() - timedelta(days=DIGEST_DAYS))
-        )
-    text = render_recall(
-        result,
-        GraphProvenance(engine),
-        budget=settings.mcp.memory.result_chars,
-        more=bool(args.get("more")),
-        ids=bool(args.get("ids")),
-        global_text=global_text,
-        as_of=as_of,
+        return text_answer("as_of must be YYYY-MM-DD", error=True)
+    scopes = parse_scopes(args)
+    if isinstance(scopes, str):
+        return text_answer(scopes, error=True)
+    with private_text():
+        return await _recall(engine, args, settings, executor, query, as_of, scopes)
+
+
+def _said_by(row: Mapping[str, Any], as_of: date | None) -> bool:
+    """Whether a memory row was said by ``as_of`` (an undated one always was)."""
+    said = str(row.get("valid_from") or "")[:10]
+    return as_of is None or not said or said <= as_of.isoformat()
+
+
+async def _recall(
+    engine: Engine,
+    args: dict[str, Any],
+    settings: EngineSettings,
+    executor: ToolExecutorService,
+    query: str,
+    as_of: date | None,
+    scopes: frozenset[str] | None,
+) -> CallToolResult:
+    """:func:`handle_recall`'s two searches and their rendering.
+
+    With several ``scopes`` their memories are searched together, under one budget.
+    """
+    rows = memory_rows(engine, scopes)
+    memory_ids = [r["id"] for r in rows if _said_by(r, as_of)]
+    other_ids = _other_sources(engine)
+    if not memory_ids and not other_ids:
+        return text_answer(EMPTY_RECALL)
+    search = executor.graphrag_handlers.hybrid_retrieval
+    memory = settings.mcp.memory
+    nothing: dict[str, Any] = {"success": True, "chunks": []}
+    memories = (
+        await search(query, limit=memory.recall_chunks, source_ids=memory_ids)
+        if memory_ids
+        else nothing
     )
-    return _answer(text)
+    passages = (
+        await search(query, limit=PASSAGE_LIMIT, source_ids=other_ids) if other_ids else nothing
+    )
+    text = render_recall(
+        memories,
+        passages,
+        GraphProvenance(engine),
+        budget=memory.result_chars,
+        more=bool(args.get("more")),
+    )
+    return text_answer(text)
 
 
 # ----------------------------------------------------------------------------
@@ -549,14 +700,19 @@ async def handle_recall(
 # ----------------------------------------------------------------------------
 
 HANDLE_MIN = 6
+"""The shortest handle ``forget`` takes, and the floor of the handles the reading tools print."""
+REMEMBERED_HANDLE_MIN = 12
+"""The floor of the handle ``remember`` prints: a caller keeps it to forget or replace that
+memory later, so it must stay unique while other memories arrive (``forget`` takes any prefix
+of at least :data:`HANDLE_MIN`)."""
 PREVIEW_MATCHES = 5
 NEEDS_HANDLE = "Say which: confirm needs a handle."
 
 
-def memory_handle(source_id: str, all_ids: Collection[str]) -> str:
-    """The shortest prefix of ``source_id``, at least :data:`HANDLE_MIN` long, unique in ``all_ids``."""
+def memory_handle(source_id: str, all_ids: Collection[str], minimum: int = HANDLE_MIN) -> str:
+    """The shortest prefix of ``source_id``, at least ``minimum`` long, unique in ``all_ids``."""
     others = [i for i in all_ids if i != source_id]
-    for n in range(HANDLE_MIN, len(source_id) + 1):
+    for n in range(minimum, len(source_id) + 1):
         prefix = source_id[:n]
         if not any(o.startswith(prefix) for o in others):
             return prefix
@@ -691,15 +847,15 @@ async def handle_forget(
     if handle and not confirm:
         resolved = resolve_handle(handle, all_ids)
         if resolved not in all_ids:
-            return _answer(resolved, error=True)
+            return text_answer(resolved, error=True)
         lines = forget_preview(engine, [next(r for r in rows if r["id"] == resolved)], all_ids)
-        return _answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
+        return text_answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
     if not handle:
         matched = _matching_memories(engine, query, rows)
         lines = forget_preview(engine, matched, all_ids)
         if confirm:
             lines.insert(0, NEEDS_HANDLE)
-        return _answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
+        return text_answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
     with private_text():  # the release and the settle log names the memory states
         return await _forget_one(engine, handle, rows, all_ids)
 
@@ -710,7 +866,7 @@ async def _forget_one(
     """:func:`handle_forget`'s confirmed branch, run inside ``private_text()``."""
     resolved = resolve_handle(handle, all_ids)
     if resolved not in all_ids:
-        return _answer(resolved, error=True)
+        return text_answer(resolved, error=True)
     row = next(r for r in rows if r["id"] == resolved)
     go, stays = _fact_counts(engine, resolved)
     pairs = _single_valued_pairs(engine, resolved)
@@ -732,5 +888,5 @@ async def _forget_one(
 
     deleted = await remove_source(engine, resolved, commit_with=settle_and_audit)
     if not deleted:
-        return _answer(f"No memory has handle {handle}.", error=True)
-    return _answer(f"Forgotten {handle}: {go} facts removed, {stays} kept.")
+        return text_answer(f"No memory has handle {handle}.", error=True)
+    return text_answer(f"Forgotten {handle}: {go} facts removed, {stays} kept.")

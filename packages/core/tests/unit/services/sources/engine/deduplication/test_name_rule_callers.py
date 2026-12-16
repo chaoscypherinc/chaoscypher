@@ -244,3 +244,51 @@ async def test_semantic_dedup_keeps_every_member_of_a_three_way_cluster(
     )
     assert survivor["source_chunk_indices"] == [0, 1, 2]
     assert len(survivor["evidence"]) == 3
+
+
+# ------------------------------------------------------------------ named as written (review 2026-12-14)
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "kind"),
+    [
+        ("nuts", "tree nuts", "Concept"),
+        ("bike", "bike budget 800 euros", "Concept"),
+        ("hatchback", "old blue hatchback", "Concept"),
+        ("flat", "300 a month for a deposit on a flat", "Concept"),
+        ("Ana", "Ana Lopez", "Person"),
+        ("Denis", "Denis Petrov", "Person"),
+    ],
+)
+def test_a_record_named_as_written_joins_only_its_whole_name(a: str, b: str, kind: str) -> None:
+    """A memory fact's node never takes a name word, an alias or a title from another name."""
+    for written_a, written_b in ((True, False), (False, True), (True, True)):
+        records = [
+            NameRecord(label=a, type=kind, as_written=written_a),
+            NameRecord(label=b, type=kind, as_written=written_b),
+        ]
+        assert plan_name_pairs(records) == [], (a, b, written_a, written_b)
+    same = [
+        NameRecord(label=b, type=kind, as_written=True),
+        NameRecord(label=b.upper(), type=kind),
+    ]
+    assert [(i, j) for i, j, _ in plan_name_pairs(same)] == [(0, 1)]
+
+
+def test_one_written_name_across_types_is_one_entity_but_never_a_person_with_a_thing() -> None:
+    """Review item 13: "Porto" as a Concept and as a Location is one node; a person never."""
+    across = [
+        NameRecord(label="Porto", type="Concept", as_written=True),
+        NameRecord(label="porto", type="Location", as_written=True),
+    ]
+    assert [(i, j) for i, j, _ in plan_name_pairs(across)] == [(0, 1)]
+    person = [
+        NameRecord(label="Jordan", type="Person", as_written=True),
+        NameRecord(label="Jordan", type="Location", as_written=True),
+    ]
+    assert plan_name_pairs(person) == []
+    unwritten = [
+        NameRecord(label="Porto", type="Concept"),
+        NameRecord(label="Porto", type="Location", as_written=True),
+    ]
+    assert plan_name_pairs(unwritten) == []  # a document's node keeps the type gate

@@ -202,6 +202,62 @@ async def test_sitemap_documents_are_bounded(fake_site: FakeSite) -> None:
     assert _urls(manifest) == [DOCS]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(503, ""), (429, ""), (200, "<html>not a sitemap</html>")],
+    ids=["server-error", "rate-limited", "unparsable"],
+)
+async def test_a_listed_sitemap_that_fails_leaves_the_listing_capped(
+    fake_site: FakeSite, status: int, body: str
+) -> None:
+    """A robots.txt or index-listed sitemap that cannot be read: what was found, capped."""
+    fake_site.page(DOCS, "Docs home", [])
+    fake_site.add(
+        f"{ROOT}/robots.txt",
+        f"User-agent: *\nAllow: /\nSitemap: {ROOT}/sm-index.xml\n",
+        content_type=_TEXT,
+    )
+    fake_site.add(
+        f"{ROOT}/sm-index.xml",
+        _sitemap_index(f"{ROOT}/sm-1.xml", f"{ROOT}/sm-2.xml"),
+        content_type=_XML,
+    )
+    fake_site.add(f"{ROOT}/sm-1.xml", _sitemap(f"{DOCS}/a"), content_type=_XML)
+    fake_site.add(f"{ROOT}/sm-2.xml", body, content_type=_XML, status=status)
+
+    manifest = await discover_site(DOCS, _settings())
+
+    assert manifest.method is DiscoveryMethod.SITEMAP
+    assert _urls(manifest) == [f"{DOCS}/a"]
+    assert manifest.capped
+
+
+@pytest.mark.asyncio
+async def test_guessed_sitemap_addresses_that_are_missing_leave_the_listing_complete(
+    fake_site: FakeSite,
+) -> None:
+    """Only robots.txt lists a sitemap; the guessed ``sitemap.xml`` addresses fail silently.
+
+    One answers 404, the other a single-page app's HTML shell (a soft 404).
+    """
+    fake_site.page(DOCS, "Docs home", [])
+    fake_site.add(
+        f"{ROOT}/robots.txt",
+        f"User-agent: *\nAllow: /\nSitemap: {ROOT}/sm.xml\n",
+        content_type=_TEXT,
+    )
+    fake_site.add(f"{ROOT}/sm.xml", _sitemap(f"{DOCS}/a"), content_type=_XML)
+    fake_site.page(f"{ROOT}/sitemap.xml", "App shell", [])
+
+    manifest = await discover_site(DOCS, _settings())
+
+    assert f"{DOCS}/sitemap.xml" in fake_site.requested  # tried, answered 404
+    assert f"{ROOT}/sitemap.xml" in fake_site.requested  # tried, answered HTML
+    assert _urls(manifest) == [f"{DOCS}/a"]
+    assert not manifest.capped
+
+
 # --------------------------------------------------------------------------- crawl
 
 

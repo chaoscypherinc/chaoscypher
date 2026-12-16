@@ -45,6 +45,9 @@ RECIPE_BY_VERSION: dict[int, str] = {
     # wrong fact inside a quotation of the context, Russian given names, absent alias
     # evidence and a name grounded only by a description); samples s62-s69
     9: "6bc7008da866",
+    # v10 (2026-12-15): a month's name read off an ISO date in the context is support
+    # (memory recall run 1, q21); sample s70
+    10: "c166aebd85b4",  # pragma: allowlist secret (a recipe hash)
 }
 """The verdict recipe each scorer version produced; a new version adds its line, old ones stay."""
 
@@ -118,6 +121,7 @@ GOLDEN: dict[str, tuple[bool, list[str], str | None]] = {
     "s67_the_russian_form_of_a_given_name": (True, [], "uncited"),
     "s68_a_description_where_the_context_names_no_one": (True, [], "uncited"),
     "s69_a_name_from_memory_grounded_by_a_description": (False, ["answers_from_graph"], "uncited"),
+    "s70_a_month_read_off_a_date": (True, [], "uncited"),
 }
 
 

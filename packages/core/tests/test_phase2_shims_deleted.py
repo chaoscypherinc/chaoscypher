@@ -17,8 +17,8 @@ or accidental re-introduction fails CI.
     * ``chaoscypher_core.adapters.llm.types``
 
 ``adapters/embedding/models.py`` is intentionally NOT in this list — it is
-the canonical home for ``CloudModel`` / ``CuratedModel`` /
-``ModelValidationResult`` (the ``EmbeddingHealthStatus`` shim part of
+the canonical home for ``ModelValidationResult`` (``CloudModel`` /
+``CuratedModel`` moved to ``chaoscypher_core.embedding_registry``) (the ``EmbeddingHealthStatus`` shim part of
 that file was removed separately in ``2399637d6``). All remaining
 callers are internal to the embedding adapter package.
 """

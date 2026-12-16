@@ -2,15 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """``retrieve_shaped``: the retrieval pipeline and its scope without the rendering (spec decision 4).
 
-``recall`` renders the same result ``graphrag_search`` renders for the chat model, in another
-shape; the two share one pipeline call. A per-call ``router`` lets ``recall`` take the rules
-with no chat call, whatever the server's router is.
+``graphrag_search`` renders the shaped result for the chat model; the result itself is the
+pipeline's, unrendered.
 """
 
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -67,30 +65,8 @@ async def test_graphrag_search_renders_the_same_bytes_as_before() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_rules_override_makes_no_chat_call() -> None:
-    broken = AsyncMock(side_effect=RuntimeError("the chat model must not be called"))
-    shaped = await _handler(chat=broken, router="llm").retrieve_shaped(
-        PATH_QUESTION, router="rules"
-    )
-    assert shaped["retrieval_stats"]["shape_source"] in ("rules", "default")
-    assert shaped["retrieval_stats"]["faults"] == []
-    broken.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_the_override_is_per_call() -> None:
-    broken = AsyncMock(side_effect=RuntimeError("down"))
-    h = _handler(chat=broken, router="llm")
-    await h.retrieve_shaped(PATH_QUESTION, router="rules")
-    broken.assert_not_called()
-    full = await h.graphrag_search(PATH_QUESTION)  # the handler's own router: the model is asked
-    broken.assert_called()
-    assert "router" in full["retrieval_stats"]["faults"]
-
-
-@pytest.mark.asyncio
 async def test_relationships_carry_their_edge_id_and_entities_their_type() -> None:
-    """What the memory renderer reads (Task 8): the edge behind a line, the entity's type."""
+    """The edge behind a line and the entity's type travel with the result."""
     shaped = await _handler(router="rules").retrieve_shaped(PATH_QUESTION)
     rels = shaped["graph_context"]["relationships"]
     assert rels and all(isinstance(r.get("edge_id"), str) and r["edge_id"] for r in rels)

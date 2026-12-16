@@ -125,6 +125,7 @@ class ExtractionService:
         *,
         edge_type_constraints: dict[str, dict[str, list[str]]] | None = None,
         filtering_config: FilteringConfig | None = None,
+        semantic_dedup: bool = True,
     ) -> dict[str, Any]:
         """Finalize extraction from pre-extracted chunk results.
 
@@ -158,6 +159,8 @@ class ExtractionService:
                 CLI extraction path threads this in so its pipeline matches
                 the Cortex/Neuron worker path; the standalone ``Engine``-level
                 callers run filters upstream and pass ``None`` here.
+            semantic_dedup: Run the semantic deduplication pass when the settings ask
+                for it; False (a memory's facts) merges exact names only.
 
         Returns:
             Dictionary with:
@@ -227,6 +230,7 @@ class ExtractionService:
                 embedding_service=self.embedding_service,
                 domain_resolver=self,
                 filtering_config=resolved_filtering_config,
+                semantic_dedup=semantic_dedup,
             )
 
             # Step 1b: Cross-chunk relationship filtering (Phase 6 reorder).

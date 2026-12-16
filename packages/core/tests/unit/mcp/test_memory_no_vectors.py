@@ -140,8 +140,7 @@ async def test_recall_forget_and_digest_with_vectors_off_make_no_embedding_call(
         assert "not linked" not in answer and "Facts: " in answer, answer
 
     recalled = await call(world_off.server, "recall", {"query": "Where does Pierre live?"})
-    assert recalled.splitlines()[0] == "Pierre Bezukhov (Person)"
-    assert "Pierre Bezukhov located_in Lyon" in recalled
+    assert "[alice 2026-10-20]\n  User: Pierre Bezukhov moved to Lyon." in recalled
 
     rows = memory_sources(world_off.storage)
     ids = [r["id"] for r in rows]

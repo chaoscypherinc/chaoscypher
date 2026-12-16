@@ -108,9 +108,9 @@ class DegradedRetrievalError(ValueError):
     """A retrieval returned less than its rung's budget while the index held more."""
 
 
-def chunk_budget(mode: str, chunk_limit: int) -> int:
-    """The chunks a rung returns per question: :data:`NAIVE_TOP_K` for naive, ``chunk_limit`` else."""
-    return NAIVE_TOP_K if validate_retrieval_mode(mode) == "naive" else chunk_limit
+def chunk_budget(mode: str, chunk_limit: int, top_k: int = NAIVE_TOP_K) -> int:
+    """The chunks a rung returns per question: ``top_k`` (:data:`NAIVE_TOP_K`) for naive, ``chunk_limit`` else."""
+    return top_k if validate_retrieval_mode(mode) == "naive" else chunk_limit
 
 
 FULL_GRAPHRAG_MODE = "full_graphrag"
@@ -121,7 +121,12 @@ HYBRID_RETRIEVAL_MODE = "hybrid"
 
 
 def require_complete_retrieval(
-    retrieved: dict[str, Any], *, mode: str, chunk_limit: int, indexed_chunks: int
+    retrieved: dict[str, Any],
+    *,
+    mode: str,
+    chunk_limit: int,
+    indexed_chunks: int,
+    top_k: int = NAIVE_TOP_K,
 ) -> None:
     """Refuse a retrieval that is empty, short of its budget, or (graphrag) degraded.
 
@@ -154,6 +159,7 @@ def require_complete_retrieval(
         mode: The rung.
         chunk_limit: ``graphrag.chunk_limit``.
         indexed_chunks: How many chunks the rung's index holds.
+        top_k: The naive rung's budget (a caller that asks for another count).
 
     Raises:
         DegradedRetrievalError: When the index holds no chunk, the rung
@@ -164,7 +170,7 @@ def require_complete_retrieval(
         msg = f"the {mode} index holds no chunks: rebuild it before retrieving"
         raise DegradedRetrievalError(msg)
     got = len(retrieved.get("chunks") or [])
-    wanted = min(chunk_budget(mode, chunk_limit), indexed_chunks)
+    wanted = min(chunk_budget(mode, chunk_limit, top_k), indexed_chunks)
     if got < wanted:
         msg = (
             f"the {mode} retrieval returned {got} chunks, fewer than its budget of {wanted} "

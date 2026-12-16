@@ -87,8 +87,9 @@ _SYNONYMS: Final[frozenset[str]] = frozenset({"item"})
 
 # Old template name (as shipped in any plugin, compared case-insensitively) -> core type.
 # The subtype is the name in snake_case (``military unit`` -> ``military_unit``), except a
-# core type's own name and the _SYNONYMS, which have none. One row per distinct name of the
-# 19 plugins as of 2026-10-07, plus a "<pack>:<name>" row where one pack means
+# core type's own name and the _SYNONYMS, which have none. One row per distinct name the
+# shipped plugins had as of 2026-10-07 (the conversion's input; a pack added since declares
+# subtypes, not templates, so adds no row), plus a "<pack>:<name>" row where one pack means
 # something else by a shared name (core_type_of(name, pack=...) reads it first).
 _CORE_TYPE_OF: Final[Mapping[str, str]] = {
     "accessibility guideline": "Work",

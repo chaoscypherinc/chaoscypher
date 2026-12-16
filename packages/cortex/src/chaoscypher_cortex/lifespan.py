@@ -62,20 +62,21 @@ async def _connect_queue(settings: Settings) -> None:
 async def _backup_scheduler(settings: Settings) -> None:
     """Run scheduled backups based on configuration.
 
-    Re-reads settings on each iteration so changes to backup interval,
-    retention, or enabled flag take effect without restart. Uses a file
-    lock to prevent duplicate backups when multiple uvicorn workers are
-    running.
+    A backup is due when the newest one on disk is at least one interval
+    old (``BackupService.seconds_until_due``), so a restart never resets
+    the clock: an overdue install backs up at startup. Settings are
+    re-read at least once per shortest preset interval, so changes to the
+    backup interval, retention, or enabled flag take effect without
+    restart. Uses a file lock to prevent duplicate backups when multiple
+    uvicorn workers are running.
 
-    Cancellation handling: both the initial pre-loop sleep and each loop
-    iteration are wrapped in explicit ``except asyncio.CancelledError``
-    blocks that emit a structured-log breadcrumb (events
-    ``backup_scheduler_cancelled_during_initial_sleep`` and
-    ``backup_scheduler_cancelled`` respectively) and re-raise so the task
+    Cancellation handling: each loop iteration is wrapped in an explicit
+    ``except asyncio.CancelledError`` block that emits the
+    ``backup_scheduler_cancelled`` breadcrumb and re-raises so the task
     unwinds cleanly.
 
     Args:
-        settings: Initial startup settings (used for first interval wait).
+        settings: Startup settings (locate the scheduler lock file).
 
     """
     from chaoscypher_core import policy
@@ -90,17 +91,16 @@ async def _backup_scheduler(settings: Settings) -> None:
     lock_path = Path(settings.paths.data_dir) / "backups" / ".scheduler.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Initial wait — always uses startup settings regardless of runtime changes
-    interval = policy.BACKUP_INTERVAL_PRESETS.get(settings.backup.interval, policy.SECONDS_PER_DAY)
-    try:
-        await asyncio.sleep(interval)
-    except asyncio.CancelledError:
-        logger.info("backup_scheduler_cancelled_during_initial_sleep")
-        raise
+    # Longest wait between checks: the shortest preset interval.
+    check_every = min(policy.BACKUP_INTERVAL_PRESETS.values())
 
     while True:
         try:
             current = _get_settings()
+            interval = policy.BACKUP_INTERVAL_PRESETS.get(
+                current.backup.interval, policy.SECONDS_PER_DAY
+            )
+            wait = float(check_every)
             if current.backup.enabled:
                 acquired = False
                 lock_file = None
@@ -126,19 +126,29 @@ async def _backup_scheduler(settings: Settings) -> None:
                             str(current.data_dir),
                             current.backup.backup_dir,
                         )
-                        result = await asyncio.to_thread(
-                            backup_service.create_backup, current.current_database
-                        )
-                        removed = await asyncio.to_thread(
-                            backup_service.cleanup_old_backups,
+                        # Read under the lock, so a backup another worker
+                        # just made counts as this interval's run.
+                        due_in = await asyncio.to_thread(
+                            backup_service.seconds_until_due,
                             current.current_database,
-                            current.backup.retention_count,
+                            interval,
                         )
-                        logger.info(
-                            "scheduled_backup_completed",
-                            removed_old=removed,
-                            **result,
-                        )
+                        if due_in > 0:
+                            wait = min(wait, due_in)
+                        else:
+                            result = await asyncio.to_thread(
+                                backup_service.create_backup, current.current_database
+                            )
+                            removed = await asyncio.to_thread(
+                                backup_service.cleanup_old_backups,
+                                current.current_database,
+                                current.backup.retention_count,
+                            )
+                            logger.info(
+                                "scheduled_backup_completed",
+                                removed_old=removed,
+                                **result,
+                            )
                 except Exception:
                     logger.exception("scheduled_backup_failed")
                 finally:
@@ -150,11 +160,7 @@ async def _backup_scheduler(settings: Settings) -> None:
                                 fcntl.LOCK_UN,
                             )
                         await asyncio.to_thread(lock_file.close)
-            # Re-read interval in case it changed
-            interval = policy.BACKUP_INTERVAL_PRESETS.get(
-                current.backup.interval, policy.SECONDS_PER_DAY
-            )
-            await asyncio.sleep(interval)
+            await asyncio.sleep(wait)
         except asyncio.CancelledError:
             logger.info("backup_scheduler_cancelled")
             raise

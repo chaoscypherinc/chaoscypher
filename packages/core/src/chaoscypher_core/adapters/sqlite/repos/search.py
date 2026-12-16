@@ -40,7 +40,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import structlog
 
-from chaoscypher_core.adapters.embedding.registry import canonical_embedding_model
 from chaoscypher_core.adapters.embedding.vectors import normalize_vector
 from chaoscypher_core.adapters.sqlite.repos.source_tag_scope import tagged_sources_sql
 from chaoscypher_core.adapters.sqlite.repos.source_visibility import (
@@ -52,6 +51,7 @@ from chaoscypher_core.adapters.sqlite.repos.source_visibility import (
     source_visible_sql,
 )
 from chaoscypher_core.adapters.sqlite.repos.text_indexer import extract_searchable_text
+from chaoscypher_core.embedding_registry import same_embedding_model
 from chaoscypher_core.exceptions import SchemaIntegrityError
 from chaoscypher_core.models import TagMatch
 from chaoscypher_core.ports.search import SearchHits
@@ -1344,9 +1344,7 @@ class SearchRepository:
             # Check for changes
             dim_changed = stored_dim is not None and stored_dim != self.vector_dim
             # the same curated model under its CPU or Ollama name is one model (registry)
-            model_changed = canonical_embedding_model(stored_model) != canonical_embedding_model(
-                self.embedding_model
-            )
+            model_changed = not same_embedding_model(stored_model, self.embedding_model)
 
             if not dim_changed and not model_changed:
                 return

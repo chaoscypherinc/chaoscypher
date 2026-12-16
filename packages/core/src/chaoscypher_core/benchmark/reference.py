@@ -138,17 +138,17 @@ def embedder_dimensions(embedder: str) -> int:
 
     Raises:
         ReferencePackError: When the model's native size is not in the registry
-            (add it to ``adapters.embedding.registry``; guessing would index at
+            (add it to ``chaoscypher_core.embedding_registry``; guessing would index at
             the wrong size).
     """
-    from chaoscypher_core.adapters.embedding.registry import get_curated_dimensions
+    from chaoscypher_core.embedding_registry import get_curated_dimensions
 
     _, model = split_model_id(embedder)
     dims = get_curated_dimensions(model)
     if dims is None:
         msg = (
             f"the native vector size of embedder {embedder!r} is unknown: add the model "
-            "to chaoscypher_core.adapters.embedding.registry"
+            "to chaoscypher_core.embedding_registry"
         )
         raise ReferencePackError(msg)
     return dims

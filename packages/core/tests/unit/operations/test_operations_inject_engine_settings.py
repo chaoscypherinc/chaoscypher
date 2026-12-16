@@ -446,3 +446,5 @@ async def test_commit_reuses_worker_embedding_provider(monkeypatch) -> None:
 
     commit_service_cls.assert_called_once()
     assert commit_service_cls.call_args.kwargs["embedding_provider"] is worker_provider
+    # the worker's per-dispatch session lets the whole-graph identity pass leave the loop
+    assert commit_service_cls.call_args.kwargs["identity_pass_in_thread"] is True

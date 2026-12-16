@@ -437,3 +437,128 @@ async def test_ccx_citations_survive_a_second_hop(
     finally:
         install_b.disconnect()
         install_c.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_ccx_importer_restores_embeddings_across_cpu_and_ollama_spellings(
+    integration_adapter: SqliteAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A curated model's CPU id and its Ollama tag are one model: vectors restore.
+
+    Exported on a machine configured with the CPU id, mounted on one configured
+    with the same model's Ollama tag (same dimensions). The importer decides
+    "same model?" with the shared registry predicate the search index uses, and
+    reads the settings it was constructed with rather than the global ones.
+    """
+    from chaoscypher_core.embedding_registry import CURATED_EMBEDDING_MODELS
+
+    _seed_source_with_citation(integration_adapter)
+    assert integration_adapter.session is not None
+    session = integration_adapter.session
+
+    curated = CURATED_EMBEDDING_MODELS[0]
+    base = build_engine_settings(get_settings())
+    export_settings = base.model_copy(deep=True)
+    export_settings.embedding.model = curated.local
+    import_settings = base.model_copy(deep=True)
+    import_settings.embedding.model = curated.ollama
+
+    exporter = CcxExporter(
+        graph_repository=GraphRepository(session, "default"),
+        sources_repository=integration_adapter,
+        settings=export_settings,
+        workflow_db=None,
+    )
+    data = exporter.export(include_embeddings=True, source_ids=["src_cite"])
+
+    # The process-wide settings name another model: the importer must judge by
+    # the settings it was handed (compose passes its own), not the global ones.
+    monkeypatch.setattr(get_settings().embedding, "model", "some-other-embed-model:1b")
+
+    target_db = "imported_twin"
+    importer = CcxImporter(
+        graph_repository=GraphRepository(session, target_db),
+        sources_repository=integration_adapter,
+        workflow_db=None,
+        settings=import_settings,
+    )
+    stats = await importer.import_from_bytes(data, ImportOptions(database_name=target_db))
+
+    assert not stats.errors, stats.errors
+    assert stats.embeddings_need_regeneration is False, stats.embedding_mismatch_reason
+    assert stats.embeddings_restored == 2
+
+
+@pytest.mark.asyncio
+async def test_ccx_importer_recomputes_chunk_sentence_offsets(
+    integration_adapter: SqliteAdapter,
+) -> None:
+    """An imported chunk gets the sentence offsets its source chunk had.
+
+    The package does not carry ``chunk_metadata``; sentence offsets are derived
+    data (the canonical splitter over the content), so the importer recomputes
+    them. Without them the cited-sentence highlight has no spans to slice.
+    """
+    from sqlmodel import select
+
+    from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter import (
+        split_into_sentences_with_offsets,
+    )
+
+    content = "Alice is a person. She lives in Paris. Bob knows her."
+    expected = split_into_sentences_with_offsets(content)
+    assert len(expected) == 3
+
+    session = integration_adapter.session
+    assert session is not None
+    session.add(
+        SourceRow(
+            id="src_sent",
+            database_name="default",
+            filename="sent.txt",
+            filepath="/data/sent.txt",
+            title="Sentences",
+            source_type="text",
+            status="committed",
+            full_text=content,
+        )
+    )
+    session.flush()
+    session.add(
+        DocumentChunk(
+            id="chunk_sent",
+            database_name="default",
+            source_id="src_sent",
+            chunk_index=0,
+            content=content,
+            char_start=0,
+            char_end=len(content),
+            status="committed",
+            chunk_metadata={"sentence_offsets": expected},
+        )
+    )
+    session.commit()
+
+    exporter = CcxExporter(
+        graph_repository=GraphRepository(session, "default"),
+        sources_repository=integration_adapter,
+        settings=build_engine_settings(get_settings()),
+        workflow_db=None,
+    )
+    data = exporter.export(include_embeddings=False, source_ids=["src_sent"])
+
+    target_db = "imported_sent"
+    importer = CcxImporter(
+        graph_repository=GraphRepository(session, target_db),
+        sources_repository=integration_adapter,
+        workflow_db=None,
+    )
+    stats = await importer.import_from_bytes(data, ImportOptions(database_name=target_db))
+
+    assert not stats.errors, stats.errors
+    chunk_row = session.exec(
+        select(DocumentChunk).where(DocumentChunk.database_name == target_db)
+    ).one()
+    assert chunk_row.content == content
+    assert (chunk_row.chunk_metadata or {}).get("sentence_offsets") == expected

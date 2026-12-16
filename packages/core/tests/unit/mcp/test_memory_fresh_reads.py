@@ -51,20 +51,21 @@ async def two(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
         a.engine.close()
 
 
-async def test_a_long_lived_server_recalls_what_another_engine_replaced(
+async def test_a_long_lived_server_digests_what_another_engine_replaced(
     two: SimpleNamespace,
 ) -> None:
+    since = {"since": "2000-01-01"}
     await call(two.a.server, "remember", LISE_PARIS)
-    first = await call(two.a.server, "recall", {"query": "Where does Lise live?"})
-    assert "located_in Paris" in first
+    first = await call(two.a.server, "digest", since)
+    assert "located_in Paris" in first and "Replaced: none" in first.splitlines()
     # A's sessions hold the Paris edge, open: the identity map is weak, so the test keeps
     # the rows, as a call still running in this server (a link past its wait) would
     held = _edge_rows(two.a.engine)
     assert held and all(row.valid_to is None for row in held)
     await call(two.b_server, "remember", LISE_VIENNA)  # B closes it
-    now = await call(two.a.server, "recall", {"query": "Where does Lise live?"})
-    assert "located_in Vienna" in now
-    assert "located_in Paris" not in now
+    now = (await call(two.a.server, "digest", since)).splitlines()
+    replaced = now[now.index("Replaced:") + 1]  # B's close is read: Paris is replaced
+    assert "located_in Paris [" in replaced and ", replaced]" in replaced
 
 
 def _edge_rows(engine: Engine) -> list[GraphEdge]:
@@ -85,7 +86,7 @@ async def test_a_memory_another_engine_forgot_is_gone_from_this_servers_answers(
     assert found, preview
     await call(two.b_server, "forget", {"handle": found.group(1), "confirm": True})
     assert await call(two.a.server, "list_memories", {}) == NOTHING_YET
-    assert "located_in Lyon" not in await call(
+    assert "moved to Lyon" not in await call(
         two.a.server, "recall", {"query": "Where does Pierre live?"}
     )
 

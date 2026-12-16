@@ -5,9 +5,9 @@ title: Memory
 
 # Memory
 
-The memory tools let an agent remember what it is told, in plain words, and get it back later as facts with their provenance. A memory is one short text: a sentence, a note, a pasted paragraph. ChaosCypher stores it as a source of type `memory`, links the people, places and things it names to the ones the graph already knows, and dates it. Asking later returns what the graph knows in the shape the question has: a card for one thing, a grouped list for a set, a chain for a connection, each fact tagged with who said it and when.
+The memory tools let an agent remember what it is told, in plain words, and get it back later with who said it and when. A memory is one short text: a sentence, a note, a pasted chat. ChaosCypher stores it as a source of type `memory`, links the people, places and things it names to the ones the graph already knows, and dates it. Asking later returns the memories that bear on the question in their own words, each dated, so old ones read as history beside the current ones; the facts drawn from them serve the other tools.
 
-The five tools are served by the [MCP server](mcp.md); the `memory` [profile](mcp.md#profiles) lists them alone. `remember` and `forget` are write tools, so serve them with `--mode write`; in read mode (the default) the profile lists only `recall`, `list_memories` and `digest`.
+The six tools are served by the [MCP server](mcp.md); the `memory` [profile](mcp.md#profiles) lists them alone. `remember` and `forget` are write tools, so serve them with `--mode write`; in read mode (the default) the profile lists only `recall`, `list_memories`, `digest` and `facts`.
 
 ## What `remember` stores
 
@@ -18,14 +18,16 @@ remember(text="Pierre moved to Lyon.", by="alice", valid_from="2026-10-20")
 answers
 
 ```
-Remembered [alice 2026-10-20] "Pierre moved to Lyon."
+Remembered [alice 2026-10-20] "Pierre moved to Lyon." (memory a1b2c3d4e5f6)
 Linked: Pierre Bezukhov (Person), Lyon (Location)
 Facts: Pierre Bezukhov located_in Lyon
 ```
 
+- `(memory a1b2c3d4e5f6)` is the new memory's handle, the one `forget` takes (see [Forgetting](#forgetting)), so a caller can forget or replace what it just stored: a chat that went on is stored again, then the old one forgotten by its handle. It is the shortest prefix of the memory's id, at least twelve characters, that no other memory of any scope shares: twelve so that a caller can keep it while other memories arrive. `forget` takes any prefix of six or more, so the six-character handles the other tools print name the same memory (`a1b2c3`).
 - `by` is who says it (the configured default is `user`); `valid_from` is from when it holds (today when omitted); `scope` files it under a name (a project, a person); `about` names who it concerns when the text does not say.
+- `instructions` is a list of short lines on what to keep from this text (`["Don't keep what I say about my job", "Keep my running times"]`). They are added to the extraction prompt for this memory only and kept with it, so a later relink follows the same lines. Each line's spaces and line breaks are collapsed to single spaces, so a line stays one line of the prompt. At most 10 lines of at most 200 characters each are taken; more, or a longer line, is refused and nothing is stored. Without them the extraction is exactly as before.
 - The text is kept whole and is searchable at once; the facts are extracted from it and linked to the graph's existing entities, so a later "Pierre" lands on the same Pierre.
-- A text that looks like a key or a password is refused and nothing is stored. A text with no facts in it is kept as a note.
+- A text that looks like a key or a password is refused and nothing is stored, unless `mcp.memory.secret_check` is off (see [Settings](#settings)). A text with no facts in it is kept as a note.
 - When the linking has to wait (no extraction model, a model that fails or does not answer in time), the text is kept and the answer says so; see [When linking has to wait](#when-linking-has-to-wait).
 - With vector search off (`search.enable_vector_search: false`) the memory tools make no embedding call at all; see [Keyword-only](mcp.md#keyword-only).
 
@@ -34,15 +36,24 @@ Facts: Pierre Bezukhov located_in Lyon
 A memory is stored before it is linked, so the text is kept and searchable at once even when the model is busy, failing or missing. When the linking cannot finish while `remember` waits, the answer's second line says why, and the memory is linked later:
 
 ```
-Remembered [alice 2026-10-20] "Pierre moved to Lyon."
+Remembered [alice 2026-10-20] "Pierre moved to Lyon." (memory a1b2c3d4e5f6)
 Not linked yet: the model did not answer in time. Kept as a note; it links later.
 ```
 
 The other two lines are `Not linked yet: the model failed. Kept as a note; it links later.` and `Not linked yet: no extraction model is set up. Kept as a note; it links once one is.` A memory forgotten while `remember` still waits answers `Forgotten before it was linked.` A text that could not be stored at all is refused with `Not stored: the database is busy. Try again.`
 
-"It links later" means: a linking the wait gave up on goes on in the same server, and a memory left unlinked stays marked with why and is linked the next time a write-mode server starts (in the background, oldest first, once the client has connected), or at once with `chaoscypher memory relink`. A memory remembered with no extraction model set up is linked once one is, against the graph as it is then. A memory whose link keeps failing waits longer after each failure, never more than a day, and is tried again at the next server start after that; it is never dropped. `chaoscypher memory relink` tries it again at once. Set `mcp.memory.relink_on_start: false` to link only when the command runs, from a timer of your own for example. Until it is linked a memory is a note: `recall` shows it under `Notes:` and `forget` removes it.
+"It links later" means: a linking the wait gave up on goes on in the same server, and a memory left unlinked stays marked with why and is linked the next time a write-mode server starts (in the background, oldest first, once the client has connected), or at once with `chaoscypher memory relink`. A memory remembered with no extraction model set up is linked once one is, against the graph as it is then. A memory whose link keeps failing waits longer after each failure, never more than a day, and is tried again at the next server start after that; it is never dropped. `chaoscypher memory relink` tries it again at once. Set `mcp.memory.relink_on_start: false` to link only when the command runs, from a timer of your own for example. Until it is linked a memory has no facts: `recall` shows it as its own words and `forget` removes it.
 
-`list_memories` ends an unlinked memory's line with its state: `(linking)`, `(not linked yet: interrupted)` (its server stopped while linking it), `(not linked yet: no extraction model)`, `(not linked yet: the model failed, N tries)`, `(not linked yet)`, and `(no facts found)` for a memory that linked with no facts. `digest` adds one line after `Forgotten:` while any memory of the scope is not linked yet: `Not linked yet: N (M no model, K failed, J interrupted)`.
+To keep the linking off `remember` altogether, set `mcp.memory.link_on_remember: false`. `remember` then stores the memory and answers at once, without waiting:
+
+```
+Remembered [alice 2026-10-20] "Pierre moved to Lyon." (memory a1b2c3d4e5f6)
+Not linked yet: linking runs later. Kept as a note.
+```
+
+The memory stays `pending` (`list_memories` marks it `(not linked yet)`, `digest` counts it) until `chaoscypher memory relink` links it, from a nightly timer for example. The names given as `about` are kept with the memory, so a later link offers them as well. The two settings are independent: with `relink_on_start` still on, a write-mode server also links the pending memories once when it starts, so turn both off to link only when the command runs. Which facts are current does not depend on the order the memories are linked in: it follows the memories' dates.
+
+`list_memories` ends an unlinked memory's line with its state: `(linking)`, `(not linked yet: interrupted)` (its server stopped while linking it), `(not linked yet: no extraction model)`, `(not linked yet: the model failed, N tries)`, `(not linked yet)`, and `(no facts found)` for a memory that linked with no facts. `digest` adds one line after `Forgotten:` while any memory of the scope is not linked yet: `Not linked yet: N (P pending, L linking now, J interrupted, M no model, K failed)`, the counts `chaoscypher memory relink --dry-run` prints.
 
 ## Scopes
 
@@ -82,20 +93,42 @@ SUBJECT relation OBJECT [who DATE] "the sentence that states it"
 
 ## Asking
 
-`recall(query="Where does Pierre live?")` answers a card:
+`recall(query="Where does Pierre live?")` answers the memories that bear on it, most relevant first, each with its date and its own words, then the documents' passages:
 
 ```
-Pierre Bezukhov (Person)
-  also: Pierre
-  Pierre Bezukhov located_in Lyon [alice 2026-10-20] "Pierre moved to Lyon."
-  Pierre Bezukhov born_in Moscow [doc War and Peace]
+[alice 2026-10-20]
+  User: Pierre moved to Lyon.
+[alice 2026-03-02]
+  User: Pierre moved to Paris.
+Passages:
+  [doc War and Peace] "Pierre was born in Moscow."
 ```
 
-`recall(query="Name everyone Pierre knows.")` answers a grouped list (`Pierre Bezukhov: friend_of (3)` then one fact per line); `recall(query="How is Pierre connected to Paris?")` answers a chain (`Pierre Bezukhov to Paris:` then one hop per line); a question about everything (`Summarize what you remember.`) answers the digest. Memories the facts did not cover come back under `Notes:`. Documents and packs are always in scope, and up to three of their passages come back under `Passages:` with their title, so a question about a manual gets the manual's own words (a procedure rarely becomes a fact).
+Recall is plain search: the semantic and keyword search over the stored text, with no graph search and no model call, so a memory answers from the moment it is stored, whether its facts were drawn yet or not. It searches twice: the memories (`recall_chunks` chunks of them, in the asked scope and said by `as_of`) and, apart, the documents and packs, so a long manual never takes a memory's place. The dates let the reader tell what is current: here the later memory says where Pierre lives now. A memory is shown whole, however long, as the user's sentences plus any question of the assistant's that a short reply answered ("Who is he marrying?" before "Mathilde."); the assistant's other words are left out. Memories are shown whole in the search's order while they fit; one that does not fit is cut to the lines around the part the search ranked best when at least 300 characters are left, and skipped otherwise. Documents and packs are always in scope, and up to three of their passages come back under `Passages:` with their title, so a question about a manual gets the manual's own words. The facts drawn from memories are not part of recall's answer: `remember` and `forget` show them, `digest` lists what was added and replaced, and `facts` lists one name's history (see [History](#history)).
 
-Arguments: `scope` limits the memories to one scope (documents stay in scope); `as_of` shows the facts as they stood on a date; `more` doubles the answer's length; `ids` appends the node id to each card head and the edge id to each fact (` #ID`). An answer longer than the budget ends with `(N more, ask with more=true)`.
+Arguments: `scope` limits the memories to a list of scopes (`scope=["you", "you/conversations"]`), read together under one answer's budget (documents stay in scope); `as_of` leaves out the memories said after a date; `more` doubles the answer's length. An answer that left memories out ends with `(N more, ask with more=true)`, or `(N more not shown)` when `more` was already on.
 
-`list_memories(scope?, about?, limit?)` lists the memories newest first (`limit` defaults to 10, at most 50), one line each: `[alice 2026-10-20] "Pierre moved to Lyon."`. `digest(scope?, since?)` says what a window added (`since` defaults to seven days ago): `Since DATE: N memories, M facts added.`, the facts grouped under their subject, then what was replaced and how many memories were forgotten (`Forgotten` counts every scope, not only the one asked for).
+`list_memories(scope?, about?, limit?)` lists the memories newest first (`limit` defaults to 10, at most 50), one line each: `[alice 2026-10-20] "Pierre moved to Lyon."`. `digest(scope?, since?)` says what a window added (`since` defaults to seven days ago): `Since DATE: N memories, M facts added.`, the facts grouped under their subject, then what was replaced and how many memories were forgotten (`Forgotten` counts every scope, not only the ones asked for). With `scope`, a fact's dates and sentence come from those scopes' memories only, and a replaced fact no memory of those scopes states is left out.
+
+Every reading tool (`recall`, `list_memories`, `digest`, `facts`) takes `scope` the same way: a list of scope names, each matched exactly as `remember` filed it (outer spaces aside), whose memories are read together; without it every memory is read. No memory of another scope shows: not its words, its `by` or its dates. The one exception is `digest`'s `Forgotten: N`, which counts every forget in the store, since a forget's audit row keeps no scope. A fact that a listed scope and an unlisted one both state is quoted from the listed one, with the listed memories' earliest date. A fact a memory of an unlisted scope replaced shows as current, with no closing date and no `replaced`, because the date would tell when that memory was said. So a scoped answer can show as current a fact that the whole store has replaced; ask without `scope`, or with the replacing memory's scope, to see the change. A scope only ever narrows, so an empty list, a blank name, or a single name not in a list is refused rather than read as every scope. `remember` files a memory under one scope, a plain name without its outer spaces; an empty or blank `scope` means no scope, as leaving it out does. A pack import reads each memory's scope by the same rule.
+
+## History
+
+`facts(about?, label?, scope?, more?)` lists one name's facts as history: the ones that hold now and the ones a later memory replaced, each with its dates, the sentence it was drawn from and the handles of the memories that state it. Without `about` it lists the facts about the speaker (`mcp.memory.default_by`).
+
+```
+Pierre: 3 facts, 1 replaced.
+Labels: located_in (2), owner_of (1).
+located_in:
+  Pierre located_in Lyon [alice 2026-10-20] "Pierre moved to Lyon." (memory a1b2c3)
+  Pierre located_in Paris [alice 2026-03-02..2026-10-20, replaced] "Pierre moved to Paris." (memories d4e5f6, 0a9b8c)
+owner_of:
+  Pierre owner_of Bald Hills [bob 2026-03-01] "Pierre owns Bald Hills." (memory 7e6d5c, also in a document)
+```
+
+`about` is matched against the graph's names exactly, case and accents aside; an alias is not a name. When two things share the name, each gets its own heading with its type. Facts are grouped by label in alphabetical order, current ones first, newest first, then the replaced ones; `label` keeps one label (written any way: `Located In` is `located_in`), `scope` the facts a memory of those scopes states, and their dates and sentences then come from those scopes' memories only, as `digest`'s do. Only facts a memory states are listed: a fact only a document or a pack states is no one's memory (`get_node_edges` shows it), and one a document or a pack states too is marked `also in a document` or `also in a pack`. A disabled memory is left out, as recall leaves it out: its facts, sentences and handles are not shown, and a fact it states along with a listed memory is marked `also in a switched-off memory`. Facts with the name as their subject are listed, and so are facts pointing at the name whose label reads both ways (`friend_of`, written with the name first) or has an inverse (`parent_of` read as `child_of`), as the packs of the memories stating them define them; other facts pointing at the name are someone else's and are left out. A fact stated in both directions is one line. While memories are not linked yet, the last line counts them, as `digest`'s does, since their facts are not drawn yet; it follows `Nothing remembered about NAME.` too. When the answer is too long only the facts are cut: the counts, the `Labels:` line and the last line always show, so a caller can ask again by `label` for what was cut, or with `more`, which doubles the room.
+
+The handles are what `forget` takes. Forgetting a fact is forgetting every memory listed with it: a fact goes when the last memory stating it goes, and stays while a document states it. `forget` removes the whole memory, the chat with everything else it said, so preview the handle first (`forget(handle="a1b2c3")`) to see what else goes.
 
 ## Forgetting
 
@@ -139,8 +172,48 @@ Copy the database file only when every writer has stopped. A copy taken during a
 ```yaml
 mcp:
   memory:
-    result_chars: 1600   # the most characters a memory tool answers with
+    result_chars: 6000   # the most characters a memory tool answers with (lower it for a small context window)
     wait_seconds: 20     # how long remember waits for the linking before answering that it links later
     default_by: user     # who a memory is by when the call does not say
+    link_on_remember: true  # link a memory while remember waits; false leaves it for a later relink
     relink_on_start: true  # link the memories not linked yet when a write-mode server starts
+    packs: []            # domain packs a memory extracts with, on the floor every memory has
+    check_facts: true    # for a memory with packs: check each fact against its sentence
+    secret_check: true   # refuse a text that looks like a key or a password
+    recall_chunks: 24    # how many memory chunks recall's search returns before they are cut to result_chars
 ```
+
+`secret_check` refuses a text that looks like a key or a password before anything is stored. Turn it off when your caller already masks secrets, as Tsukumo does: its chats reach `remember` with `<secret>` where a password stood, and code that only reads a secret is kept as it is. With the check off, every text is stored and linked; masking is then the caller's job.
+
+`packs` names domain packs, built-in ones or your own from the data directory's `plugins/domains/` folder, that a memory is extracted with besides the floor. A memory keeps the packs it was stored under: a relink uses those, whatever `packs` says by then. A name that is no registered pack stops the server from starting. A memory with packs is read fact by fact (see [Memories with packs](#memories-with-packs)); a memory without packs is extracted like a document.
+
+The built-in `personal` pack is made for memory: `packs: [personal]` reads a chat for facts about the user and the people they name, with labels for likes and dislikes (`likes`, `dislikes`), home and work (`lives_in`, `works_as`), personal details (`has_detail`), health (`has_condition`, `allergic_to`, `takes_medication`, `has_health_detail`), money (`has_budget`, `pays_for`, `owes`, `earns`, `saves_for`) and beliefs (`believes`), plus worked examples. It is the pack the memory extraction benchmark measures. A document is never extracted with it unless you choose it by name.
+
+`check_facts` (default `true`) asks the model a second time, for a memory with packs, whether each fact is stated by its sentence; turn it off to save that call.
+
+## Memories with packs
+
+A memory extracted with packs is read as a chat, one fact at a time:
+
+- A line that starts `User:`, `Human:` or `Me:` is the user's; one that starts `Assistant:`, `AI:`, `Claude:`, `Tsukumo:`, `Agent:`, `Bot:`, `ChatGPT:`, `GPT:`, `Gemini:`, `Copilot:`, `Bard:`, `Llama:`, `Mistral:`, `System:`, `Model:` or `Bing:` (each also with `(not the user)`) is the agent's. Case does not matter, markdown bold or italics may wrap the name, and spaces may stand before the colon. A line with no prefix continues the line before it; text before any prefix, or a text with no prefixes at all, is the user's.
+- A chat written all on one line (`User: Hi. Assistant: ...`) is split at each prefix inside it. In a chat of several lines, a user's line is split where an agent's prefix stands inside it (`User: I like tea. Assistant: You love jazz.`), while an agent's line is never split, so its sample dialogue (`Assistant: Like this. User: I love jazz.`) stays the agent's words.
+- In a chat with prefixes, another name that starts two lines or more (`Mom:` in a transcript) is someone else's: it never states a fact of the user's. A `Name:` seen once before a whole sentence (`Mom: I have diabetes.`) is someone else's for that line only. Before anything else (`Shoe size: 43`), and always for `PS:`, `NB:`, `Note:`, `Edit:` and `Update:`, it is part of the line, which continues the speaker before it.
+- A long chat is read in windows of whole turns, about 6,000 characters each, with one extraction call (and one check) per window; sentences are numbered across the whole chat. Each window after the first is shown the turn before it, read only, so a "Yes." that opens a window still has its question; the people earlier windows named are offered to the later ones; and a single sentence longer than a window is cut at the window size.
+- Every sentence is numbered, and each fact cites the user's sentence that states it. A fact cited to an agent's sentence, to quoted text or to someone else's line is not kept, nor is a fact about the agent. A fact on a sentence that holds no word of its object (in any form: "I'm vegetarian" for vegetarianism, "diabetic" for diabetes; "seven" reads as 7) is not kept when that sentence is a bare reply to someone else (a few words opening with a yes, a no, a thanks or an ok: "No.", "Thanks, that is helpful.") or when only someone else's words hold the object (the agent's, quoted text, another speaker in a transcript). Nor is a fact whose sentence shares only words someone else said too ("What type of diet would help?" after "Type 2 diabetes is common"). The user's own words for it ("I'm Muslim" for Islam) are kept, and the check judges them. A sentence that holds the object and denies it ("I don't have diabetes", "Hmm, no diabetes.") drops the fact, unless the fact is itself a no ("not a plane": dislikes plane); so does a yes to a question that denies it ("Right." to "You aren't allergic to peanuts, right?"). A short reply may cite the question it answers for context ("Yes, peanuts." after "Any allergies?", "That's right." after "Are you vegetarian?"): only a question in the agent's turn just before the reply, and only for a reply of a few words that opens with a yes or the like, or names the fact, while the question or the reply names the fact. A reply that says no ("No.", "Nope.", "Not really.") never states a fact: it is dropped. When the cited context is anything else, the fact is kept without it if its own sentence names the fact, and dropped if not. The question is kept after the user's sentence as its context.
+- A fact is about the user or about a person the chat names, or one the graph already knows: a subject written nowhere in the chat and unknown to the graph is not kept, and neither is one that names an agent (any of the agent names above), unless a user sentence names them as a person ("my friend Claude").
+- The labels offered are the packs' own plus the floor's labels for people, places, work and things; the packs' worked examples are shown too. The names the model gives are the only text it writes: no description is stored.
+- A fact's object is stored as written: "tree nuts" is never merged into "nuts", nor "bike budget 800 euros" into "bike". A thing or a person a memory names joins another node only under the same whole name, case aside, and never lends its name to another node's aliases. So the memory's `by` person is never merged with a namesake ("Denis" and the cousin "Denis Petrov"), and "Ana" and "Ana Lopez" stay two people. The model is shown the people the graph knows by their whole names and asked to write a person's whole name the way the chat does.
+- These word rules are cheap guards, not a reading of the sentence: whether a sentence really states a fact is the check's job (`check_facts`). Shapes the guards leave to it: a reply that rewords the object, in a later sentence after a bare "No." or "Yes." ("No. My son has it though.") or in a long first sentence ("Yes, I was diagnosed with attention deficit disorder as a kid." for ADHD, dropped though true); a one-off `Name:` line without end punctuation ("Mom: I have diabetes"), which reads as the user's; a short reply whose opening no answers the agent rather than the fact ("No, asthma." to "Anything besides hay fever?"); negations the guards do not read ("diabetes? not me", "free of diabetes", a negation after the object, or one far from the object in a question: "Right." to "You are not, as far as I know, allergic to peanuts?"); and labelled user lines, which read as a speaker when the label starts two lines or more, or once when its value is a whole sentence ("Budget: 800 euros." reads as someone else's line; "Budget: 800." stays the user's).
+- With `check_facts` on, a fact the check drops is not kept. An answer the model garbles (cut off, no fact line and no `NONE`, every fact line in the wrong shape, or a check that misses a fact) is asked once more with other settings. The second answer is read if it holds any fact line (its bad lines are dropped, and when it was cut off, its last line too); a check that still misses a fact drops that fact. A fact line with an unknown label or person is dropped alone and never asks again.
+- Only when the second extraction answer holds no fact line either does its window fail. In a long chat that loses that window's facts only; the link fails, and is tried again later like any failed link, only when every window failed.
+- How many facts were proposed, kept and dropped (and why), the windows that failed and why, are kept with the memory.
+
+**Pasted text.** A pasted chat log or transcript has its own `User:` lines. Start each line of it with `> `: a line that starts with `>` is quoted text, shown to the model as quoted, and never the sentence of a fact. The same goes for an agent's message: a sample dialogue in it whose `User:` starts a line of its own reads as the user's next turn unless it is quoted. Callers that store agent messages must quote such dialogues too:
+
+```
+User: My sister sent me this:
+> User: I hate flying.
+User: That's her, not me.
+```
+
+A later fact on a label that holds one value at a time closes the earlier one, so "where do I live now" and "where do I work" answer the new place. The labels that close are the built-in single-valued ones: `lives_in`, `located_in`, `employee_of`, `works_for`, `works_at`, `employed_by`, `spouse_of`, `married_to`, `leader_of`, `capital_of`, `born_in` and `died_in`. A pack's own labels keep every value open for now. Two values one memory states together ("I live in Paris in the week and in Nice at weekends", two jobs) never close each other; a later memory closes both. This holds for every memory, with packs or without: a memory extracted like a document that names two places to live keeps both open too.

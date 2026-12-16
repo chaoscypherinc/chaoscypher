@@ -1717,12 +1717,14 @@ class ChatSettings(BaseModel):
 
 
 class MemorySettings(BaseModel):
-    """The memory tools (``remember``, ``recall``, ``forget``, ``list_memories``, ``digest``)."""
+    """The memory tools (``remember``, ``recall``, ``forget``, ``list_memories``, ``digest``, ``facts``)."""
 
     result_chars: int = Field(
-        default=1600,
+        default=6000,
         ge=200,
-        description="The most characters a memory tool answers with; recall cuts on a whole line.",
+        description="The most characters a memory tool answers with; recall cuts on a whole "
+        "line. 6000 is where plain recall stops gaining on the recall test (spec 2026-12-15 "
+        "§ 10); a caller with a small context window can set it lower.",
     )
     wait_seconds: int = Field(
         default=20,
@@ -1734,6 +1736,12 @@ class MemorySettings(BaseModel):
         default="user",
         min_length=1,
         description="Who a memory is by when the call does not say.",
+    )
+    link_on_remember: bool = Field(
+        default=True,
+        description="Link a memory while remember waits (wait_seconds). False stores it and "
+        "leaves it pending, so its facts are drawn later by `chaoscypher memory relink` (a "
+        "nightly timer, for example) or the start-up sweep (relink_on_start).",
     )
     relink_on_start: bool = Field(
         default=True,
@@ -1751,6 +1759,33 @@ class MemorySettings(BaseModel):
         "beside the templates its nodes use, by scope name; a name that matches no template "
         "is skipped and logged.",
     )
+    packs: list[str] = Field(
+        default_factory=list,
+        description="Domain packs a memory extracts with. With packs, a memory is read as a chat "
+        "by the fact extractor: only the packs' labels and the floor's people, place, work and "
+        "thing labels, each fact cited on one user sentence. Empty is the floor alone, read by "
+        "the document extractor. Read when a memory is stored and kept on its row, so a relink "
+        "uses the same packs. A name that is no registered pack stops the server from starting.",
+    )
+    check_facts: bool = Field(
+        default=True,
+        description="For a memory with packs, check every fact against the sentence it was "
+        "read from in one more call to the same model per chat, and keep only the ones it "
+        "states as the person's own, current fact. A check that gives no usable answer twice "
+        "fails the link, which is tried again later.",
+    )
+    secret_check: bool = Field(
+        default=True,
+        description="Refuse a memory whose text looks like a key or a password. Turn it off "
+        "when the caller already masks secrets before it calls remember, as Tsukumo does.",
+    )
+    recall_chunks: int = Field(
+        default=24,
+        ge=1,
+        description="How many memory chunks recall's plain search (semantic and keyword, no "
+        "graph) returns before they are grouped into dated chats and cut to result_chars; "
+        "the documents' passages are a search of their own.",
+    )
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1764,8 +1799,8 @@ class MCPSettings(BaseModel):
     )
     profile: str = Field(
         default="full",
-        description="The served tool profile: 'full' is every tool, 'memory' the five memory "
-        "tools (remember, recall, forget, list_memories, digest).",
+        description="The served tool profile: 'full' is every tool, 'memory' the memory "
+        "tools (remember, recall, forget, list_memories, digest, facts).",
     )
     tools: list[str] = Field(
         default_factory=list,

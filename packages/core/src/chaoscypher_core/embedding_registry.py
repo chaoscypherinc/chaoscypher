@@ -7,9 +7,66 @@ Defines vetted embedding models with known characteristics for local (CPU),
 Ollama, and cloud providers. The registry enables model resolution by
 display name or provider-specific ID, and provides dimension lookups
 for automatic vector index configuration.
+
+Pure data with no provider dependency, so it sits outside ``adapters``:
+Core services (the package importer) and adapters (the search repository)
+share :func:`same_embedding_model` from here without a port-compliance
+exception (import-linter CC012).
 """
 
-from chaoscypher_core.adapters.embedding.models import CloudModel, CuratedModel
+from pydantic import BaseModel, ConfigDict, Field
+
+from chaoscypher_core.utils.ollama_model_tags import normalize_ollama_tag
+
+
+class CuratedModel(BaseModel):
+    """A curated local embedding model with known characteristics.
+
+    Represents a vetted embedding model available through Ollama with
+    pre-defined dimensions and Matryoshka Representation Learning (MRL) support.
+
+    Attributes:
+        name: Human-readable model name.
+        local: Local model identifier (e.g., "nomic-embed-text").
+        ollama: Ollama-specific model tag (e.g., "nomic-embed-text:latest").
+        dimensions: Native embedding dimensions.
+        mrl: Whether the model supports Matryoshka Representation Learning.
+        default: Whether this is the default model.
+
+    """
+
+    name: str = Field(description="Human-readable model name")
+    local: str = Field(description="Local model identifier")
+    ollama: str = Field(description="Ollama-specific model tag")
+    dimensions: int = Field(description="Native embedding dimensions")
+    mrl: bool = Field(description="Whether the model supports Matryoshka Representation Learning")
+    default: bool = Field(default=False, description="Whether this is the default model")
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class CloudModel(BaseModel):
+    """A cloud embedding model definition.
+
+    Represents an embedding model available through a cloud provider
+    (e.g., OpenAI, Gemini) with known dimensions and capabilities.
+
+    Attributes:
+        name: Human-readable model name.
+        model: Provider-specific model identifier.
+        dimensions: Native embedding dimensions.
+        mrl: Whether the model supports Matryoshka Representation Learning.
+        current: Whether this model is currently available from the provider.
+
+    """
+
+    name: str = Field(description="Human-readable model name")
+    model: str = Field(description="Provider-specific model identifier")
+    dimensions: int = Field(description="Native embedding dimensions")
+    mrl: bool = Field(description="Whether the model supports Matryoshka Representation Learning")
+    current: bool = Field(default=True, description="Whether this model is currently available")
+
+    model_config = ConfigDict(extra="forbid")
 
 
 # ============================================================================
@@ -123,6 +180,22 @@ def get_default_model() -> CuratedModel:
     raise ValueError(msg)
 
 
+def _find_curated(identifier: str) -> CuratedModel | None:
+    """The curated entry an identifier names, or None.
+
+    The one matcher every lookup below uses. An Ollama tag is compared
+    tag-normalized, so ``bge-m3`` and ``bge-m3:latest`` (the spelling
+    Ollama's ``/api/tags`` reports and its model pickers store) are one model.
+    """
+    ollama_tag = normalize_ollama_tag(identifier)
+    for model in CURATED_EMBEDDING_MODELS:
+        if identifier in (model.name, model.local):
+            return model
+        if ollama_tag == normalize_ollama_tag(model.ollama):
+            return model
+    return None
+
+
 def resolve_model_name(display_or_id: str, provider: str) -> str | None:
     """Resolve a display name or model ID to the provider-specific model name.
 
@@ -140,10 +213,10 @@ def resolve_model_name(display_or_id: str, provider: str) -> str | None:
     """
     # Search curated models for local/ollama providers
     if provider in ("local", "ollama"):
-        for model in CURATED_EMBEDDING_MODELS:
-            if display_or_id in (model.name, model.local, model.ollama):
-                return model.local if provider == "local" else model.ollama
-        return None
+        model = _find_curated(display_or_id)
+        if model is None:
+            return None
+        return model.local if provider == "local" else model.ollama
 
     # Search cloud models for cloud providers
     cloud_models = CLOUD_EMBEDDING_MODELS.get(provider, [])
@@ -158,14 +231,25 @@ def canonical_embedding_model(model_id: str) -> str:
 
     The local id, the Ollama tag and the display name of a curated entry all
     map to its local id; a name the registry does not know is returned as is.
-    The search repository compares stored and configured models through this,
+    The search repository and the package importer compare models through this
+    (via :func:`same_embedding_model`),
     so moving the embeddings between the CPU model and its Ollama twin is not
     a model change (2026-10-20: a string compare forced a full re-embed).
     """
-    for model in CURATED_EMBEDDING_MODELS:
-        if model_id in (model.name, model.local, model.ollama):
-            return model.local
-    return model_id
+    model = _find_curated(model_id)
+    return model.local if model is not None else model_id
+
+
+def same_embedding_model(a: str, b: str) -> bool:
+    """Whether two model ids name one embedding space.
+
+    The single "same embedding model?" rule: both ids go through
+    :func:`canonical_embedding_model`, so a curated model's CPU id, Ollama
+    tag and display name all agree. Every place that decides whether stored
+    vectors are still valid (the search index's model-change check, the
+    package importer's bundled-embedding restore) asks this, never ``==``.
+    """
+    return canonical_embedding_model(a) == canonical_embedding_model(b)
 
 
 def get_curated_dimensions(model_id: str) -> int | None:
@@ -182,9 +266,9 @@ def get_curated_dimensions(model_id: str) -> int | None:
 
     """
     # Search curated models
-    for model in CURATED_EMBEDDING_MODELS:
-        if model_id in (model.name, model.local, model.ollama):
-            return model.dimensions
+    curated = _find_curated(model_id)
+    if curated is not None:
+        return curated.dimensions
 
     # Search cloud models
     for cloud_models in CLOUD_EMBEDDING_MODELS.values():
@@ -198,7 +282,11 @@ def get_curated_dimensions(model_id: str) -> int | None:
 __all__ = [
     "CLOUD_EMBEDDING_MODELS",
     "CURATED_EMBEDDING_MODELS",
+    "CloudModel",
+    "CuratedModel",
+    "canonical_embedding_model",
     "get_curated_dimensions",
     "get_default_model",
     "resolve_model_name",
+    "same_embedding_model",
 ]

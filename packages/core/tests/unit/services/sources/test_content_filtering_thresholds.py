@@ -379,7 +379,12 @@ def test_no_shipped_plugin_strips_table_rows_before_extraction() -> None:
     from chaoscypher_core.services.sources.engine.extraction import domains
 
     plugins = sorted((Path(domains.__file__).parent / "plugins").glob("*.jsonld"))
-    assert len(plugins) == 19
+    from chaoscypher_core.services.sources.engine.extraction.domains.core_types import FLOOR_NAME
+    from tests.unit.services.sources.engine.extraction.test_domain_stack import (
+        SHIPPED_PACK_NAMES,
+    )
+
+    assert {p.stem for p in plugins} == SHIPPED_PACK_NAMES | {FLOOR_NAME}
     for path in plugins:
         config = json.loads(path.read_text(encoding="utf-8"))
         categories = (config.get("content_exclusions") or {}).get("categories") or []

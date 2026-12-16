@@ -32,10 +32,10 @@ from chaoscypher_core.mcp.bridge import MCPToolBridge
 from chaoscypher_core.mcp.documents import DOCUMENT_TOOLS, handle_document_tool
 from chaoscypher_core.mcp.extraction import ExtractionOrchestrator
 from chaoscypher_core.mcp.indexing import index_source_text
-from chaoscypher_core.mcp.memory_link import MemoryLinker
+from chaoscypher_core.mcp.memory_link import MemoryLinker, configured_memory_packs
 from chaoscypher_core.mcp.processor import DocumentProcessor
 from chaoscypher_core.mcp.sites import SITE_TOOLS, handle_site_tool
-from chaoscypher_core.mcp.tools import ToolDefinition, get_tools
+from chaoscypher_core.mcp.tools import MEMORY_TOOL_NAMES, ToolDefinition, get_tools
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.operations.importing.confirmation_gate import confirm_extraction
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
@@ -64,8 +64,8 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-MEMORY_TOOLS = frozenset({"remember", "recall", "forget", "list_memories", "digest"})
-"""The memory tools the server dispatches to ``mcp.memory``."""
+MEMORY_TOOLS = frozenset(MEMORY_TOOL_NAMES)
+"""The memory tools the server dispatches to ``mcp.memory`` (the ``memory`` profile's names)."""
 
 TEXT_LINE_TOOLS = MEMORY_TOOLS | SITE_TOOLS
 """The tools that answer plain text lines, a failure included; every other tool answers JSON."""
@@ -119,6 +119,7 @@ def create_mcp_server(
     """
     settings = engine.settings
     mode = settings.mcp.mode
+    configured_memory_packs(engine)  # a name that is no pack stops the start, not a memory
     memory_linker = linker or MemoryLinker(engine)
 
     # Build optional embedding callback. With vector search off the engine has no embedding
@@ -386,6 +387,10 @@ async def _handle_memory_tool(
         return await memory.handle_forget(engine, args, settings)
     if name == "list_memories":
         return await memory.handle_list_memories(engine, args, settings)
+    if name == "facts":
+        from chaoscypher_core.mcp.memory_history import handle_facts
+
+        return await handle_facts(engine, args, settings)
     return await memory.handle_digest(engine, args, settings)
 
 

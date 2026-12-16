@@ -313,7 +313,8 @@ def test_0026_holds_at_startup_when_tags_need_renaming(seeded: Path) -> None:
     run_startup_migrations(seeded, auto_apply_destructive=True)
 
     assert current_revision(seeded) == "0025"
-    assert get_upgrade_state(seeded).blocked_on == ["0026"]
+    # the hold is on 0026; any later migration waits behind it
+    assert get_upgrade_state(seeded).blocked_on[0] == "0026"
     assert set(_names(seeded)) == _SEEDED_NAMES  # nothing changed while held
 
 

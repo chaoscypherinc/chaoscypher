@@ -15,8 +15,6 @@ Providers:
 Models:
     - EmbeddingHealthStatus: Provider health check result
     - ModelValidationResult: Model availability validation
-    - CuratedModel: Local model definition with known characteristics
-    - CloudModel: Cloud provider model definition
 
 Factory:
     - create_embedding_provider: Build a provider from EngineSettings
@@ -39,19 +37,13 @@ from chaoscypher_core.adapters.embedding.factory import (
 )
 from chaoscypher_core.adapters.embedding.gemini_provider import GeminiEmbeddingProvider
 from chaoscypher_core.adapters.embedding.local_provider import LocalEmbeddingProvider
-from chaoscypher_core.adapters.embedding.models import (
-    CloudModel,
-    CuratedModel,
-    ModelValidationResult,
-)
+from chaoscypher_core.adapters.embedding.models import ModelValidationResult
 from chaoscypher_core.adapters.embedding.ollama_provider import OllamaEmbeddingProvider
 from chaoscypher_core.adapters.embedding.openai_provider import OpenAIEmbeddingProvider
 from chaoscypher_core.ports.embedding import EmbeddingHealthStatus
 
 
 __all__ = [
-    "CloudModel",
-    "CuratedModel",
     "EmbeddingHealthStatus",
     "GeminiEmbeddingProvider",
     "LocalEmbeddingProvider",

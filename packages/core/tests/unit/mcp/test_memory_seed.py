@@ -15,7 +15,7 @@ from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import get_engine
 from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_repository import GraphRepository
 from chaoscypher_core.adapters.sqlite.repos.search import SearchRepository
-from chaoscypher_core.mcp.memory_seed import build_seed
+from chaoscypher_core.mcp.memory_seed import build_seed, node_by_label, nodes_by_label
 from chaoscypher_core.models import NodeCreate, TemplateCreate
 from chaoscypher_core.settings import EngineSettings
 
@@ -95,3 +95,15 @@ def test_the_limit_bounds_the_records_and_keeps_the_speaker(engine: SimpleNamesp
     engine.settings.extraction.known_entities_limit = 2
     records = build_seed(engine, "Pierre and Anna met.", about=[], by="alice").records("alice")
     assert len(records) == 2 and records[-1] == SPEAKER
+
+
+def test_every_node_of_a_name_is_found_the_untyped_one_first(engine: SimpleNamespace) -> None:
+    """``nodes_by_label`` (``facts``) lists every twin; ``node_by_label`` is its first."""
+    twin = engine.graph_repository.create_node(
+        NodeCreate(template_id="person", label="pierre bezukhov"), custom_id="pierre-made"
+    )
+    engine.search_repository.index_node(twin)
+    assert [n.id for n in nodes_by_label(engine, "Pierre Bezukhov")] == ["pierre-made", "pierre"]
+    node = node_by_label(engine, "PIERRE BEZUKHOV")
+    assert node is not None and node.id == "pierre-made"
+    assert nodes_by_label(engine, "Pierre") == []  # an alias is no label

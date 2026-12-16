@@ -7,6 +7,7 @@ import sys
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm
 
 from chaoscypher_cli.context import get_context
@@ -44,7 +45,7 @@ def delete(file_id: str, force: bool, database: str) -> None:
 
         console.print("[cyan]File to delete:[/cyan]")
         console.print(f"  [dim]ID:[/dim] {file_record.get('id')}")
-        console.print(f"  [dim]Filename:[/dim] {file_record.get('filename')}")
+        console.print(f"  [dim]Filename:[/dim] {escape(str(file_record.get('filename')))}")
         console.print(f"  [dim]Status:[/dim] {file_record.get('status')}")
 
         if not force:

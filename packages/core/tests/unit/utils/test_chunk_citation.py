@@ -609,3 +609,47 @@ class TestPersistOriginalText:
 
         assert dest_dir.exists()
         assert (dest_dir / "original.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# Recompute cost: off the event loop, no double whole-document scan
+# ---------------------------------------------------------------------------
+
+
+class TestRecomputeOffsetsCost:
+    """The recompute is whole-document CPU work; it must not run on the event loop."""
+
+    @pytest.mark.asyncio
+    async def test_create_chunks_recomputes_offsets_off_the_event_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+
+        from chaoscypher_core.utils import chunk as chunk_mod
+
+        threads: list[int] = []
+        real = chunk_mod._recompute_chunk_offsets
+
+        def spy(chunks: list[dict], original_text: str) -> None:
+            threads.append(threading.get_ident())
+            real(chunks, original_text)
+
+        monkeypatch.setattr(chunk_mod, "_recompute_chunk_offsets", spy)
+        svc = _build_service(small_chunk_size=200, small_chunk_overlap=0, min_chunk_size=10)
+        text = ("Sentence one here. Sentence two here. " * 10).strip()
+        await svc.create_chunks(
+            full_text=text, source_id="s", analysis_depth="full", store=False, original_text=text
+        )
+
+        assert threads and threads[0] != threading.get_ident()
+
+    def test_exact_fallback_finds_a_match_straddling_the_cursor(self) -> None:
+        """The backward rescan must reach a match that starts just before the cursor."""
+        chunks = [_make_chunk("ABCD"), _make_chunk("zAB")]
+        _recompute_chunk_offsets(chunks, "xyzABCD")
+        assert (chunks[1]["char_start"], chunks[1]["citation_offset_method"]) == (2, "exact")
+
+    def test_collapsed_fallback_finds_a_match_straddling_the_cursor(self) -> None:
+        chunks = [_make_chunk("cc dd"), _make_chunk("bb  cc")]
+        _recompute_chunk_offsets(chunks, "aa\nbb cc\ndd")
+        assert (chunks[1]["char_start"], chunks[1]["citation_offset_method"]) == (3, "fuzzy")

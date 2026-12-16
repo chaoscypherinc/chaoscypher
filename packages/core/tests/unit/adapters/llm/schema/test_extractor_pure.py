@@ -672,3 +672,36 @@ def test_error_retry_prompt_actionable_includes_error() -> None:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+def test_repair_json_closes_a_document_cut_at_any_point(indent: int | None) -> None:
+    """A response cut right after a comma was closed with the comma still there
+    (``{"a": 1,}``), and one cut right after an escape backslash had its closing
+    quote escaped: both unparseable. Every cut point of one document must repair
+    to valid JSON.
+    """
+    document = {
+        "entities": [
+            {"name": "Ada", "kind": "person", "score": 0.5, "tags": ["a", "b"]},
+            {"name": 'He said "hi"', "kind": "quote", "ok": True, "n": None},
+        ],
+        "relations": [{"from": 1, "to": 2, "label": "knows"}],
+        "count": 2,
+    }
+    text = json.dumps(document, indent=indent)
+    extractor = _make_extractor()
+    unparseable = []
+    for cut in range(1, len(text)):
+        repaired, _ = extractor._repair_json(text[:cut])
+        try:
+            json.loads(repaired)
+        except json.JSONDecodeError:
+            unparseable.append(text[:cut][-20:])
+    assert unparseable == []
+
+
+def test_repair_json_drops_the_comma_a_cut_left_behind() -> None:
+    repaired, truncated = _make_extractor()._repair_json('{"a": 1, "b": 2,')
+    assert truncated is True
+    assert json.loads(repaired) == {"a": 1, "b": 2}

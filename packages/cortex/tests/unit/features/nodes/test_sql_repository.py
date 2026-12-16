@@ -12,9 +12,13 @@ default for SQLite, so only the rows under test need to exist).
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy import inspect as sa_inspect
 from sqlmodel import Session, SQLModel, create_engine
 
@@ -25,6 +29,7 @@ from chaoscypher_core.adapters.sqlite.models import (
     SourceCitation,
     SourceRow,
 )
+from chaoscypher_cortex.features.nodes.service import NodeService
 from chaoscypher_cortex.features.nodes.sql_repository import SqlNodeRepository
 
 
@@ -200,6 +205,75 @@ class TestGetCitationsForNode:
         results, total = repo.get_citations_for_node("node-1")
         assert total == 0
         assert results == []
+
+
+@contextmanager
+def _count_statements(session: Session) -> Iterator[list[str]]:
+    """Record every SQL statement the session's engine executes inside the block."""
+    statements: list[str] = []
+    engine = session.get_bind()
+
+    def _record(_conn, _cursor, statement, _params, _context, _executemany) -> None:
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
+
+def _citations_service(session: Session) -> NodeService:
+    """A NodeService wired to a real SqlNodeRepository; the RDF side is mocked."""
+    settings = MagicMock()
+    settings.pagination.default_page_size = 50
+    settings.pagination.max_citation_page_size = 100
+    graph_node_repo = MagicMock()
+    graph_node_repo.get_node.return_value = MagicMock()
+    with (
+        patch("chaoscypher_cortex.features.nodes.service.EngineNodeService"),
+        patch("chaoscypher_cortex.features.nodes.service.build_engine_settings"),
+    ):
+        return NodeService(
+            graph_node_repository=graph_node_repo,
+            sql_node_repository=_repo(session),
+            graph_repository=MagicMock(),
+            search_repository=MagicMock(),
+            settings=settings,
+        )
+
+
+@pytest.mark.unit
+class TestNodeCitationsStatementBudget:
+    """Building the citations page must not lazy-load per row.
+
+    Any ``ChunkReference`` / ``SourceReference`` field read off a column the
+    repository's ``load_only`` leaves out fires one SELECT per citation row.
+    The page is one joined SELECT plus one COUNT, whatever its size.
+    """
+
+    def test_page_is_two_statements_regardless_of_row_count(self, session: Session) -> None:
+        session.add(_source("src-1"))
+        rows = 5
+        for i in range(rows):
+            chunk = _chunk(f"chunk-{i}", "src-1")
+            chunk.chunk_index = i
+            chunk.start_time = float(i)
+            chunk.end_time = float(i) + 0.5
+            session.add(chunk)
+            session.add(_citation(f"cit-{i}", entity_uri="node-1", chunk_id=f"chunk-{i}"))
+        session.commit()
+        session.expire_all()
+
+        service = _citations_service(session)
+        with _count_statements(session) as statements:
+            result = service.get_node_citations("node-1", page=1, page_size=rows)
+
+        assert len(result.data) == rows
+        assert {(c.chunk.start_time, c.chunk.end_time) for c in result.data} == {
+            (float(i), float(i) + 0.5) for i in range(rows)
+        }
+        assert len(statements) == 2, statements
 
 
 # ---------------------------------------------------------------------------

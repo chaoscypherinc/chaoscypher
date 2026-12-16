@@ -457,7 +457,13 @@ def parse_entity_line(
     aliases_str = "; ".join(p.strip() for p in parts[2:anchor] if p.strip())
     confidence_str = parts[anchor]
     sent_ref = parts[anchor + 1].strip()
-    description_raw = "|".join(parts[anchor + 2 :])
+    description_raw = "|".join(parts[anchor + 2 :]).strip()
+    # ``_strip_terminator_pipe`` counts fields, so it keeps the terminator of a
+    # line that is one field short (no aliases field: ``E|Rousseau|Author|1.0|S7|a
+    # writer|``). Past the anchor the tail is the description, and a
+    # description never ends in a bare pipe.
+    if description_raw.endswith("|") and not description_raw.endswith("\\|"):
+        description_raw = description_raw[:-1]
 
     name = unescape_field(name_raw.strip())
     entity_type = unescape_field(type_raw.strip())

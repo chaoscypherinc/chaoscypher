@@ -272,7 +272,8 @@ def _needs(job: dict[str, Any]) -> list[str]:
 def test_ci_has_no_workflow_level_path_filter() -> None:
     """A skipped run never starts, so the merge train would wait on it forever: skip by job."""
     for event, spec in _triggers(_workflow(_CI)).items():
-        assert not ({"paths", "paths-ignore"} & set(spec or {})), f"{_CI} {event} filters paths"
+        keys = set(spec) if isinstance(spec, dict) else set()  # `schedule:` is a list of crons
+        assert not ({"paths", "paths-ignore"} & keys), f"{_CI} {event} filters paths"
 
 
 def test_every_ci_job_but_the_detection_runs_on_its_verdict() -> None:
@@ -1285,3 +1286,22 @@ def test_the_engine_guard_sees_its_shapes() -> None:
 def test_every_production_engine_hides_its_parameters() -> None:
     offenders, _seen = _offenders(_engines_without_hidden_parameters, set())
     assert not offenders, f"pass hide_parameters=True: {offenders}"
+
+
+def test_ci_runs_on_main_daily_and_a_scheduled_run_checks_everything() -> None:
+    """A CVE published after main's last push is seen only by a run nobody pushed.
+
+    2026-11-14 → 11-19: main's push run read green while every PR failed `security`, so the merge
+    train's red-main fix never opened. The schedule's run has no diff range, so
+    scripts/ci_changes.py runs every job, `security` included.
+    """
+    import importlib.util
+
+    triggers = _triggers(_workflow(_CI))
+    crons = [entry.get("cron") for entry in triggers.get("schedule") or []]
+    assert crons, f"{_CI} has no schedule: main's CI only re-runs on a push"
+    spec = importlib.util.spec_from_file_location("ci_changes", _ROOT / "scripts" / "ci_changes.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.changed_range("schedule", "", "a" * 40, list, lambda a, b: True) is None

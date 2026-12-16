@@ -30,7 +30,7 @@ import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import RestartAltIcon from '@mui/icons-material/RestartAlt';
 import AutorenewIcon from '@mui/icons-material/Autorenew';
 import type { UnifiedSource } from '../../../types';
-import { REEXTRACTABLE_STATUSES } from '../../../types';
+import { REEXTRACTABLE_STATUSES, isSourceStoppable } from '../../../types';
 import { useMenuState } from '../../../hooks';
 import { useConfirmDialog } from '../../../hooks/useConfirmDialog';
 import { dataApi } from '../../../services/api/data';
@@ -39,9 +39,6 @@ import { useNotification } from '../../../contexts/useNotification';
 import { getApiErrorMessage } from '../../../utils/errors';
 import { logger } from '../../../utils/logger';
 import ConfirmDialog from '../../../components/ConfirmDialog';
-
-/** Statuses that indicate a source is currently being processed. */
-const PROCESSING_STATUSES = ['pending', 'indexing', 'vision_pending', 'extracting', 'mcp_extracting', 'committing'];
 
 interface SourceActionMenuProps {
   /** Callback to view source details. */
@@ -350,7 +347,7 @@ function renderProcessingMenuItems(
         Resume Processing
       </MenuItem>,
     );
-  } else if (!source.is_paused && onPauseSource && PROCESSING_STATUSES.includes(source.status)) {
+  } else if (onPauseSource && isSourceStoppable(source)) {
     items.push(
       <MenuItem key="pause" onClick={() => { onPauseSource(source); closeMenu(); }}>
         <ListItemIcon><PauseIcon fontSize="small" sx={{ color: 'warning.main' }} /></ListItemIcon>
@@ -359,8 +356,10 @@ function renderProcessingMenuItems(
     );
   }
 
-  // Stop processing
-  if (PROCESSING_STATUSES.includes(source.status) && !source.is_paused) {
+  // Stop processing — not for mcp_extracting: the backend abort refuses it
+  // (an MCP client drives that extraction; the source page's MCP banner
+  // offers Reset / Finalize instead).
+  if (isSourceStoppable(source)) {
     items.push(
       <MenuItem key="stop" onClick={() => { onStop(source); closeMenu(); }}>
         <ListItemIcon><StopIcon fontSize="small" /></ListItemIcon>

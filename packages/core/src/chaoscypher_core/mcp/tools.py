@@ -304,20 +304,29 @@ _list_nodes = ToolDefinition(
 
 _remember = ToolDefinition(
     name="remember",
-    description="Remember one sentence or note; it is dated and linked to what is known.",
+    description="Remember a note, dated and linked to what is known.",
     input_schema={
         "type": "object",
         "properties": {
-            "text": {"type": "string", "description": "What to remember."},
+            # what the field is, and the quoting rule: a pasted User: line would read as the
+            # user (the memory profile's schema budget leaves no room for more)
+            "text": {"type": "string", "description": "Note/chat. Quote pasted User: with > ."},
             "by": {"type": "string", "description": "Who says it."},
-            "scope": {"type": "string", "description": "A scope name."},
+            "scope": {"type": "string", "description": "A scope."},
             "valid_from": {"type": "string", "description": "YYYY-MM-DD."},
             "about": {"type": "string", "description": "Names, comma-separated."},
+            # lines on what to keep; no description or items: the memory profile's schema budget
+            "instructions": {"type": "array"},
         },
         "required": ["text"],
     },
     write_only=True,
 )
+
+_READ_SCOPES: dict[str, object] = {"type": "array", "items": {"type": "string"}}
+"""The reading memory tools' ``scope`` (``recall``, ``list_memories``, ``digest``, ``facts``):
+the scopes read together (``memory.parse_scopes``); ``remember`` files a memory under one.
+No description: the memory profile's schema budget (the type says it is a list of names)."""
 
 _recall = ToolDefinition(
     name="recall",
@@ -326,10 +335,9 @@ _recall = ToolDefinition(
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "A question or a name."},
-            "scope": {"type": "string", "description": "Only this scope."},
+            "scope": _READ_SCOPES,
             "as_of": {"type": "string", "description": "As of YYYY-MM-DD."},
             "more": {"type": "boolean", "description": "A longer answer."},
-            "ids": {"type": "boolean", "description": "Append ids."},
         },
         "required": ["query"],
     },
@@ -341,7 +349,7 @@ _list_memories = ToolDefinition(
     input_schema={
         "type": "object",
         "properties": {
-            "scope": {"type": "string", "description": "Only this scope."},
+            "scope": _READ_SCOPES,
             "about": {"type": "string", "description": "About this name."},
             "limit": {"type": "integer", "description": "At most (default 10)."},
         },
@@ -355,8 +363,24 @@ _digest = ToolDefinition(
     input_schema={
         "type": "object",
         "properties": {
-            "scope": {"type": "string", "description": "Only this scope."},
+            "scope": _READ_SCOPES,
             "since": {"type": "string", "description": "YYYY-MM-DD."},
+        },
+        "required": [],
+    },
+)
+
+_facts = ToolDefinition(
+    name="facts",
+    description="A name's facts, past ones too, with forget handles.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "about": {"type": "string", "description": "A name; default the user."},
+            "label": {"type": "string", "description": "Only this label."},
+            "scope": _READ_SCOPES,
+            # no description: the memory profile's schema budget
+            "more": {"type": "boolean"},
         },
         "required": [],
     },
@@ -1521,10 +1545,11 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
     _get_node_context,
     _resolve_node,
     _list_nodes,
-    # The memory tools (recall, list_memories and digest read; remember writes)
+    # The memory tools (recall, list_memories, digest and facts read; remember and forget write)
     _recall,
     _list_memories,
     _digest,
+    _facts,
     _remember,
     _forget,
     # Node operations (write)
@@ -1574,15 +1599,25 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
 )
 
 
+MEMORY_TOOL_NAMES: tuple[str, ...] = (
+    "remember",
+    "recall",
+    "forget",
+    "list_memories",
+    "digest",
+    "facts",
+)
+"""The memory tools: the ``memory`` profile and the server's dispatch to ``mcp.memory`` (one list)."""
+
 TOOL_PROFILES: dict[str, tuple[str, ...] | None] = {
     "full": None,
-    "memory": ("remember", "recall", "forget", "list_memories", "digest"),
+    "memory": MEMORY_TOOL_NAMES,
 }
 """The named tool profiles: ``None`` serves every definition; a tuple names the served tools.
 
-The ``memory`` profile is the surface an agent memory client sees (spec decision 1): five
-tools, so a small model's tool list stays short. A name here before its tool is registered is
-tolerated (the slices land one tool at a time); ``get_tools`` serves what the registry has.
+The ``memory`` profile is the surface an agent memory client sees (spec decision 1): the
+memory tools alone, so a small model's tool list stays short. ``get_tools`` serves what the
+registry has.
 """
 
 

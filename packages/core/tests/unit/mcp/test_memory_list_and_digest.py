@@ -54,11 +54,11 @@ async def test_list_memories_about_a_name_and_a_limit(world: SimpleNamespace) ->
 
 async def test_list_memories_filters_by_scope_and_says_when_empty(world: SimpleNamespace) -> None:
     await call(world.server, "remember", {"text": "The weather was grey.", "scope": "diary"})
-    text = await call(world.server, "list_memories", {"scope": "diary"})
+    text = await call(world.server, "list_memories", {"scope": ["diary"]})
     assert text.splitlines() == [
         f'[user {datetime.now(UTC).date().isoformat()}] "The weather was grey." (no facts found)'
     ]
-    assert await call(world.server, "list_memories", {"scope": "nothing-here"}) == (
+    assert await call(world.server, "list_memories", {"scope": ["nothing-here"]}) == (
         "Nothing remembered yet."
     )
 
@@ -93,11 +93,12 @@ async def test_digest_since_a_date_and_a_scope(world: SimpleNamespace) -> None:
     text = await call(world.server, "digest", {"since": tomorrow})
     assert text.splitlines()[0] == f"Since {tomorrow}: 0 memories, 0 facts added."
     await call(world.server, "remember", {"text": "The weather was grey.", "scope": "diary"})
-    text = await call(world.server, "digest", {"scope": "diary"})
+    text = await call(world.server, "digest", {"scope": ["diary"]})
     assert text.splitlines()[0].endswith(": 1 memories, 0 facts added.")
 
 
-async def test_a_global_question_recalls_the_digest(world: SimpleNamespace) -> None:
+async def test_a_global_question_is_plain_search_not_the_digest(world: SimpleNamespace) -> None:
+    """Recall is plain search for every question; the digest is its own tool."""
     text = await call(world.server, "recall", {"query": "Summarize what you remember."})
-    assert text.splitlines()[0].startswith("Since ")
-    assert "Added:" in text.splitlines()
+    assert not text.splitlines()[0].startswith("Since ")
+    assert "Added:" not in text.splitlines()

@@ -235,6 +235,29 @@ def test_patch_tags_add_remove_replace_and_clear(client: TestClient, harness: _H
     assert [e["msg"] for e in bad.json()["details"]["errors"]] == [BAD_TAG_MESSAGE]
 
 
+def test_patch_tags_cap_is_on_the_result_not_on_a_list(
+    client: TestClient, harness: _Harness
+) -> None:
+    """The cap is Core's, on the tags after the edit: a long ``remove`` is fine, an over-cap result is a 400."""
+    harness.document("doc-a", tags=["alpha", "beta"])
+    url = "/api/v1/sources/doc-a/tags"
+    many = [f"t{i:02d}" for i in range(33)]
+    over = "a document can carry at most 32 tags; this would give it 33"
+
+    shed = client.patch(url, json={"remove": [*many[:32], "alpha"]})
+    assert shed.status_code == 200
+    assert shed.json() == {"source_id": "doc-a", "tags": ["beta"]}
+
+    replaced = client.patch(url, json={"replace": many})
+    assert replaced.status_code == 400
+    assert replaced.json()["message"] == over
+
+    added = client.patch(url, json={"add": many[:32]})
+    assert added.status_code == 400
+    assert added.json()["message"] == over
+    assert source_tag_names(harness.adapter, "doc-a") == ["beta"]
+
+
 def test_patch_tags_replace_with_add_is_422(client: TestClient, harness: _Harness) -> None:
     harness.document("doc-a", tags=["alpha"])
 

@@ -17,6 +17,7 @@ Research-based defaults (GraphRAG paper, RAG best practices 2025):
 Single source of truth for all document chunking.
 """
 
+import asyncio
 import re
 from bisect import bisect_right
 from collections import Counter
@@ -640,7 +641,9 @@ class ChunkingService:
             # annotated; groups inherit the outer chunks' bounds and are not
             # individually rescanned.
             if original_text is not None:
-                _recompute_chunk_offsets(filtered_chunks, original_text)
+                # CPU-bound over the whole document: off the event loop, so
+                # a large upload cannot stall the handlers sharing it.
+                await asyncio.to_thread(_recompute_chunk_offsets, filtered_chunks, original_text)
 
                 # Phase 1 raw_content (Task 1.2, 2026-05-16): attach the
                 # pre-cleanup slice from ``original_text`` using the offsets
@@ -1433,7 +1436,9 @@ def _recompute_chunk_offsets(
         # --- Level 1: exact substring match ---
         idx = original_text.find(content, raw_cursor)
         if idx == -1:
-            idx = original_text.find(content)
+            # The forward scan covered every start >= raw_cursor; rescan
+            # only the starts before it.
+            idx = original_text.find(content, 0, raw_cursor + len(content) - 1)
         if idx != -1:
             chunk["char_start"] = idx
             chunk["char_end"] = idx + len(content)
@@ -1448,7 +1453,7 @@ def _recompute_chunk_offsets(
             # --- Level 2: whitespace-collapsed exact match ---
             pos = collapsed_text.find(needle, cursor)
             if pos == -1:
-                pos = collapsed_text.find(needle)
+                pos = collapsed_text.find(needle, 0, cursor + len(needle) - 1)
             if pos != -1:
                 _apply_collapsed_match(chunk, pos, pos + len(needle) - 1)
                 fuzzy_count += 1

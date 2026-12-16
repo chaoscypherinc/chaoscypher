@@ -102,7 +102,7 @@ core relationship labels) plus the packs it chooses. `--pack` is repeatable;
 `auto` (default) detects, and detection proposes up to two packs; `generic`
 alone is the floor alone.
 
-Available packs: `technical`, `scientific`, `medical`, `legal`, `financial`, `news`, `educational`, `biographical`, `historical`, `literary`, `philosophical`, `political`, `theological`, `cybersecurity`, `design`, `intelligence`, `investigation`, `reference`. See [Extraction Domains](../../user-guide/domains.md) for what each domain extracts.
+Available packs: `technical`, `scientific`, `medical`, `legal`, `financial`, `news`, `educational`, `biographical`, `historical`, `literary`, `philosophical`, `political`, `theological`, `cybersecurity`, `design`, `intelligence`, `investigation`, `reference`, `personal` (facts from a chat, for memory). See [Extraction Domains](../../user-guide/domains.md) for what each domain extracts.
 
 :::info[Domain confirmation gate]
 

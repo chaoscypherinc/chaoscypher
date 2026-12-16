@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from chaoscypher_core.mcp.memory import NO_MODEL_LINE
+from chaoscypher_core.mcp.memory import NO_MODEL_LINE, REMEMBERED_HANDLE_MIN
 from chaoscypher_core.mcp.server import create_mcp_server
 from tests.unit.mcp.memory_world import (
     build_world,
@@ -144,7 +144,9 @@ async def test_the_answer_lists_what_was_linked(world: SimpleNamespace) -> None:
         {"text": "Pierre moved to Lyon.", "by": "alice", "valid_from": "2026-10-20"},
     )
     lines = text.splitlines()
-    assert lines[0] == 'Remembered [alice 2026-10-20] "Pierre moved to Lyon."'
+    [source] = memory_sources(world.storage)
+    handle = source["id"][:REMEMBERED_HANDLE_MIN]
+    assert lines[0] == f'Remembered [alice 2026-10-20] "Pierre moved to Lyon." (memory {handle})'
     assert lines[1].startswith("Linked: ")
     assert "Pierre (Person)" in lines[1]
     assert "Lyon (Location)" in lines[1]  # Place is the Location core type
@@ -197,4 +199,4 @@ async def test_the_result_has_no_uuid_and_no_brace(world: SimpleNamespace) -> No
     text = await call(world.server, "remember", {"text": "Pierre moved to Lyon."})
     assert not re.search(r"[0-9a-f]{32}", text)
     assert "{" not in text and "}" not in text
-    assert len(text) <= 1600
+    assert len(text) <= world.engine.settings.mcp.memory.result_chars

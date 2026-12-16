@@ -130,8 +130,9 @@ def recompute_single_valued(
 
     The one decision of what is current (spec 2026-10-20 decision 6), run after a
     commit, a fold, a release: each dated fact's place is its newest memory's
-    ``valid_from`` (then ``created_at``). The newest fact is open; every other is
-    closed by the first fact after it (``valid_to`` = that fact's date,
+    ``valid_from`` (then ``created_at``). The newest memory's facts are open; every other is
+    closed by the first fact after it from another memory (two values one memory states
+    together never close each other; ``valid_to`` = that fact's date,
     ``closed_by_source_id`` = its memory). A fact restated later than its
     replacement is current again, and the replacement closes. A timeless fact
     (a document's, or any a person made) is never closed and never closes. Returns one record per
@@ -150,7 +151,11 @@ def recompute_single_valued(
         dated.sort(key=lambda d: (d.newest, d.created))
         closures: list[Superseded] = []
         for i, fact in enumerate(dated):
-            closer = dated[i + 1] if i + 1 < len(dated) else None
+            # the first fact after it from another memory: two values one memory states
+            # together ("I live in Paris and in Nice") never close each other (review item 12)
+            closer = next(
+                (d for d in dated[i + 1 :] if d.newest_source != fact.newest_source), None
+            )
             valid_to = closer.newest if closer else None
             closed_by = closer.newest_source if closer else None
             edge = fact.edge

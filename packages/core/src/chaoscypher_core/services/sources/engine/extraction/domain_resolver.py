@@ -226,7 +226,11 @@ def domain_stack(
 
 
 def packs_stack(
-    packs: Iterable[str], settings: EngineSettings | None, *, strict: bool = False
+    packs: Iterable[str],
+    settings: EngineSettings | None,
+    *,
+    strict: bool = False,
+    database_name: str = "default",
 ) -> DomainStack | None:
     """The floor plus ``packs`` as stored (``DomainStack.from_stored``), or None when the registry cannot be read.
 
@@ -234,6 +238,7 @@ def packs_stack(
     no longer registered is left out (logged). With ``strict`` the packs are
     read with ``DomainStack.resolve``: an unregistered pack, or a registry
     failure, raises (a forced choice must not run silently as the floor).
+    ``database_name`` picks the database whose registry is read (its own packs).
     """
     chosen = sorted(set(packs))
     try:
@@ -244,7 +249,7 @@ def packs_stack(
             DomainStack,
         )
 
-        registry = get_domain_registry(settings)
+        registry = get_domain_registry(settings, database_name=database_name)
         if strict:
             return DomainStack.resolve(registry, chosen)
         return DomainStack.from_stored(registry, chosen)
@@ -468,13 +473,17 @@ def domain_title_words(domain_name: str | None, resolver: Any) -> frozenset[str]
     return domain_name_conventions(domain_name, resolver).titles
 
 
-def registered_name_conventions(settings: EngineSettings | None = None) -> list[NameConventions]:
-    """The universal conventions, the floor's, and the floor plus each pack's, each distinct set once.
+def registered_name_conventions(
+    settings: EngineSettings | None = None, domain: str | None = None
+) -> list[NameConventions]:
+    """The universal conventions, the floor's, and the floor plus each swept pack's, each distinct set once.
 
     What a recipe runs the name rule's samples under (the extraction recipe,
     the resolver's and the retrieval recipe's naming part), so a guard that
     only fires on a pack's tables (gendered titles, generation words, name
     forms, relation words) moves the recipe whichever packs the caller names.
+    The packs are those the recipe sweeps (``DomainRegistry.recipe_domain_names``:
+    every pack detection can propose, plus ``domain``'s).
     The sets are the floor alone and each pack's floor plus pack, not every
     combination of packs: the conventions of several packs are the union of
     these (:meth:`NameConventions.build`), every entry of which is in the
@@ -488,11 +497,11 @@ def registered_name_conventions(settings: EngineSettings | None = None) -> list[
     from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 
     registry = get_domain_registry(settings)
-    packs = sorted(
-        str(info["name"])
-        for info in registry.list_domain_info()
-        if getattr(registry.get_domain(str(info["name"])), "role", None) == "pack"
-    )
+    packs = [
+        name
+        for name in registry.recipe_domain_names(domain)
+        if getattr(registry.get_domain(name), "role", None) == "pack"
+    ]
     stacks = [
         DomainStack.resolve(registry, []),
         *(DomainStack.resolve(registry, [p]) for p in packs),

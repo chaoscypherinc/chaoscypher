@@ -53,17 +53,29 @@ async def test_paris_then_lyon_answers_with_the_changed_line(world: SimpleNamesp
     )
 
 
-async def test_recall_shows_the_open_fact_and_as_of_the_closed_one(world: SimpleNamespace) -> None:
+def _homes(world: SimpleNamespace) -> list[tuple[str, str | None, str | None]]:
+    """Pierre's ``located_in`` facts: (place, valid_from, valid_to), oldest first."""
+    labels = {n.id: n.label for n in world.graph.list_nodes(include_embedding=False)}
+    homes = [
+        (
+            labels[e.target_node_id],
+            e.valid_from.isoformat() if e.valid_from else None,
+            e.valid_to.isoformat() if e.valid_to else None,
+        )
+        for e in world.graph.list_edges()
+        if e.label == "located_in" and labels.get(e.source_node_id) == "Pierre Bezukhov"
+    ]
+    return sorted(homes, key=lambda h: h[1] or "")
+
+
+def _open_homes(world: SimpleNamespace) -> list[str]:
+    return [place for place, _start, end in _homes(world) if end is None]
+
+
+async def test_lyon_closes_paris_and_both_stay(world: SimpleNamespace) -> None:
     await call(world.server, "remember", PARIS)
     await call(world.server, "remember", LYON)
-    now = await call(world.server, "recall", {"query": "Where does Pierre live?"})
-    assert "located_in Lyon [alice 2026-10-20]" in now
-    assert "located_in Paris" not in now
-    then = await call(
-        world.server, "recall", {"query": "Where does Pierre live?", "as_of": "2026-03-05"}
-    )
-    assert "located_in Paris [alice 2026-03-02..2026-10-20, replaced]" in then
-    assert "located_in Lyon" not in then
+    assert _homes(world) == [("Paris", "2026-03-02", "2026-10-20"), ("Lyon", "2026-10-20", None)]
 
 
 async def test_digest_lists_the_replacement(world: SimpleNamespace) -> None:
@@ -129,27 +141,25 @@ async def test_a_third_home_closes_only_the_open_one(world: SimpleNamespace) -> 
         "2025-01-01",
         "2025-06-01",
     )
-    then = await call(
-        world.server, "recall", {"query": "Where does Pierre live?", "as_of": "2025-08-01"}
-    )
-    assert "located_in Paris [alice 2025-06-01..2026-10-20, replaced]" in then
-    assert "Moscow" not in then
+    assert ("Paris", "2025-06-01", "2026-10-20") in _homes(world)
+    assert _open_homes(world) == ["Lyon"]
 
 
 def _node_id(world: SimpleNamespace, label: str) -> str:
     return next(n.id for n in world.graph.list_nodes(include_embedding=False) if n.label == label)
 
 
-async def test_a_replaced_or_future_memory_is_no_note(world: SimpleNamespace) -> None:
-    """Notes list the memories no fact covered; a hidden fact's memory is covered too."""
+async def test_a_replaced_memory_is_history_and_a_future_one_is_not_shown(
+    world: SimpleNamespace,
+) -> None:
     await call(world.server, "remember", PARIS)
     await call(world.server, "remember", LYON)
     now = await call(world.server, "recall", {"query": "Where does Pierre live?"})
-    assert "Notes:" not in now and "moved to Paris" not in now
+    assert "moved to Paris" in now and "moved to Lyon" in now
     then = await call(
         world.server, "recall", {"query": "Where does Pierre live?", "as_of": "2026-03-05"}
     )
-    assert "Notes:" not in then and "moved to Lyon" not in then
+    assert "moved to Paris" in then and "moved to Lyon" not in then
 
 
 async def test_moving_back_makes_the_earlier_home_current_again(world: SimpleNamespace) -> None:
@@ -160,8 +170,7 @@ async def test_moving_back_makes_the_earlier_home_current_again(world: SimpleNam
         "Changed: Pierre Bezukhov located_in Lyon [alice 2026-10-20] -> Paris [alice 2026-11-05]. Both kept."
         in text.splitlines()
     )
-    now = await call(world.server, "recall", {"query": "Where does Pierre live?"})
-    assert "located_in Paris [alice" in now and "located_in Lyon" not in now
+    assert _open_homes(world) == ["Paris"]
 
 
 async def test_forgetting_the_middle_home_keeps_the_latest_current(world: SimpleNamespace) -> None:
@@ -171,9 +180,7 @@ async def test_forgetting_the_middle_home_keeps_the_latest_current(world: Simple
     preview = await call(world.server, "forget", {"query": "Lyon"})
     handle = preview.splitlines()[0].split()[1]
     await call(world.server, "forget", {"handle": handle, "confirm": True})
-    now = await call(world.server, "recall", {"query": "Where does Pierre live?"})
-    assert "located_in Moscow [alice 2026-11-05]" in now
-    assert "located_in Paris [alice" not in now
+    assert _open_homes(world) == ["Moscow"]
 
 
 async def test_the_receipt_fits_the_budget(

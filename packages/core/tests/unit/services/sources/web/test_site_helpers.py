@@ -167,10 +167,13 @@ def test_parse_sitemap_urlset_index_and_gzip() -> None:
 
 
 def test_parse_sitemap_rejects_junk_and_bombs() -> None:
-    assert parse_sitemap(b"<html><body>not a sitemap</body></html>", max_bytes=1000) == ([], [])
-    assert parse_sitemap(b"\x00 not xml", max_bytes=1000) == ([], [])
+    # An unreadable document is None, distinct from an empty sitemap.
+    assert parse_sitemap(b"<html><body>not a sitemap</body></html>", max_bytes=1000) is None
+    assert parse_sitemap(b"\x00 not xml", max_bytes=1000) is None
+    assert parse_sitemap(b"<urlset><url><loc>https://d.example.com/a", max_bytes=1000) is None
     # A gzip body that inflates past the cap is refused, not inflated.
-    assert parse_sitemap(gzip.compress(b" " * 50_000), max_bytes=1000) == ([], [])
+    assert parse_sitemap(gzip.compress(b" " * 50_000), max_bytes=1000) is None
+    assert parse_sitemap(b"<urlset/>", max_bytes=1000) == ([], [])
 
 
 def test_parse_html_links_title_and_absolute_hrefs() -> None:
@@ -188,6 +191,29 @@ def test_parse_html_links_title_and_absolute_hrefs() -> None:
         "https://d.example.com/b#x",
         "https://e.example.com/c",
     ]
+
+
+def test_a_link_that_is_no_url_is_skipped_not_raised() -> None:
+    """``http://[oops/x`` makes ``urljoin`` raise; one bad link must not end a discovery."""
+    html = b'<a href="http://[oops/x">bad</a><a href="a">A</a>'
+    llms = "# Docs\n\n- [Bad](http://[oops/x)\n- [Good](/good.md)\n"
+
+    assert parse_html_links(html, "https://d.example.com/docs/") == (
+        "",
+        ["https://d.example.com/docs/a"],
+    )
+    assert parse_llms_txt(llms, "https://d.example.com/llms.txt") == (
+        "Docs",
+        [("https://d.example.com/good.md", "Good")],
+    )
+
+
+def test_a_start_address_that_is_no_url_is_a_validation_error() -> None:
+    from chaoscypher_core.exceptions import ValidationError
+    from chaoscypher_core.services.sources.web.discovery import _validated_start
+
+    with pytest.raises(ValidationError, match="absolute http"):
+        _validated_start("http://[oops")
 
 
 # --------------------------------------------------------------------------- throttle

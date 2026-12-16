@@ -216,11 +216,52 @@ export interface InferredRelationship {
 // ========================================
 
 /**
+ * Statuses in which a source is actively being worked on: a worker (or, for
+ * `mcp_extracting`, an MCP client) holds it. `pending` is excluded: it is
+ * still queued.
+ */
+export const ACTIVE_PROCESSING_STATUSES: ReadonlySet<string> = new Set([
+  'indexing',
+  'vision_pending',
+  'extracting',
+  'mcp_extracting',
+  'committing',
+]);
+
+/** Statuses in which processing is in flight, queued (`pending`) or active. */
+const PROCESSING_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  ...ACTIVE_PROCESSING_STATUSES,
+]);
+
+/**
+ * Statuses the Stop (`DELETE /sources/{id}/processing`) and Pause actions are
+ * offered for: the in-flight statuses the backend's abort accepts. Excludes
+ * `mcp_extracting`: an MCP client drives that extraction, the abort refuses
+ * it, and the source page routes it to the MCP banner (Reset / Finalize).
+ * Pinned to the backend's `_ABORT_TRANSITIONS` in
+ * `packages/cortex/src/chaoscypher_cortex/features/sources/service.py` by
+ * `test_abort_transitions_collapsed.py`.
+ */
+const STOPPABLE_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'indexing',
+  'vision_pending',
+  'extracting',
+  'committing',
+]);
+
+/**
  * Helper to check if source is in a processing state.
  * Works with both Source (detail) and SourceSummary (list) since status is present in both.
  */
 export const isSourceProcessing = (source: Source | SourceSummary): boolean => {
-  return ['pending', 'indexing', 'vision_pending', 'extracting', 'mcp_extracting', 'committing'].includes(source.status);
+  return PROCESSING_STATUSES.has(source.status);
+};
+
+/** Whether Stop / Pause apply to the source (see {@link STOPPABLE_STATUSES}). */
+export const isSourceStoppable = (source: { status: string; is_paused?: boolean }): boolean => {
+  return STOPPABLE_STATUSES.has(source.status) && !source.is_paused;
 };
 
 /**
@@ -252,13 +293,16 @@ export const isSourceCommitted = (source: Source | SourceSummary): boolean => {
  * meaningful. Mirrors the cortex `reextract_source` service contract:
  * any status that has produced (or is producing) extraction artifacts
  * — plus ERROR, since errored sources may have partial artifacts to
- * discard. PENDING/INDEXING are excluded because no extraction has
- * happened yet and a normal triggerExtraction is the right path.
+ * discard (the backend refuses an ERROR whose failed stage is indexing /
+ * url_fetch with a 400 pointing at Retry). PENDING/INDEXING/VISION_PENDING/
+ * AWAITING_CONFIRMATION are excluded because no extraction has happened
+ * yet and a normal triggerExtraction is the right path.
  *
  * Single source of truth for both action menus (SourcePage header and
- * the Sources list row menu); keep in sync with the backend whitelist
- * in `packages/cortex/src/chaoscypher_cortex/features/sources/service.py`
- * (`reextract_source`).
+ * the Sources list row menu); pinned to the backend allowlist
+ * `REEXTRACTABLE_STATUSES` in
+ * `packages/cortex/src/chaoscypher_cortex/features/sources/service.py`
+ * by `test_reextract_endpoint.py`.
  */
 export const REEXTRACTABLE_STATUSES: ReadonlySet<string> = new Set([
   'indexed',

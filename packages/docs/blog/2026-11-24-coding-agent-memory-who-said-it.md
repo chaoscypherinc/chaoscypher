@@ -225,7 +225,7 @@ Everything above is text search over notes with names and dates. Point the CLI a
 chaoscypher setup --provider ollama
 ```
 
-The wizard picks a chat and an extraction model for your GPU and tests the connection; pull the two models it names with `ollama pull`. Memories stored before the model existed are not lost or retyped — link them now:
+The wizard tests the connection, then picks a chat and an extraction model for your GPU. Its **Configuration Complete** panel names three models — chat, extraction and embedding; pull all three with `ollama pull`. Memories stored before the model existed are not lost or retyped — link them now:
 
 ```bash
 chaoscypher memory relink

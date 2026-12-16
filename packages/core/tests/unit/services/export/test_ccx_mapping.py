@@ -99,6 +99,31 @@ class TestNodeToJsonld:
         assert result["@type"] == "Person"
         assert result["extra"] == "kept"
 
+    def test_property_named_like_a_structural_key_is_not_written(self):
+        """Spec §4: free-form properties never shadow a reserved key.
+
+        A template-less node has no ``source`` / ``@context`` / ``cc:template``
+        of its own, so ``setdefault`` used to write a property of that name as
+        the node's structural key (a ``source`` term, a node-scoped context).
+        """
+        node = {
+            "id": "n6",
+            "label": "To be",
+            "entity_type": "Quote",
+            "template_id": None,
+            "properties": {
+                "source": "Hamlet",
+                "@context": "https://example.org/ctx.jsonld",
+                "cc:template": {"@id": "urn:x:template/t"},
+                "year": 1603,
+            },
+        }
+        result = ccx_mapping.node_to_jsonld(node, {})
+        assert "source" not in result
+        assert "@context" not in result
+        assert "cc:template" not in result
+        assert result["year"] == 1603
+
     def test_prefers_persisted_ccx_iri(self):
         """A persisted ccx_iri is used for @id over a minted one."""
         node = {
@@ -415,6 +440,28 @@ class TestBuildKnowledgeGraph:
         rels = [m for m in graph["@graph"] if m.get("@type") == "ccx:Relationship"]
         assert len(rels) == 1
         assert rels[0]["ccx:predicate"] == "name"
+
+    def test_template_ref_predicate_is_reified(self):
+        """A simple edge labelled ``cc:template`` is reified, not attached bare.
+
+        The importer reads a bare ``cc:template`` key as the node's template
+        reference, never as an edge, so a bare predicate would be lost.
+        """
+        edges = [
+            {
+                "id": "e1",
+                "label": ccx_mapping.TEMPLATE_REF_KEY,
+                "template_id": "t",
+                "source_node_id": "n1",
+                "target_node_id": "n2",
+                "properties": None,
+            }
+        ]
+        graph = ccx_mapping.build_knowledge_graph(self._nodes(), edges, {})
+        subject = next(m for m in graph["@graph"] if m["@id"] == "urn:ccx:chaoscypher:node/n1")
+        assert ccx_mapping.TEMPLATE_REF_KEY not in subject
+        rels = [m for m in graph["@graph"] if m.get("@type") == "ccx:Relationship"]
+        assert [r["ccx:predicate"] for r in rels] == [ccx_mapping.TEMPLATE_REF_KEY]
 
     def test_non_colliding_simple_edge_stays_bare_predicate(self):
         """A non-colliding simple edge still attaches as a bare predicate."""

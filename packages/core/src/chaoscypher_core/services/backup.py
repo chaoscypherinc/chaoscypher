@@ -6,7 +6,7 @@
 import re
 import shutil
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,10 @@ from chaoscypher_core.utils.disk import check_disk_space
 
 
 logger = structlog.get_logger(__name__)
+
+# A backup file is ``app_<UTC timestamp>.db``; the scheduler reads the newest
+# one's stamp back as the last run, so both sides share this format.
+_BACKUP_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"
 
 
 class BackupService:
@@ -88,7 +92,7 @@ class BackupService:
         db_size = db_path.stat().st_size
         check_disk_space(backup_dir, min_bytes=db_size + 100 * 1024 * 1024)
 
-        timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now(UTC).strftime(_BACKUP_TIMESTAMP_FORMAT)
         backup_filename = f"app_{timestamp}.db"
         backup_path = backup_dir / backup_filename
 
@@ -157,6 +161,33 @@ class BackupService:
             }
             for f in sorted(backup_dir.glob("app_*.db"), reverse=True)
         ]
+
+    def seconds_until_due(
+        self, database_name: str, interval_seconds: int, now: datetime | None = None
+    ) -> float:
+        """Seconds until the next scheduled backup of ``database_name`` is due.
+
+        The last run is the newest backup's filename stamp, so the schedule
+        survives restarts: ``0.0`` when no backup exists or the newest is at
+        least ``interval_seconds`` old, else the remainder.
+
+        Args:
+            database_name: Name of the database.
+            interval_seconds: The schedule's interval.
+            now: The current time (tests pass a fixed clock).
+
+        """
+        current = now or datetime.now(UTC)
+        for backup in self.list_backups(database_name):
+            try:
+                last = datetime.strptime(backup["created_at"], _BACKUP_TIMESTAMP_FORMAT).replace(
+                    tzinfo=UTC
+                )
+            except ValueError:
+                continue
+            due = last + timedelta(seconds=interval_seconds)
+            return max(0.0, (due - current).total_seconds())
+        return 0.0
 
     def restore_backup(self, database_name: str, backup_filename: str) -> dict[str, str]:
         """Restore a database from a backup file.

@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from sqlalchemy import event
 from sqlmodel import SQLModel, select
 
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
@@ -594,3 +596,90 @@ def test_a_merge_reports_every_edge_row_it_took_off_the_graph(repo: GraphReposit
     report = _cross_source_merge(repo)
     assert report.removed_edge_ids == {"b_duels", "b_loves", "b_loop"}
     assert not ({"b_duels", "b_loves", "b_loop"} & {e.id for e in repo.list_edges(limit=100)})
+
+
+def _listing_plans(repo: GraphRepository, read: Callable[[], object]) -> list[list[str]]:
+    """The query plan of every node or edge listing ``read`` runs on ``repo``'s database."""
+    statements: list[tuple[str, Any]] = []
+    engine = repo.session.get_bind()
+
+    def capture(_conn: Any, _cursor: Any, statement: str, params: Any, *_: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and (
+            "FROM graph_nodes" in statement or "FROM graph_edges" in statement
+        ):
+            statements.append((statement, params))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        read()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    raw = repo.session.connection().connection.driver_connection
+    assert raw is not None
+    return [
+        [row[3] for row in raw.execute(f"EXPLAIN QUERY PLAN {statement}", params)]
+        for statement, params in statements
+    ]
+
+
+@pytest.mark.parametrize("analyzed", [False, True])
+@pytest.mark.parametrize("read", ["load_graph", "cleanup_scan"])
+def test_a_whole_graph_read_pages_by_the_primary_key_with_no_sort(
+    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch, analyzed: bool, read: str
+) -> None:
+    """Every page of a whole-graph read is a primary-key range: no ``TEMP B-TREE`` sort.
+
+    Paged by OFFSET, each page of the post-commit identity pass's ``load_graph`` sorted
+    every row of the table in a temp B-tree and skipped those before it, so the read
+    grew with the square of the graph (6.8 s at 10k nodes). Without planner statistics
+    and with them (``PRAGMA optimize`` writes them on open), the keyset page reads the
+    primary key from the cursor on.
+    """
+    from chaoscypher_core.adapters.sqlite.repos.graph import cleanup
+    from chaoscypher_core.services.graph.resolution import apply as apply_mod
+
+    _seed(repo)
+    monkeypatch.setattr(apply_mod, "PAGE", 2)  # several pages, each after a cursor
+    monkeypatch.setattr(cleanup, "_NODE_SCAN_PAGE_SIZE", 2)
+    if analyzed:
+        repo.session.connection().exec_driver_sql("ANALYZE")
+    plans = _listing_plans(
+        repo,
+        (lambda: load_graph(repo))
+        if read == "load_graph"
+        else (lambda: list(cleanup._iter_all_nodes(repo))),
+    )
+    assert len(plans) > 2
+    for plan in plans:
+        assert not any("TEMP B-TREE" in step for step in plan), plan
+        assert any(  # a range of the primary key from the cursor, never an OFFSET walk
+            step.startswith("SEARCH graph_") and "sqlite_autoindex" in step and "(id>?)" in step
+            for step in plan
+        ), plan
+
+
+def test_a_paged_whole_graph_read_returns_every_node_and_edge_once(
+    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Page boundaries lose and repeat nothing: a full page is followed by the next one."""
+    from chaoscypher_core.services.graph.resolution import apply as apply_mod
+
+    _seed(repo)
+    expected = load_graph(repo)
+    for page in (1, 2, 5, 6):  # 6 nodes and 5 edges: an exact last page and a short one
+        monkeypatch.setattr(apply_mod, "PAGE", page)
+        assert load_graph(repo) == expected
+    assert [n["id"] for n in expected[0]] == sorted(n["id"] for n in expected[0])
+    assert len(expected[0]) == 6 and len(expected[1]) == 5
+
+
+def test_a_merge_moves_every_edge_of_a_node_with_more_than_a_page(
+    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_edges_of`` pages a node's edges both ways by cursor; none is left on the dropped node."""
+    from chaoscypher_core.services.graph.resolution import apply as apply_mod
+
+    _seed(repo)
+    monkeypatch.setattr(apply_mod, "PAGE", 1)
+    edges = apply_mod._edges_of(repo, "mlle")
+    assert sorted(e.id for e in edges) == ["e1", "e2", "e4"]

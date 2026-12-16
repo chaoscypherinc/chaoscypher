@@ -1,6 +1,6 @@
 # Copyright (C) 2024-2026 Chaos Cypher, Inc.
 # SPDX-License-Identifier: AGPL-3.0-only
-"""``recall``: the graph's answer in its shape, as plain text with provenance (spec decision 4)."""
+"""``recall``: plain search over the dated chats, with the documents' passages (spec 2026-12-15 § 10)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,12 @@ import pytest
 from chaoscypher_core.services.workflows.tools.engine.handlers.graphrag_handlers import (
     GraphRAGToolHandlers,
 )
-from tests.unit.mcp.memory_world import build_world, call, remember_three_and_a_document
+from tests.unit.mcp.memory_world import (
+    build_world,
+    call,
+    remember_three_and_a_document,
+    store_pending,
+)
 
 
 @pytest.fixture
@@ -32,48 +37,33 @@ def empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[SimpleNa
     w.engine.close()
 
 
-async def test_where_does_pierre_live_is_a_card_with_tagged_facts(world: SimpleNamespace) -> None:
+async def test_where_does_pierre_live_is_the_dated_chat_and_the_books_passage(
+    world: SimpleNamespace,
+) -> None:
     text = await call(world.server, "recall", {"query": "Where does Pierre live?"})
-    lines = text.splitlines()
-    assert lines[0] == "Pierre Bezukhov (Person)"
-    assert (
-        '  Pierre Bezukhov located_in Lyon [alice 2026-10-20] "Pierre Bezukhov moved to Lyon."'
-        in lines
-    )
-    assert any(line.startswith("  Pierre Bezukhov born_in Moscow [doc book.txt]") for line in lines)
+    assert "[alice 2026-10-20]\n  User: Pierre Bezukhov moved to Lyon." in text
+    assert '  [doc book.txt] "Pierre Bezukhov was born in Moscow."' in text.splitlines()
+    assert " located_in " not in text and "(since" not in text  # no fact line
 
 
-async def test_name_everyone_pierre_knows_is_a_grouped_list(world: SimpleNamespace) -> None:
-    text = await call(world.server, "recall", {"query": "Name everyone Pierre knows."})
-    lines = text.splitlines()
-    assert "Pierre Bezukhov: friend_of (1)" in lines
-    # friend_of is symmetric: the stored direction is the pipeline's choice
-    tail = ' [alice 2026-10-19] "Pierre Bezukhov is a friend of Anna Pavlovna."'
-    assert (
-        "  Pierre Bezukhov friend_of Anna Pavlovna" + tail in lines
-        or "  Anna Pavlovna friend_of Pierre Bezukhov" + tail in lines
-    )
-
-
-async def test_how_is_pierre_connected_to_paris_is_a_chain(world: SimpleNamespace) -> None:
-    text = await call(world.server, "recall", {"query": "How is Pierre connected to Paris?"})
-    lines = text.splitlines()
-    assert lines[0] in ("Pierre Bezukhov to Paris:", "Paris to Pierre Bezukhov:")
-    hops = lines[1:3]
-    assert all(h.startswith("  ") for h in hops)
-    assert any(" friend_of " in h and "[alice 2026-10-19]" in h for h in hops)
-    assert any(h.startswith("  Anna Pavlovna located_in Paris [bob 2026-10-18]") for h in hops)
-
-
-async def test_recall_makes_no_chat_call(
+async def test_recall_runs_no_graph_search_and_no_chat_call(
     world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    broken = AsyncMock(side_effect=RuntimeError("the chat model must not be called"))
-    world.engine.settings.graphrag.router = "llm"
-    monkeypatch.setattr(GraphRAGToolHandlers, "_router_chat", lambda self: broken)
+    broken = AsyncMock(side_effect=RuntimeError("recall must not search the graph"))
+    monkeypatch.setattr(GraphRAGToolHandlers, "retrieve_shaped", broken)
+    chat = AsyncMock(side_effect=RuntimeError("the chat model must not be called"))
+    monkeypatch.setattr(GraphRAGToolHandlers, "_router_chat", lambda self: chat)
     text = await call(world.server, "recall", {"query": "Where does Pierre live?"})
-    assert text.splitlines()[0] == "Pierre Bezukhov (Person)"
+    assert "User: Pierre Bezukhov moved to Lyon." in text
     broken.assert_not_called()
+    chat.assert_not_called()
+
+
+async def test_a_memory_not_linked_yet_is_recalled(empty: SimpleNamespace) -> None:
+    """Recall reads the stored chats: a memory whose facts were never drawn still answers."""
+    await store_pending(empty.engine, "Kai was born in August.", "2026-08-02")
+    text = await call(empty.server, "recall", {"query": "When was Kai born?"})
+    assert "[alice 2026-08-02]\n  User: Kai was born in August." in text
 
 
 async def test_recall_on_an_empty_database_is_one_line(empty: SimpleNamespace) -> None:
@@ -82,18 +72,8 @@ async def test_recall_on_an_empty_database_is_one_line(empty: SimpleNamespace) -
     )
 
 
-async def test_a_graph_with_documents_but_no_memories_answers_doc_facts(
-    empty: SimpleNamespace,
-) -> None:
-    """Review Focus 4: documents are always in scope, tagged [doc TITLE]."""
-    await empty.engine.process_document("Pierre Bezukhov was born in Moscow.", filename="book.txt")
-    text = await call(empty.server, "recall", {"query": "Where was Pierre born?"})
-    assert text.splitlines()[0] == "Pierre Bezukhov (Person)"
-    assert "[doc book.txt]" in text
-
-
-async def test_a_manual_with_no_facts_answers_with_its_passage(empty: SimpleNamespace) -> None:
-    """A procedure becomes no fact; recall still gives the agent the manual's own words."""
+async def test_a_manual_answers_with_its_passage(empty: SimpleNamespace) -> None:
+    """A procedure becomes no fact; recall gives the agent the manual's own words."""
     await empty.engine.process_document(
         "To reset the router, hold the reset button on the back panel for ten seconds. "
         "Wait for the light to blink amber, then release the reset button.",
@@ -111,19 +91,68 @@ async def test_a_scope_narrows_the_memories_but_not_the_documents(world: SimpleN
         {"text": "The weather was grey.", "scope": "diary", "by": "alice"},
     )
     text = await call(
-        world.server, "recall", {"query": "What was the weather like?", "scope": "diary"}
+        world.server, "recall", {"query": "What was the weather like?", "scope": ["diary"]}
     )
-    assert "Notes:\n  [alice" in text and '"The weather was grey."' in text
+    assert "  User: The weather was grey." in text
     text = await call(
-        world.server, "recall", {"query": "Where does Pierre live?", "scope": "diary"}
+        world.server, "recall", {"query": "Where does Pierre live?", "scope": ["diary"]}
     )
-    assert "located_in Lyon" not in text  # the Lyon memory is unscoped
-    assert "born_in Moscow [doc book.txt]" in text  # the document stays in scope
+    assert "moved to Lyon" not in text  # the Lyon memory is unscoped
+    assert "book.txt" in text  # the document stays in scope
 
 
-async def test_a_note_is_listed_under_notes(world: SimpleNamespace) -> None:
-    """Review Focus 1: a memory no fact covers comes back under Notes."""
-    await call(world.server, "remember", {"text": "The weather was grey.", "by": "alice"})
-    text = await call(world.server, "recall", {"query": "What was the weather like?"})
-    assert "Notes:" in text.splitlines()
-    assert any(line.endswith('"The weather was grey."') for line in text.splitlines())
+async def test_manuals_that_outrank_the_chats_never_crowd_them_out(
+    empty: SimpleNamespace,
+) -> None:
+    """Memories and documents are two searches: the chats' share is never the documents'."""
+    empty.engine.settings.mcp.memory.recall_chunks = 2
+    await store_pending(empty.engine, "Kai was born in August.", "2026-08-02")
+    for i in range(6):
+        await empty.engine.process_document(
+            f"Kai was born in August. Kai was born in August. Manual page {i}.",
+            filename=f"manual-{i}.txt",
+        )
+    text = await call(empty.server, "recall", {"query": "When was Kai born?"})
+    assert "[alice 2026-08-02]\n  User: Kai was born in August." in text
+    assert "Passages:" in text
+
+
+async def test_as_of_searches_only_the_chats_said_by_then(empty: SimpleNamespace) -> None:
+    """Later chats never take the search's places: the filter comes before the cut."""
+    empty.engine.settings.mcp.memory.recall_chunks = 2
+    await store_pending(empty.engine, "Kai was born in August.", "2026-08-02")
+    for day in range(10, 20):
+        await store_pending(
+            empty.engine, f"When was Kai born? When was Kai born? Day {day}.", f"2026-09-{day}"
+        )
+    text = await call(
+        empty.server, "recall", {"query": "When was Kai born?", "as_of": "2026-08-05"}
+    )
+    assert text == "[alice 2026-08-02]\n  User: Kai was born in August."
+
+
+async def test_recall_logs_withhold_the_question(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A degraded search logs the query: recall runs inside ``private_text()``."""
+    from chaoscypher_core.utils.logging.privacy import text_is_private
+
+    seen: list[bool] = []
+    real = GraphRAGToolHandlers.hybrid_retrieval
+
+    async def spy(self: GraphRAGToolHandlers, *args: object, **kwargs: object) -> object:
+        seen.append(text_is_private())
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(GraphRAGToolHandlers, "hybrid_retrieval", spy)
+    await call(world.server, "recall", {"query": "Where does Pierre live?"})
+    assert seen and all(seen)
+    assert not text_is_private()
+
+
+async def test_as_of_hides_the_chats_said_after_it(world: SimpleNamespace) -> None:
+    text = await call(
+        world.server, "recall", {"query": "Where does Pierre live?", "as_of": "2026-10-19"}
+    )
+    assert "moved to Lyon" not in text
+    assert "[alice 2026-10-19]" in text or "[bob 2026-10-18]" in text

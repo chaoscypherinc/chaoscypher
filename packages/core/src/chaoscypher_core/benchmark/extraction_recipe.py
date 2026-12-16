@@ -33,6 +33,12 @@ groups named, its block and the alias and name guards it puts on the next
 group's records. An edit to any of them moves the key without anyone
 remembering a number; ``EXT_PIPELINE_VERSION`` is left for schema-level breaks
 no sample can see.
+
+"Every registered domain" above means the domains a corpus can be extracted
+with (``DomainRegistry.recipe_domain_names``): the floor, every pack detection
+can propose, and the packs ``domain`` names. A pack with no detection (the
+memory pack ``personal``) is swept only when ``domain`` names it, so adding one
+moves no other corpus's key (2026-12-15).
 """
 
 from __future__ import annotations
@@ -120,10 +126,11 @@ def _section(section: Any) -> dict[str, Any]:
     }
 
 
-def extraction_prompts_digest(settings: Any) -> str:
-    """The extraction prompts as the extractor renders them for every registered domain, as a hash.
+def extraction_prompts_digest(settings: Any, domain: str | None = None) -> str:
+    """The extraction prompts as the extractor renders them for every swept domain, as a hash.
 
-    For every registered domain (``generic`` is the floor alone, any other
+    For every domain the recipe sweeps (``DomainRegistry.recipe_domain_names``
+    under ``domain``; ``generic`` is the floor alone, any other
     the floor plus that pack), the system prompt and both passes on a fixed
     chunk, rendered by the extractor (``render_chunk_prompts``, the one
     mapping of a plan's prompt inputs onto the prompt builders) from the
@@ -153,7 +160,7 @@ def extraction_prompts_digest(settings: Any) -> str:
     engine = _engine_settings(settings)
     extractor = AIEntityExtractor(settings=engine)
     registry = get_domain_registry(engine)
-    names = sorted(str(info["name"]) for info in registry.list_domain_info())
+    names = registry.recipe_domain_names(domain)
     blobs = []
     for name in names:
         kwargs = build_extraction_plan(_stack_for(registry, name), engine).chunk_kwargs
@@ -623,7 +630,7 @@ def _dedup_sample(engine: Any, domain: str | None) -> str:
 
     resolver = DomainResolver(engine)
     processor = _processor(engine, domain_name_conventions(domain, resolver))
-    rule = [_rule_sample(engine, conv) for conv in registered_name_conventions(engine)]
+    rule = [_rule_sample(engine, conv) for conv in registered_name_conventions(engine, domain)]
     semantic = _run_sync(
         lambda: processor.deduplicate_entities_semantic(
             _fresh_entities(),
@@ -854,8 +861,8 @@ _CONTENT_TEXTS = (
 """Chunks every content category decides on: verse, code, a table, boilerplate."""
 
 
-def _rescue_sample(registry: Any) -> list[Any]:
-    """The per-chunk type rescue under every registered domain's stack: each entity's core type and subtype."""
+def _rescue_sample(registry: Any, domain: str | None) -> list[Any]:
+    """The per-chunk type rescue under every swept domain's stack: each entity's core type and subtype."""
     from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
     from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import (
         TypeVocabulary,
@@ -863,7 +870,7 @@ def _rescue_sample(registry: Any) -> list[Any]:
     )
 
     out = []
-    for name in sorted(registry.names()):
+    for name in registry.recipe_domain_names(domain):
         stack = DomainStack.from_domain_name(registry, name)
         rescued, _, _, _ = rescue_invalid_entity_types(
             [dict(e) for e in _RESCUE_ENTITIES], [], TypeVocabulary.from_stack(stack)
@@ -906,7 +913,7 @@ def _filter_sample(engine: Any, domain: str | None = None) -> str:
         ExclusionRule(description="Chapter headings", examples=["Chapter One", "Book Two"]),
     ]
     out = []
-    for conv in registered_name_conventions(engine):
+    for conv in registered_name_conventions(engine, domain):
         excluded, _ = entity_cleaner.filter_excluded_entities(
             [dict(e) for e in [*_FILTER_ENTITIES, *_EXCLUSION_ENTITIES]], rules, conventions=conv
         )
@@ -927,7 +934,12 @@ def _filter_sample(engine: Any, domain: str | None = None) -> str:
         )
     registry = get_domain_registry(engine)
     return _dumps(
-        [out, _rescue_sample(registry), _cap_sample(), _type_constraint_sample(registry, domain)]
+        [
+            out,
+            _rescue_sample(registry, domain),
+            _cap_sample(),
+            _type_constraint_sample(registry, domain),
+        ]
     )
 
 
@@ -1037,7 +1049,9 @@ def _text_sample(engine: Any) -> str:
     )
 
 
-def _evidence_sample(engine: Any, registry: Any, evidence_validator: Any) -> dict[str, Any]:
+def _evidence_sample(
+    engine: Any, registry: Any, evidence_validator: Any, domain: str | None
+) -> dict[str, Any]:
     """The evidence validator in every mode, under every registered vocabulary and naming tables.
 
     Entities are validated with the sample's entities as the title rung's
@@ -1051,8 +1065,8 @@ def _evidence_sample(engine: Any, registry: Any, evidence_validator: Any) -> dic
         registered_name_conventions,
     )
 
-    vocabularies = [*_registered_vocabularies(registry), _FUNCTION_WORD_VOCABULARY]
-    conventions = registered_name_conventions(engine)
+    vocabularies = [*_registered_vocabularies(registry, domain), _FUNCTION_WORD_VOCABULARY]
+    conventions = registered_name_conventions(engine, domain)
     out: dict[str, Any] = {}
     for mode in _EVIDENCE_MODES:
         entities = []
@@ -1128,15 +1142,15 @@ def _sorting_sample(evidence_validator: Any, mode: str, vocabulary: Any, convent
     ]
 
 
-def _registered_vocabularies(registry: Any) -> list[Any]:
-    """No vocabulary, then every registered domain's relation vocabulary, each distinct one once."""
+def _registered_vocabularies(registry: Any, domain: str | None) -> list[Any]:
+    """No vocabulary, then every swept domain's relation vocabulary, each distinct one once."""
     from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
         domain_relation_vocabulary,
     )
 
     found: dict[str, Any] = {}
-    for info in registry.list_domain_info():
-        vocab = domain_relation_vocabulary(registry.get_domain(str(info["name"])))
+    for name in registry.recipe_domain_names(domain):
+        vocab = domain_relation_vocabulary(registry.get_domain(name))
         if vocab.relations:
             found.setdefault(json.dumps(vocab.as_config(), sort_keys=True), vocab)
     return [None, *(found[key] for key in sorted(found))]
@@ -1448,12 +1462,10 @@ def extraction_code_digest(settings: Any, *, domain: str | None = None) -> str:
     engine = _engine_settings(settings)
     registry = get_domain_registry(engine)
     domains = []
-    for info in sorted(registry.list_domain_info(), key=lambda d: str(d.get("name"))):
-        fp = registry.get_domain_fingerprint(str(info.get("name")))
-        domains.append(
-            (info.get("name"), fp.version if fp else None, fp.content_hash if fp else None)
-        )
-    evidence = _evidence_sample(engine, registry, evidence_validator)
+    for name in registry.recipe_domain_names(domain):
+        fp = registry.get_domain_fingerprint(name)
+        domains.append((name, fp.version if fp else None, fp.content_hash if fp else None))
+    evidence = _evidence_sample(engine, registry, evidence_validator, domain)
     oriented = RelationshipCommitHandler.orient_relationships_for_commit(
         [dict(r) for r in _ORIENTATION_RELATIONSHIPS],
         symmetric_relationships=["friend_of", "sibling_of", "married_to"],
@@ -1466,7 +1478,7 @@ def extraction_code_digest(settings: Any, *, domain: str | None = None) -> str:
         _stack_for(registry, domain), engine, source_row=stored_source_row()
     )
     parts = [
-        extraction_prompts_digest(engine),
+        extraction_prompts_digest(engine, domain),
         _dumps(_plain(plan)),
         json.dumps(domains, ensure_ascii=False),
         json.dumps(evidence, sort_keys=True),

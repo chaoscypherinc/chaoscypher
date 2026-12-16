@@ -36,6 +36,7 @@ import {
   isSourceCommitted,
   isSourceIndexed,
   isSourceProcessing,
+  isSourceStoppable,
 } from '../../../../types';
 
 interface SourceActionsMenuProps {
@@ -176,13 +177,13 @@ export function SourceActionsMenu({
             <ListItemText>Resume Processing</ListItemText>
           </MenuItem>
         )}
-        {!source.is_paused && isSourceProcessing(source) && onPause && (
+        {isSourceStoppable(source) && onPause && (
           <MenuItem onClick={() => { onPause(); close(); }}>
             <ListItemIcon><PauseIcon fontSize="small" sx={{ color: 'warning.main' }} /></ListItemIcon>
             <ListItemText>Pause Processing</ListItemText>
           </MenuItem>
         )}
-        {isSourceProcessing(source) && !source.is_paused && (
+        {isSourceStoppable(source) && (
           <MenuItem onClick={() => { onAbort(); close(); }}>
             <ListItemIcon><StopIcon fontSize="small" color="warning" /></ListItemIcon>
             <ListItemText>Abort processing</ListItemText>

@@ -88,6 +88,8 @@ class SqlNodeRepository:
                     DocumentChunk.embedding_model,
                     DocumentChunk.embedding_dimensions,
                     DocumentChunk.page_number,
+                    DocumentChunk.start_time,
+                    DocumentChunk.end_time,
                     DocumentChunk.section,
                     DocumentChunk.chunk_metadata,
                     DocumentChunk.status,

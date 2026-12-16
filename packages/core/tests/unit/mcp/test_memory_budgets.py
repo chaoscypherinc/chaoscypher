@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from chaoscypher_core.mcp.tools import MEMORY_TOOL_NAMES
+from chaoscypher_core.settings import MemorySettings
 from tests.unit.mcp.memory_world import (
     build_world,
     call,
@@ -21,8 +23,8 @@ from tests.unit.mcp.memory_world import (
 )
 
 
-RESULT_CHARS = 1600
-SCHEMA_CHARS = 2000
+RESULT_CHARS = MemorySettings().result_chars
+SCHEMA_CHARS = 2300  # 2000 until facts joined the profile (spec 2026-12-15 § 12.2)
 UUID = re.compile(r"[0-9a-f]{32}")
 
 CALLS: tuple[tuple[str, dict[str, object]], ...] = (
@@ -34,7 +36,21 @@ CALLS: tuple[tuple[str, dict[str, object]], ...] = (
     ("list_memories", {}),
     ("list_memories", {"about": "Anna Pavlovna"}),
     ("digest", {}),
+    ("facts", {"about": "Pierre Bezukhov"}),
+    ("facts", {"about": "Pierre Bezukhov", "label": "located_in", "more": True}),
 )
+
+
+def test_the_shipped_answer_size_is_where_plain_recall_stops_gaining() -> None:
+    """Spec 2026-12-15 § 10: plain recall's contexts held the answer to 28, 32, 33, 34, 35 and 35.
+
+    Of 40 questions, at 1,600, 3,000, 4,000, 5,000, 6,000 and 8,000 characters; 6,000 is the
+    smallest size that holds what the whole retrieval holds. Re-rendered with the review
+    round's fill (a chat that misses is cut to its best hit when 300 characters are left), the
+    counts are the same; 12 of the confirm run's 80 contexts differ, none in whether it holds
+    the answer.
+    """
+    assert RESULT_CHARS == 6000
 
 
 @pytest.fixture
@@ -49,9 +65,18 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Si
 
 async def test_the_memory_profiles_tool_list_fits_the_schema_budget(world: SimpleNamespace) -> None:
     tools = await list_tools(world.server)
-    assert {t.name for t in tools} == {"remember", "recall", "forget", "list_memories", "digest"}
+    assert {t.name for t in tools} == set(MEMORY_TOOL_NAMES)
     payload = json.dumps([t.model_dump(exclude_none=True) for t in tools])
     assert len(payload) <= SCHEMA_CHARS, len(payload)
+
+
+async def test_remember_tells_the_caller_how_to_quote_a_pasted_chat(
+    world: SimpleNamespace,
+) -> None:
+    """A pasted ``User:`` line is read as the user speaking unless it is quoted with ``> ``."""
+    [remember] = [t for t in await list_tools(world.server) if t.name == "remember"]
+    text = remember.inputSchema["properties"]["text"]["description"]
+    assert "User:" in text and "> " in text
 
 
 @pytest.mark.parametrize(("name", "args"), CALLS)
@@ -93,7 +118,5 @@ async def test_a_long_answer_is_cut_on_a_line_and_more_returns_more(
             w.server, "recall", {"query": "Name everyone Pierre knows.", "more": True}
         )
         assert len(more.splitlines()) > len(short.splitlines())
-        with_ids = await call(w.server, "recall", {"query": "Where does Pierre live?", "ids": True})
-        assert " #" in with_ids
     finally:
         w.engine.close()

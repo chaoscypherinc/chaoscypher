@@ -175,7 +175,7 @@ def test_the_mcp_page_tables_name_exactly_the_registered_tools() -> None:
 def test_the_memory_profile_docs_say_which_tools_each_mode_serves() -> None:
     """Every surface describing the ``memory`` profile names its read-mode tools.
 
-    The profile is five tools in write mode and three in read mode (the
+    The profile serves more tools in write mode than in read mode (the
     default): ``remember`` and ``forget`` are write-only. Three pages said
     "the five memory tools" with no mode, so the documented Claude Desktop
     setup, which passes no ``--mode``, promised two tools it never lists.

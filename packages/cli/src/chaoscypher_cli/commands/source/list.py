@@ -236,7 +236,7 @@ def list_files(
                 ]
                 table.add_row(
                     f.get("id", ""),
-                    f.get("filename", ""),
+                    escape(f.get("filename", "")),
                     f.get("file_type", "").split("/")[-1],
                     size_display,
                     status_display,

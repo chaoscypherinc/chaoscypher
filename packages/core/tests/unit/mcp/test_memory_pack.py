@@ -102,9 +102,22 @@ async def test_an_imported_scope_answers_with_the_same_text(
         await call(target.server, "list_memories", {}),
         await call(target.server, "digest", DIGEST),
     ]
-    assert "located_in Lyon [alice 2026-10-20]" in before[0]
+    assert "[alice 2026-10-20]\n  User: Pierre Bezukhov moved to Lyon." in before[0]
     assert "replaced" in before[2]
-    assert after == before
+    # the same chats with the same lines; two chats the search scores equal come in the
+    # order of their new ids (internal/TODO.md, recall's tie order)
+    assert _chats(after[0]) == _chats(before[0])
+    assert after[1:] == before[1:]
+
+
+def _chats(text: str) -> list[str]:
+    """Recall's text as its blocks, each from a ``[`` header to the next, sorted."""
+    blocks: list[list[str]] = []
+    for line in text.splitlines():
+        if line.startswith("[") or not blocks:
+            blocks.append([])
+        blocks[-1].append(line)
+    return sorted("\n".join(b) for b in blocks)
 
 
 async def test_an_imported_memory_keeps_its_provenance(
@@ -140,9 +153,10 @@ async def test_forgetting_the_imported_lyon_memory_reopens_paris(
     handle = handle_of(target, LYON["text"])
     text = await call(target.server, "forget", {"handle": handle, "confirm": True})
     assert text == f"Forgotten {handle}: 1 facts removed, 0 kept."
+    (paris,) = [e for e in target.graph.list_edges() if e.label == "located_in"]
+    assert paris.valid_to is None  # open again
     answer = await call(target.server, "recall", QUESTION)
-    assert "located_in Paris [alice 2026-03-02]" in answer and "replaced" not in answer
-    assert "Lyon" not in answer
+    assert "moved to Paris." in answer and "Lyon" not in answer
 
 
 async def test_an_imported_memory_is_superseded_by_a_later_one(
@@ -195,7 +209,9 @@ async def test_an_imported_document_stays_an_imported_source(
     assert list(target.graph.edge_members(born_in.id)) == [row["id"]]
     assert born_in.valid_from is None
     answer = await call(target.server, "recall", {"query": "Where was Pierre born?"})
-    assert "born_in Moscow [pack " in answer
+    # the pack's name is the source's title; a titleless upload is named by its id for now
+    # (internal/TODO.md, a pack passage named by an id)
+    assert answer.startswith("Passages:\n  [pack ")
     assert answer.endswith('] "Pierre Bezukhov was born in Moscow."')
 
 

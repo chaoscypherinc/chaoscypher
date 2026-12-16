@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_core.ports.graph import pages_by_id
+
 
 if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_repository import GraphRepository
@@ -22,24 +24,17 @@ _NODE_SCAN_PAGE_SIZE = 500
 
 
 def _iter_all_nodes(repository: Any) -> Iterator[Any]:
-    """Yield every node in the repository, paging through ``list_nodes``."""
-    skip = 0
-
-    while True:
-        nodes = repository.list_nodes(
-            skip=skip,
+    """Yield every node in the repository, paging through ``list_nodes`` by id (``pages_by_id``)."""
+    for page in pages_by_id(
+        lambda after: repository.list_nodes(
+            after_id=after,
             limit=_NODE_SCAN_PAGE_SIZE,
             include_disabled_sources=True,
             include_embedding=False,
-        )
-        if not nodes:
-            break
-
-        yield from nodes
-
-        if len(nodes) < _NODE_SCAN_PAGE_SIZE:
-            break
-        skip += _NODE_SCAN_PAGE_SIZE
+        ),
+        _NODE_SCAN_PAGE_SIZE,
+    ):
+        yield from page
 
 
 def remove_corrupt_nodes(repository: GraphRepository) -> dict[str, int]:

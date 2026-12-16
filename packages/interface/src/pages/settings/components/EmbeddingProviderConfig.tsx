@@ -18,7 +18,7 @@
  * back to Ollama.
  */
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Box, MenuItem, Paper, TextField, Typography } from '@mui/material';
 import MemoryIcon from '@mui/icons-material/Memory';
 import EmbeddingModelSelector from './EmbeddingModelSelector';
@@ -120,13 +120,24 @@ export default function EmbeddingProviderConfig({
     setVerification(null);
   };
 
+  const latestOllamaUrl = useRef(primaryOllamaUrl);
+  useEffect(() => {
+    latestOllamaUrl.current = primaryOllamaUrl;
+  }, [primaryOllamaUrl]);
+
   const handleVerifyOllamaUrl = async () => {
     if (!primaryOllamaUrl.trim()) return;
+    const askedFor = primaryOllamaUrl;
     setVerifyingUrl(true);
     try {
-      const result = await settingsApi.verifyOllamaUrl(primaryOllamaUrl);
+      const result = await settingsApi.verifyOllamaUrl(askedFor);
+      // The field stays editable while the probe runs: a result for a URL the
+      // user has since changed would badge the new URL with the old verdict
+      // (the same guard as useProviderSettings' handleVerifyOllamaUrl).
+      if (latestOllamaUrl.current !== askedFor) return;
       setVerification(result);
     } catch {
+      if (latestOllamaUrl.current !== askedFor) return;
       setVerification({ success: false, message: 'Verification request failed' });
     } finally {
       setVerifyingUrl(false);

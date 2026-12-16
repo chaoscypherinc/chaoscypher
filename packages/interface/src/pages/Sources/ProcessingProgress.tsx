@@ -11,6 +11,7 @@ import {
 } from '@mui/material';
 import ProcessingIcon from '@mui/icons-material/HourglassEmpty';
 import type { UnifiedSource } from '../../types';
+import { ACTIVE_PROCESSING_STATUSES } from '../../types';
 import { aggregateProgress } from './utils/progressCalculation';
 import { formatDurationNullable } from '../../utils/formatters';
 import { StageColors } from '../../theme/colors';
@@ -70,14 +71,14 @@ export function ProcessingProgress({ sources, queueStats }: ProcessingProgressPr
   // Filter to only processing sources (not active, not queued without progress)
   const processingSources = sources.filter(
     s => s.stage === 'processing' ||
-    (s.stage === 'queued' && ['indexing', 'vision_pending', 'extracting', 'mcp_extracting', 'committing'].includes(s.status))
+    (s.stage === 'queued' && ACTIVE_PROCESSING_STATUSES.has(s.status))
   );
 
   // Count queued sources waiting to be processed (exclude error status)
   const queuedSources = sources.filter(
     s => s.stage === 'queued' &&
     s.status !== 'error' &&
-    !['indexing', 'vision_pending', 'extracting', 'mcp_extracting', 'committing'].includes(s.status)
+    !ACTIVE_PROCESSING_STATUSES.has(s.status)
   );
 
   // Count failed sources

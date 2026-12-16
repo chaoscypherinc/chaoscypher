@@ -69,8 +69,17 @@ def _console() -> tuple[Console, StringIO]:
 
 
 def _registry(extensions: list[str]) -> MagicMock:
+    """A registry double whose ``get_loader`` is the real registry's extension lookup."""
+    from pathlib import Path
+
+    from chaoscypher_core.services.sources.loaders.registry import LoaderRegistry
+
     reg = MagicMock()
     reg.list_supported_extensions.return_value = extensions
+    reg.get_loader.side_effect = lambda filepath: next(
+        (ext for ext in LoaderRegistry._candidate_extensions(Path(filepath)) if ext in extensions),
+        None,
+    )
     return reg
 
 
@@ -259,6 +268,17 @@ class TestValidateFile:
         assert "Unsupported file type" in out
         assert ".xyz" in out
 
+    def test_compound_extension_passes(self, tmp_path: Any) -> None:
+        """``docs.tar.gz`` is ``.tar.gz`` to the registry, though ``Path.suffix`` is ``.gz``."""
+        console, _ = _console()
+        f = tmp_path / "docs.tar.gz"
+        f.write_bytes(b"data")
+        with patch(
+            "chaoscypher_core.services.sources.loaders.factory.get_loader_registry",
+            return_value=_registry([".zip", ".tar.gz"]),
+        ):
+            _validate_file(f, MagicMock(), console)
+
     def test_supported_file_passes(self, tmp_path: Any) -> None:
         console, _ = _console()
         f = tmp_path / "file.txt"
@@ -279,6 +299,12 @@ class TestExpandInputs:
             return_value=_registry(extensions),
         ):
             return _expand_inputs(inputs, MagicMock(), console)
+
+    def test_directory_keeps_a_compound_extension(self, tmp_path: Any) -> None:
+        (tmp_path / "docs.tar.gz").write_bytes(b"data")
+        (tmp_path / "notes.gz").write_bytes(b"data")
+        items = self._expand((str(tmp_path),), [".tar.gz"])
+        assert [i["path"].name for i in items] == ["docs.tar.gz"]
 
     def test_file_id_input(self) -> None:
         items = self._expand((_FILE_ID,), [".txt"])

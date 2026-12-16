@@ -296,7 +296,7 @@ async def test_remember_during_a_sweep_answers_within_its_wait(world: SimpleName
     started = time.monotonic()
     answer = await call(world.server, "remember", {"text": LYON})
     assert time.monotonic() - started < 7
-    assert answer.splitlines()[0].endswith(f'"{LYON}"')
+    assert f'"{LYON}" (memory ' in answer.splitlines()[0]
 
     report = await sweep
     assert report.linked + report.linked_empty == 10

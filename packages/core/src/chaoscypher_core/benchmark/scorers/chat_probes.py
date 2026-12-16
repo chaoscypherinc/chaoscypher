@@ -213,10 +213,23 @@ known scorer misses left, internal/benchmarks/runs/2026-10-23-book-one-review-kn
 Book One's 10-03 reviewed set goes from two standing disagreements to one
 (q026), the Ollama docs review from 154 to 150 (three h023 guesses, q033's
 'Specific'), none new. Recipe samples s62-s69.
+
+Scorer v10 (2026-12-15, memory recall run 1, q21). The English name of an
+ISO date's month in the context is support (:func:`with_month_names`):
+'June' read off '[user 2026-06-03]' is the date, not memory. Only a month
+some context date holds is supported: a month no date or text holds stays
+an unsupported name in :func:`no_unsupported_names`, on purpose, since an
+answer dating a memory to a month nothing gives is made up and no other
+check reads dates. On the reviewed sets no verdict moves: all 23,775
+answers rescored under v9 and v10 agree, so Book One's 10-03 set keeps its
+one standing disagreement (q026), the 2.1 board review its 79 and the
+Ollama docs review its 150, none new; the board rebuilt on v10 shows the
+same numbers. Recipe sample s70.
 """
 
 from __future__ import annotations
 
+import calendar
 import functools
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -233,8 +246,12 @@ if TYPE_CHECKING:
     from chaoscypher_core.benchmark.queries import LabeledQuery, LabeledQuerySet
     from chaoscypher_core.benchmark.types import RawOutput
 
-CHAT_PROBE_SCORER_VERSION = 9
+CHAT_PROBE_SCORER_VERSION = 10
 """Bumped whenever a verdict can change; the module docstring names what moved in each.
+
+v10 (2026-12-15): the English name of an ISO date's month in the context is
+support (:func:`with_month_names`): 'June' read off '[user 2026-06-03]' is
+the date, not memory (memory recall run 1, q21). Recipe sample s70.
 
 v8 (2026-10-23): the Ollama docs answer review's rules: a number and its unit
 however spaced, a version without its 'v', a size in k in binary or decimal
@@ -683,6 +700,20 @@ def _mentions_phrase(text: str, name: str) -> bool:
     return bool(re.search(r"(?<![a-z0-9])" + re.escape(folded) + r"s?(?![a-z0-9])", text))
 
 
+_ISO_DATE = re.compile(r"\b\d{4}-(0[1-9]|1[0-2])-\d{2}\b")
+
+
+def with_month_names(context: str) -> str:
+    """The context plus the English month name of every ISO date in it.
+
+    A model reading '[user 2026-06-03]' and answering 'June' reads the date,
+    not its memory (memory recall run 1, q21): the support every grounding
+    check reads holds the month's name too. A context with no date is as is.
+    """
+    months = {calendar.month_name[int(m.group(1))] for m in _ISO_DATE.finditer(context)}
+    return context + " " + " ".join(sorted(months)) if months else context
+
+
 def context_holds_terms(
     context: str,
     answer_terms: Sequence[str | Sequence[str]],
@@ -709,7 +740,7 @@ def context_holds_terms(
     never ties him to the asked person (q029; the move of 2026-10-12 dropped
     this gate, the re-review's N1).
     """
-    folded = fold(_straight_apostrophes(context))
+    folded = fold(_straight_apostrophes(with_month_names(context)))
     tied = alias_evidence or {}
 
     def ungated(member: str) -> bool:
@@ -1390,7 +1421,7 @@ def _folded_support(context_text: str, question: str) -> str:
     numbers), and each folded it again until audit wave 5: folding the
     support was 60% of a board rescore. Cached on the two strings.
     """
-    return fold(_straight_apostrophes(context_text + " " + question))
+    return fold(_straight_apostrophes(with_month_names(context_text) + " " + question))
 
 
 @functools.lru_cache(maxsize=256)
@@ -1962,7 +1993,9 @@ def no_unsupported_names(rec: dict[str, Any], q: LabeledQuery) -> tuple[bool, st
     an acronym the answer coins for a supported phrase it spells out
     ('University of California, Santa Barbara (UCSB)').
     """
-    raw_support = _straight_apostrophes((rec.get("context_text") or "") + " " + q.question)
+    raw_support = _straight_apostrophes(
+        with_month_names(rec.get("context_text") or "") + " " + q.question
+    )
     support = _folded_support(rec.get("context_text") or "", q.question)
     normalised = _answer_of(rec, strip_labels=True)
     answer = normalised.text

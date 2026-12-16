@@ -207,6 +207,44 @@ class TestWizardMapping:
         assert llm["ollama_extraction_model"] == "qwen3:30b-instruct"
         assert llm["ollama_num_ctx"] == 16384
 
+    def test_a_rerun_keeps_the_other_ollama_instances(self) -> None:
+        """A re-run wrote one fresh ``default`` instance over the whole list: every other
+        instance was deleted and ``embedding.ollama_instance_id`` named one that was gone.
+        """
+        backend = Settings(
+            llm={
+                "chat_provider": "ollama",
+                "ollama_instances": [
+                    {"id": "off", "name": "Off", "base_url": "http://off:11434", "enabled": False},
+                    {"id": "gpu1", "name": "GPU 1", "base_url": "http://gpu1:11434"},
+                    {"id": "gpu2", "name": "GPU 2", "base_url": "http://gpu2:11434"},
+                ],
+            },
+            embedding={"provider": "ollama", "ollama_instance_id": "gpu2"},
+        )
+        state = _seed_wizard_state(backend)
+        assert state.llm.ollama_url == "http://gpu1:11434"  # the primary: first enabled
+
+        untouched = _wizard_updates(state)["llm"]["ollama_instances"]
+        assert untouched == [inst.model_dump() for inst in backend.llm.ollama_instances]
+
+        state.llm.ollama_url = "http://moved:11434"
+        saved = _wizard_updates(state)["llm"]["ollama_instances"]
+        assert [(i["id"], i["base_url"], i["enabled"]) for i in saved] == [
+            ("off", "http://off:11434", False),
+            ("gpu1", "http://moved:11434", True),
+            ("gpu2", "http://gpu2:11434", True),
+        ]
+        # The saved list is one the settings schema accepts.
+        assert len(Settings(llm={"ollama_instances": saved}).llm.ollama_instances) == 3
+
+    def test_a_short_api_key_is_never_shown(self) -> None:
+        from chaoscypher_cli.commands.setup import _mask_api_key
+
+        assert _mask_api_key("sk-test1") is None  # was printed whole as sk-test1...est1
+        assert _mask_api_key("k" * 12) is None
+        assert _mask_api_key("sk-abcdefghijklmnop") == "sk-abcde...mnop"
+
     def test_cloud_provider_maps_key_and_models(self) -> None:
         state = WizardState()
         state.llm.provider = "anthropic"
@@ -858,7 +896,7 @@ class TestEmbeddingConfiguration:
                 stack.enter_context(cm)
             setup_mod._configure_embedding_interactive(state)
 
-        from chaoscypher_core.adapters.embedding.registry import CURATED_EMBEDDING_MODELS
+        from chaoscypher_core.embedding_registry import CURATED_EMBEDDING_MODELS
 
         assert state.embedding.provider == "local"
         assert state.embedding.model == CURATED_EMBEDDING_MODELS[0].local
@@ -867,7 +905,7 @@ class TestEmbeddingConfiguration:
     def test_embedding_ollama_custom_model(self) -> None:
         state = _fresh_state()
         state.llm.provider = "ollama"
-        from chaoscypher_core.adapters.embedding.registry import CURATED_EMBEDDING_MODELS
+        from chaoscypher_core.embedding_registry import CURATED_EMBEDDING_MODELS
 
         custom_idx = len(CURATED_EMBEDDING_MODELS) + 1
         script = _ScriptedPrompt(
@@ -955,7 +993,7 @@ class TestEmbeddingConfiguration:
                 stack.enter_context(cm)
             setup_mod._configure_embedding_interactive(state)
 
-        from chaoscypher_core.adapters.embedding.registry import CLOUD_EMBEDDING_MODELS
+        from chaoscypher_core.embedding_registry import CLOUD_EMBEDDING_MODELS
 
         assert state.embedding.provider == "openai"
         assert state.embedding.model == CLOUD_EMBEDDING_MODELS["openai"][0].model
@@ -966,7 +1004,7 @@ class TestEmbeddingConfiguration:
         state = _fresh_state()
         state.llm.provider = "ollama"  # no gemini llm key to reuse
         state.embedding.api_key = None
-        from chaoscypher_core.adapters.embedding.registry import CLOUD_EMBEDDING_MODELS
+        from chaoscypher_core.embedding_registry import CLOUD_EMBEDDING_MODELS
 
         cloud_custom_idx = len(CLOUD_EMBEDDING_MODELS["gemini"]) + 1
         script = _ScriptedPrompt(
@@ -1472,7 +1510,7 @@ class TestWizardEmbeddingDimensions:
     """2026-10-19 audit: the CLI wizard indexes a registry model at its native size."""
 
     def test_registry_model_sets_vector_dimensions(self) -> None:
-        from chaoscypher_core.adapters.embedding.registry import get_curated_dimensions
+        from chaoscypher_core.embedding_registry import get_curated_dimensions
 
         state = WizardState()
         state.llm.provider = "ollama"
@@ -1560,7 +1598,7 @@ class TestWizardEmbeddingDimensions:
 
     def test_the_menu_default_is_the_registry_default(self) -> None:
         from chaoscypher_cli.commands.setup import _default_curated_choice
-        from chaoscypher_core.adapters.embedding.registry import (
+        from chaoscypher_core.embedding_registry import (
             CURATED_EMBEDDING_MODELS,
             get_default_model,
         )

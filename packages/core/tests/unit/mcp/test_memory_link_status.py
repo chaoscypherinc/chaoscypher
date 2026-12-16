@@ -111,7 +111,7 @@ def test_the_status_lines_are_pinned() -> None:
     assert NOT_STORED == "Not stored: the database is busy. Try again."
     assert NO_FACTS == "Linked: none (no facts found; the text is kept as a note)"
     budget = EngineSettings().mcp.memory.result_chars
-    first = remembered_line("alice", _today(), "x" * (SENTENCE_CHARS + 40))
+    first = remembered_line("alice", _today(), "x" * (SENTENCE_CHARS + 40), "a" * 32)
     for line in (TIMED_OUT_LINE, FAILED_LINE, NO_MODEL_LINE, NO_FACTS):
         assert len(first + "\n" + line) <= budget
 
@@ -212,7 +212,9 @@ async def test_list_memories_and_digest_mark_pending_memories(world: SimpleNames
     digest = await call(world.server, "digest", {})
     lines = digest.splitlines()
     assert lines[-2] == "Forgotten: 0"
-    assert lines[-1] == "Not linked yet: 2 (1 no model, 1 failed, 0 interrupted)"
+    assert lines[-1] == (
+        "Not linked yet: 2 (0 pending, 0 linking now, 0 interrupted, 1 no model, 1 failed)"
+    )
     listed = (await call(world.server, "list_memories", {})).splitlines()
     assert next(line for line in listed if LYON in line).endswith(f'"{LYON}"')
     assert next(line for line in listed if MOSCOW in line).endswith(
@@ -360,10 +362,12 @@ async def test_digest_reads_the_scopes_link_rows_by_scope_not_by_ids(
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(MemoryLinkRepository, "link_rows", spy)
-    digest = await call(world.server, "digest", {"scope": "travel"})
-    assert digest.splitlines()[-1] == "Not linked yet: 1 (1 no model, 0 failed, 0 interrupted)"
+    digest = await call(world.server, "digest", {"scope": ["travel"]})
+    assert digest.splitlines()[-1] == (
+        "Not linked yet: 1 (0 pending, 0 linking now, 0 interrupted, 1 no model, 0 failed)"
+    )
     assert calls and all(c.get("source_ids") is None for c in calls)
-    assert any(c.get("scope") == "travel" for c in calls)
+    assert any(c.get("scopes") == {"travel"} for c in calls)
 
 
 async def _no_model_scoped(world: SimpleNamespace, text: str, scope: str) -> str:

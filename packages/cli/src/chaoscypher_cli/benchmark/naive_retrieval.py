@@ -157,11 +157,18 @@ def _ready(cache_dir: Path, marker: dict[str, Any]) -> bool:
 
 
 def _build_or_load(
-    spec: NaiveIndexSpec, embed_model: Any, corpus_text: str, corpus_name: str
+    spec: NaiveIndexSpec, embed_model: Any, texts: list[str], corpus_name: str, *, split: bool
 ) -> Any:
-    """The persisted index for ``spec``, built when READY does not match (blocking)."""
+    """The persisted index for ``spec``, built when READY does not match (blocking).
+
+    ``texts`` is one corpus text, or (``split``) one text per document, each its own
+    LlamaIndex Document, so no chunk holds two of them.
+    """
     li = _llama_index()
-    marker = _marker(spec, hashlib.sha256(corpus_text.encode("utf-8")).hexdigest())
+    joined = "\0".join(texts) if split else texts[0]
+    marker = _marker(spec, hashlib.sha256(joined.encode("utf-8")).hexdigest())
+    if split:
+        marker["documents"] = len(texts)
     if _ready(spec.cache_dir, marker):
         storage = li["StorageContext"].from_defaults(persist_dir=str(spec.cache_dir))
         return li["load_index_from_storage"](storage, embed_model=embed_model)
@@ -174,9 +181,9 @@ def _build_or_load(
     # so a node's text is the corpus's own text, as with nltk's tokenizer.
     # One splitter definition (core's naive_splitter): the marker's recipe measures it.
     splitter = naive_splitter()
-    document = li["Document"](text=corpus_text, metadata={"file_name": corpus_name})
+    documents = [li["Document"](text=t, metadata={"file_name": corpus_name}) for t in texts]
     index = li["VectorStoreIndex"].from_documents(
-        [document], transformations=[splitter], embed_model=embed_model, show_progress=False
+        documents, transformations=[splitter], embed_model=embed_model, show_progress=False
     )
     _check_dimensions(index, marker["vector_dimensions"], spec.embedder)
     spec.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -210,6 +217,8 @@ async def build_naive_retriever(
     embed_model: Any | None = None,
     corpus_text: str | None = None,
     corpus_name: str | None = None,
+    documents: list[str] | None = None,
+    top_k: int = NAIVE_TOP_K,
 ) -> NaiveRetriever:
     """Build (or load) the naive index for ``spec`` and return its retriever.
 
@@ -220,23 +229,36 @@ async def build_naive_retriever(
             Ollama adapter (tests pass a fake; nothing here calls Ollama then).
         corpus_text: The corpus to split, instead of the dataset's file.
         corpus_name: The file name the chunk headers carry.
+        documents: Texts indexed each as its own Document instead of one corpus
+            (a corpus of separate notes, such as chats: no chunk spans two);
+            ``corpus_name`` is then required.
+        top_k: The chunks each question retrieves.
 
     Returns:
-        ``async (question) -> chunks``: the top ``NAIVE_TOP_K`` chunks as
+        ``async (question) -> chunks``: the top ``top_k`` chunks as
         dicts with ``content`` (headed and sentence-numbered), ``chunk_id``,
         ``chunk_alias``, ``score`` and ``retrieval_origin: "naive"``.
     """
-    if corpus_text is None or corpus_name is None:
-        bundle = load_dataset_bundle(spec.corpus_id)
-        corpus_text = (
-            corpus_text
-            if corpus_text is not None
-            else bundle.corpus_path.read_text(encoding="utf-8")
-        )
-        corpus_name = corpus_name or bundle.corpus_path.name
+    if documents is not None:
+        if corpus_name is None:
+            msg = "documents need a corpus_name for the chunk headers"
+            raise ValueError(msg)
+        texts = list(documents)
+    else:
+        if corpus_text is None or corpus_name is None:
+            bundle = load_dataset_bundle(spec.corpus_id)
+            corpus_text = (
+                corpus_text
+                if corpus_text is not None
+                else bundle.corpus_path.read_text(encoding="utf-8")
+            )
+            corpus_name = corpus_name or bundle.corpus_path.name
+        texts = [corpus_text]
     model = embed_model if embed_model is not None else _ollama_embedder(spec.embedder, settings)
-    index = await asyncio.to_thread(_build_or_load, spec, model, corpus_text, corpus_name)
-    retriever = index.as_retriever(similarity_top_k=NAIVE_TOP_K)
+    index = await asyncio.to_thread(
+        _build_or_load, spec, model, texts, corpus_name, split=documents is not None
+    )
+    retriever = index.as_retriever(similarity_top_k=top_k)
     file_name = corpus_name
     indexed = len(index.index_struct.nodes_dict)
 
@@ -244,12 +266,12 @@ async def build_naive_retriever(
         """The top chunks for ``question``, headed like the product's chunks.
 
         Raises:
-            DegradedRetrievalError: When fewer than ``NAIVE_TOP_K`` chunks come
+            DegradedRetrievalError: When fewer than ``top_k`` chunks come
                 back from an index holding more.
         """
         nodes = await retriever.aretrieve(normalize_query(question))  # NFC like every rung
         chunks: list[dict[str, Any]] = []
-        for i, hit in enumerate(nodes[:NAIVE_TOP_K]):
+        for i, hit in enumerate(nodes[:top_k]):
             text = hit.node.get_content()
             alias = f"C{i}"
             content, sentence_count = format_chunk_content(text, file_name, alias)
@@ -266,7 +288,11 @@ async def build_naive_retriever(
                 }
             )
         require_complete_retrieval(
-            {"chunks": chunks}, mode="naive", chunk_limit=NAIVE_TOP_K, indexed_chunks=indexed
+            {"chunks": chunks},
+            mode="naive",
+            chunk_limit=top_k,
+            indexed_chunks=indexed,
+            top_k=top_k,
         )
         return chunks
 

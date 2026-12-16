@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { Settings, OllamaInstance, OllamaVerifyResponse } from '../../../../types';
 
 // ---------------------------------------------------------------------------
@@ -692,6 +692,40 @@ describe('Ollama branch', () => {
     // Now clear
     fireEvent.click(screen.getByTestId('ollama-clear-btn'));
 
+    expect(ollamaUrlFieldProps.verification).toBeNull();
+  });
+
+  it('drops a verification result for a URL the user has since changed', async () => {
+    let resolveProbe: (value: OllamaVerifyResponse) => void = () => {};
+    mockVerifyOllamaUrl.mockReturnValueOnce(
+      new Promise<OllamaVerifyResponse>((resolve) => {
+        resolveProbe = resolve;
+      }),
+    );
+    const before = makeSettings(
+      { provider: 'ollama' },
+      {},
+      { ollama_instances: [makeOllamaInstance({ base_url: 'http://a:11434' })] },
+    );
+    const after = makeSettings(
+      { provider: 'ollama' },
+      {},
+      { ollama_instances: [makeOllamaInstance({ base_url: 'http://b:11434' })] },
+    );
+    const { rerender } = render(
+      <EmbeddingProviderConfig settings={before} setSettings={vi.fn()} />,
+    );
+
+    fireEvent.click(screen.getByTestId('ollama-verify-btn'));
+    await waitFor(() => expect(ollamaUrlFieldProps.verifying).toBe(true));
+    // The user edits the URL while the probe for the old one is in flight.
+    rerender(<EmbeddingProviderConfig settings={after} setSettings={vi.fn()} />);
+    await act(async () => {
+      resolveProbe({ success: true, message: 'Connected' });
+    });
+
+    await waitFor(() => expect(ollamaUrlFieldProps.verifying).toBe(false));
+    expect(ollamaUrlFieldProps.url).toBe('http://b:11434');
     expect(ollamaUrlFieldProps.verification).toBeNull();
   });
 

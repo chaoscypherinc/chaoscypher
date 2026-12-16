@@ -13,7 +13,12 @@ import pytest
 from sqlmodel import select
 
 from chaoscypher_core.adapters.sqlite.models import MemoryAuditRow, SourceRow
-from chaoscypher_core.mcp.memory import memory_handle, resolve_handle
+from chaoscypher_core.mcp.memory import (
+    HANDLE_MIN,
+    REMEMBERED_HANDLE_MIN,
+    memory_handle,
+    resolve_handle,
+)
 from tests.unit.mcp.memory_world import build_world, call, call_raw, memory_sources
 from tests.unit.mcp.test_memory_supersession import LYON, PARIS, SCRIPT
 
@@ -55,6 +60,62 @@ def test_handles_are_the_shortest_unique_prefix_of_at_least_six() -> None:
     assert resolve_handle("zzzzzz", ids) == "No memory has handle zzzzzz."
 
 
+HANDLE = re.compile(r" \(memory ([0-9a-f]{6,})\)$")
+
+
+async def test_remembers_handle_forgets_the_memory_it_just_stored(world: SimpleNamespace) -> None:
+    """A1: the receipt names the memory's forget handle; forgetting it replaces the chat."""
+    text = await call(
+        world.server, "remember", {"text": "Pierre Bezukhov moved to Moscow.", "by": "alice"}
+    )
+    found = HANDLE.search(text.splitlines()[0])
+    assert found is not None, text
+    handle = found.group(1)
+    # the receipt's handle is kept by its caller: twelve characters at least, not six
+    assert len(handle) == REMEMBERED_HANDLE_MIN
+    short = _handle_of(world, "Pierre Bezukhov moved to Moscow.")
+    assert handle.startswith(short)
+    preview = await call(world.server, "forget", {"handle": handle})
+    assert preview.splitlines()[0].startswith(f"1. {short} [alice ")  # the list's own handle
+    done = await call(world.server, "forget", {"handle": handle, "confirm": True})
+    assert done.startswith(f"Forgotten {handle}: ")
+    assert len(memory_sources(world.storage)) == 3  # the three of the world stay
+
+
+async def test_remembers_handle_is_unique_over_every_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two memories sharing thirteen characters in two scopes: the receipt's handle tells them
+    apart, past its twelve-character floor.
+    """
+    shared = "abcdef0123456"
+    ids = iter([shared + "1" * 19, shared + "2" * 19])
+    monkeypatch.setattr("chaoscypher_core.mcp.memory.generate_hex_id", lambda: next(ids))
+    w = build_world(tmp_path, monkeypatch, script=SCRIPT)
+    try:
+        await call(w.server, "remember", {**PARIS, "scope": "travel"})
+        text = await call(w.server, "remember", {**LYON, "scope": "estate"})
+        assert text.splitlines()[0].endswith(f" (memory {shared}2)")
+        done = await call(w.server, "forget", {"handle": shared + "2", "confirm": True})
+        assert done.startswith(f"Forgotten {shared}2: ")
+        assert [r["id"][:14] for r in memory_sources(w.storage)] == [shared + "1"]
+    finally:
+        w.engine.close()
+
+
+async def test_forget_still_takes_six_characters_of_a_remembered_handle(
+    world: SimpleNamespace,
+) -> None:
+    """The receipt prints twelve characters; ``forget`` takes any unique prefix of six or more."""
+    text = await call(world.server, "remember", {"text": "Natasha took up the harp."})
+    found = HANDLE.search(text.splitlines()[0])
+    assert found is not None, text
+    short = found.group(1)[:HANDLE_MIN]
+    assert resolve_handle(short, [r["id"] for r in memory_sources(world.storage)]).startswith(short)
+    done = await call(world.server, "forget", {"handle": short, "confirm": True})
+    assert done.startswith(f"Forgotten {short}: ")
+
+
 async def test_the_preview_lists_matches_with_counts_and_how_to_confirm(
     world: SimpleNamespace,
 ) -> None:
@@ -92,9 +153,14 @@ async def test_the_previews_counts_equal_what_the_confirm_removes(world: SimpleN
 async def test_forgetting_the_lyon_memory_reopens_paris(world: SimpleNamespace) -> None:
     handle = _handle_of(world, LYON["text"])
     await call(world.server, "forget", {"handle": handle, "confirm": True})
-    text = await call(world.server, "recall", {"query": "Where does Pierre live?"})
-    assert "located_in Paris [alice 2026-03-02]" in text and "replaced" not in text
-    assert "Lyon" not in text
+    labels = {n.id: n.label for n in world.graph.list_nodes(include_embedding=False)}
+    homes = [
+        (labels[e.target_node_id], e.valid_to)
+        for e in world.graph.list_edges()
+        if e.label == "located_in" and labels.get(e.source_node_id) == "Pierre Bezukhov"
+    ]
+    assert homes == [("Paris", None)]  # open again, and Lyon is gone
+    assert "Lyon" not in await call(world.server, "recall", {"query": "Where does Pierre live?"})
 
 
 async def test_confirm_without_a_handle_previews_and_deletes_nothing(
@@ -181,6 +247,6 @@ async def test_every_memory_is_reachable_past_the_source_page(
     listed = await call(world.server, "list_memories", {"limit": 50})
     assert len(listed.splitlines()) == 3
     recalled = await call(world.server, "recall", {"query": "Where was Pierre born?"})
-    assert "born_in Moscow" in recalled  # the document's fact (a memory also states it)
+    assert "was born in Moscow." in recalled  # the document's passage, past the first page
     preview = await call(world.server, "forget", {"query": "Paris"})
     assert "moved to Paris" in preview

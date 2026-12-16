@@ -1,0 +1,278 @@
+{
+  "@context": {
+    "@vocab": "https://chaoscypher.io/schema/domain#",
+    "schema": "https://schema.org/",
+    "name": "schema:name",
+    "description": "schema:description",
+    "author": "schema:author",
+    "version": "schema:version"
+  },
+  "@type": "ExtractionDomain",
+  "@id": "domain:personal",
+  "name": "personal",
+  "version": "1.0.0",
+  "description": "Personal facts from a chat, for memory: the user and the people they name (likes, home, work, health, money, beliefs)",
+  "role": "pack",
+  "extends": "core",
+  "author": "ChaosCypher Team",
+  "builtin": true,
+  "entity_guidance": "PERSONAL FACTS FROM A CHAT:\n- The text is a chat. Lines starting 'User:' are the user's own words. Lines starting 'Assistant (not the user):' are an assistant's words: read them only as context, never as facts about the user.\n- The user is the speaker: 'I', 'me' and 'my' in a User line are the user.\n- Extract a fact only when the user states it as true of themselves or of a person they name, now. Do not extract from questions, hypotheticals ('if I ever'), jokes, sarcasm, role-play or fiction, quotes of someone else, pasted text, or what the user rejects or does not confirm.\n- A detail, an amount, a diet, a belief or a thing with no proper name is a Concept (or an Object) named by the whole phrase, never by a bare number or a single common word: 'shoe size 43', not '43'; 'bike budget 800 euros', not '800'; 'vegetarianism'; 'old blue hatchback'.\n- Do not put such details in properties: a fact is an edge to its Concept, so it keeps the sentence that states it.\n- A person the user names (my dad, my sister Ana) is a Person; health, money and beliefs about them belong to that person, not to the user.",
+  "relationship_guidance": "PERSONAL FACT RELATIONSHIPS:\n- Use the labels below for facts about a person: likes, dislikes, lives_in, works_as, has_detail, has_condition, allergic_to, takes_medication, has_health_detail, has_budget, pays_for, owes, earns, saves_for, believes; and the floor's parent_of, child_of, sibling_of, spouse_of, friend_of, located_in, employee_of, owner_of.\n- The subject of each is the person the fact is about (the user, or the person they name).\n- Health facts use only has_condition, allergic_to, takes_medication or, for any other health fact (blood type, a medical device, a test result), has_health_detail. Money facts use only has_budget, pays_for (rent, bills, subscriptions, fees), owes, earns or saves_for. Never file a health or money fact under has_detail. Beliefs use only believes. Never file these under associated_with, about, related_to or any other label.\n- Something the user no longer does or has ('I used to smoke') is not a current fact.\n- A justification is the user's own sentence that states the fact.",
+  "templates": {
+    "edge_templates": [
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_likes",
+        "name": "likes",
+        "description": "The person enjoys or prefers the target (an activity, food, thing, place or kind of thing)",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept",
+          "Object",
+          "Location",
+          "Work",
+          "Organization",
+          "Event"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_dislikes",
+        "name": "dislikes",
+        "description": "The person dislikes or avoids the target",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept",
+          "Object",
+          "Location",
+          "Work",
+          "Organization",
+          "Event"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_lives_in",
+        "name": "lives_in",
+        "description": "The person lives in the place now (one place at a time)",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Location"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_works_as",
+        "name": "works_as",
+        "description": "The person's job or role (a Concept named by the job: 'nurse')",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_has_detail",
+        "name": "has_detail",
+        "description": "A personal detail about the person, a Concept named by the whole phrase ('shoe size 43', 'marathon best 3h40')",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_has_condition",
+        "name": "has_condition",
+        "description": "A health condition the person has now (diabetes, asthma, a broken wrist)",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_allergic_to",
+        "name": "allergic_to",
+        "description": "Something the person is allergic to",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept",
+          "Object"
+        ],
+        "two_endpoints_only": true,
+        "two_endpoints_only_reason": "unmeasured"
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_takes_medication",
+        "name": "takes_medication",
+        "description": "A medicine the person takes",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept",
+          "Object"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_has_health_detail",
+        "name": "has_health_detail",
+        "description": "Any other health fact about the person: blood type, a medical device, a test result, a pregnancy, a Concept named by the whole phrase ('blood type A positive', 'uses a hearing aid')",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept",
+          "Object"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_has_budget",
+        "name": "has_budget",
+        "description": "A budget the person set, a Concept named by the whole phrase ('bike budget 800 euros')",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_pays_for",
+        "name": "pays_for",
+        "description": "A cost the person pays again and again: rent, a bill, a subscription, a fee, a Concept named by the whole phrase ('rent 1200 a month', 'gym membership 35 euros')",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_owes",
+        "name": "owes",
+        "description": "A debt the person has, named by the whole phrase ('owes 2000 to the bank')",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept",
+          "Person",
+          "Organization"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_earns",
+        "name": "earns",
+        "description": "What the person earns, named by the whole phrase ('salary 52000 a year')",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_saves_for",
+        "name": "saves_for",
+        "description": "What the person is saving money for",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept",
+          "Object",
+          "Event"
+        ],
+        "two_endpoints_only": true
+      },
+      {
+        "@type": "EdgeTemplate",
+        "id": "personal_believes",
+        "name": "believes",
+        "description": "A belief, faith, value or political view the person holds, a Concept ('vegetarianism', 'Buddhism')",
+        "source_types": [
+          "Person"
+        ],
+        "target_types": [
+          "Concept"
+        ],
+        "two_endpoints_only": true
+      }
+    ]
+  },
+  "examples": {
+    "relationship_examples": [
+      {
+        "source": "user",
+        "target": "cycling",
+        "type": "likes",
+        "note": "'I cycle every day and love it' in a User line"
+      },
+      {
+        "source": "user",
+        "target": "loud bars",
+        "type": "dislikes",
+        "note": "'I can't bear loud bars'; 'I used to like bars' is no fact"
+      },
+      {
+        "source": "user",
+        "target": "hay fever",
+        "type": "has_condition",
+        "note": "health only under its own four labels"
+      },
+      {
+        "source": "Agnes",
+        "target": "glaucoma",
+        "type": "has_condition",
+        "note": "'my aunt Agnes has glaucoma': the aunt is the subject"
+      },
+      {
+        "source": "user",
+        "target": "camera budget 500 dollars",
+        "type": "has_budget",
+        "note": "a literal is named by its whole phrase"
+      },
+      {
+        "source": "user",
+        "target": "Porto",
+        "type": "lives_in",
+        "note": "only 'I live in Porto'; never 'if I moved' or an assistant's guess"
+      }
+    ]
+  }
+}

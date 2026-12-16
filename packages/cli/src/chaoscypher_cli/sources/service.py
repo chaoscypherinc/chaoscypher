@@ -290,8 +290,9 @@ class CLISourceProcessingService:
         from chaoscypher_core.services.sources.loaders.factory import get_loader_registry
 
         registry = get_loader_registry(self.ctx.settings)
-        supported = set(registry.list_supported_extensions())
-        if file_path.suffix.lower() not in supported:
+        # The registry's lookup knows compound extensions (``.tar.gz``); ``Path.suffix`` does not.
+        if registry.get_loader(str(file_path)) is None:
+            supported = registry.list_supported_extensions()
             msg = f"Unsupported file type: {file_path.suffix}. Supported: {', '.join(sorted(supported))}"
             raise ValueError(msg)
 

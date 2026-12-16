@@ -3,8 +3,8 @@ slug: folder-of-pdfs-to-cited-answer-terminal
 title: "A Folder of PDFs to a Cited Answer, Entirely from the Terminal"
 authors: [denis]
 tags: [python, cli, selfhosted, graphrag]
-date: 2026-11-10
-draft: true
+date: 2026-12-04
+draft: false
 description: No browser, no container — pipx install the Chaos Cypher CLI, point it at Ollama, feed it a folder of PDFs, and ask a question whose answer prints the exact sentence it came from and the file that holds it.
 ---
 

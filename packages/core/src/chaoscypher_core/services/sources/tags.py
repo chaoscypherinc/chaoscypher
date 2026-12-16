@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 __all__ = [
     "REPLACE_WITH_ADD_OR_REMOVE",
     "TAG_NAME_PATTERN",
+    "TagEditNames",
     "TagMatch",
     "TagName",
     "TagNames",
@@ -241,6 +242,15 @@ TagName = Annotated[str, BeforeValidator(as_pydantic_error(validate_tag))]
 
 TagNames = Annotated[list[str], BeforeValidator(as_pydantic_error(validate_tags))]
 """A document tag-list field on a Pydantic model, normalised, de-duplicated and capped."""
+
+TagEditNames = Annotated[list[str], BeforeValidator(as_pydantic_error(normalize_filter_tags))]
+"""The names of a tag edit on a Pydantic model: normalised and de-duplicated, with no cap.
+
+The per-document cap belongs to the *result* of an edit, which only
+:func:`edit_source_tags` can see (it holds the document's current tags): a
+removal never raises the count, and a document over the cap must be able to
+shed tags. :data:`TagNames` is for a field that *is* a document's whole tag list.
+"""
 
 
 # ----------------------------------------------------------------------

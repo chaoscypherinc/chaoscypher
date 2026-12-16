@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -43,6 +44,56 @@ def test_the_prompts_digest_moves_with_the_system_prompt() -> None:
     before = extraction_prompts_digest(settings)
     settings.extraction.system_prompt = "Extract carefully."
     assert extraction_prompts_digest(settings) != before
+
+
+def test_a_pack_no_detection_proposes_moves_only_the_recipe_that_names_it(
+    tmp_path: Path,
+) -> None:
+    """A memory-only pack (no ``detection``) is never proposed for a corpus, so it leaves the
+    recipe of a caller that names no domain alone; a forced ``domain=`` names it and is
+    covered, and the same pack with detection moves every recipe (2026-12-15).
+    """
+    import json
+
+    from chaoscypher_core.services.sources.engine.extraction.domains import (
+        clear_domain_registry_cache,
+    )
+
+    settings = EngineSettings()
+    settings.paths.data_dir = str(tmp_path)
+    folder = tmp_path / "plugins" / "domains"
+    folder.mkdir(parents=True)
+
+    def recipe(pack: dict[str, Any] | None, domain: str | None = None) -> str:
+        for old in folder.glob("*.jsonld"):
+            old.unlink()
+        if pack is not None:
+            (folder / "keepsake.jsonld").write_text(json.dumps(pack), encoding="utf-8")
+        clear_domain_registry_cache()
+        try:
+            return extraction_recipe(settings, domain=domain)
+        finally:
+            clear_domain_registry_cache()
+
+    pack: dict[str, Any] = {
+        "name": "keepsake",
+        "description": "Facts kept from a chat",
+        "role": "pack",
+        "extends": "core",
+        "templates": {
+            "edge_templates": [
+                {"name": "treasures", "description": "keeps it dear", "two_endpoints_only": True}
+            ]
+        },
+    }
+    detected = {
+        **pack,
+        "detection": {"keywords": {"main": {"terms": ["keepsake"], "weight": 1.0}}},
+    }
+    base = recipe(None)
+    assert recipe(pack) == base
+    assert recipe(pack, domain="keepsake") != recipe(None, domain="keepsake")
+    assert recipe(detected) != base
 
 
 @pytest.mark.parametrize("field", ["llm_backoff_max_seconds", "llm_healthy_pause_seconds"])

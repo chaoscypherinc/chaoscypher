@@ -108,16 +108,26 @@ class RelinkReport:
         setattr(self, field, getattr(self, field) + 1)
 
 
+def _waiting(counts: Counter[LinkView]) -> tuple[int, str]:
+    """How many memories are not linked yet, and the line naming one count per state."""
+    waiting = sum(n for view, n in counts.items() if view not in _LINKED_VIEWS)
+    return waiting, (
+        f"Not linked yet: {waiting} ({counts[LinkView.PENDING]} pending, "
+        f"{counts[LinkView.LINKING]} linking now, {counts[LinkView.INTERRUPTED]} interrupted, "
+        f"{counts[LinkView.NO_MODEL]} no model, {counts[LinkView.FAILED]} failed)"
+    )
+
+
+def not_linked_line(views: Iterable[LinkView]) -> str | None:
+    """The memory tools' line of the memories not linked yet (``digest``, ``facts``); None for none."""
+    waiting, line = _waiting(Counter(views))
+    return line if waiting else None
+
+
 def counts_line(views: Iterable[LinkView]) -> str:
     """The dry run's line: how many memories are not linked yet, one count per state."""
     counts = Counter(views)
-    waiting = sum(n for view, n in counts.items() if view not in _LINKED_VIEWS)
-    return (
-        f"Not linked yet: {waiting} ({counts[LinkView.PENDING]} pending, "
-        f"{counts[LinkView.LINKING]} linking now, {counts[LinkView.INTERRUPTED]} interrupted, "
-        f"{counts[LinkView.NO_MODEL]} no model, {counts[LinkView.FAILED]} failed). "
-        f"Linked empty: {counts[LinkView.LINKED_EMPTY]}."
-    )
+    return f"{_waiting(counts)[1]}. Linked empty: {counts[LinkView.LINKED_EMPTY]}."
 
 
 def memory_views(engine: Engine) -> list[tuple[LinkRow, LinkView]]:
@@ -186,5 +196,6 @@ __all__ = [
     "counts_line",
     "due",
     "memory_views",
+    "not_linked_line",
     "relink_pending",
 ]

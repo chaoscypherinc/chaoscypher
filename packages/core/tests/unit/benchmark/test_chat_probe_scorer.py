@@ -1844,3 +1844,32 @@ def test_an_alias_can_count_only_where_the_context_never_names_him() -> None:
         q,
     )
     assert ok, why
+
+
+def test_a_month_named_from_a_context_date_is_supported() -> None:
+    """An answer reading 'June' off '[user 2026-06-03]' is grounded (recall run 1, q21).
+
+    The month's name is the date's own reading, not a name from memory; a
+    month no date in the context holds is still unsupported.
+    """
+    dated = "[user 2026-06-03] We moved to Bristol.\n[user 2026-08-12] Kai was born."
+    q = _q(question="When did I move?", answer_terms=["June"], gold_entities=[])
+    ok, why = cp.answers_from_graph(_rec("You moved in June 2026.", context_text=dated), q)
+    assert ok, why
+    assert cp.context_holds_the_answer(dated, q)[0]
+    ok, why = cp.no_unsupported_names(
+        _rec("You moved in June, and Kai came in August.", context_text=dated), q
+    )
+    assert ok, why
+    ok, why = cp.no_unsupported_names(_rec("You moved in March.", context_text=dated), q)
+    assert not ok and "March" in why
+
+
+def test_the_benchmark_reference_names_the_current_scorer_version() -> None:
+    """The public reference's 'currently N' follows the constant (it said 8 under v10)."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[5]
+    doc = root / "packages/docs/docs/reference/extraction-benchmark.md"
+    line = f"- `scorer_version` — currently `{cp.CHAT_PROBE_SCORER_VERSION}`."
+    assert line in doc.read_text(encoding="utf-8").splitlines()

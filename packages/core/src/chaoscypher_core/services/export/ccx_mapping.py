@@ -37,12 +37,6 @@ from typing import Any
 from chaoscypher_core.services.export import ccx_identity
 
 
-# Reserved JSON-LD keys on a node object that a simple-edge predicate must not
-# overwrite. A simple edge whose label collides with one of these (or with an
-# existing node property of the same name) is reified into a ``ccx:Relationship``
-# resource instead of being attached as a bare top-level key.
-RESERVED_KEYS = {"@id", "@type", "@context", "name", "source"}
-
 # Node key carrying the node's template as an object reference. ``cc`` is the
 # Chaos Cypher prefix every package context binds, so the key is a valid
 # compact IRI. Extraction assigns most nodes to one generic *system* template
@@ -50,6 +44,17 @@ RESERVED_KEYS = {"@id", "@type", "@context", "name", "source"}
 # the specific term, and this reference lets the importer bind the node to
 # its template as well, instead of collapsing one into the other.
 TEMPLATE_REF_KEY = "cc:template"
+
+# Structural keys of a node object: the spec's reserved keys (ccx-format §4:
+# "Producers must not let free-form properties shadow the reserved keys
+# @id, @type, @context, name, source") plus :data:`TEMPLATE_REF_KEY`. The one
+# set both sides use: the exporter never writes a free-form property or a
+# bare simple-edge predicate under one of these (a colliding predicate is
+# reified into a ``ccx:Relationship``), and the importer never reads one back
+# as a property or an edge.
+RESERVED_KEYS: frozenset[str] = frozenset(
+    {"@id", "@type", "@context", "name", "source", TEMPLATE_REF_KEY}
+)
 
 # Sentinel the exporter swaps for the real full-text asset path once it has
 # written the text asset into the package. Mapping is pure, so it cannot know
@@ -104,7 +109,8 @@ def node_to_jsonld(node: dict, templates_by_id: dict[str, dict]) -> dict:
     falling back to the template name, then to ``"ccx:Entity"``. When the node
     has a template it is also referenced through ``cc:template`` (see
     :data:`TEMPLATE_REF_KEY`). Domain ``properties`` are spread as terms but
-    never overwrite the reserved ``@id`` / ``@type`` / ``name`` keys (those win).
+    never take a reserved key (:data:`RESERVED_KEYS`); such a property is not
+    written.
 
     Args:
         node: A GraphNode dict (``id, ccx_iri?, label, entity_type,
@@ -130,6 +136,12 @@ def node_to_jsonld(node: dict, templates_by_id: dict[str, dict]) -> dict:
     if template is not None:
         obj[TEMPLATE_REF_KEY] = {"@id": ccx_identity.mint_iri("template", template["id"])}
     for key, value in (node.get("properties") or {}).items():
+        # A property named like a structural key must not shadow it (spec
+        # §4): ``source`` / ``@context`` would otherwise be written as the
+        # node's own top-level key. CCX defines no escaped form for such a
+        # property, so it does not travel.
+        if key in RESERVED_KEYS:
+            continue
         obj.setdefault(key, value)
     return obj
 

@@ -923,17 +923,20 @@ async def reextract_source(
 
     - ``committed`` → atomic delete-graph-artifacts + reset to
       ``indexed`` + re-extract.
-    - ``error`` (after any post-INDEXING stage) → reset to ``indexed``,
-      clear payload, re-extract.
+    - ``error`` whose failed stage is ``extraction`` / ``commit`` /
+      ``after_commit`` → reset to ``indexed``, clear payload, re-extract.
     - ``indexed`` / ``extracted`` / ``extracting`` / ``mcp_extracting`` /
       ``committing`` → forcibly reset to ``indexed``, clear payload,
       re-extract.
 
     Rejected:
 
-    - ``pending`` / ``indexing`` → 400; the source has not produced any
-      extraction artifact yet, so a re-extract is not meaningful — wait
-      for indexing to complete (or use the regular extraction trigger).
+    - ``pending`` / ``indexing`` / ``vision_pending`` /
+      ``awaiting_confirmation`` → 400; the source has no extraction to
+      re-run yet — wait for indexing to complete (or confirm the domain).
+    - ``error`` from ``indexing`` / ``url_fetch`` / an unknown stage → 400;
+      there are no complete chunks, so use ``/retry`` (restarts at
+      ``pending``).
 
     **Optional body (added 2026-08-04).** Send any subset of
     ``auto_analyze``, ``enable_normalization``, ``enable_vision``,

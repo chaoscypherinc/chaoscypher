@@ -49,7 +49,7 @@ logger = structlog.get_logger(__name__)
     type=click.Choice(["full", "memory"]),
     default=None,
     help="Tool profile to serve (default: from settings, usually 'full'); "
-    "'memory' serves the five memory tools only",
+    "'memory' serves the memory tools only",
 )
 @click.option(
     "--server-extraction",

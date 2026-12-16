@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
@@ -106,8 +107,15 @@ def list_sites(output_format: str, database: str) -> None:
         pages = f"{progress.done} of {progress.total}"
         if progress.gone:
             pages += f" ({progress.gone} gone)"
+        # A title comes from the remote page and an address may hold ``[...]``:
+        # neither is Rich markup.
         table.add_row(
-            s["id"], s["title"], s["url"], pages, s["status"], _when(s["last_checked_at"])
+            s["id"],
+            escape(s["title"]),
+            escape(s["url"]),
+            pages,
+            s["status"],
+            _when(s["last_checked_at"]),
         )
     console.print(table)
 
@@ -123,7 +131,7 @@ def show_site(site_ref: str, database: str) -> None:
 
     ctx = get_context(database_name=database)
     record = _require_site(ctx, site_ref)
-    console.print(f"[bold]{record['title']}[/bold]  {record['url']}")
+    console.print(f"[bold]{escape(record['title'])}[/bold]  {escape(record['url'])}")
     found_by = record["discovery_method"]
     method = DiscoveryMethod(found_by).label if found_by else "-"
     console.print(
@@ -131,9 +139,9 @@ def show_site(site_ref: str, database: str) -> None:
         f"[dim]Found by:[/dim] {method}  [dim]Checked:[/dim] {_when(record['last_checked_at'])}"
     )
     if record["error_message"]:
-        console.print(f"[red]{record['error_message']}[/red]")
-    console.print(progress_line(record, site_progress(ctx, record["id"])))
-    console.print(left_out_line(record), soft_wrap=True)
+        console.print(f"[red]{escape(record['error_message'])}[/red]")
+    console.print(escape(progress_line(record, site_progress(ctx, record["id"]))))
+    console.print(escape(left_out_line(record)), soft_wrap=True)
 
     pages = ctx.storage_adapter.list_site_pages(record["id"], ctx.database_name)
     if not pages:
@@ -148,7 +156,7 @@ def show_site(site_ref: str, database: str) -> None:
             status += " [yellow](gone from site)[/yellow]"
         if site_leaves_out(record, page["origin_url"]):
             status += " [dim](left out, not checked for updates)[/dim]"
-        table.add_row(page["origin_url"] or page["title"] or "", status, page["id"])
+        table.add_row(escape(page["origin_url"] or page["title"] or ""), status, page["id"])
     console.print()
     console.print(table)
 
@@ -222,7 +230,7 @@ def refresh_site(
     record = _require_site(ctx, site_ref)
     if refresh_blocked(record):
         console.print(
-            f"[yellow]{record['title']} is already being imported or checked "
+            f"[yellow]{escape(record['title'])} is already being imported or checked "
             f"(status: {record['status']}).[/yellow]"
         )
         sys.exit(1)
@@ -241,11 +249,11 @@ def refresh_site(
     if quick is not None:
         overrides["extraction_depth"] = "quick" if quick else "full"
     options = dataclasses.replace(SitePageOptions.stored(record["options"]), **overrides)
-    console.print(f"Checking [bold]{record['title']}[/bold] for updates.")
+    console.print(f"Checking [bold]{escape(record['title'])}[/bold] for updates.")
     if back:
-        console.print(brought_back_line(back), soft_wrap=True)
+        console.print(escape(brought_back_line(back)), soft_wrap=True)
     if record["excluded_pages"]:
-        console.print(left_out_line(record), soft_wrap=True)
+        console.print(escape(left_out_line(record)), soft_wrap=True)
     with CLISourceProcessingService(ctx) as service:
         code = run_site(service, console, record, options, refresh=True)
     if code:
@@ -273,7 +281,7 @@ def delete_site(site_ref: str, delete_pages: bool, yes: bool, database: str) -> 
     record = _require_site(ctx, site_ref)
     if refresh_blocked(record):
         console.print(
-            f"[yellow]{record['title']} is being imported or checked "
+            f"[yellow]{escape(record['title'])} is being imported or checked "
             f"(status: {record['status']}); delete it once that run ends.[/yellow]"
         )
         sys.exit(1)
@@ -291,7 +299,7 @@ def delete_site(site_ref: str, delete_pages: bool, yes: bool, database: str) -> 
             # The site row goes next: its pages are not written to its list.
             delete_source_cascade(ctx, page["id"], leave_out_of_site=False)
     ctx.storage_adapter.delete_site(record["id"], ctx.database_name)
-    console.print(f"[green]Deleted[/green] {what}.")
+    console.print(f"[green]Deleted[/green] {escape(what)}.")
 
 
 __all__ = ["site"]

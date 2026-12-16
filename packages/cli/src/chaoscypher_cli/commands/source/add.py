@@ -156,9 +156,11 @@ def _validate_file(file_path: Path, settings: Any, console: Any) -> None:
     from chaoscypher_core.services.sources.loaders.factory import get_loader_registry
 
     registry = get_loader_registry(settings)
-    supported = set(registry.list_supported_extensions())
 
-    if file_path.suffix.lower() not in supported:
+    # The registry's own lookup, not ``Path.suffix``: ``docs.tar.gz`` has the
+    # suffix ``.gz``, which no loader registers, while ``.tar.gz`` is one.
+    if registry.get_loader(str(file_path)) is None:
+        supported = registry.list_supported_extensions()
         console.print(f"[red]Unsupported file type:[/red] {file_path.suffix}")
         console.print(f"Supported: {', '.join(sorted(supported))}")
         sys.exit(1)
@@ -200,9 +202,10 @@ def _expand_inputs(
             if p.is_dir():
                 # Expand directory to supported files (non-recursive)
                 registry = get_loader_registry(settings)
-                supported = set(registry.list_supported_extensions())
                 dir_files = sorted(
-                    f for f in p.iterdir() if f.is_file() and f.suffix.lower() in supported
+                    f
+                    for f in p.iterdir()
+                    if f.is_file() and registry.get_loader(str(f)) is not None
                 )
                 if not dir_files:
                     console.print(f"[yellow]No supported files in:[/yellow] {p}")

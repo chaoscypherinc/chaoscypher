@@ -179,6 +179,9 @@ _NON_PAGE_SUFFIXES = (
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 # An llms.txt is Markdown; an HTML answer is a single-page app's shell, not the file.
 _LLMS_TYPES = frozenset({"", "text/plain", "text/markdown", "text/x-markdown"})
+#: A sitemap answered with one of these is not there: it lists nothing, and
+#: that is a complete answer (not a failed read).
+_ABSENT_STATUSES = frozenset({404, 410})
 
 
 def _safe_clean(url: str) -> str | None:
@@ -420,10 +423,12 @@ class _Discovery:
 
     async def from_sitemaps(self) -> list[SitePage]:
         """Method 2: robots.txt ``Sitemap:`` lines and ``sitemap.xml``, through their indexes."""
-        queue = [
-            *self.robots.sitemaps,
-            self.scope.document_url("sitemap.xml"),
-            f"{self.scope.origin}/sitemap.xml",
+        # (url, listed): robots.txt ``Sitemap:`` lines and index children are
+        # listed; the two ``sitemap.xml`` addresses are only guesses.
+        queue: list[tuple[str, bool]] = [
+            *((url, True) for url in self.robots.sitemaps),
+            (self.scope.document_url("sitemap.xml"), False),
+            (f"{self.scope.origin}/sitemap.xml", False),
         ]
         fetched: set[str] = set()
         pages: list[SitePage] = []
@@ -431,22 +436,38 @@ class _Discovery:
             if len(fetched) >= self.max_sitemaps:
                 self.left_unread = True  # documents still waiting: not every page is listed
                 break
-            candidate = _safe_clean(queue.pop(0))
+            raw, listed = queue.pop(0)
+            candidate = _safe_clean(raw)
             if candidate is None or candidate in fetched or not self.scope.same_origin(candidate):
                 continue  # a sitemap on another host is never followed
             fetched.add(candidate)
             response = await self.fetch(candidate)
             if response is None or response.status_code != 200:
+                status = response.status_code if response is not None else None
+                if listed and status not in _ABSENT_STATUSES:
+                    self._sitemap_unread(candidate, status=status)
                 continue
             if not self.scope.same_origin(response.final_url):
                 continue
-            page_urls, children = await asyncio.to_thread(
-                parse_sitemap, response.body, max_bytes=self.max_bytes
-            )
+            parsed = await asyncio.to_thread(parse_sitemap, response.body, max_bytes=self.max_bytes)
+            if parsed is None:
+                if listed:
+                    self._sitemap_unread(candidate, status=response.status_code)
+                continue
+            page_urls, children = parsed
             pages.extend(self.admit_pages([(url, "") for url in page_urls]))
-            queue.extend(children)
+            queue.extend((child, True) for child in children)
         self.seen.clear()
         return pages
+
+    def _sitemap_unread(self, url: str, *, status: int | None) -> None:
+        """A listed sitemap could not be read: the listing is partial, not complete.
+
+        Marking it ``left_unread`` makes the manifest ``capped``, so a refresh
+        does not read the pages only that sitemap listed as gone from the site.
+        """
+        logger.warning("site_sitemap_unreadable", url=url, status=status)
+        self.left_unread = True
 
     async def _crawled_page(
         self, response: RawResponse | None, listed: set[str]
@@ -545,7 +566,10 @@ def _validated_start(url: str) -> str:
             SSRF policy (resolves to a private, loopback or metadata address,
             or does not resolve).
     """
-    cleaned = _safe_clean(url) if urlsplit(url.strip()).scheme in {"http", "https"} else None
+    try:
+        cleaned = _safe_clean(url) if urlsplit(url.strip()).scheme in {"http", "https"} else None
+    except ValueError:  # ``http://[oops``: no URL at all
+        cleaned = None
     if cleaned is None or not urlsplit(cleaned).hostname:
         msg = "A site address must be an absolute http(s) URL."
         raise ValidationError(msg, field="url")

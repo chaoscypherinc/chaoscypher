@@ -18,7 +18,7 @@ blocks read it (``graphrag_blocks.first_sentence``).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +29,7 @@ from chaoscypher_core.services.workflows.tools.engine.handlers.graphrag_blocks i
 from chaoscypher_core.services.workflows.tools.engine.memory_render import (
     Provenance,
     ProvenanceKind,
+    join_chunks,
 )
 
 
@@ -64,6 +65,21 @@ def _as_date(value: Any) -> date | None:
         except ValueError:
             return None
     return None
+
+
+def seen_valid_to(edge: Any, only: Collection[str] | None) -> date | None:
+    """The closing date of ``edge`` that a reader of the sources ``only`` may see.
+
+    A fact is closed by a later memory (``closed_by_source_id``); its date and the word
+    "replaced" are that memory's, so a reader of other scopes sees neither and reads the fact
+    as current: the strict choice (owner, privacy first, 2026-12-15), since showing the date
+    would tell when another scope's memory was said. None for every source (``only`` None)
+    is the edge's own ``valid_to``.
+    """
+    valid_to = getattr(edge, "valid_to", None)
+    if valid_to is None or only is None:
+        return valid_to
+    return valid_to if getattr(edge, "closed_by_source_id", None) in only else None
 
 
 def _choose(
@@ -128,11 +144,19 @@ class GraphProvenance:
     source twice reads it once.
     """
 
-    def __init__(self, engine: Engine) -> None:
-        """Read through ``engine``'s ``graph_repository``, ``storage_adapter`` and ``database_name``."""
+    def __init__(self, engine: Engine, *, only: Collection[str] | None = None) -> None:
+        """Read through ``engine``'s ``graph_repository``, ``storage_adapter`` and ``database_name``.
+
+        ``only``: the sources a fact's provenance may come from (its ``by``, dates and
+        sentence), such as the memories of the asked scope, so a fact two scopes state is
+        never quoted from the other one; None for every member. With ``only``, a dated fact's
+        ``valid_from`` is the earliest of the read memories' dates and its closing date shows
+        only when a read memory closed it (:func:`seen_valid_to`).
+        """
         self._graph = engine.graph_repository
         self._storage = engine.storage_adapter
         self._db = engine.database_name
+        self._only = frozenset(only) if only is not None else None
         self._sources: dict[str, dict[str, Any] | None] = {}
         self._edges: dict[str, Provenance] = {}
 
@@ -164,25 +188,58 @@ class GraphProvenance:
         member_ids = list(self._graph.edge_members(edge_id))
         if not member_ids and edge is not None and edge.source_id:
             member_ids = [edge.source_id]  # an edge written before memberships: its home source
+        if self._only is not None:
+            member_ids = [sid for sid in member_ids if sid in self._only]
+            cites = [r for r in cites if r.get("source_id") in self._only]
         members = [(sid, row) for sid in member_ids if (row := self._source(sid)) is not None]
         chosen_id, chosen = _choose(members)
         found = first_sentence([r for r in cites if r.get("source_id") == chosen_id]) or (
             first_sentence(cites)
         )
+        valid_from = edge.valid_from if edge is not None else None
+        if self._only is not None and valid_from is not None:
+            # a dated fact (its earliest statement, supersession's) from the read memories'
+            # dates, never another scope's earlier one; an undated one takes the chosen memory's
+            dated = [
+                d
+                for _, row in members
+                if source_kind(row) == "memory" and (d := _as_date(row.get("valid_from")))
+            ]
+            valid_from = min(dated) if dated else valid_from
         return _provenance(
             chosen,
-            valid_from=edge.valid_from if edge is not None else None,
-            valid_to=edge.valid_to if edge is not None else None,
+            valid_from=valid_from,
+            valid_to=seen_valid_to(edge, self._only),
             sentence=found[0] if found else None,
             chunk_id=(found[1] or None) if found else None,
         )
 
-    def for_chunk(self, chunk_id: str) -> Provenance:
-        """The provenance of a chunk: its source's, with no sentence."""
+    def for_chunk(self, chunk_id: str) -> Provenance | None:
+        """The provenance of a chunk: its source's, with no sentence; None when no source row holds it.
+
+        A chunk left behind by a deleted source is no document and no memory: the renderer skips it.
+        """
         chunk = self._storage.get_chunk(chunk_id, self._db)
         source_id = str((chunk or {}).get("source_id") or "")
         row = self._source(source_id) if source_id else None
-        return _provenance(row, chunk_id=chunk_id)
+        return _provenance(row, chunk_id=chunk_id) if row is not None else None
+
+    def memory_text(self, source_id: str) -> str | None:
+        """A memory's whole text: the text its row keeps, else its chunks joined in order without overlap.
+
+        None when no source row is ``source_id`` or nothing of it is stored.
+        """
+        if self._source(source_id) is None:
+            return None
+        kept = self._storage.get_source_full_text(source_id, self._db)
+        if kept:
+            return kept
+        _, total = self._storage.get_chunks_by_source(source_id, page_size=1)
+        if not total:
+            return None
+        chunks, _ = self._storage.get_chunks_by_source(source_id, page_size=total)
+        ordered = sorted(chunks, key=lambda c: int(c.get("chunk_index") or 0))
+        return join_chunks([str(c.get("content") or "") for c in ordered]) or None
 
 
-__all__ = ["PACK_SOURCE_TYPES", "GraphProvenance", "source_kind"]
+__all__ = ["PACK_SOURCE_TYPES", "GraphProvenance", "seen_valid_to", "source_kind"]

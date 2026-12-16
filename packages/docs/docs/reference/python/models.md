@@ -464,6 +464,7 @@ Result from Engine.process_document() and Engine.add_document().
 **Attributes:**
 
 - `edges`: `list[str]`
+- `fact_counts`: `dict[str, Any] | None`
 - `followups_complete`: `bool`
 - `model_config`
 - `nodes`: `list[str]`
@@ -830,3 +831,16 @@ projection may not read it) is not: it reads as a document.
 | Parameter | Type | Description |
 |---|---|---|
 | `row` | `Mapping[str, Any] \| object` |  |
+
+### `scope_name(value: object) -> str | None`
+
+A memory scope's name as every path files and reads it: the string without its outer spaces.
+
+The one rule for a scope name (`remember`'s `scope`, each name the reading tools
+take, a pack import's `memoryScope`), so a name filed with a stray space is read by
+the same name. None for a blank or for a value that is no string; each caller decides
+what that means (`remember`: no scope; the reading tools: refused).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `value` | `object` |  |

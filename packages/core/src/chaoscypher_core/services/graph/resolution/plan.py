@@ -146,6 +146,14 @@ def _keep(
     from chaoscypher_core.services.sources.engine.deduplication import name_identity
 
     ordered = sorted(members, key=lambda m: member_order(by_id[m]))
+    if all(name_identity.name_record(by_id[m]).as_written for m in ordered):
+        # memory fact nodes under one name: the most specific type keeps it (review item 13)
+        top = max(name_identity.fact_type_rank(str(by_id[m].get("type") or "")) for m in ordered)
+        ordered = [
+            m
+            for m in ordered
+            if name_identity.fact_type_rank(str(by_id[m].get("type") or "")) == top
+        ]
     candidates = [survivor_candidate(by_id[m], support=degree.get(m, 0)) for m in ordered]
     return ordered[name_identity.pick_survivor(candidates, conventions)]
 

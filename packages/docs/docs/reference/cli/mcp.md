@@ -19,7 +19,7 @@ chaoscypher mcp [OPTIONS]
 |--------|-------------|
 | `--database, -d` | Database name (default: from settings) |
 | `--mode, -m` | Tool access mode: `read` or `write` (default: from settings, usually `read`) |
-| `--profile, -p` | Tool profile to serve: `full` or `memory` (default: from settings, usually `full`); `memory` serves the memory tools only: `recall`, `list_memories` and `digest` in read mode, plus `remember` and `forget` in write mode |
+| `--profile, -p` | Tool profile to serve: `full` or `memory` (default: from settings, usually `full`); `memory` serves the memory tools only: `recall`, `list_memories`, `digest` and `facts` in read mode, plus `remember` and `forget` in write mode |
 | `--server-extraction` | Use server-side LLM for extraction instead of client-driven |
 | `--help` | Show help message |
 

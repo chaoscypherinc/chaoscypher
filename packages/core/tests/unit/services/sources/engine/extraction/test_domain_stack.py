@@ -67,6 +67,13 @@ _SHIPPED_PACKS = sorted(
 )  # fmt: skip
 """The shipped packs, by file name (checked against the registry below)."""
 
+SHIPPED_PACK_NAMES = frozenset({
+    "biographical", "cybersecurity", "design", "educational", "financial", "historical",
+    "intelligence", "investigation", "legal", "literary", "medical", "news", "personal",
+    "philosophical", "political", "reference", "scientific", "technical", "theological",
+})  # fmt: skip
+"""The packs Core ships, written out: a pack file deleted or added by accident fails here."""
+
 
 @pytest.fixture(scope="module")
 def registry() -> DomainRegistry:
@@ -285,7 +292,21 @@ def test_floor_plus_literary_renders_within_7900_and_12500_characters(
 
 def test_the_shipped_packs_are_the_registered_packs(registry: DomainRegistry) -> None:
     assert _packs(registry) == _SHIPPED_PACKS
-    assert len(_SHIPPED_PACKS) == 18
+    assert set(_SHIPPED_PACKS) == SHIPPED_PACK_NAMES
+
+
+def test_the_personal_pack_is_never_detected_for_a_document(registry: DomainRegistry) -> None:
+    """``personal`` is chosen by name (``mcp.memory.packs``): it declares no detection, so
+    even a chat full of its own labels' words proposes no pack from it.
+    """
+    text = (
+        "User: I live in Porto and work as a nurse. I'm allergic to penicillin, my rent is "
+        "950 a month and I'm saving for a bike. I love cycling and I believe in kindness.\n"
+    ) * 20
+    assert "detection" not in registry.get_domain("personal").config
+    ranked = [d.name for d, _ in registry.rank_domains(text, "chat.txt")]
+    assert "personal" not in ranked
+    assert "personal" not in registry.propose_packs(text, "chat.txt").packs
 
 
 @pytest.mark.parametrize("pack", _SHIPPED_PACKS)
@@ -327,14 +348,13 @@ def test_a_plan_input_the_prompts_do_not_render_fails_loudly(
 def test_prompt_contributions_are_reported(registry: DomainRegistry, tmp_path: Path) -> None:
     """Every pack's contribution per pass is measured and written out; the report mark is not a limit."""
     rows = pack_contribution_table(registry)
-    assert [name for name, *_ in rows] == _packs(registry)
-    assert len(rows) == 18
+    assert [name for name, *_ in rows] == _packs(registry) == _SHIPPED_PACKS
     for name, p1, p2 in rows:
         assert p1 > 0 and p2 > 0, name
     table = tmp_path / "pack_contribution.md"
     table.write_text(format_contribution_table(rows), encoding="utf-8")
     body = table.read_text(encoding="utf-8").splitlines()[2:]
-    assert len(body) == 18
+    assert len(body) == len(_SHIPPED_PACKS)
 
 
 def test_prompt_contribution_has_one_entry_per_pack(registry: DomainRegistry) -> None:

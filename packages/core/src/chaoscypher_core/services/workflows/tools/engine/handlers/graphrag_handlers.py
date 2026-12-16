@@ -3090,18 +3090,15 @@ class GraphRAGToolHandlers:
         limit: int | None = None,
         seed_limit: int = 10,
         source_ids: list[str] | None = None,
-        router: str | None = None,
         attested_only: bool = False,
     ) -> dict[str, Any]:
         """The retrieval pipeline's result in its shape, annotated, without ``context_text``.
 
-        What :meth:`graphrag_search` renders for the chat model and what the
-        memory tools render in their own shapes (spec 2026-10-20 decision 4):
-        one pipeline call, one lever scope (:meth:`lever_scope`), the
-        evidence and the markers annotated here. ``router`` overrides
-        ``GraphRAGSettings.router`` for this call alone (``rules`` makes no
-        chat call). The caller that renders must do so inside its own scope,
-        as :meth:`graphrag_search` does, since the levers are read then too.
+        What :meth:`graphrag_search` renders for the chat model (spec
+        2026-10-20 decision 4): one pipeline call, one lever scope
+        (:meth:`lever_scope`), the evidence and the markers annotated here.
+        The caller that renders must do so inside its own scope, as
+        :meth:`graphrag_search` does, since the levers are read then too.
         ``attested_only``: :meth:`_graphrag_search_pipeline`.
         """
         result = await self._graphrag_search_pipeline(
@@ -3109,7 +3106,6 @@ class GraphRAGToolHandlers:
             limit=limit,
             seed_limit=seed_limit,
             source_ids=source_ids,
-            router=router,
             attested_only=attested_only,
         )
         if isinstance(result, dict) and result.get("success", True):
@@ -3184,7 +3180,6 @@ class GraphRAGToolHandlers:
         limit: int | None = None,
         seed_limit: int = 10,
         source_ids: list[str] | None = None,
-        router: str | None = None,
         *,
         attested_only: bool = False,
     ) -> dict[str, Any]:
@@ -3207,7 +3202,6 @@ class GraphRAGToolHandlers:
                 ``chunk_limit`` (:attr:`levers`) when None.
             seed_limit: Maximum seed entities for PPR.
             source_ids: Optional source scope filter.
-            router: A router mode for this call alone (``rules``: no chat call); None: the settings'.
             attested_only: Every graph node (seed, PageRank's graph, neighbour)
                 must be attested by a source of ``source_ids``: a scope that
                 came from document tags. False keeps a plain source scope's
@@ -3221,7 +3215,7 @@ class GraphRAGToolHandlers:
         with collect_retrieval_faults() as faults:
             self._check_index_ready()
             result = await self._pipeline_steps(
-                query, limit, seed_limit, source_ids, router, attested_only=attested_only
+                query, limit, seed_limit, source_ids, attested_only=attested_only
             )
         result["retrieval_stats"]["faults"] = list(faults)
         if faults:
@@ -3234,7 +3228,6 @@ class GraphRAGToolHandlers:
         limit: int | None,
         seed_limit: int,
         source_ids: list[str] | None,
-        router: str | None = None,
         *,
         attested_only: bool = False,
     ) -> dict[str, Any]:
@@ -3262,7 +3255,7 @@ class GraphRAGToolHandlers:
 
         # Step 2b: the question's shape (rules, then the model when they abstain); its levers
         # apply from the graph context on (the caller, graphrag_search, resets them)
-        decision = await self._decide_shape(query, seeds, router=router)
+        decision = await self._decide_shape(query, seeds)
         stats["shape"] = decision.shape.value
         stats["shape_reason"] = decision.reason
         stats["shape_source"] = decision.source
@@ -3374,12 +3367,8 @@ class GraphRAGToolHandlers:
             record_retrieval_fault("shape_levers")
             return self._graphrag
 
-    async def _decide_shape(
-        self, query: str, seeds: list[tuple[str, float]], *, router: str | None = None
-    ) -> ShapeDecision:
+    async def _decide_shape(self, query: str, seeds: list[tuple[str, float]]) -> ShapeDecision:
         """The question's shape: the rules over its named seeds and relation words, then the router.
-
-        ``router`` overrides ``GraphRAGSettings.router`` for this call.
 
         The rules (:func:`classify_by_rules`) count the seeds the question
         names (:meth:`_named_seed_count`) and the relations its words name
@@ -3404,6 +3393,4 @@ class GraphRAGToolHandlers:
             named_seeds=self._named_seed_count(query, nodes),
             relations=self._question_relations(query),
         )
-        return await route(
-            query, mode=router or self._graphrag.router, rules=rules, chat=self._router_chat()
-        )
+        return await route(query, mode=self._graphrag.router, rules=rules, chat=self._router_chat())

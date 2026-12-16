@@ -100,8 +100,11 @@ async def score_source(
     **Errors:**
     - 404: Source not found
     """
-    result = service.score_source(
-        source_id, include_details=False, force_recalculate=force_recalculate
+    result = await asyncio.to_thread(
+        service.score_source,
+        source_id,
+        include_details=False,
+        force_recalculate=force_recalculate,
     )
     return raise_if_not_found(result, f"Source {source_id} not found")
 
@@ -137,8 +140,11 @@ async def score_source_details(
     **Errors:**
     - 404: Source not found
     """
-    result = service.score_source(
-        source_id, include_details=True, force_recalculate=force_recalculate
+    result = await asyncio.to_thread(
+        service.score_source,
+        source_id,
+        include_details=True,
+        force_recalculate=force_recalculate,
     )
     return raise_if_not_found(result, f"Source {source_id} not found")
 

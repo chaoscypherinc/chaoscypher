@@ -16,13 +16,16 @@ directly in an ``async def`` handler that work blocks the event loop for the
 whole cortex process.
 """
 
+import ast
 import asyncio
+import inspect
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
+from chaoscypher_cortex.features.quality import api as quality_api
 from chaoscypher_cortex.features.quality.api import (
     analyze_sources,
     analyze_sources_get,
@@ -665,3 +668,89 @@ class TestAnalysisHandlersOffloadBlockingWork:
             await compare_domains(_="test-user", service=mock_service)
 
         assert offloaded == ["compare_domains"]
+
+    @pytest.mark.asyncio
+    async def test_score_source_offloads_to_thread(self) -> None:
+        """A cache miss / ``force_recalculate`` loads, scores and writes a source."""
+        mock_service = MagicMock()
+        mock_service.score_source.return_value = _source_score()
+
+        patcher, offloaded = _record_offloads()
+        with patcher:
+            await score_source(
+                _="test-user",
+                source_id="src-1",
+                service=mock_service,
+                force_recalculate=True,
+            )
+
+        assert offloaded == ["score_source"]
+        mock_service.score_source.assert_called_once_with(
+            "src-1", include_details=False, force_recalculate=True
+        )
+
+    @pytest.mark.asyncio
+    async def test_score_source_details_offloads_to_thread(self) -> None:
+        """The detail view always scores every entity and relationship."""
+        mock_service = MagicMock()
+        mock_service.score_source.return_value = _source_score()
+
+        patcher, offloaded = _record_offloads()
+        with patcher:
+            await score_source_details(
+                _="test-user",
+                source_id="src-1",
+                service=mock_service,
+                force_recalculate=False,
+            )
+
+        assert offloaded == ["score_source"]
+        mock_service.score_source.assert_called_once_with(
+            "src-1", include_details=True, force_recalculate=False
+        )
+
+
+def _route_handlers() -> list[ast.AsyncFunctionDef | ast.FunctionDef]:
+    """Every function in quality/api.py decorated with ``@router.<method>(...)``."""
+    tree = ast.parse(inspect.getsource(quality_api))
+    handlers: list[ast.AsyncFunctionDef | ast.FunctionDef] = []
+    for node in tree.body:
+        if not isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef):
+            continue
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "router"
+            ):
+                handlers.append(node)
+                break
+    return handlers
+
+
+@pytest.mark.unit
+def test_every_quality_route_offloads_its_service_call() -> None:
+    """No route in quality/api.py calls ``QualityService`` inline on the event loop.
+
+    Every service method does blocking SQLite I/O (and some write the score
+    cache, which can wait on the writer lock). A handler must hand the bound
+    method to ``asyncio.to_thread`` instead of calling it: ``service.x(...)``
+    anywhere in a route body is a failure.
+    """
+    handlers = _route_handlers()
+    assert len(handlers) >= 8, [h.name for h in handlers]
+
+    inline: list[str] = []
+    for handler in handlers:
+        assert isinstance(handler, ast.AsyncFunctionDef), f"{handler.name} must be async"
+        for call in ast.walk(handler):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "service"
+            ):
+                inline.append(f"{handler.name}: service.{call.func.attr}(...)")
+
+    assert inline == [], inline

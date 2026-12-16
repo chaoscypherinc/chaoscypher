@@ -34,18 +34,9 @@ import hashlib
 from datetime import date
 from typing import Any
 
+from chaoscypher_core.models import scope_name
 from chaoscypher_core.services.export import ccx_identity, ccx_mapping
 
-
-# Reserved JSON-LD keys that are never node properties or simple-edge
-# predicates. Mirrors ``ccx_mapping.RESERVED_KEYS`` plus ``@context`` so the
-# inverse mapping never treats framing/structural keys as domain data.
-_RESERVED_KEYS = {"@id", "@type", "@context", "name", "source"}
-
-# Mirrors ``ccx_mapping.TEMPLATE_REF_KEY``: the node's template as an object
-# reference. Reserved so it is neither a property nor a plain-triple edge.
-_TEMPLATE_REF_KEY = "cc:template"
-_RESERVED_KEYS.add(_TEMPLATE_REF_KEY)
 
 # The relationship-resource terms the exporter writes — stripped before the
 # remaining terms are collected as edge ``properties``.
@@ -123,7 +114,7 @@ def jsonld_entity_to_node(obj: dict) -> tuple[str, dict]:
 
     properties: dict[str, Any] = {}
     for key, value in obj.items():
-        if key in _RESERVED_KEYS:
+        if key in ccx_mapping.RESERVED_KEYS:
             continue
         # Object references (single or list) are simple edges, not properties.
         if _is_object_ref(value):
@@ -132,7 +123,7 @@ def jsonld_entity_to_node(obj: dict) -> tuple[str, dict]:
             continue
         properties[key] = value
 
-    template_ref = obj.get(_TEMPLATE_REF_KEY)
+    template_ref = obj.get(ccx_mapping.TEMPLATE_REF_KEY)
     template_iri = template_ref.get("@id") if isinstance(template_ref, dict) else None
 
     kwargs: dict[str, Any] = {
@@ -224,7 +215,7 @@ def plain_triples_to_edges(obj: dict) -> list[dict]:
     subject_iri = obj["@id"]
     edges: list[dict] = []
     for predicate, value in obj.items():
-        if predicate in _RESERVED_KEYS:
+        if predicate in ccx_mapping.RESERVED_KEYS:
             continue
         refs: list[dict] = []
         if _is_object_ref(value):
@@ -306,13 +297,19 @@ def source_provenance(rec: dict) -> dict[str, str]:
 
     Reads :data:`ccx_mapping.SOURCE_PROVENANCE_TERMS` (``sourceType``, and a
     memory's ``memoryBy`` / ``memoryScope`` / ``validFrom``) back to their
-    ``sources`` columns; an absent or empty term is left out.
+    ``sources`` columns; an absent or empty term is left out. ``memoryScope`` is read by
+    the scope-name rule every memory path files by (:func:`~chaoscypher_core.models.scope_name`:
+    outer spaces dropped, a blank one no scope), so an imported scope is recalled by the
+    same name as one remembered on the spot.
     """
-    return {
-        column: str(rec[term])
-        for column, term in ccx_mapping.SOURCE_PROVENANCE_TERMS
-        if isinstance(rec.get(term), str) and rec[term]
-    }
+    out: dict[str, str] = {}
+    for column, term in ccx_mapping.SOURCE_PROVENANCE_TERMS:
+        value = rec.get(term)
+        if column == "memory_scope":
+            value = scope_name(value)
+        if isinstance(value, str) and value:
+            out[column] = value
+    return out
 
 
 def edge_reference_key(ref: Any) -> tuple[str, str, str] | None:

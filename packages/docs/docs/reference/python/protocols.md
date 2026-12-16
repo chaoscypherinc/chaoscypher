@@ -1078,7 +1078,7 @@ Returns:
 |---|---|---|
 | `template_ids` | `list[str] \| None` |  |
 
-#### `list_edges(source_node_id: str | None = None, target_node_id: str | None = None, source_ids: list[str] | None = None, skip: int = 0, limit: int = 100, include_disabled_sources: bool = False, minimal: bool = False, with_nodes: bool = False) -> list[Edge] | list[EdgeWithNodes]`
+#### `list_edges(source_node_id: str | None = None, target_node_id: str | None = None, source_ids: list[str] | None = None, skip: int = 0, limit: int = 100, include_disabled_sources: bool = False, minimal: bool = False, with_nodes: bool = False, after_id: str | None = None) -> list[Edge] | list[EdgeWithNodes]`
 
 List edges, optionally filtered by source/target node or source document.
 
@@ -1092,6 +1092,9 @@ Args:
     minimal: If True, only load essential fields
     with_nodes: If True, batch-load source_node and target_node for each edge
                 and return EdgeWithNodes instances.
+    after_id: Keyset cursor: only edges whose id sorts after it (`""`
+        for the first page). Pages are in id order; a read of every page
+        goes through `pages_by_id`, never `skip`.
 
 Returns:
     List of Edge objects, or EdgeWithNodes when with_nodes=True.
@@ -1106,6 +1109,7 @@ Returns:
 | `include_disabled_sources` | `bool` |  |
 | `minimal` | `bool` |  |
 | `with_nodes` | `bool` |  |
+| `after_id` | `str \| None` |  |
 
 #### `list_edges_by_node(node_ids: Sequence[str], *, outgoing: bool, limit_per_node: int, include_disabled_sources: bool = False, with_members: bool = False) -> dict[str, list[Edge]]`
 
@@ -1127,7 +1131,7 @@ tag scope's filter reads them); without it they may stay `[]`.
 | `include_disabled_sources` | `bool` |  |
 | `with_members` | `bool` |  |
 
-#### `list_nodes(template_id: str | None = None, source_ids: list[str] | None = None, skip: int = 0, limit: int = 100, include_disabled_sources: bool = False, minimal: bool = False, include_embedding: bool = True) -> list[Node]`
+#### `list_nodes(template_id: str | None = None, source_ids: list[str] | None = None, skip: int = 0, limit: int = 100, include_disabled_sources: bool = False, minimal: bool = False, include_embedding: bool = True, after_id: str | None = None) -> list[Node]`
 
 List all nodes, optionally filtered by template, source, and enabled status.
 
@@ -1141,6 +1145,9 @@ Args:
     include_embedding: If True (default), embeddings are loaded with the
         nodes. Display/list callers that never read embeddings should pass
         False to avoid loading and serializing them. Ignored when minimal=True.
+    after_id: Keyset cursor: only nodes whose id sorts after it (`""`
+        for the first page). Pages are in id order; a read of every page
+        goes through `pages_by_id`, never `skip`.
 
 Returns:
     List of Node objects (empty list if none found)
@@ -1167,6 +1174,7 @@ source_nodes = graph_repo.list_nodes(source_ids=["src_1", "src_2"])
 | `include_disabled_sources` | `bool` |  |
 | `minimal` | `bool` |  |
 | `include_embedding` | `bool` |  |
+| `after_id` | `str \| None` |  |
 
 #### `list_nodes_without_embeddings(*, after_id: str | None = None, limit: int = 10000) -> list[Node]`
 
@@ -1643,6 +1651,23 @@ inside is the database as of the lock. Commits on a
 clean exit and rolls back on an exception; inside a caller's
 transaction it joins it (taking the lock now if the transaction has
 not written yet) and commits nothing.
+
+### `pages_by_id(fetch: Callable[[str], Sequence[T]], page_size: int) -> Iterator[Sequence[T]]`
+
+Every page of a listing in id order, each read after the last id of the one before.
+
+`fetch(after_id)` is one `list_nodes`/`list_edges` call with
+`after_id=after_id, limit=page_size` (and any other filter). The one way
+a whole-graph or whole-scope read pages: by keyset, so each page starts
+at the primary key where the last ended. Paged by `skip`, every page
+re-read (and, with no planner statistics, re-sorted) every row before it,
+and the identity pass's whole-graph read after every commit grew with the
+square of the graph.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `fetch` | `Callable[[str], Sequence[T]]` |  |
+| `page_size` | `int` |  |
 
 ## `chaoscypher_core.ports.index`
 

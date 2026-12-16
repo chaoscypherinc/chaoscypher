@@ -274,6 +274,75 @@ async def test_a_change_of_discovery_method_neither_duplicates_nor_marks_gone(
     assert again["gone"] == 1
 
 
+def _serve_sitemap_index(site: FakeSite, children: dict[str, list[str]]) -> None:
+    """The sitemap site, its pages split across the child sitemaps of an index."""
+    _serve_sitemap(site, [name for names in children.values() for name in names])
+    xml = "application/xml"
+    entries = "".join(f"<sitemap><loc>{ROOT}/{child}</loc></sitemap>" for child in children)
+    site.add(
+        f"{ROOT}/sitemap.xml",
+        f'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{entries}'
+        "</sitemapindex>",
+        content_type=xml,
+    )
+    for child, names in children.items():
+        locs = "".join(f"<url><loc>{ROOT}/{name}</loc></url>" for name in names)
+        site.add(
+            f"{ROOT}/{child}",
+            f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{locs}</urlset>',
+            content_type=xml,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (503, ""),  # the server failed
+        (200, '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>'),
+    ],
+    ids=["server-error", "truncated-xml"],
+)
+async def test_a_listed_sitemap_that_fails_to_load_marks_nothing_gone(
+    harness: SiteHarness, fake_site: FakeSite, status: int, body: str
+) -> None:
+    """A partial listing is not a complete one: its missing pages are not gone."""
+    children = {"sm-1.xml": ["intro", "install"], "sm-2.xml": ["guide", "faq"]}
+    _serve_sitemap_index(fake_site, children)
+    site_id = harness.create_site()
+    await harness.run(site_id)
+    _settle(harness)
+    assert sorted(harness.pages()) == sorted(
+        f"{ROOT}/{n}" for n in ("intro", "install", "guide", "faq")
+    )
+
+    # The second child sitemap fails on the refresh; the first still lists pages.
+    fake_site.add(f"{ROOT}/sm-2.xml", body, content_type="application/xml", status=status)
+    result = await harness.run(site_id, refresh=True)
+
+    assert all(row["site_gone_at"] is None for row in harness.pages().values())
+    assert result["gone"] == 0
+    site = harness.adapter.get_site(site_id, DB)
+    assert site is not None and site["discovery_method"] == "sitemap"
+
+
+@pytest.mark.asyncio
+async def test_a_sitemap_listed_and_answered_not_found_lists_nothing(
+    harness: SiteHarness, fake_site: FakeSite
+) -> None:
+    """A listed sitemap that is gone (404) is a complete answer: its pages may be gone."""
+    _serve_sitemap_index(fake_site, {"sm-1.xml": ["intro"], "sm-2.xml": ["guide"]})
+    site_id = harness.create_site()
+    await harness.run(site_id)
+    _settle(harness)
+
+    del fake_site.routes[f"{ROOT}/sm-2.xml"]  # the fake answers 404
+    result = await harness.run(site_id, refresh=True)
+
+    assert harness.pages()[f"{ROOT}/guide"]["site_gone_at"] is not None
+    assert result["gone"] == 1
+
+
 @pytest.mark.asyncio
 async def test_a_page_deleted_during_a_refresh_fails_only_itself(
     harness: SiteHarness, fake_site: FakeSite, monkeypatch: pytest.MonkeyPatch

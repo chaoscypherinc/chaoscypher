@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any
 
@@ -64,11 +65,32 @@ def _get_client(timeout_seconds: float) -> httpx.AsyncClient:
     """
     global _client
     if _client is None:
-        _client = httpx.AsyncClient(
-            timeout=timeout_seconds,
-            follow_redirects=False,
-        )
+        _client = build_client(timeout_seconds)
     return _client
+
+
+def build_client(
+    timeout_seconds: float, transport: httpx.AsyncBaseTransport | None = None
+) -> httpx.AsyncClient:
+    """Build an httpx client for the fetcher: no auto-redirects, no cookie jar.
+
+    Every request is dialled at the vetted IP (``_pinned_request``), so httpx
+    would store a host-only ``Set-Cookie`` against that IP rather than the
+    site's name and send it to any other site served from the same address
+    (shared hosting, CDNs). The fetcher is a stateless reader, so the jar's
+    policy accepts no cookie from any domain. The one construction point for
+    production and test clients (``testing.fake_web``) alike.
+
+    Args:
+        timeout_seconds: HTTP timeout for every request on the client.
+        transport: Optional transport override (tests pass a mock transport).
+    """
+    return httpx.AsyncClient(
+        timeout=timeout_seconds,
+        follow_redirects=False,
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+        transport=transport,
+    )
 
 
 # Content types that ``trafilatura`` can usefully process. Anything

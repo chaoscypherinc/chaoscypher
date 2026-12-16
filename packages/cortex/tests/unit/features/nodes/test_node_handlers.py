@@ -10,6 +10,7 @@ bypassed — the service mock is passed directly as a function argument.
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -408,6 +409,30 @@ class TestGetNodeCitations:
             page=2,
             page_size=25,
         )
+
+    @pytest.mark.asyncio
+    async def test_service_call_runs_off_the_event_loop(self) -> None:
+        """The sync DB reads run in a worker thread, not on Cortex's event loop."""
+        loop_thread = threading.get_ident()
+        calling_threads: list[int] = []
+
+        def _record(**_kwargs: object) -> CitationListResponse:
+            calling_threads.append(threading.get_ident())
+            return _citations_response()
+
+        mock_service = MagicMock()
+        mock_service.get_node_citations.side_effect = _record
+
+        await get_node_citations(
+            _="test-user",
+            node_id="node-1",
+            node_service=mock_service,
+            page=1,
+            page_size=50,
+        )
+
+        assert calling_threads
+        assert calling_threads[0] != loop_thread
 
 
 # ---------------------------------------------------------------------------

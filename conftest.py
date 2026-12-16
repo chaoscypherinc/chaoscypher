@@ -5,8 +5,10 @@
 ``-n auto`` sizes the xdist pool from ``sched_getaffinity`` (psutil is not installed), and a
 container capped with ``docker run --cpus=4`` still sees every host core. On the home CI runners
 (4 CPUs, 16 GB each) that started ~18 workers, each importing torch, and the kernel killed the job
-(exit 137) on 2026-10-15. The pool now follows the cgroup's CPU quota when one is set.
-``PYTEST_XDIST_AUTO_NUM_WORKERS`` still overrides it.
+(exit 137) on 2026-10-15. The pool now follows the cgroup's CPU quota when one is set. An
+unsharded run (no ``CI_TEST_SHARD``) is also capped at one worker per 4.5 GiB of memory: on the full
+suite each worker grows past 4 GB, and four of them in the routine sandbox's 15.7 GiB were killed by
+the cgroup OOM killer night after night (#847). ``PYTEST_XDIST_AUTO_NUM_WORKERS`` still overrides it.
 
 Parallel runs schedule with ``--dist worksteal`` unless another ``--dist`` is given. xdist's
 default, ``load``, hands each worker a large first batch in collection order, so a file of slow
@@ -40,6 +42,7 @@ another shard answered ``evil.example`` with a 200.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -69,6 +72,13 @@ _PROCESS_ENVIRONMENT = frozenset(
     }
 )
 _SELF_CGROUP = Path("/proc/self/cgroup")
+_MEMINFO = Path("/proc/meminfo")
+_SHARD = "CI_TEST_SHARD"
+# One worker's peak on an unsharded full run: 4.1-4.2 GB anon RSS when the cgroup OOM killer took
+# it (#847, 2026-11-06 → 11-18; the suite at ~17,100 tests). Four of them did not fit the routine
+# sandbox's 15.7 GiB; three did, every time (dependency-security, 2026-11-18). A shard's workers
+# run 1/N of the suite each and stay well under this, so the memory cap applies unsharded only.
+_WORKER_MEMORY = 4608 * 1024 * 1024
 
 
 def _v2_quota(cpu_max: Path) -> int | None:
@@ -108,15 +118,64 @@ def cgroup_cpu_limit(root: Path = _CGROUP, self_cgroup: Path = _SELF_CGROUP) -> 
     return max(1, quota_us // period_us)
 
 
+def _v2_memory(memory_max: Path) -> int | None:
+    """Bytes a cgroup v2 ``memory.max`` allows, or None when unlimited or unreadable."""
+    try:
+        text = memory_max.read_text().strip()
+        return None if text == "max" else int(text)
+    except (OSError, ValueError):
+        return None
+
+
+def memory_limit(
+    root: Path = _CGROUP, self_cgroup: Path = _SELF_CGROUP, meminfo: Path = _MEMINFO
+) -> int | None:
+    """Bytes this process may use: the machine's ``MemTotal`` or a tighter cgroup limit.
+
+    cgroup v2: the tightest ``memory.max`` of the process's own cgroup and its parents. cgroup v1:
+    the mounted ``memory.limit_in_bytes`` (an unlimited v1 group reads as a huge number, which
+    ``MemTotal`` then bounds). None when neither can be read.
+    """
+    limits: list[int] = []
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                limits.append(int(line.split()[1]) * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        rel = next(line[3:] for line in self_cgroup.read_text().splitlines() if line[:3] == "0::")
+    except (OSError, StopIteration):
+        rel = "/"
+    here = root / rel.strip().lstrip("/")
+    limits += [
+        limit
+        for d in (here, *here.parents)
+        if d.is_relative_to(root) and (limit := _v2_memory(d / "memory.max")) is not None
+    ]
+    with contextlib.suppress(OSError, ValueError):
+        limits.append(int((root / "memory" / "memory.limit_in_bytes").read_text()))
+    return min(limits) if limits else None
+
+
+def memory_worker_cap(limit: int | None) -> int | None:
+    """Workers that fit in ``limit`` bytes at ``_WORKER_MEMORY`` each (at least 1), or None."""
+    return None if limit is None else max(1, limit // _WORKER_MEMORY)
+
+
 @pytest.hookimpl(optionalhook=True)
 def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
-    """Size ``-n auto`` to the cgroup CPU quota; None defers to xdist's own count."""
+    """Size ``-n auto`` to the cgroup CPU quota and, unsharded, to memory; None defers to xdist."""
     if os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS"):
         return None
-    limit = cgroup_cpu_limit(_CGROUP, _SELF_CGROUP)
-    if limit is None:
+    caps = [cgroup_cpu_limit(_CGROUP, _SELF_CGROUP)]
+    if not os.environ.get(_SHARD):
+        caps.append(memory_worker_cap(memory_limit(_CGROUP, _SELF_CGROUP, _MEMINFO)))
+    known = [cap for cap in caps if cap is not None]
+    if not known:
         return None
-    return min(limit, len(os.sched_getaffinity(0)))
+    return min([*known, len(os.sched_getaffinity(0))])
 
 
 def restore_environment(before: dict[str, str]) -> list[str]:
@@ -254,7 +313,7 @@ def assign_shards(
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Keep only this shard's tests when ``CI_TEST_SHARD`` is set."""
-    spec = os.environ.get("CI_TEST_SHARD")
+    spec = os.environ.get(_SHARD)
     if not spec:
         return
     k, n = parse_shard(spec)

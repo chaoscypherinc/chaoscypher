@@ -40,6 +40,16 @@ def _mock_loader_registry():
         ".txt",
     ]
     mock_registry.load_document.return_value = [{"content": "text", "metadata": {}}]
+    # The real registry's extension lookup (compound extensions included).
+    from pathlib import Path
+
+    from chaoscypher_core.services.sources.loaders.registry import LoaderRegistry
+
+    supported = mock_registry.list_supported_extensions.return_value
+    mock_registry.get_loader.side_effect = lambda filepath: next(
+        (ext for ext in LoaderRegistry._candidate_extensions(Path(filepath)) if ext in supported),
+        None,
+    )
     return mock_registry
 
 

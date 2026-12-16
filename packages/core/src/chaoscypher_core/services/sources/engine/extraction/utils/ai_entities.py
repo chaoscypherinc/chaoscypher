@@ -2503,6 +2503,7 @@ class AIEntityExtractor:
         database_name: str | None = None,
         seed: Sequence[Mapping[str, Any]] = (),
         offered_types: Sequence[OfferedType] = (),
+        instructions: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Extract entities and relationships from text chunks.
 
@@ -2525,6 +2526,9 @@ class AIEntityExtractor:
                 D26): listed under the type list of this call's prompts, and an
                 entity written with one is stamped for the commit to bind. Empty
                 (every document) leaves the prompts as they are.
+            instructions: A memory's per-call lines on what to keep, added to both
+                passes' guidance (:func:`with_instructions`); empty (every document,
+                and a memory without any) leaves the prompts as they are.
 
         Returns:
             Dictionary with entities, relationships, domain info
@@ -2562,6 +2566,7 @@ class AIEntityExtractor:
         stack = DomainStack.from_stored(registry, packs)
         plan = build_extraction_plan(stack, self.settings)
         chunk_kwargs, shown_types = _with_offered_types(plan.chunk_kwargs, offered_types)
+        chunk_kwargs = with_instructions(chunk_kwargs, instructions)
 
         # Phase 6 (2026-05-08): get per-domain system-prompt override.
         # When set, temporarily replaces self._system_prompt for all chunk calls
@@ -2709,6 +2714,28 @@ class AIEntityExtractor:
         }
 
         return result
+
+
+INSTRUCTIONS_HEADER = "The person's own rules for what to keep (they win over the guidance above):"
+"""The line that opens a memory's per-call instructions in the guidance of both passes."""
+
+
+def with_instructions(
+    chunk_kwargs: Mapping[str, Any], instructions: Sequence[str]
+) -> Mapping[str, Any]:
+    """``chunk_kwargs`` with a memory's instructions added to both passes' guidance.
+
+    A copy for one call. With no instructions, ``chunk_kwargs`` itself: the default
+    prompt stays byte-identical, so the default extraction recipe does not move.
+    """
+    if not instructions:
+        return chunk_kwargs
+    block = "\n".join([INSTRUCTIONS_HEADER, *(f"- {line}" for line in instructions)])
+    out = dict(chunk_kwargs)
+    for key in ("entity_guidance", "relationship_guidance"):
+        current = str(out.get(key) or "")
+        out[key] = f"{current}\n\n{block}" if current else block
+    return out
 
 
 def _with_offered_types(

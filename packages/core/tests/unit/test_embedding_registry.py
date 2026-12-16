@@ -10,7 +10,7 @@ curated, cloud, and display-name identifiers.
 
 from __future__ import annotations
 
-from chaoscypher_core.adapters.embedding.registry import (
+from chaoscypher_core.embedding_registry import (
     get_curated_dimensions,
     get_default_model,
     resolve_model_name,
@@ -114,7 +114,7 @@ def test_the_cpu_and_ollama_names_of_one_curated_model_are_one_canonical_name() 
     """The "same model?" check compared names, so moving the embeddings from the CPU model to
     its Ollama twin forced a full re-embed of an unchanged space.
     """
-    from chaoscypher_core.adapters.embedding.registry import canonical_embedding_model
+    from chaoscypher_core.embedding_registry import canonical_embedding_model
 
     local = canonical_embedding_model("Qwen/Qwen3-Embedding-0.6B")
     assert canonical_embedding_model("qwen3-embedding:0.6b") == local
@@ -122,3 +122,36 @@ def test_the_cpu_and_ollama_names_of_one_curated_model_are_one_canonical_name() 
     assert canonical_embedding_model("Qwen/Qwen3-Embedding-4B") != local
     assert canonical_embedding_model("some-other-model") == "some-other-model"
     assert canonical_embedding_model("") == ""
+
+
+def test_same_embedding_model_is_one_rule_for_every_spelling() -> None:
+    """The shared predicate: curated spellings agree, distinct models do not."""
+    from chaoscypher_core.embedding_registry import same_embedding_model
+
+    assert same_embedding_model("Qwen/Qwen3-Embedding-0.6B", "qwen3-embedding:0.6b")
+    assert same_embedding_model("Qwen3 Embedding 0.6B", "Qwen/Qwen3-Embedding-0.6B")
+    assert not same_embedding_model("qwen3-embedding:0.6b", "qwen3-embedding:4b")
+    assert same_embedding_model("custom-model", "custom-model")
+    assert not same_embedding_model("custom-model", "other-model")
+
+
+def test_an_ollama_tag_spelled_with_latest_names_the_same_curated_model() -> None:
+    """Ollama reports ``bge-m3`` as ``bge-m3:latest``; every lookup read that spelling as an
+    unknown model (no dimensions, no canonical name, so a re-embed of an unchanged space).
+    """
+    from chaoscypher_core.embedding_registry import (
+        CURATED_EMBEDDING_MODELS,
+        canonical_embedding_model,
+    )
+
+    untagged = [m for m in CURATED_EMBEDDING_MODELS if ":" not in m.ollama]
+    assert untagged, "the registry no longer has an untagged Ollama name to exercise"
+    for model in untagged:
+        spelled = f"{model.ollama}:latest"
+        assert canonical_embedding_model(spelled) == model.local
+        assert get_curated_dimensions(spelled) == model.dimensions
+        assert resolve_model_name(spelled, "local") == model.local
+        assert resolve_model_name(spelled, "ollama") == model.ollama
+    # A different tag of the same family is a different model.
+    assert canonical_embedding_model("bge-m3:567m") == "bge-m3:567m"
+    assert canonical_embedding_model("qwen3-embedding") == "qwen3-embedding"

@@ -1,7 +1,7 @@
 ---
 id: domains
 title: Extraction Domains
-description: Every source extracts with the floor — eight core entity types and the core relationships — plus the packs it chooses. 18 built-in packs (literary, legal, medical, scientific, and more) add subtypes, relationships and guidance.
+description: Every source extracts with the floor — eight core entity types and the core relationships — plus the packs it chooses. Built-in packs (literary, legal, medical, scientific, personal, and more) add subtypes, relationships and guidance.
 ---
 
 # Extraction Domains
@@ -39,7 +39,7 @@ Anything more specific is a **subtype**, stored on the node as `properties.entit
 
 ## Packs
 
-A pack is a domain with `"role": "pack"`. The 18 built-in packs:
+A pack is a domain with `"role": "pack"`. The built-in packs:
 
 | Pack | For | Subtypes | Extra labels | Filtering preset |
 |------|-----|----------|:------------:|------------------|
@@ -55,6 +55,7 @@ A pack is a domain with `"role": "pack"`. The 18 built-in packs:
 | **literary** | Literary texts, fiction, poetry, drama, and literary criticism | 16 (e.g. Literary Work, Author, Structural Unit, Character) | 38 | the floor's |
 | **medical** | Medical and clinical documents, healthcare literature, and pharmaceutical information | 20 (e.g. Condition, Symptom, Treatment, Drug) | 19 | `strict` |
 | **news** | News articles, journalism, press releases, and current events | 11 (e.g. News Event, Quote, Source, Date) | 22 | `minimal` |
+| **personal** | Personal facts from a chat, for memory: the user and the people they name (likes, home, work, health, money, beliefs); never detected, chosen by name (see [Memory](memory.md#settings)) | 0 | 15 | the floor's |
 | **philosophical** | Philosophical texts from global traditions (Western, Eastern, African, Islamic, Indigenous) | 18 (e.g. Philosopher, Philosophical Tradition, School of Thought, Philosophical Concept) | 30 | `balanced` |
 | **political** | Political documents, governance, policy, and political theory | 17 (e.g. Political Entity, Institution, Political Figure, Political Party) | 19 | `balanced` |
 | **reference** | Standards (RFC / ISO / IEEE / W3C), specifications, API references, manuals, configuration guides, release notes | 15 (e.g. Standard, Standards Body, Specification, Section) | 22 | `balanced` |

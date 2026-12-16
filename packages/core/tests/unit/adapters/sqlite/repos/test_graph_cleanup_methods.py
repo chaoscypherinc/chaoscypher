@@ -261,13 +261,13 @@ def test_remove_corrupt_nodes_scans_all_pages() -> None:
     assert result == {"nodes_removed": 2, "edges_removed": 0}
     assert repo.list_nodes.call_args_list == [
         call(
-            skip=0,
+            after_id="",
             limit=500,
             include_disabled_sources=True,
             include_embedding=False,
         ),
-        call(
-            skip=500,
+        call(  # the next page starts after the last id of the one before (keyset)
+            after_id="ok-499",
             limit=500,
             include_disabled_sources=True,
             include_embedding=False,

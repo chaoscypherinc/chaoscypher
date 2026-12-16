@@ -34,6 +34,12 @@ API_KEY_NAME_MAX_LENGTH = 64
 QUEUE_NAME_MAX_LENGTH = 50
 OPERATION_NAME_MAX_LENGTH = 100
 
+# ---- Memory distill lines (``remember``'s ``instructions``) --------------
+# Each line goes into the extraction prompt as one "- line" bullet: a few short lines,
+# never a second prompt.
+MEMORY_INSTRUCTION_LINES_MAX = 10
+MEMORY_INSTRUCTION_LINE_MAX_LENGTH = 200
+
 # ---- Database / role identifiers ----------------------------------------
 DATABASE_NAME_MAX_LENGTH = 100
 CHAT_ROLE_MAX_LENGTH = 50

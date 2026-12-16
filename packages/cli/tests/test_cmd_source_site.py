@@ -193,6 +193,38 @@ def test_site_list_and_show(ctx: CLIContext, fake_site: FakeSite) -> None:
     assert f"{ROOT}/intro.md" in shown.output and f"{ROOT}/install.md" in shown.output
 
 
+def test_site_text_is_printed_as_text_not_as_markup(ctx: CLIContext, fake_site: FakeSite) -> None:
+    """A title from the remote page, an address or an error with ``[...]`` in it is not Rich markup.
+
+    ``[draft]`` used to vanish as an unknown style and ``[/]`` raised ``MarkupError``.
+    """
+    _serve(fake_site, {"intro": _page("Intro")})
+    _invoke(ctx, ["add", ROOT, "--site", "--yes", *_OFFLINE])
+    site = _site(ctx)
+    title = "Docs [draft] a[/] b"
+    marked = {
+        "title": title,
+        "error_message": "bad [/] page",
+        "excluded_pages": [f"{ROOT}/a[/]b.md"],
+    }
+    ctx.storage_adapter.update_site(site["id"], ctx.database_name, marked)
+
+    listed = _invoke(ctx, ["site", "list"])
+    shown = _invoke(ctx, ["site", "show", site["id"]])
+    refreshed = _invoke(ctx, ["site", "refresh", site["id"], *_OFFLINE])
+    # The refresh read the title from the site again.
+    ctx.storage_adapter.update_site(site["id"], ctx.database_name, marked)
+    deleted = _invoke(ctx, ["site", "delete", site["id"], "--yes"])
+
+    assert listed.exit_code == 0 and title in listed.output, listed.output
+    assert shown.exit_code == 0, shown.output
+    assert f"{title}  {ROOT}" in shown.output and "bad [/] page" in shown.output
+    assert f"{title}: 1 of 1 pages done" in shown.output
+    assert f"1 page left out: {ROOT}/a[/]b.md" in shown.output
+    assert refreshed.exit_code == 0 and f"Checking {title} for updates." in refreshed.output
+    assert deleted.exit_code == 0 and f"Deleted {title} (its 1 pages stay" in deleted.output
+
+
 def test_site_refresh_reimports_only_what_changed_and_marks_the_gone(
     ctx: CLIContext, fake_site: FakeSite
 ) -> None:

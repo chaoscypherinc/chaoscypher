@@ -432,6 +432,21 @@ class SourceRow(SQLModel, table=True):
     memory_linked_at: datetime | None = None
     memory_link_claim: str | None = None
 
+    # ========== Memory instructions (source_type "memory"; migration 0027) ==========
+    # The person's own lines on what to keep, passed to ``remember``: an additive part
+    # of the extraction prompt, kept so a relink reads the same lines. NULL for none.
+    memory_instructions: list[str] | None = Field(default=None, sa_column=Column(JSON))
+
+    # ========== Memory fact counts (source_type "memory"; migration 0028) ==========
+    # What the last link's fact extraction did (a memory with packs): facts proposed,
+    # kept, dropped by reason, retries. NULL for documents and memories without packs.
+    memory_fact_counts: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
+
+    # ========== Memory about (source_type "memory"; migration 0029) ==========
+    # The names passed to ``remember`` as ``about``, offered first to the extraction as
+    # known entities, kept so a link started later (a relink) reads the same names.
+    memory_about: list[str] | None = Field(default=None, sa_column=Column(JSON))
+
     # ========== Site import (migration 0021) ==========
     # The docs site this page was imported with (``source_sites``); SET NULL
     # when the site row goes, so its pages are removed only through the

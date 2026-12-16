@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from chaoscypher_core.services.sources.engine.commit.service import (
         SourceCommitService,
     )
+    from chaoscypher_core.services.sources.engine.extraction.memory_facts import FactRequest
     from chaoscypher_core.services.sources.engine.extraction.service import (
         ExtractionService,
     )
@@ -1646,6 +1647,8 @@ class Engine:
         filename: str | None = None,
         strict: bool = False,
         on_progress: ProgressCallback | None = None,
+        instructions: Sequence[str] = (),
+        facts: FactRequest | None = None,
     ) -> ProcessingResult:
         """Extract, finalize and commit a stored source: stages 3 to 5 of ``process_document``.
 
@@ -1668,15 +1671,32 @@ class Engine:
             strict: Raise :class:`~chaoscypher_core.exceptions.ExtractionIncomplete`
                 when the model failed on any group (a memory's link).
             on_progress: Called with ``("extraction", result)`` before the commit.
+            instructions: A memory's per-call lines on what to keep, added to the
+                prompt's guidance; empty (the default) leaves the prompt byte-identical.
+            facts: A memory with packs: extracted by the fact extractor
+                (``extraction.memory_facts``) instead of the document extractor, its
+                records finalized unfiltered and without semantic merging. None (every
+                document, and a memory without packs) leaves stage 3 as it is.
 
         Returns:
-            The created node, edge and template ids, and ``followups_complete``.
+            The created node, edge and template ids, ``followups_complete``, and the
+            fact extractor's counts when ``facts`` was given.
+
+        Raises:
+            FactAnswerUnusable: The fact extractor got no usable answer (nothing is
+                committed).
         """
         from chaoscypher_core.models import ExtractionResult as ExtResult
         from chaoscypher_core.models import ProcessingResult
         from chaoscypher_core.services.graph.memory.offered_nodes import OFFERED_NODES_KEY
         from chaoscypher_core.services.sources.engine.extraction.extractor import (
             extract_entities_from_groups,
+        )
+        from chaoscypher_core.services.sources.engine.extraction.memory_facts import (
+            FACT_COUNTS_KEY,
+        )
+        from chaoscypher_core.services.sources.engine.extraction.utils.filtering_config import (
+            resolve_filtering_config,
         )
         from chaoscypher_core.services.sources.engine.extraction.utils.offered_types import (
             OFFERED_TEMPLATES_KEY,
@@ -1697,18 +1717,32 @@ class Engine:
         file_info: dict[str, Any] = {"filename": filename}
         if forced_domain:
             file_info["forced_domain"] = forced_domain
-        raw_result = ExtResult(
-            **await extract_entities_from_groups(
-                hierarchical_groups=list(groups),  # type: ignore[arg-type]  # dict-shaped groups
-                settings=self.settings,
-                embedding_service=self.embedding_service,
-                file_info=file_info,
-                seed=seed,
-                offered_types=offered_types,
-                small_chunks=small_chunks,
-                strict=strict,
+        fact_counts: dict[str, Any] | None = None
+        finalize_kwargs: dict[str, Any] = {}
+        if facts is not None:
+            extracted = await self._extract_facts(facts, small_chunks)
+            fact_counts = extracted.pop(FACT_COUNTS_KEY)
+            raw_result = ExtResult(**extracted, domain=forced_domain or "generic")
+            # a fact's object is named by the person's own phrase: no filter drops it, and no
+            # semantic merge folds "peanuts" into "tree nuts"
+            finalize_kwargs = {
+                "filtering_config": resolve_filtering_config(mode="unfiltered"),
+                "semantic_dedup": False,
+            }
+        else:
+            raw_result = ExtResult(
+                **await extract_entities_from_groups(
+                    hierarchical_groups=list(groups),  # type: ignore[arg-type]  # dict-shaped groups
+                    settings=self.settings,
+                    embedding_service=self.embedding_service,
+                    file_info=file_info,
+                    seed=seed,
+                    offered_types=offered_types,
+                    small_chunks=small_chunks,
+                    strict=strict,
+                    instructions=instructions,
+                )
             )
-        )
 
         # Stage 4: Finalize (deduplicate, normalize, suggest templates)
         results = await self.extraction_service.finalize_distributed_extraction(
@@ -1716,6 +1750,7 @@ class Engine:
             raw_relationships=raw_result.relationships,
             generate_embeddings=self.embedding_service is not None,
             detected_domain=raw_result.domain,
+            **finalize_kwargs,
         )
         # Pick only model-defined fields: ``finalize_distributed_extraction``
         # also returns extras (e.g. ``suggested_templates``) that ExtractionResult
@@ -1756,6 +1791,33 @@ class Engine:
             edges=commit_result.get("created_edges", []),
             templates=commit_result.get("created_templates", []),
             followups_complete=commit_result.get("followups_complete", True),
+            fact_counts=fact_counts,
+        )
+
+    async def _extract_facts(
+        self, facts: FactRequest, small_chunks: Sequence[Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        """A memory's facts as raw extraction records (``extraction.memory_facts``)."""
+        from chaoscypher_core.services.sources.engine.extraction.domains import (
+            get_domain_registry,
+        )
+        from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
+        from chaoscypher_core.services.sources.engine.extraction.memory_facts import (
+            extract_facts,
+        )
+        from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
+            AIEntityExtractor,
+        )
+
+        registry = get_domain_registry(self.settings, database_name=self.database_name)
+        # the document extractor's own provider: the same model, cache and test seam
+        provider = AIEntityExtractor(self.settings)._get_llm_provider()  # noqa: SLF001 - one provider for both extractors
+        return await extract_facts(
+            facts,
+            settings=self.settings,
+            stack=DomainStack.from_stored(registry, facts.packs),
+            provider=provider,
+            small_chunks=small_chunks,
         )
 
     async def add_document(

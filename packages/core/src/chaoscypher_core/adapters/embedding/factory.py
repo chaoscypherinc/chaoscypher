@@ -21,8 +21,8 @@ from chaoscypher_core.adapters.embedding.local_provider import LocalEmbeddingPro
 from chaoscypher_core.adapters.embedding.models import ModelValidationResult
 from chaoscypher_core.adapters.embedding.ollama_provider import OllamaEmbeddingProvider
 from chaoscypher_core.adapters.embedding.openai_provider import OpenAIEmbeddingProvider
-from chaoscypher_core.adapters.embedding.registry import get_curated_dimensions
 from chaoscypher_core.cache.wiring import digest_build_resolver, wrap_embedding
+from chaoscypher_core.embedding_registry import get_curated_dimensions
 from chaoscypher_core.exceptions import VectorSearchOff
 
 

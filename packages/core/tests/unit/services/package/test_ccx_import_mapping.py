@@ -85,6 +85,18 @@ def test_entity_to_node_drops_reserved_keys_and_object_refs() -> None:
     assert "@context" not in kwargs["properties"]
 
 
+def test_importer_reads_the_exporters_reserved_keys() -> None:
+    """Every key the exporter treats as structural is never read back as a property."""
+    from chaoscypher_core.services.export import ccx_mapping
+
+    obj: dict = {"@id": "urn:ccx:chaoscypher:node/n1", "@type": "Person", "age": 30}
+    for key in ccx_mapping.RESERVED_KEYS - {"@id", "@type"}:
+        obj[key] = "structural"
+    _, kwargs = m.jsonld_entity_to_node(obj)
+
+    assert kwargs["properties"] == {"age": 30}
+
+
 def test_entity_to_node_foreign_iri_has_no_local_id() -> None:
     """A foreign @id keeps its IRI as a merge key but yields no local id."""
     obj = {"@id": "urn:other:thing/42", "@type": "Person", "name": "Zed"}
@@ -394,3 +406,23 @@ def test_extracted_by_accepts_the_string_and_the_object_form() -> None:
     assert m.extracted_by_text({"version": "2"}) == "2"
     assert m.extracted_by_text(None) is None
     assert m.extracted_by_text("") is None
+
+
+def test_a_memory_scope_is_read_by_the_scope_name_rule() -> None:
+    """``memoryScope`` keeps no outer spaces and a blank one is no scope, as ``remember`` files it
+    (``models.scope_name``): an imported scope is recalled by the same name.
+    """
+    rec = {
+        "sourceType": "memory",
+        "memoryBy": "alice",
+        "memoryScope": "  music ",
+        "validFrom": "2026-12-01",
+    }
+    assert m.source_provenance(rec) == {
+        "source_type": "memory",
+        "memory_by": "alice",
+        "memory_scope": "music",
+        "valid_from": "2026-12-01",
+    }
+    for blank in ("", "   ", None, 3):
+        assert "memory_scope" not in m.source_provenance({**rec, "memoryScope": blank})

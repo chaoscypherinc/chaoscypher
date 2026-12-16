@@ -29,8 +29,9 @@ def memory_source_ids(engine: Engine, scope: str | None) -> list[str]:
     Oldest first: the importer creates sources in the package's order, so the imported
     memories keep the order a tie on ``valid_from`` is broken by (``created_at``).
     """
+    scopes = frozenset({scope}) if scope is not None else None
     rows = sorted(
-        memory_rows(engine, scope), key=lambda r: (str(r.get("created_at") or ""), r["id"])
+        memory_rows(engine, scopes), key=lambda r: (str(r.get("created_at") or ""), r["id"])
     )
     return [str(r["id"]) for r in rows]
 

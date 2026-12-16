@@ -1,36 +1,42 @@
 # Copyright (C) 2024-2026 Chaos Cypher, Inc.
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""The memory tools' plain text: the provenance notation, entity cards, grouped lists, relation chains, notes and the budget cut.
+"""The memory tools' plain text: the provenance notation, recall's dated chats, and the budget cut.
 
-``recall`` reads a shaped retrieval result (the dict ``graphrag_search``
-returns, without ``context_text``) and writes it for a small model: a
-lookup is an entity card per seed entity, an aggregate the grouped lists
-of ``graph_context["aggregates"]``, a path the chains of
-``graph_context["walks"]`` (and a line per gap), the global shape the
-digest text its caller passes in; then the memory chunks no rendered fact
-cited, as Notes. Everything is cut to a character budget on whole lines
-(:func:`cut_to_budget`).
+``recall`` reads two plain search results (semantic and keyword search over
+the chunks, no graph: ``hybrid_retrieval``'s dicts), one over the memories and
+one over the documents and packs, and writes them for a small model as
+chats, in the search's order: each memory is one unit, ``[by date]`` then
+its whole chat compressed to the user's lines and the agent questions a
+short reply answers (:func:`compress_chat`); the documents' and packs'
+passages follow. Everything fits a character budget on whole lines (spec
+2026-12-15 § 10: recall is plain search; facts serve the other tools).
 
-:func:`fact_line` is the one notation (spec decision 5): every fact line of
-every memory tool goes through it, ``SUBJECT LABEL OBJECT [TAG] "sentence"``,
-the tag from :func:`tag`. A renderer never writes a tag or a quoted
-sentence itself. Output is ASCII apart from the stored names and sentences:
-``..`` for a window, ``...`` for a cut, ``"`` for a quote.
+:func:`fact_line` is the notation of the other memory tools' fact lines,
+``SUBJECT LABEL OBJECT [TAG] "sentence"``, the tag from :func:`tag`. Output
+is ASCII apart from the stored names and sentences: ``..`` for a window,
+``...`` for a cut, ``"`` for a quote.
 
-Where a fact comes from is a :class:`ProvenanceLookup` (``for_edge``,
-``for_chunk``); ``mcp.provenance.GraphProvenance`` reads it from the graph's
-memberships, and a test passes a dict.
+Where a fact or a chunk comes from, and a memory's whole text, is a
+:class:`ProvenanceLookup` (``for_edge``, ``for_chunk``, ``memory_text``);
+``mcp.provenance.GraphProvenance`` reads them from the graph's memberships
+and the stored sources, and a test passes a dict.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from chaoscypher_core.services.workflows.tools.engine.handlers.graphrag_blocks import (
-    cited_chunk_ids,
+from chaoscypher_core.services.sources.engine.extraction.memory_facts.replies import (
+    answered_questions,
+)
+from chaoscypher_core.services.sources.engine.extraction.memory_facts.turns import (
+    AGENT_PREFIX,
+    QUOTE_MARK,
+    USER_PREFIX,
+    numbered_sentences,
 )
 
 
@@ -39,7 +45,7 @@ if TYPE_CHECKING:
 
 
 SENTENCE_CHARS = 160
-"""The longest quoted sentence (a fact's evidence, a note's text), cut on a word (:func:`cut_on_word`)."""
+"""The longest quoted sentence of the other memory tools' lines, cut on a word (:func:`cut_on_word`)."""
 
 TITLE_CHARS = 40
 """The longest document title in a ``[doc TITLE]`` tag, cut on a word."""
@@ -57,7 +63,7 @@ EMPTY_RECALL = "Nothing remembered about that yet."
 """``recall``'s answer when the result renders nothing."""
 
 INDENT = "  "
-"""The indent of a fact line under its card, group or chain head, and of a note."""
+"""The indent of a line under its chat head or block header."""
 
 
 def cut_on_word(text: str, limit: int) -> str:
@@ -102,8 +108,7 @@ class Provenance:
         valid_from: From when the fact holds; None: timeless.
         valid_to: When a later memory closed it; None: open.
         sentence: The first stored evidence sentence, whole; None when there is none.
-        chunk_id: The chunk that sentence (or this chunk) is in, so the notes
-            leave out what a rendered fact already cites; never rendered.
+        chunk_id: The chunk that sentence (or this chunk) is in; never rendered.
     """
 
     kind: ProvenanceKind
@@ -116,19 +121,23 @@ class Provenance:
 
 
 class ProvenanceLookup(Protocol):
-    """Reads the provenance of a fact (by edge id) and of a chunk (by chunk id)."""
+    """Reads the provenance of a fact (by edge id) and of a chunk (by chunk id), and a memory's text."""
 
     def for_edge(self, edge_id: str) -> Provenance:
         """The provenance of the fact ``edge_id`` states."""
         ...
 
-    def for_chunk(self, chunk_id: str) -> Provenance:
-        """The provenance of the chunk: its source's (no sentence)."""
+    def for_chunk(self, chunk_id: str) -> Provenance | None:
+        """The provenance of the chunk: its source's (no sentence); None when no source row holds it."""
+        ...
+
+    def memory_text(self, source_id: str) -> str | None:
+        """A memory's whole text (kept on its row, else its chunks joined); None when unknown."""
         ...
 
 
 def tag(p: Provenance) -> str:
-    """The bracketed provenance of a fact or a note.
+    """The bracketed provenance of a fact or a chunk.
 
     A memory is ``[by YYYY-MM-DD]`` (``[by]`` without a date), a closed one
     ``[by YYYY-MM-DD..YYYY-MM-DD, replaced]``; a document ``[doc TITLE]``,
@@ -154,9 +163,9 @@ def tag(p: Provenance) -> str:
 def fact_line(subject: str, label: str, obj: str, p: Provenance) -> str:
     """One fact in the notation: ``SUBJECT LABEL OBJECT [TAG] "sentence"`` (spec decision 5).
 
-    The one notation function: every fact line of every memory tool is
-    written here. The sentence, when there is one, is folded to one line and
-    cut at :data:`SENTENCE_CHARS` on a word.
+    The notation of ``remember``'s, ``digest``'s and ``forget``'s fact lines.
+    The sentence, when there is one, is folded to one line and cut at
+    :data:`SENTENCE_CHARS` on a word.
 
     Args:
         subject: The fact's subject (the edge's source label).
@@ -171,257 +180,182 @@ def fact_line(subject: str, label: str, obj: str, p: Provenance) -> str:
     return line
 
 
-def _visible(p: Provenance, as_of: date | None) -> bool:
-    """Whether a fact shows: open now (no ``as_of``), or open on ``as_of``."""
-    if as_of is None:
-        return p.valid_to is None
-    started = p.valid_from is None or p.valid_from <= as_of
-    return started and (p.valid_to is None or as_of < p.valid_to)
+# ---------------------------------------------------------------------------
+# the chats
+# ---------------------------------------------------------------------------
+
+_PREFIX: Mapping[str, str] = {"user": USER_PREFIX, "agent": AGENT_PREFIX, "quoted": QUOTE_MARK}
 
 
-def _with_id(line: str, item_id: Any, ids: bool) -> str:
-    """``line`` with `` #ID`` appended when ``ids`` is on and there is an id."""
-    return f"{line} #{item_id}" if ids and item_id else line
+def compress_chat(text: str) -> list[str]:
+    """A chat's lines as recall shows them: the user's, quoted and unknown sentences, and the agent questions a short reply answers.
+
+    Agent filler ("Lovely.", "I'll remind you Thursday.") is dropped; an
+    agent question just before a short user reply stays
+    (:func:`~chaoscypher_core.services.sources.engine.extraction.memory_facts.replies.answered_questions`,
+    the extractor's own rule), so "Mathilde." keeps "Who is he marrying?".
+    Sentences are whole, never cut; consecutive kept sentences of one turn
+    share a line and its speaker's prefix. A text with no sentence is one
+    folded line.
+
+    Args:
+        text: The chat as stored.
+    """
+    return [line for line, _ in _compressed(text)]
+
+
+def _compressed(text: str) -> list[tuple[str, list[str]]]:
+    """:func:`compress_chat`'s lines, each with the sentences it is made of."""
+    sentences = numbered_sentences(text)
+    if not sentences:
+        folded = _one_line(text)
+        return [(folded, [folded])] if folded else []
+    asked = answered_questions(sentences)
+    lines: list[tuple[str, list[str]]] = []
+    last: tuple[int, str] | None = None
+    for s in sentences:
+        if s.speaker == "agent" and s.number not in asked:
+            last = None
+            continue
+        if last == (s.turn, s.speaker):
+            line, parts = lines[-1]
+            lines[-1] = (line + " " + s.text, [*parts, s.text])
+            continue
+        prefix = _PREFIX.get(s.speaker, "")
+        lines.append((f"{prefix} {s.text}" if prefix else s.text, [s.text]))
+        last = (s.turn, s.speaker)
+    return lines
+
+
+MIN_OVERLAP = 8
+"""The fewest characters two neighbouring chunks must share to be read as overlapping
+(:func:`join_chunks`): a shorter match, a full stop or a letter, is chance."""
+
+
+def join_chunks(texts: Sequence[str]) -> str:
+    """Chunks of one text, in order, joined back into it without their overlap.
+
+    Each chunk's longest start (at least :data:`MIN_OVERLAP` characters) that
+    the text so far ends with is the chunker's overlap and is read once; a
+    chunk sharing nothing starts a new line.
+
+    Args:
+        texts: The chunks' contents in chunk order.
+    """
+    out = ""
+    for text in texts:
+        if not out:
+            out = text
+            continue
+        shared = next(
+            (
+                k
+                for k in range(min(len(out), len(text)), MIN_OVERLAP - 1, -1)
+                if out.endswith(text[:k])
+            ),
+            0,
+        )
+        out = out + text[shared:] if shared else out + "\n" + text
+    return out
+
+
+PROBE_MIN_CHARS = 12
+"""The shortest sentence that places its line in a hit chunk: a shorter one ("Ok.", "Yes.")
+stands in many chunks and places nothing."""
+
+
+MIN_WINDOW_CHARS = 300
+"""The least room worth a cut chat: a chat that does not fit whole is cut to the lines
+around its best hit only when this much room is left (:func:`_fill`), else it is skipped."""
 
 
 @dataclass
-class _Rendered:
-    """A renderer's lines and the chunk ids its facts cite (the notes leave those out)."""
+class _Unit:
+    """One memory as recall shows it: its head, its whole chat's lines, and each line's best search rank."""
 
-    lines: list[str]
-    cited: set[str]
+    head: str
+    chat: list[str]
+    rank: list[int | None]
+    """Per line, the best (lowest) search position of a hit chunk it stands in; None for none."""
 
-
-def _cites(p: Provenance, *chunk_ids: Any) -> set[str]:
-    """The chunk ids a rendered fact cites: its provenance's and its row's."""
-    return {str(c) for c in (p.chunk_id, *chunk_ids) if c}
-
-
-def _date_desc(p: Provenance) -> tuple[bool, int]:
-    """Sort key: dated facts first, newest first; timeless facts after."""
-    return p.valid_from is None, -(p.valid_from.toordinal() if p.valid_from else 0)
+    def lines(self) -> list[str]:
+        """The unit's lines: its head, then its chat."""
+        return [self.head, *(INDENT + line for line in self.chat)]
 
 
-def _graph_context(result: Mapping[str, Any]) -> Mapping[str, Any]:
-    """The retrieval result's ``graph_context`` mapping, else an empty one."""
-    gc = result.get("graph_context")
-    return gc if isinstance(gc, Mapping) else {}
+def _unit(head: str, whole: str, hits: Sequence[tuple[int, str]]) -> _Unit:
+    """A memory's unit: its whole chat compressed, each line with its best search rank.
 
-
-def _lookup(
-    result: Mapping[str, Any], prov: ProvenanceLookup, ids: bool, as_of: date | None
-) -> _Rendered:
-    """Cards for the seed entities (see :func:`render_lookup`)."""
-    gc = _graph_context(result)
-    rels = [r for r in gc.get("relationships") or [] if r.get("edge_id")]
-    out = _Rendered([], set())
-    for entity in gc.get("seed_entities") or []:
-        nid = entity.get("id")
-        name = entity.get("label") or nid or ""
-        kind = entity.get("type")
-        out.lines.append(_with_id(f"{name} ({kind})" if kind else str(name), nid, ids))
-        aliases = [str(a) for a in entity.get("aliases") or [] if a]
-        if aliases:
-            out.lines.append(f"{INDENT}also: {', '.join(aliases)}")
-        facts: list[tuple[int, Provenance, Mapping[str, Any]]] = []
-        for rel in rels:
-            side = 0 if rel.get("source_id") == nid else 1 if rel.get("target_id") == nid else -1
-            if side < 0:
-                continue
-            p = prov.for_edge(str(rel["edge_id"]))
-            if _visible(p, as_of):
-                facts.append((side, p, rel))
-            else:
-                out.cited |= _cites(p)  # a hidden fact's memory is no note either
-        facts.sort(
-            key=lambda f: (
-                f[0],
-                *_date_desc(f[1]),
-                str(f[2].get("label")),
-                str(f[2].get("target" if f[0] == 0 else "source")),
-            )
-        )
-        for _, p, rel in facts:
-            line = fact_line(str(rel["source"]), str(rel["label"]), str(rel["target"]), p)
-            out.lines.append(INDENT + _with_id(line, rel["edge_id"], ids))
-            out.cited |= _cites(p)
-    return out
-
-
-def render_lookup(
-    result: Mapping[str, Any],
-    prov: ProvenanceLookup,
-    *,
-    ids: bool = False,
-    as_of: date | None = None,
-) -> list[str]:
-    """An entity card per seed entity of ``graph_context["seed_entities"]``.
-
-    A card is ``NAME (TYPE)`` (the entry's ``type``; ``NAME`` alone without
-    one), ``  also: ALIASES`` when the entry lists any, then one indented
-    fact line per relationship of ``graph_context["relationships"]`` the
-    entity is an end of: the ones it is the subject of first, then the ones
-    it is the object of, each run newest ``valid_from`` first (timeless
-    facts last), then by label. A relationship without an ``edge_id`` has
-    no provenance and is not listed; related entities get no card.
+    A line stands in a hit chunk when one of its sentences (:data:`PROBE_MIN_CHARS` or
+    longer) does, sentence by sentence, so a long turn hit in a later chunk is placed
+    there and not by its start; its rank is the best search position among those chunks.
 
     Args:
-        result: The shaped retrieval result.
-        prov: Where each fact comes from.
-        ids: Append `` #<node id>`` to each card head and `` #<edge id>`` to each fact.
-        as_of: Show the facts open on that date instead of the open ones.
+        head: The unit's ``[by date]`` tag.
+        whole: The memory's whole text.
+        hits: Each hit chunk's search position and text.
     """
-    return _lookup(result, prov, ids, as_of).lines
+    folded = [(position, _one_line(text)) for position, text in hits]
+    chat: list[str] = []
+    rank: list[int | None] = []
+    for line, sentences in _compressed(whole):
+        probes = [_one_line(s) for s in sentences if len(s) >= PROBE_MIN_CHARS]
+        found = [pos for pos, text in folded if any(p in text for p in probes)]
+        chat.append(line)
+        rank.append(min(found) if found else None)
+    return _Unit(head, chat, rank)
 
 
-def _aggregate(
-    result: Mapping[str, Any], prov: ProvenanceLookup, ids: bool, as_of: date | None
-) -> _Rendered:
-    """Grouped lists (see :func:`render_aggregate`)."""
-    out = _Rendered([], set())
-    for block in _graph_context(result).get("aggregates") or []:
-        for group in block.get("groups") or []:
-            label = str(group.get("label") or "")
-            rows = [(row, prov.for_edge(str(row["edge_id"]))) for row in group.get("rows") or []]
-            shown = [(row, p) for row, p in rows if _visible(p, as_of)]
-            for row, p in rows:
-                if (row, p) not in shown:
-                    out.cited |= _cites(p, row.get("chunk_id"))  # hidden: no note either
-            if not shown:
-                continue
-            count = int(group.get("count") or len(rows)) - (len(rows) - len(shown))
-            plus = "+" if group.get("count_capped") else ""
-            out.lines.append(
-                _with_id(
-                    f"{block.get('entity')}: {label} ({count}{plus})", block.get("entity_id"), ids
-                )
-            )
-            for row, p in shown:
-                line = fact_line(str(row["source"]), label, str(row["target"]), p)
-                out.lines.append(INDENT + _with_id(line, row["edge_id"], ids))
-                out.cited |= _cites(p, row.get("chunk_id"))
-    return out
+def _chunk_order(item: tuple[int, Mapping[str, Any]]) -> tuple[int, int]:
+    """A hit chunk's place in its chat: its ``chunk_index``, else where the search put it."""
+    position, chunk = item
+    index = chunk.get("chunk_index")
+    return (index if isinstance(index, int) else position, position)
 
 
-def render_aggregate(
-    result: Mapping[str, Any],
-    prov: ProvenanceLookup,
-    *,
-    ids: bool = False,
-    as_of: date | None = None,
-) -> list[str]:
-    """The grouped lists of ``graph_context["aggregates"]`` (``graphrag_blocks.aggregate_blocks``' shape).
+def _units(result: Mapping[str, Any], prov: ProvenanceLookup) -> list[_Unit]:
+    """The memories the search found as units in search order, each its whole chat compressed once.
 
-    Per group, ``NAME: LABEL (N)`` and one indented fact line per row. ``N``
-    is the group's ``count`` less the rows hidden as closed, with ``+`` when
-    the entity's edge listing was capped (the count is a floor); a group
-    with no row left is not listed.
-
-    Args:
-        result: The shaped retrieval result.
-        prov: Where each fact comes from.
-        ids: Append `` #<node id>`` to each group head and `` #<edge id>`` to each fact.
-        as_of: Show the facts open on that date instead of the open ones.
+    A memory's chunk read alone can start inside the agent's turn and give the
+    agent's words to the user, so each unit compresses the memory's whole text
+    (:meth:`ProvenanceLookup.memory_text`); where that is unknown, its hit chunks
+    joined in chat order without their overlap (:func:`join_chunks`).
     """
-    return _aggregate(result, prov, ids, as_of).lines
-
-
-def _path(
-    result: Mapping[str, Any], prov: ProvenanceLookup, ids: bool, as_of: date | None
-) -> _Rendered:
-    """Chains and gaps (see :func:`render_path`)."""
-    gc = _graph_context(result)
-    out = _Rendered([], set())
-    shown_pairs: set[tuple[str, str]] = set()
-    hidden_pairs: list[tuple[str, str]] = []
-    for walk in gc.get("walks") or []:
-        pair = (str(walk.get("from")), str(walk.get("to")))
-        hops = [(hop, prov.for_edge(str(hop["edge_id"]))) for hop in walk.get("hops") or []]
-        if not hops or not all(_visible(p, as_of) for _, p in hops):
-            for hop, p in hops:
-                out.cited |= _cites(p, hop.get("chunk_id"))  # hidden: no note either
-            if pair not in hidden_pairs:
-                hidden_pairs.append(pair)
-            continue
-        shown_pairs.add(pair)
-        out.lines.append(f"{pair[0]} to {pair[1]}:")
-        for hop, p in hops:
-            line = fact_line(str(hop["source"]), str(hop["label"]), str(hop["target"]), p)
-            out.lines.append(INDENT + _with_id(line, hop["edge_id"], ids))
-            out.cited |= _cites(p, hop.get("chunk_id"))
-    gaps = [pair for pair in hidden_pairs if pair not in shown_pairs]
-    gaps += [(str(g.get("from")), str(g.get("to"))) for g in gc.get("walk_gaps") or []]
-    out.lines.extend(f"No path found between {a} and {b}." for a, b in gaps)
-    return out
-
-
-def render_path(
-    result: Mapping[str, Any],
-    prov: ProvenanceLookup,
-    *,
-    ids: bool = False,
-    as_of: date | None = None,
-) -> list[str]:
-    """The chains of ``graph_context["walks"]``: ``A to B:`` then one indented fact line per hop.
-
-    A chain through a fact that is not shown (closed, or not open on
-    ``as_of``) is not a chain: it is left out, and a pair left with no chain
-    reads as a gap. Each gap (those, then ``graph_context["walk_gaps"]``)
-    is ``No path found between A and B.``
-
-    Args:
-        result: The shaped retrieval result.
-        prov: Where each fact comes from.
-        ids: Append `` #<edge id>`` to each fact.
-        as_of: Show the facts open on that date instead of the open ones.
-    """
-    return _path(result, prov, ids, as_of).lines
-
-
-def render_notes(
-    result: Mapping[str, Any], covered_chunk_ids: Collection[str], prov: ProvenanceLookup
-) -> list[str]:
-    """``Notes:`` and one indented ``[TAG] "text"`` per memory chunk no rendered fact cited.
-
-    The chunks of ``result["chunks"]`` in their order, each once; a chunk is
-    a memory's when its provenance (:meth:`ProvenanceLookup.for_chunk`, its
-    source's) is. The text is the chunk's stored text, folded to one line and
-    cut at :data:`SENTENCE_CHARS` on a word. Nothing to list is no lines (no
-    header).
-
-    Args:
-        result: The shaped retrieval result.
-        covered_chunk_ids: The chunk ids the rendered facts cite.
-        prov: Where each chunk comes from.
-    """
-    lines: list[str] = []
-    seen = set(covered_chunk_ids)
-    for chunk in result.get("chunks") or []:
+    found: dict[str, tuple[Provenance, list[tuple[int, Mapping[str, Any]]]]] = {}
+    seen: set[str] = set()
+    for position, chunk in enumerate(result.get("chunks") or []):
         cid = str(chunk.get("chunk_id") or "")
-        text = _one_line(str(chunk.get("original_content") or ""))
-        if not cid or cid in seen or not text:
+        if not cid or cid in seen or not str(chunk.get("original_content") or "").strip():
             continue
         seen.add(cid)
         p = prov.for_chunk(cid)
-        if p.kind == "memory":
-            lines.append(f'{INDENT}{tag(p)} "{cut_on_word(text, SENTENCE_CHARS)}"')
-    return ["Notes:", *lines] if lines else []
+        if p is None or p.kind != "memory":
+            continue
+        key = str(chunk.get("source_id") or cid)
+        found.setdefault(key, (p, []))[1].append((position, chunk))
+    units: list[_Unit] = []
+    for key, (p, chunks) in found.items():
+        ordered = [
+            (pos, str(c.get("original_content"))) for pos, c in sorted(chunks, key=_chunk_order)
+        ]
+        whole = prov.memory_text(key) or join_chunks([text for _, text in ordered])
+        units.append(_unit(tag(p), whole, ordered))
+    return units
 
 
 def render_passages(result: Mapping[str, Any], prov: ProvenanceLookup) -> list[str]:
     """``Passages:`` and one indented ``[TAG] "text"`` per document or pack chunk, at most a few.
 
-    A recall over a manual needs the manual's words, not only the facts drawn
-    from it: a procedure ("hold the button, then...") rarely becomes a fact,
-    and a fact line quotes one sentence. So the chunks of ``result["chunks"]``
-    whose source is a document or a pack (:meth:`ProvenanceLookup.for_chunk`)
-    are listed in retrieval order, each once, up to :data:`PASSAGE_LIMIT`,
-    folded to one line and cut at :data:`PASSAGE_CHARS` on a word, whether or
-    not a rendered fact cites them. Memory chunks are notes
-    (:func:`render_notes`), never passages. Nothing to list is no lines.
+    A recall over a manual needs the manual's words: a procedure ("hold the
+    button, then...") rarely becomes a fact. So the chunks of
+    ``result["chunks"]`` whose source is a document or a pack
+    (:meth:`ProvenanceLookup.for_chunk`) are listed in retrieval order, each
+    once, up to :data:`PASSAGE_LIMIT`, folded to one line and cut at
+    :data:`PASSAGE_CHARS` on a word. Memory chunks are chats, never
+    passages. Nothing to list is no lines.
 
     Args:
-        result: The shaped retrieval result.
+        result: The search result.
         prov: Where each chunk comes from.
     """
     lines: list[str] = []
@@ -435,26 +369,30 @@ def render_passages(result: Mapping[str, Any], prov: ProvenanceLookup) -> list[s
             continue
         seen.add(cid)
         p = prov.for_chunk(cid)
-        if p.kind in ("doc", "pack"):
+        if p is not None and p.kind in ("doc", "pack"):
             lines.append(f'{INDENT}{tag(p)} "{cut_on_word(text, PASSAGE_CHARS)}"')
     return ["Passages:", *lines] if lines else []
 
 
-def _more_tail(left: int) -> str:
-    """The line that says how many more results a ``more=true`` call would show."""
-    return f"({left} more, ask with more=true)"
+def _more_tail(left: int, more: bool = False) -> str:
+    """The line that says how many results were left out.
+
+    It offers ``more=true`` only when the call did not already ask for more.
+    """
+    return f"({left} more not shown)" if more else f"({left} more, ask with more=true)"
 
 
-def cut_to_budget(lines: Sequence[str], budget: int) -> str:
+def cut_to_budget(lines: Sequence[str], budget: int, *, more: bool = False) -> str:
     """``lines`` joined by newlines, whole lines only, at most ``budget`` characters.
 
     When lines are left over, the last kept line gives its place to
-    ``(N more, ask with more=true)`` (``N`` counts it), dropping more lines
-    while the tail would not fit.
+    ``(N more, ask with more=true)`` (``N`` counts it; ``(N more not shown)``
+    when ``more`` is already on), dropping more lines while the tail would not fit.
 
     Args:
         lines: The lines, in order.
         budget: The most characters the result may have.
+        more: The call already asked for more.
     """
     total, fit = 0, 0
     for line in lines:
@@ -465,94 +403,176 @@ def cut_to_budget(lines: Sequence[str], budget: int) -> str:
     if fit == len(lines):
         return "\n".join(lines)
     for keep in range(fit - 1, -1, -1):
-        text = "\n".join([*lines[:keep], _more_tail(len(lines) - keep)])
+        text = "\n".join([*lines[:keep], _more_tail(len(lines) - keep, more)])
         if len(text) <= budget:
             return text
-    return _more_tail(len(lines))
+    return _more_tail(len(lines), more)
 
 
-def _shape_lines(
-    result: Mapping[str, Any],
-    prov: ProvenanceLookup,
+def cut_framed(
+    head: Sequence[str],
+    body: Sequence[str],
+    foot: Sequence[str],
+    budget: int,
     *,
-    ids: bool,
-    as_of: date | None,
-    global_text: str | None,
-) -> _Rendered:
-    """The shape's lines: its own block, or the cards when the block rendered nothing."""
-    shape = (result.get("retrieval_stats") or {}).get("shape")
-    if shape == "global" and global_text:
-        return _Rendered(global_text.splitlines(), set())
-    block = {"aggregate": _aggregate, "path": _path}.get(str(shape))
-    if block is not None:
-        rendered = block(result, prov, ids, as_of)
-        if rendered.lines:
-            return rendered
-    return _lookup(result, prov, ids, as_of)
+    more: bool = False,
+) -> str:
+    """``head``, ``body`` and ``foot`` joined by newlines, only ``body`` cut (:func:`cut_to_budget`).
+
+    The head (a count, an index of what can be asked for) and the foot (a state line) are
+    always shown whole, the body cut to the room they leave. When that room cannot hold
+    even the body's ``(N more ...)`` tail (or the head and foot alone do not fit), the whole
+    answer is cut as one, so it never runs over ``budget``.
+
+    Args:
+        head: Lines shown first, never cut.
+        body: Lines cut to the room left.
+        foot: Lines shown last, never cut.
+        budget: The most characters the result may have.
+        more: The call already asked for more.
+    """
+    room = budget - _size(head) - _size(foot)
+    if room >= 0 and not body:
+        return "\n".join([*head, *foot])
+    cut = cut_to_budget(body, room, more=more) if room > 0 else ""
+    if room <= 0 or len(cut) > room:  # not even the "(N more ...)" tail fits the room left
+        return cut_to_budget([*head, *body, *foot], budget, more=more)
+    return "\n".join([*head, cut, *foot])
+
+
+def _size(lines: Sequence[str]) -> int:
+    """The characters ``lines`` take, one newline each."""
+    return sum(len(line) + 1 for line in lines)
+
+
+def _fill(units: Sequence[_Unit], room: int) -> list[_Unit]:
+    """The units shown within ``room``, in search order: whole while they fit.
+
+    A unit that does not fit whole is cut to the lines around its best hit to
+    the room left (:func:`_trim`) when at least :data:`MIN_WINDOW_CHARS` is
+    left, and shown; else it is skipped. Later units still fit in what is left.
+    """
+    shown: list[_Unit] = []
+    for unit in units:
+        cost = _size(unit.lines())
+        if cost <= room:
+            shown.append(unit)
+            room -= cost
+        elif room >= MIN_WINDOW_CHARS:
+            cut = _trim(unit, room)
+            if cut.chat:
+                shown.append(cut)
+                room -= _size(cut.lines())
+    return shown
+
+
+def _trim(unit: _Unit, room: int, *, cut: bool = False) -> _Unit:
+    """``unit`` cut to whole chat lines within ``room``, around its best hit.
+
+    The window starts at the line of the best-ranked hit chunk (the lowest
+    search position; the chat's first line when no line is placed), then grows
+    a line before (a short reply's question) and a line after in turn while
+    they fit; the lines keep the chat's order. A first line larger than the
+    room alone leaves no line, or with ``cut`` is cut on a word.
+    """
+    chat = unit.chat
+    left = room - _size([unit.head])
+    ranked = [(r, i) for i, r in enumerate(unit.rank) if r is not None]
+
+    def cost(i: int) -> int:
+        return len(INDENT) + len(chat[i]) + 1
+
+    lo = hi = min(ranked)[1] if ranked else 0
+    if not chat or cost(lo) > left:
+        short = cut_on_word(chat[lo], max(left - len(INDENT) - 1, 0)) if chat and cut else ""
+        return replace(unit, chat=[short] if short else [], rank=[None] if short else [])
+    left -= cost(lo)
+    before = after = True
+    while before or after:
+        if before:
+            before = lo > 0 and cost(lo - 1) <= left
+            if before:
+                lo -= 1
+                left -= cost(lo)
+        if after:
+            after = hi + 1 < len(chat) and cost(hi + 1) <= left
+            if after:
+                hi += 1
+                left -= cost(hi)
+    return replace(unit, chat=chat[lo : hi + 1], rank=unit.rank[lo : hi + 1])
+
+
+def _searched(result: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """A search result, or nothing for a failed or missing one."""
+    return result if result and result.get("success") is not False else {}
 
 
 def render_recall(
-    result: Mapping[str, Any],
+    memories: Mapping[str, Any],
+    passages: Mapping[str, Any],
     prov: ProvenanceLookup,
     *,
     budget: int,
     more: bool,
-    ids: bool,
-    global_text: str | None = None,
-    as_of: date | None = None,
 ) -> str:
-    """``recall``'s answer: the result in its shape, then the notes, cut to the budget.
+    """``recall``'s answer: the dated chats in search order, then the passages, within the budget.
 
-    By ``retrieval_stats["shape"]``: ``lookup`` the entity cards
-    (:func:`render_lookup`), ``aggregate`` the grouped lists
-    (:func:`render_aggregate`), ``path`` the chains (:func:`render_path`),
-    ``global`` ``global_text`` (the digest's text, which the caller builds);
-    a shape whose block is empty falls back to the cards. Then the memory
-    chunks no rendered fact cited (:func:`render_notes`), then the document
-    and pack passages (:func:`render_passages`). Closed facts are
-    left out unless ``as_of`` names a date they were open on. A failed or
-    empty result is :data:`EMPTY_RECALL`.
+    ``memories`` is the search over the memories (already narrowed to the
+    asked scope and day, so the chats' places are never the documents' or a
+    later chat's), ``passages`` the search over the documents and packs. Each
+    memory is one unit, ``[by date]`` and its whole chat compressed
+    (:func:`compress_chat`, :func:`_units`). The units are shown in the
+    search's order whole while they fit; one that does not fit is cut to the
+    lines around its best hit when enough room is left, else skipped
+    (:func:`_fill`), and a tail counts the units left out (offering
+    ``more=true`` unless ``more`` is on). When no unit can show a line, the
+    first is shown cut on a word. The document and pack passages follow
+    (:func:`render_passages`). Nothing found is :data:`EMPTY_RECALL`.
 
     Args:
-        result: The shaped retrieval result (``retrieve_shaped``'s dict).
-        prov: Where each fact and chunk comes from.
+        memories: The memory search's result (``hybrid_retrieval``'s dict).
+        passages: The document search's result.
+        prov: Where each chunk comes from, and each memory's whole text.
         budget: The most characters of the answer (``mcp.memory.result_chars``).
         more: Double the budget.
-        ids: Append ids to card heads and fact lines.
-        global_text: The digest text the global shape renders.
-        as_of: Show the facts open on that date.
     """
-    if not result or result.get("success") is False:
-        return EMPTY_RECALL
-    rendered = _shape_lines(result, prov, ids=ids, as_of=as_of, global_text=global_text)
-    covered = rendered.cited | set(cited_chunk_ids(_graph_context(result)))
-    lines = [
-        *rendered.lines,
-        *render_notes(result, covered, prov),
-        *render_passages(result, prov),
-    ]
+    total = budget * 2 if more else budget
+    quoted = render_passages(_searched(passages), prov)
+    units = _units(_searched(memories), prov)
+    room = total - _size(quoted)
+    shown = _fill(units, room)
+    if len(shown) < len(units):  # say so, and keep room for saying it
+        room -= _size([_more_tail(len(units), more)])
+        shown = _fill(units, room)
+    if units and not shown:
+        shown = [_trim(units[0], room, cut=True)]
+    lines = [line for unit in shown for line in unit.lines()]
+    lines += quoted
+    if len(shown) < len(units):
+        lines.append(_more_tail(len(units) - len(shown), more))
     if not lines:
         return EMPTY_RECALL
-    return cut_to_budget(lines, budget * 2 if more else budget)
+    return cut_to_budget(lines, total, more=more)
 
 
 __all__ = [
     "ELLIPSIS",
     "EMPTY_RECALL",
+    "INDENT",
     "PASSAGE_CHARS",
     "PASSAGE_LIMIT",
     "SENTENCE_CHARS",
     "TITLE_CHARS",
     "Provenance",
+    "ProvenanceKind",
     "ProvenanceLookup",
+    "compress_chat",
+    "cut_framed",
     "cut_on_word",
     "cut_to_budget",
     "fact_line",
-    "render_aggregate",
-    "render_lookup",
-    "render_notes",
+    "join_chunks",
     "render_passages",
-    "render_path",
     "render_recall",
     "tag",
 ]

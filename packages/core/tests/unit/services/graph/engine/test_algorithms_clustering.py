@@ -59,9 +59,12 @@ def test_a_hub_does_not_cost_a_pass_per_neighbour_pair() -> None:
     pairs += [(ids[i], ids[i + 1]) for i in range(1, len(ids) - 1)]  # a ring of leaves
     nodes, edges = _graph(pairs, ids)
 
-    started = time.perf_counter()
+    # CPU time, not wall time: on a shared CI runner a busy host stretched the wall clock to
+    # 1.5 s (PRs #993 and #1048, 2026-12-12) while the pair loop this guards against costs ~4 s
+    # of CPU either way, so the same 1 s bound still fails a regression.
+    started = time.process_time()
     result = calculate_clustering_coefficient(nodes, edges)
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
 
     assert result["clustering_coefficients"]["hub"] == 14999 / (15000 * 14999 / 2)
     assert elapsed < 1.0

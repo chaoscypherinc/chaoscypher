@@ -37,6 +37,7 @@ import structlog
 
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.ports.graph import pages_by_id
 from chaoscypher_core.ports.search import attesting_sources
 from chaoscypher_core.services.quality.counters import (
     mark_search_indexing_degraded,
@@ -388,22 +389,21 @@ async def _index_nodes(
 
 
 def _fetch_source_nodes(graph_repository: Any, source_id: str) -> list[Any]:
-    """Page through all of a source's nodes (with embeddings) as Node models."""
+    """Page through all of a source's nodes (with embeddings) as Node models, by id (``pages_by_id``)."""
     page_size = get_settings().batching.chunk_fetch_limit
-    nodes: list[Any] = []
-    skip = 0
-    while True:
-        batch = graph_repository.list_nodes(
-            source_ids=[source_id],
-            skip=skip,
-            limit=page_size,
-            include_embedding=True,
+    return [
+        node
+        for page in pages_by_id(
+            lambda after: graph_repository.list_nodes(
+                source_ids=[source_id],
+                after_id=after,
+                limit=page_size,
+                include_embedding=True,
+            ),
+            page_size,
         )
-        nodes.extend(batch)
-        if len(batch) < page_size:
-            break
-        skip += page_size
-    return nodes
+        for node in page
+    ]
 
 
 def node_ids_outside_sources(

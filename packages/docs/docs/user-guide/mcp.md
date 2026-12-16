@@ -134,20 +134,25 @@ mcp:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `mode` | `read` | Tool access level. `read` exposes 26 tools: search/query, document listing, plus the self-benchmark tools. `write` exposes all 46 tools including create, update, delete, document tagging, site import, and client-driven extraction operations. |
+| `mode` | `read` | Tool access level. `read` exposes 27 tools: search/query, document listing, the memory read tools, plus the self-benchmark tools. `write` exposes all 47 tools including create, update, delete, document tagging, site import, and client-driven extraction operations. |
 | `auto_extract` | `false` | When `true`, the server runs entity extraction after indexing uploaded documents. When `false` (default), the MCP client drives extraction itself using `submit_chunk_extraction` and `finalize_extraction`. |
 | `confirmation_required_default` | `true` | Server-wide default for the [domain-confirmation gate](#document-processing-via-mcp). When `true`, an upload with an auto-detected domain parks at `awaiting_confirmation` until `confirm_extraction` is called; a per-call `auto_confirm: true` on `add_document` overrides it for a single upload. |
 | `max_extraction_payload_bytes` | `10485760` | Maximum combined UTF-8 size (10 MiB) of `entities_text` + `relationships_text` accepted per `submit_chunk_extraction` call. Larger submissions are rejected with `PAYLOAD_TOO_LARGE`. |
 | `extraction_rate_limit_per_minute` | `100` | Maximum `submit_chunk_extraction` calls per source per 60-second sliding window. |
 | `completed_history_limit` | `20` | Completed MCP uploads retained in the in-memory status history before the oldest are evicted. |
-| `profile` | `full` | The served tool profile: `full` is every tool of the mode; `memory` is the memory tools alone, three in read mode and five in write mode (see [Profiles](#profiles)). |
+| `profile` | `full` | The served tool profile: `full` is every tool of the mode; `memory` is the memory tools alone, four in read mode and six in write mode (see [Profiles](#profiles)). |
 | `tools` | `[]` | An allowlist of tool names narrowing the profile; empty serves the whole profile. |
-| `memory.result_chars` | `1600` | The most characters a memory tool answers with. |
+| `memory.result_chars` | `6000` | The most characters a memory tool answers with; lower it for a client with a small context window. |
+| `memory.recall_chunks` | `24` | How many memory chunks `recall`'s plain search returns before they are grouped into dated memories and cut to `result_chars`; the documents' passages are a search of their own. |
 | `memory.wait_seconds` | `20` | How long `remember` waits for the linking before answering that it links later. |
 | `memory.default_by` | `user` | Who a memory is by when the call does not say. |
+| `memory.link_on_remember` | `true` | Link a memory while `remember` waits. `false` stores it and leaves it pending for `chaoscypher memory relink` (a nightly timer, for example) or the start-up sweep. See [When linking has to wait](memory.md#when-linking-has-to-wait). |
 | `memory.relink_on_start` | `true` | Link the memories not linked yet, oldest first, in the background when a write-mode server starts. |
 | `memory.scope_nodes` | `{}` | Node labels a scope's memories are always shown as things the graph knows, by scope name (`{"trader": ["Trading journal"]}`); a label that matches no node is skipped and logged. See [Scopes](memory.md#scopes). |
 | `memory.scope_templates` | `{}` | Template names (made by a person, not named like a built-in type) a scope's memories are shown as known types, beside the templates the scope's nodes use, by scope name (`{"trader": ["Market"]}`); a name that matches no template is skipped and logged. See [Scopes](memory.md#scopes). |
+| `memory.packs` | `[]` | Domain packs a memory extracts with, on the floor every memory has; empty is the floor alone. A memory with packs is read fact by fact, by speaker (`User:`, `Assistant (not the user):`, `Assistant:`). A memory keeps the packs it was stored under, so a relink uses them too. A name that is no registered pack stops the server from starting. See [Memories with packs](memory.md#memories-with-packs). |
+| `memory.check_facts` | `true` | For a memory with packs, ask the model a second time whether each fact is stated by its sentence; a fact it drops is not kept. See [Memories with packs](memory.md#memories-with-packs). |
+| `memory.secret_check` | `true` | Refuse a memory whose text looks like a key or a password. Turn it off when your caller already masks secrets, as Tsukumo does. See [Settings](memory.md#settings). |
 
 :::tip[Safe by default]
 
@@ -157,7 +162,7 @@ MCP starts in **read-only mode**. Your AI assistant can search and explore your 
 
 ## Profiles
 
-A profile is the set of tools the server lists. `full` (the default) lists every tool of the mode. `memory` lists the memory tools alone: `recall`, `list_memories` and `digest` in read mode, plus `remember` and `forget` in write mode, the short list an agent memory client needs so that a small model's tool list stays short. Pick it on the command line or in the settings:
+A profile is the set of tools the server lists. `full` (the default) lists every tool of the mode. `memory` lists the memory tools alone: `recall`, `list_memories`, `digest` and `facts` in read mode, plus `remember` and `forget` in write mode, the short list an agent memory client needs so that a small model's tool list stays short. Pick it on the command line or in the settings:
 
 ```bash
 chaoscypher mcp --profile memory --mode write
@@ -184,7 +189,7 @@ Rows written keyword-only have no vectors when vector search is turned back on. 
 
 ## Available Tools
 
-### Read Tools (26)
+### Read Tools (27)
 
 These tools are available in both modes:
 
@@ -199,9 +204,10 @@ These tools are available in both modes:
 | `get_node_edges` | Get edges for a node with direction and type filters |
 | `resolve_node` | Resolve an alias or nickname to its canonical node |
 | `list_nodes` | List nodes without a query: all of them or one template's (by id or name), paged by `skip` and `limit` |
-| `recall` | What is known about something, as plain text in the graph's shape: an entity card, a grouped list or a relation chain, each fact tagged with who said it and when (see [Memory](memory.md)) |
+| `recall` | What is known about something, as plain text: the memories plain search finds, each dated, then the documents' passages; `scope`, here and in `list_memories`, `digest` and `facts`, is a list of scopes read together (see [Memory](memory.md)) |
 | `list_memories` | The memories, newest first, one line each |
 | `digest` | What changed since a date: memories and facts added, replaced and forgotten |
+| `facts` | One name's facts as history, current and replaced, each with its dates, sentence and the handles `forget` takes (see [Memory](memory.md#history)) |
 | `list_edges` | List edges with optional node filter |
 | `list_templates` | List available templates with optional type filter |
 | `analyze_graph_structure` | Graph statistics, community detection, PageRank, degree distribution |
@@ -223,7 +229,7 @@ These tools are only available when `mcp.mode` is set to `write`:
 
 | Tool | Description |
 |------|-------------|
-| `remember` | Remember one sentence or note as a dated memory linked to the people, places and things the graph knows (see [Memory](memory.md)) |
+| `remember` | Remember one sentence or note as a dated memory linked to the people, places and things the graph knows; the answer names the new memory's handle, the one `forget` takes (see [Memory](memory.md)) |
 | `forget` | Forget one memory: a preview of the matches with handles, then the confirmed removal of the memory and the facts nothing else states; what it had replaced reopens |
 | `create_node` | Create a new graph node with template, label, and properties |
 | `update_node` | Update a node's label or properties |
@@ -246,7 +252,7 @@ These tools are only available when `mcp.mode` is set to `write`:
 
 ### When a tool call fails
 
-A graph tool that cannot do what it was asked answers with `success: false`, a fixed sentence in `error` and a `code` a client can act on. The error's own text never reaches the answer: a database error can quote what it was given. The server's log records the tool's name, the error's type and the code, never the error's message or the values the tool was given. An unexpected error in any other tool answers the same fixed sentences: the memory tools (`remember`, `recall`, `forget`, `list_memories`, `digest`) and the site tools give the sentence alone as their line, marked as an error, and the rest answer this JSON.
+A graph tool that cannot do what it was asked answers with `success: false`, a fixed sentence in `error` and a `code` a client can act on. The error's own text never reaches the answer: a database error can quote what it was given. The server's log records the tool's name, the error's type and the code, never the error's message or the values the tool was given. An unexpected error in any other tool answers the same fixed sentences: the memory tools (`remember`, `recall`, `forget`, `list_memories`, `digest`, `facts`) and the site tools give the sentence alone as their line, marked as an error, and the rest answer this JSON.
 
 | `code` | Meaning |
 |--------|---------|
