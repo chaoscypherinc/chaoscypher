@@ -3,8 +3,8 @@ slug: tag-documents-scoped-search
 title: "Tag Your Documents, Then Ask Only Those — Scoped Search in 10 Minutes"
 authors: [denis]
 tags: [graphrag, selfhosted, opensource, ai]
-date: 2026-12-01
-draft: true
+date: 2026-12-18
+draft: false
 description: Add two small sets of documents under two tags, ask a question they answer differently, then ask it again scoped to one tag — from the CLI, from chat and over MCP — and see that a tag matching nothing returns nothing, never everything.
 ---
 

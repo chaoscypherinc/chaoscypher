@@ -1,5 +1,5 @@
 # Chaos Cypher Cortex - Development with hot-reload
-FROM python:3.14.9-slim
+FROM python:3.14.10-slim
 
 WORKDIR /app
 
