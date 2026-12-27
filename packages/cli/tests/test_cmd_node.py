@@ -27,6 +27,7 @@ from chaoscypher_cli.commands.node.create import create
 from chaoscypher_cli.commands.node.get import get
 from chaoscypher_cli.commands.node.list import list_nodes
 from chaoscypher_cli.commands.node.update import update
+from chaoscypher_core.exceptions import NotFoundError
 
 
 # ---------------------------------------------------------------------------
@@ -72,11 +73,14 @@ def _make_ctx(
     edge_service: MagicMock | None = None,
     template_service: MagicMock | None = None,
 ) -> SimpleNamespace:
-    """Build a lightweight context namespace."""
+    """Build a lightweight context namespace, in which every node template ID exists."""
+    if template_service is None:
+        template_service = MagicMock()
+        template_service.get_template.return_value = {"template_type": "node", "properties": []}
     return SimpleNamespace(
         node_service=node_service or MagicMock(),
         edge_service=edge_service or MagicMock(),
-        template_service=template_service or MagicMock(),
+        template_service=template_service,
     )
 
 
@@ -134,13 +138,13 @@ class TestNodeGet:
         """Get exits 1 when node does not exist."""
         runner = CliRunner()
         ctx = _make_ctx()
-        ctx.node_service.get_node.return_value = None
+        ctx.node_service.get_node.side_effect = NotFoundError("Node", "missing-id")
 
         with patch("chaoscypher_cli.commands.node.get.get_context", return_value=ctx):
             result = runner.invoke(get, ["missing-id"])
 
         assert result.exit_code == 1
-        assert "not found" in result.output.lower()
+        assert "Node not found: missing-id" in result.output
 
     def test_get_json_format(self) -> None:
         """--format json prints valid JSON containing the node."""
@@ -170,31 +174,19 @@ class TestNodeGet:
         # yaml.dump always includes the key name
         assert "node" in result.output
 
-    def test_get_yaml_importerror_fallback(self) -> None:
-        """--format yaml falls back to JSON when PyYAML is not installed."""
-        import builtins
+    def test_get_yaml_keeps_markup_like_text_verbatim(self) -> None:
+        """A label holding ``[/x]`` raised MarkupError and exited 1 (it was read as Rich markup)."""
+        import yaml
 
         runner = CliRunner()
         ctx = _make_ctx()
-        ctx.node_service.get_node.return_value = _NODE_MINIMAL
-
-        real_import = builtins.__import__
-
-        def mock_import(name: str, *args, **kwargs):
-            if name == "yaml":
-                raise ImportError("no yaml")
-            return real_import(name, *args, **kwargs)
+        ctx.node_service.get_node.return_value = {"id": "n1", "label": "Carol [/x] [bold]b[/bold]"}
 
         with patch("chaoscypher_cli.commands.node.get.get_context", return_value=ctx):
-            with patch("builtins.__import__", side_effect=mock_import):
-                result = runner.invoke(get, ["node-xyz", "--format", "yaml"])
+            result = runner.invoke(get, ["n1", "--format", "yaml"])
 
         assert result.exit_code == 0, result.output
-        # The fallback warning proves the ImportError path actually fired —
-        # a bare "node" check is also true on the normal YAML path, so the
-        # previous disjunction could not detect a silently-dead patch.
-        assert "YAML output requires PyYAML" in result.output
-        assert '"id": "node-xyz"' in result.output
+        assert yaml.safe_load(result.output)["node"]["label"] == "Carol [/x] [bold]b[/bold]"
 
     def test_get_include_links(self) -> None:
         """--include-links fetches edges and shows links table."""
@@ -446,7 +438,6 @@ class TestNodeCreate:
         ctx.template_service.list_templates.return_value = {
             "data": [{"id": "Person", "name": "Person"}]
         }
-        ctx.template_service.get_template.return_value = {"properties": []}
         ctx.node_service.create_node.return_value = self._make_create_result()
 
         with patch("chaoscypher_cli.commands.node.create.get_context", return_value=ctx):
@@ -599,27 +590,39 @@ class TestNodeList:
         assert result.exit_code == 0, result.output
         assert "data" in result.output
 
-    def test_list_yaml_importerror_fallback(self) -> None:
-        """--format yaml falls back to JSON when PyYAML is not installed."""
-        import builtins
+    def test_one_markup_like_label_does_not_break_the_listing(self) -> None:
+        """``node list`` exited 1 in every format once one label held ``[/x]``."""
+        import yaml
 
         runner = CliRunner()
         ctx = _make_ctx()
-        ctx.node_service.list_nodes.return_value = _LIST_RESULT_ONE
-
-        real_import = builtins.__import__
-
-        def mock_import(name: str, *args, **kwargs):
-            if name == "yaml":
-                raise ImportError("no yaml")
-            return real_import(name, *args, **kwargs)
+        label = "Carol [/x] [bold]b[/bold]"
+        ctx.node_service.list_nodes.return_value = {
+            "data": [{"id": "n1", "label": label, "template_id": "t[/y]", "properties": {}}],
+            "pagination": {"total": 1, "total_pages": 1, "page": 1},
+        }
 
         with patch("chaoscypher_cli.commands.node.list.get_context", return_value=ctx):
-            with patch("builtins.__import__", side_effect=mock_import):
-                result = runner.invoke(list_nodes, ["--format", "yaml", "--limit", "20"])
+            as_yaml = runner.invoke(list_nodes, ["--format", "yaml", "--limit", "20"])
+            as_table = runner.invoke(list_nodes, ["--limit", "20"])
 
-        assert result.exit_code == 0, result.output
-        assert "JSON" in result.output or "data" in result.output
+        assert as_yaml.exit_code == 0, as_yaml.output
+        assert yaml.safe_load(as_yaml.output)["data"][0]["label"] == label
+        assert as_table.exit_code == 0, as_table.output
+        assert "[/x]" in as_table.output and "[bold]b[/bold]" in as_table.output
+
+    def test_page_and_limit_below_one_are_refused(self) -> None:
+        """``--limit 0`` printed "division by zero"; ``--page -1`` listed "Page -1"."""
+        runner = CliRunner()
+        ctx = _make_ctx()
+
+        with patch("chaoscypher_cli.commands.node.list.get_context", return_value=ctx):
+            zero_limit = runner.invoke(list_nodes, ["--limit", "0"])
+            negative_page = runner.invoke(list_nodes, ["--page", "-1", "--limit", "20"])
+
+        assert zero_limit.exit_code == 2 and "--limit" in zero_limit.output
+        assert negative_page.exit_code == 2 and "--page" in negative_page.output
+        ctx.node_service.list_nodes.assert_not_called()
 
     def test_list_long_label_is_truncated(self) -> None:
         """Labels longer than 40 chars are truncated to 37 chars + '...'."""
@@ -772,13 +775,13 @@ class TestNodeUpdate:
         """Update exits 1 when the node is not found."""
         runner = CliRunner()
         ctx = _make_ctx()
-        ctx.node_service.get_node.return_value = None
+        ctx.node_service.get_node.side_effect = NotFoundError("Node", "missing-node")
 
         with patch("chaoscypher_cli.commands.node.update.get_context", return_value=ctx):
             result = runner.invoke(update, ["missing-node", "--label", "NewName"])
 
         assert result.exit_code == 1
-        assert "not found" in result.output.lower()
+        assert "Node not found: missing-node" in result.output
 
     def test_update_no_updates_specified_returns_early(self) -> None:
         """Update with no flags prints 'No updates specified' and returns 0."""
@@ -969,6 +972,7 @@ class TestNodeCreateInteractive:
         ctx.template_service.get_template.return_value = {
             "id": "Person",
             "name": "Person Template",
+            "template_type": "node",
             "properties": [
                 {"name": "role", "property_type": "STRING", "required": True, "default_value": None}
             ],
@@ -998,11 +1002,6 @@ class TestNodeCreateInteractive:
         ctx.template_service.list_templates.return_value = {
             "data": [{"id": "Person", "name": "Person Template"}]
         }
-        ctx.template_service.get_template.return_value = {
-            "id": "Person",
-            "name": "Person Template",
-            "properties": [],
-        }
 
         # Input: template (accept default), label=Test, confirm=n
         user_input = "\nTest\nn\n"
@@ -1016,34 +1015,6 @@ class TestNodeCreateInteractive:
         assert "Cancelled" in result.output
         ctx.node_service.create_node.assert_not_called()
 
-    def test_create_interactive_template_not_found_no_props(self) -> None:
-        """Interactive wizard when get_template returns None falls back to empty props."""
-        runner = CliRunner()
-        ctx = _make_ctx()
-        ctx.template_service.list_templates.return_value = {
-            "data": [{"id": "Thing", "name": "Thing Template"}]
-        }
-        ctx.template_service.get_template.return_value = None
-        ctx.node_service.create_node.return_value = {
-            "id": "node-thing",
-            "template_id": "Thing",
-            "label": "Widget",
-            "properties": {},
-        }
-
-        # Input: template (accept default), label=Widget, confirm=y
-        user_input = "\nWidget\ny\n"
-
-        with patch("chaoscypher_cli.commands.node.create.get_context", return_value=ctx):
-            result = runner.invoke(
-                create, ["-t", "Thing", "-l", "Placeholder", "--interactive"], input=user_input
-            )
-
-        assert result.exit_code == 0, result.output
-        ctx.node_service.create_node.assert_called_once()
-        call_arg = ctx.node_service.create_node.call_args[0][0]
-        assert call_arg.properties == {}
-
     def test_create_interactive_template_with_no_props_def(self) -> None:
         """Interactive wizard when template has no properties dict creates with empty props."""
         runner = CliRunner()
@@ -1054,6 +1025,7 @@ class TestNodeCreateInteractive:
         ctx.template_service.get_template.return_value = {
             "id": "Event",
             "name": "Event Template",
+            "template_type": "node",
             "properties": [],  # no property definitions
         }
         ctx.node_service.create_node.return_value = {
@@ -1074,3 +1046,24 @@ class TestNodeCreateInteractive:
         assert result.exit_code == 0, result.output
         call_arg = ctx.node_service.create_node.call_args[0][0]
         assert call_arg.properties == {}
+
+
+def test_list_does_not_load_vectors() -> None:
+    """JSON and YAML printed every node's vector."""
+    ctx = _make_ctx()
+    ctx.node_service.list_nodes.return_value = _LIST_RESULT_EMPTY
+    with patch("chaoscypher_cli.commands.node.list.get_context", return_value=ctx):
+        assert CliRunner().invoke(list_nodes, ["-f", "json"]).exit_code == 0
+    assert ctx.node_service.list_nodes.call_args.kwargs["include_embedding"] is False
+
+
+def test_the_wizard_offers_only_node_templates() -> None:
+    ctx = _make_ctx()
+    ctx.template_service.list_templates.return_value = {
+        "data": [{"id": "t1", "name": "Person"}],
+        "pagination": {"total": 60},
+    }
+    with patch("chaoscypher_cli.commands.node.create.get_context", return_value=ctx):
+        result = CliRunner().invoke(create, ["-i"], input="t1\nAnn\nn\n")
+    assert ctx.template_service.list_templates.call_args.kwargs == {"template_type": "node"}
+    assert "59 more: chaoscypher graph template list --type node" in result.output

@@ -15,6 +15,7 @@ from chaoscypher_cli.benchmark.config import BenchmarkConfig
 from chaoscypher_cli.benchmark.models import ModelConfig
 from chaoscypher_cli.benchmark.orchestrator import OrchestratorWiring, run_full_benchmark
 from chaoscypher_cli.benchmark.queries import LabeledQuery, LabeledQuerySet
+from chaoscypher_core.benchmark.types import RawOutput
 
 
 def _bundle(tmp_path: Path):
@@ -723,3 +724,52 @@ async def test_a_chat_seed_pass_keeps_the_graph_slot_and_its_provenance_at_the_e
         assert indexed.ctx.settings.llm.seed == 43  # the chat decoded at the chat seed
     assert (slot / SLOT_RECORD).is_file()
     assert cache.key_for(**pins, seed=43, temperature=0.0) != key42
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("built", [True, False])
+async def test_an_extraction_row_records_the_graph_the_later_stages_read(tmp_path, built):
+    """A filled slot keeps its graph, so the row was scored on one and its chat rows on another."""
+    bundle = _bundle(tmp_path)
+    extractor = ModelConfig(provider="ollama", model="ext", label="E")
+    cfg = BenchmarkConfig(
+        name="served",
+        description="",
+        seed=42,
+        temperature=0.0,
+        dataset_ids=["demo"],
+        extractors=[extractor],
+        embedders=None,
+        chats=None,
+        judge=None,
+        config_name="served",
+        source="builtin",
+    )
+    scored = tmp_path / "scored.db"
+    sqlite3.connect(scored).close()
+    bundle.extraction_dataset.expected_snapshot_path = lambda _m: scored  # type: ignore[method-assign]
+    bundle.extraction_dataset.run = AsyncMock(  # type: ignore[method-assign]
+        return_value=RawOutput(
+            entities=[], relationships=[], latency_ms=1, input_tokens=0, output_tokens=0, error=None
+        )
+    )
+
+    async def get_or_build(*, builder, **_pins) -> Path:
+        if built:
+            await builder(tmp_path / "slot.db")
+        return tmp_path / "slot.db"
+
+    cache = MagicMock()
+    cache.get_or_build = get_or_build
+    cache.served_graph.return_value = {"graph_snapshot_sha256": "f" * 64}
+    wiring = OrchestratorWiring(
+        cache=cache,
+        graph_provider_factory=MagicMock(),
+        embed_query=AsyncMock(),
+        vector_search=AsyncMock(),
+        graphrag_search=AsyncMock(),
+        chat=AsyncMock(),
+        judge_call=AsyncMock(),
+    )
+    (row,) = await run_full_benchmark(cfg, [bundle], wiring=wiring)
+    assert row.extras["served_graph"] == {"graph_snapshot_sha256": "f" * 64, "own": built}

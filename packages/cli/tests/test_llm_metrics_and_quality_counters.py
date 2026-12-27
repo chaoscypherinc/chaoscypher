@@ -479,21 +479,8 @@ def _call_name(call: ast.Call) -> str | None:
     return func.attr if isinstance(func, ast.Attribute) else None
 
 
-def counter_increment_sites(source: str, where: str = "<source>") -> list[str]:
-    """Every place ``source`` increments a quality counter, as ``where:line``.
-
-    A site is a call of ``increment_quality_counter``, or of a forwarding
-    helper: a function of the same module whose ``increment_quality_counter``
-    call passes ``counter=`` one of the helper's own parameters (the CLI's
-    ``_increment_counter``, extraction's ``_count_flagged``). A forwarding
-    call is the helper's body, not a site; each call of the helper is one.
-    The counter itself may be any expression (a literal, a conditional, a
-    loop variable): until 2026-10-08 the audit counted the literal
-    ``counter=QualityCounter.X``, so the keep-flag work's computed counters
-    (``evidence_validator``'s kept-or-dropped choice) and the helper's
-    positional calls fell out of the count with no site lost.
-    """
-    tree = ast.parse(source)
+def _forwarders(tree: ast.AST) -> tuple[set[str], set[int]]:
+    """The forwarding helpers ``tree`` defines, and the ids of their own forwarding calls."""
     forwarders: set[str] = set()
     forwarding: set[int] = set()
     for fn in ast.walk(tree):
@@ -506,6 +493,29 @@ def counter_increment_sites(source: str, where: str = "<source>") -> list[str]:
                 if isinstance(counter, ast.Name) and counter.id in params:
                     forwarders.add(fn.name)
                     forwarding.add(id(node))
+    return forwarders, forwarding
+
+
+def counter_increment_sites(
+    source: str, where: str = "<source>", helpers: frozenset[str] = frozenset()
+) -> list[str]:
+    """Every place ``source`` increments a quality counter, as ``where:line``.
+
+    A site is a call of ``increment_quality_counter``, or of a forwarding
+    helper: a function whose ``increment_quality_counter`` call passes
+    ``counter=`` one of the helper's own parameters (the CLI's
+    ``_increment_counter``), of the same module or one of ``helpers``, which
+    other modules define and this one may import. A forwarding
+    call is the helper's body, not a site; each call of the helper is one.
+    The counter itself may be any expression (a literal, a conditional, a
+    loop variable): until 2026-10-08 the audit counted the literal
+    ``counter=QualityCounter.X``, so the keep-flag work's computed counters
+    (``evidence_validator``'s kept-or-dropped choice) and the helper's
+    positional calls fell out of the count with no site lost.
+    """
+    tree = ast.parse(source)
+    forwarders, forwarding = _forwarders(tree)
+    forwarders |= helpers
     return [
         f"{where}:{node.lineno}"
         for node in ast.walk(tree)
@@ -519,10 +529,14 @@ def counter_increment_sites(source: str, where: str = "<source>") -> list[str]:
 
 def _sites_under(root: Path) -> list[str]:
     """:func:`counter_increment_sites` of every module under ``root``."""
+    sources = {str(p): p.read_text(encoding="utf-8") for p in sorted(root.rglob("*.py"))}
+    helpers = frozenset(
+        name for source in sources.values() for name in _forwarders(ast.parse(source))[0]
+    )
     return [
         site
-        for path in sorted(root.rglob("*.py"))
-        for site in counter_increment_sites(path.read_text(encoding="utf-8"), str(path))
+        for path, source in sources.items()
+        for site in counter_increment_sites(source, path, helpers)
     ]
 
 
@@ -607,8 +621,12 @@ def test_quality_counter_sites_audit() -> None:
     # 2026-10-11: 19. The known-entities guards add two `_count_flagged` calls in
     # ai_entities' `_filter_entities` (crossed aliases dropped, unevidenced known
     # names demoted), reachable from the CLI like every per-chunk filter.
-    assert services_count >= 19, (
-        f"services/ counter sites dropped to {services_count} (expected >=19). "
+    # 2026-12-23: 20. `quality/finalization.record_counts` writes what the filters of a
+    # finalize did, for the queue, the CLI and MCP alike (it took over nine queue sites).
+    # The failed semantic pass is one of those counts now, no site of its own: 19.
+    # The commit's two orphan counts go through `record_counts` too: 17.
+    assert services_count >= 17, (
+        f"services/ counter sites dropped to {services_count} (expected >=17). "
         "If sites were retired, update the baseline. Otherwise something "
         "regressed."
     )
@@ -641,10 +659,12 @@ def test_quality_counter_sites_audit() -> None:
     # its `QualityCounter[counter_name]`: 27 calls at the additive-domains
     # base) and the additive-domains finalizer's loop over the type check's
     # kept counters (RELATIONSHIPS_UNMATCHED_LABEL_KEPT,
-    # RELATIONSHIPS_TYPE_MISMATCH_KEPT): queue-only, a CLI blind spot recorded
-    # in internal/TODO.md.
-    assert operations_count <= 28, (
-        f"operations/ counter sites grew to {operations_count} (expected <=28). "
+    # RELATIONSHIPS_TYPE_MISMATCH_KEPT).
+    # 2026-12-23: 19. The finalizer's nine filter counters moved to
+    # `quality/finalization.record_counts` in services/, which the CLI calls too; so does
+    # the aggregator's count: 18.
+    assert operations_count <= 18, (
+        f"operations/ counter sites grew to {operations_count} (expected <=18). "
         "New queue-only counters extend the CLI's blind-spot gap. Either "
         "wire them in services/ instead (preferred), or update this baseline "
         "with a comment explaining why the CLI deliberately doesn't see them."

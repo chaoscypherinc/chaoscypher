@@ -30,6 +30,7 @@ import { ACCENT_COLORS } from '../../theme/accentStyles';
 import { accentAccordionSx, accordionSummarySx } from '../../theme/settings';
 import { ChaosCypherPalette } from '../../theme/palette';
 import { FilteringModeSelect } from './FilteringModeSelect';
+import type { AnalysisDepth } from '../../types';
 
 // ── Local building blocks ──────────────────────────────────────────────────
 
@@ -89,8 +90,8 @@ interface ExtractionOptionsProps {
   showNormalizationOption?: boolean;
   enableNormalization?: boolean;
   onNormalizationChange?: (value: boolean) => void;
-  analysisDepth: 'quick' | 'full';
-  onAnalysisDepthChange: (value: 'quick' | 'full') => void;
+  analysisDepth: AnalysisDepth;
+  onAnalysisDepthChange: (value: AnalysisDepth) => void;
   contentFiltering: boolean;
   onContentFilteringChange: (value: boolean) => void;
   filteringMode: string;

@@ -129,11 +129,12 @@ class ChatService:
         chat = self.storage.get_chat(chat_id, self.database_name)
         return dict(chat) if chat else None
 
-    def get_chat(self, chat_id: str) -> dict[str, Any] | None:
+    def get_chat(self, chat_id: str, *, full_history: bool = False) -> dict[str, Any] | None:
         """Get chat by ID with all messages.
 
         Args:
             chat_id: Chat ID
+            full_history: Every message, not only the most recent ones a view needs.
 
         Returns:
             Chat dictionary with messages or None
@@ -145,7 +146,11 @@ class ChatService:
             return None
 
         # Get messages via storage
-        messages = self.storage.get_messages(chat_id)
+        messages = (
+            self.storage.get_messages(chat_id, limit=None)
+            if full_history
+            else self.storage.get_messages(chat_id)
+        )
 
         # Add messages to chat dict (extends beyond ChatDict schema)
         result: dict[str, Any] = dict(chat)
@@ -184,7 +189,7 @@ class ChatService:
 
         chat = self.storage.create_chat(chat_dict)
 
-        logger.info("chat_created", chat_id=chat_id, title=title, scoped=bool(source_ids))
+        logger.info("chat_created", chat_id=chat_id, scoped=bool(source_ids))
 
         # Add empty messages list (extends beyond ChatDict schema)
         result: dict[str, Any] = dict(chat)

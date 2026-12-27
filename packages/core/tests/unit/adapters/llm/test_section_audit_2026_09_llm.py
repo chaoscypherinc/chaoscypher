@@ -250,6 +250,7 @@ async def test_gemini_stream_sums_usage_deltas() -> None:
     [
         ("https://api.openai.com/v1", True),
         ("https://api.openai.com/v1/", True),
+        ("https://API.openai.com:443/v1", True),
         ("http://localhost:8000/v1", False),  # OpenAI-compatible server: library default
     ],
 )
@@ -310,8 +311,9 @@ def test_ollama_provider_passes_timeout_via_client_kwargs() -> None:
     with patch(
         "chaoscypher_core.adapters.llm.providers.ollama_provider.ChatOllama", side_effect=_fake
     ):
-        OllamaProvider(_OLLAMA_CONFIG)
-    assert captured["client_kwargs"] == {"timeout": 30}
+        provider = OllamaProvider(_OLLAMA_CONFIG)
+        provider._get_cached_llm()
+    assert captured["client_kwargs"].items() >= {"timeout": 30, "auth": provider.auth}.items()
 
 
 @pytest.mark.asyncio

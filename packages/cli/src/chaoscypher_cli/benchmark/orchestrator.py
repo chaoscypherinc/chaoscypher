@@ -28,7 +28,7 @@ from chaoscypher_core.benchmark.retrieval import (
     retrieval_dataset_suffix,
 )
 from chaoscypher_core.benchmark.snapshot import snapshot_sqlite as _snapshot_sqlite
-from chaoscypher_core.cache.build import ModelRef, pinned_builds
+from chaoscypher_core.cache.build import ModelRef, pinned_builds, pinned_num_batches
 from chaoscypher_core.cache.call_site import call_site
 
 
@@ -165,19 +165,14 @@ async def run_full_benchmark(
 
             # Copy the scored-run's snapshot into the cache for stages 2/3.
             # Skip extractors whose run failed (no snapshot to copy).
-            failed_extractors = {r.model_id for r in ext_results if not r.success}
-            for extractor in to_extract:
-                if extractor.model_id in failed_extractors:
-                    logger.warning(
-                        "orchestrator_skipping_cache_for_failed_extractor",
-                        extractor_id=extractor.model_id,
-                        corpus_id=bundle.id,
-                    )
-                    continue
-
+            for extractor in _with_a_graph(to_extract, ext_results, bundle, stage="cache"):
                 src = bundle.extraction_dataset.expected_snapshot_path(extractor)
 
-                async def _build(target: Path, _src: Path = src) -> None:
+                built: list[Path] = []
+
+                async def _build(
+                    target: Path, _src: Path = src, _built: list[Path] = built
+                ) -> None:
                     """Copy the just-built extraction snapshot into the cache slot."""
                     if not _src.exists():  # noqa: ASYNC240 - one-time bench scaffolding; offloading to anyio is unjustified overhead
                         msg = (
@@ -190,6 +185,7 @@ async def run_full_benchmark(
                     # checkpoint and a bare copyfile produced a 4 KB empty
                     # snapshot (2026-09-25: every chat question retrieved nothing).
                     _snapshot_sqlite(_src, target)
+                    _built.append(target)
 
                 await wiring.cache.get_or_build(
                     corpus_id=bundle.id,
@@ -201,6 +197,17 @@ async def run_full_benchmark(
                     # a fresh extraction replaces a slot install.py adopted (audit wave 3)
                     building=True,
                 )
+                _record_served_graph(
+                    [r for r in ext_results if r.model_id == extractor.model_id],
+                    _graph_provenance(
+                        wiring.cache,
+                        bundle,
+                        extractor,
+                        seed=config.seed,
+                        temperature=config.temperature,
+                    ),
+                    own=bool(built),
+                )
 
         # Stage 2: embedding. Skipped when the chat stage serves pinned
         # retrieval: nothing in a pinned run embeds, so the embedder never
@@ -211,15 +218,9 @@ async def run_full_benchmark(
             and bundle.queries is not None
             and not config.retrieval_pins
         ):
-            failed_extractors = {r.model_id for r in ext_results if not r.success}
-            for extractor in config.extractors:
-                if extractor.model_id in failed_extractors:
-                    logger.warning(
-                        "orchestrator_skipping_embedding_for_failed_extractor",
-                        extractor_id=extractor.model_id,
-                        corpus_id=bundle.id,
-                    )
-                    continue
+            for extractor in _with_a_graph(
+                config.extractors, ext_results, bundle, stage="embedding"
+            ):
                 snapshot = await wiring.cache.get_or_build(
                     corpus_id=bundle.id,
                     corpus_version=bundle.version,
@@ -237,7 +238,6 @@ async def run_full_benchmark(
                     graph_provider=provider,
                     embed_query=wiring.embed_query,
                     vector_search=wiring.vector_search,
-                    top_k=10,
                     source=bundle.source,
                 )
                 emb_results = await run_benchmark(
@@ -256,15 +256,7 @@ async def run_full_benchmark(
         # A judge is optional: without one the chat stage is scored by the
         # pass/fail chat probes (ChatProbeScorer).
         if config.chats and config.embedders and config.extractors and bundle.queries is not None:
-            failed_extractors = {r.model_id for r in ext_results if not r.success}
-            for extractor in config.extractors:
-                if extractor.model_id in failed_extractors:
-                    logger.warning(
-                        "orchestrator_skipping_chat_for_failed_extractor",
-                        extractor_id=extractor.model_id,
-                        corpus_id=bundle.id,
-                    )
-                    continue
+            for extractor in _with_a_graph(config.extractors, ext_results, bundle, stage="chat"):
                 snapshot = await wiring.cache.get_or_build(
                     corpus_id=bundle.id,
                     corpus_version=bundle.version,
@@ -561,6 +553,46 @@ def _graph_provenance(
         temperature=temperature,
     )
     return cache.served_graph(key)
+
+
+def _with_a_graph(
+    extractors: list[ModelConfig],
+    ext_results: list[BenchmarkResult],
+    bundle: DatasetBundle,
+    *,
+    stage: str,
+) -> Iterator[ModelConfig]:
+    """The extractors whose extraction did not fail in this run; ``stage`` is skipped for the rest."""
+    failed = {r.model_id for r in ext_results if not r.success}
+    for extractor in extractors:
+        if extractor.model_id in failed:
+            logger.warning(
+                "orchestrator_skipping_failed_extractor",
+                stage=stage,
+                extractor_id=extractor.model_id,
+                corpus_id=bundle.id,
+            )
+            continue
+        yield extractor
+
+
+def _record_served_graph(rows: list[BenchmarkResult], served: dict[str, Any], *, own: bool) -> None:
+    """Record on an extraction's rows which graph the run's later stages read.
+
+    A slot the cache already built keeps its graph (the cache's purpose), so a
+    fresh extraction can be scored on one graph while its retrieval and chat
+    rows read another. ``extras["served_graph"]`` is the identity the chat rows
+    record, plus ``own``: whether it is the graph this row was scored on.
+    """
+    if not own:
+        logger.warning(
+            "orchestrator_extraction_graph_not_served",
+            extractor_ids=sorted({r.model_id for r in rows}),
+            served_sha256=served.get("graph_snapshot_sha256"),
+            hint="the cache slot already holds a graph; --rebuild-graphs serves the new one",
+        )
+    for r in rows:
+        r.extras["served_graph"] = {**served, "own": own}
 
 
 async def _noop_builder(target: Path) -> None:
@@ -867,7 +899,11 @@ def check_replayable(settings: Any) -> None:
 
 
 @contextmanager
-def replaying(settings: Any, builds: Mapping[ModelRef, str] | None = None) -> Iterator[None]:
+def replaying(
+    settings: Any,
+    builds: Mapping[ModelRef, str] | None = None,
+    num_batches: Mapping[ModelRef, int | None] | None = None,
+) -> Iterator[None]:
     """Run the block as a replay: the completion cache refuses a miss, and ``builds`` are pinned.
 
     Only completions are replayed: a reference pack ships its completion
@@ -882,7 +918,8 @@ def replaying(settings: Any, builds: Mapping[ModelRef, str] | None = None) -> It
     miss: ...")`` instead of reaching the model. ``builds`` maps
     ``(provider, model)`` to the build each model was recorded under (a
     pack's manifest ``model_build``, :func:`replay_builds`), so the replay
-    keys as the record run did and asks no server for a digest. Both are
+    keys as the record run did and asks no server for a digest. ``num_batches``
+    does the same for the batch size (:func:`replay_num_batches`). All are
     restored on exit.
 
     Raises:
@@ -893,7 +930,7 @@ def replaying(settings: Any, builds: Mapping[ModelRef, str] | None = None) -> It
     saved = store.require_hit
     store.require_hit = True
     try:
-        with pinned_builds(builds or {}):
+        with pinned_builds(builds or {}), pinned_num_batches(num_batches or {}):
             yield
     finally:
         store.require_hit = saved
@@ -924,6 +961,34 @@ def replay_builds(packs: list[Any]) -> dict[ModelRef, str]:
             raise ValidationError(msg, field="replay_pack")
         builds[ref], named[ref] = pack.model_build, pack.name
     return builds
+
+
+def replay_num_batches(packs: list[Any]) -> dict[ModelRef, int | None]:
+    """``{(provider, model): batch size}`` the answers of each pack are keyed on.
+
+    None for a pack whose manifest records none: it was made before the size was
+    part of a key.
+
+    Raises:
+        ValidationError: When two packs of one extractor differ (the replay could key only one).
+    """
+    from chaoscypher_core.benchmark.reference import split_model_id
+    from chaoscypher_core.exceptions import ValidationError
+
+    sizes: dict[ModelRef, int | None] = {}
+    named: dict[ModelRef, str] = {}
+    for pack in packs:
+        ref = split_model_id(pack.extractor)
+        size = int(pack.llm_store_num_batch) if pack.llm_store_num_batch else None
+        if ref in sizes and sizes[ref] != size:
+            msg = (
+                f"packs {named[ref]!r} and {pack.name!r} record different batch sizes of "
+                f"{pack.extractor} ({sizes[ref] or 'none'} vs {size or 'none'}); "
+                "replay one at a time"
+            )
+            raise ValidationError(msg, field="replay_pack")
+        sizes[ref], named[ref] = size, pack.name
+    return sizes
 
 
 def default_wiring(
@@ -994,13 +1059,19 @@ def default_wiring(
 
         select_embedder(ctx, embedder, rebuild=True)
         provider = create_embedding_provider(ctx.settings)
-        with call_site("embeddings.index"):
-            await reindex_graph(
-                ctx,
-                provider,
-                settings=ctx.settings,
-                node_limit=get_settings().benchmark.reindex_node_batch_limit,
-            )
+        await reindex_graph(
+            ctx,
+            provider,
+            settings=ctx.settings,
+            node_limit=get_settings().benchmark.reindex_node_batch_limit,
+        )
+
+    async def _embedder_build(embedder: ModelConfig) -> str | None:
+        """The embedder's digest on the host the runs embed on."""
+        from chaoscypher_cli.benchmark.embedder_build import embedder_build
+        from chaoscypher_core.app_config.engine_factory import build_engine_settings
+
+        return await embedder_build(embedder.model_id, build_engine_settings(get_settings()))
 
     def _graph_provider_factory(snapshot: Path) -> GraphProvider:
         return GraphProvider(
@@ -1008,6 +1079,7 @@ def default_wiring(
             ctx_factory=_ctx_factory,
             reindex=_reindex,
             select_embedder=select_embedder,
+            embedder_build=_embedder_build,
             workspace=workspace / "graph_workspace",
         )
 
@@ -1131,6 +1203,7 @@ __all__ = [
     "pin_router",
     "pinned_judge_call",
     "replay_builds",
+    "replay_num_batches",
     "replaying",
     "router_chat_callback",
     "run_full_benchmark",

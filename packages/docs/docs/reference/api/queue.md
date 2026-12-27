@@ -19,14 +19,23 @@ Manage background tasks, monitor queue health, and view processing statistics. C
 POST /api/v1/queue/tasks
 ```
 
-Queues a new background task for processing.
+Queues one of the maintenance or export operations below, in the current database. Every other operation (imports, indexing, chat, workflows, resets) has its own endpoint, which checks what it is given, and is refused here.
+
+| Operation | Queue | `data` |
+|-----------|-------|--------|
+| `export_graph` | `operations` | `title`, `lens_id`, `include_*` switches |
+| `export_by_sources` | `operations` | `source_ids`, `title`, `include_templates`, `include_embeddings` |
+| `recalculate_quality_scores` | `operations` | `source_ids` |
+| `rebuild_search_indexes` | `operations` | `regenerate` |
+| `cleanup_orphans` | `operations` | -- |
+| `regenerate_template_embeddings` | `llm` | -- |
 
 #### Request Body
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `queue` | string | Yes | -- | Queue name (e.g., `"operations"`, `"llm"`) |
-| `operation` | string | Yes | -- | Operation name (e.g., `"import_ccx"`, `"chat_completion"`) |
+| `queue` | string | Yes | -- | The queue that runs the operation (see above) |
+| `operation` | string | Yes | -- | Operation name |
 | `data` | object | Yes | -- | Operation-specific payload |
 | `priority` | integer | No | `settings.priorities.background` (50 by default) | Task priority (0-100, higher = higher priority — ZPOPMAX) |
 | `metadata` | object | No | `{}` | Arbitrary metadata for filtering and tracking |
@@ -34,14 +43,13 @@ Queues a new background task for processing.
 ```json
 {
   "queue": "operations",
-  "operation": "import_ccx",
+  "operation": "export_by_sources",
   "data": {
-    "source_id": "src-uuid-1",
-    "file_path": "/data/uploads/graph.ccx"
+    "source_ids": ["src-uuid-1"],
+    "title": "One source"
   },
   "priority": 50,
   "metadata": {
-    "source_id": "src-uuid-1",
     "user_initiated": true
   }
 }
@@ -61,6 +69,7 @@ Queues a new background task for processing.
 
 | Status | Description |
 |--------|-------------|
+| `400` | The operation cannot be queued here, the queue is not the one that runs it, or `database_name` names another database |
 | `503` | Queue service unavailable |
 
 #### curl Example
@@ -70,10 +79,8 @@ curl -s -X POST http://localhost/api/v1/queue/tasks \
   -H "Content-Type: application/json" \
   -d '{
     "queue": "operations",
-    "operation": "import_ccx",
-    "data": {"source_id": "src-uuid-1"},
-    "priority": 50,
-    "metadata": {"source_id": "src-uuid-1"}
+    "operation": "export_by_sources",
+    "data": {"source_ids": ["src-uuid-1"]}
   }'
 ```
 
@@ -158,6 +165,12 @@ curl -s "http://localhost/api/v1/queue/tasks?queues=operations"
 curl -s "http://localhost/api/v1/queue/tasks?queues=operations,llm"
 ```
 
+#### Errors
+
+| Status | Description |
+|--------|-------------|
+| `503` | Queue service unavailable |
+
 ---
 
 ### Get Task
@@ -167,6 +180,8 @@ GET /api/v1/queue/tasks/{task_id}
 ```
 
 Returns full details for a single task including status, data, attempts, and timestamps.
+
+A `queued` task with a `waiting_reason` is put off: its database waits for an upgrade, or a backup was put back over it. It is tried again every five minutes, after all other work, without using up its attempts, and fails after seven days.
 
 #### Path Parameters
 
@@ -266,7 +281,7 @@ Cancels a single task. Both queued and running tasks can be cancelled. Running t
 
 | Status | Description |
 |--------|-------------|
-| `400` | Task cannot be cancelled (already completed or failed) |
+| `400` | Task cannot be cancelled (already completed, failed, cancelled or retried) |
 | `404` | Task not found |
 | `503` | Queue service unavailable |
 
@@ -309,6 +324,7 @@ Re-enqueues a failed task with the same parameters. Creates a new task with a ne
 |--------|-------------|
 | `400` | Task is not in failed status |
 | `404` | Task not found |
+| `409` | Another retry of the task came first |
 | `503` | Queue service unavailable |
 
 #### curl Example
@@ -579,12 +595,12 @@ Returns statistics for all known queues.
 
 :::
 
-If the queue service is unavailable, the response returns an empty list with a note:
+While Valkey cannot be reached, the answer is `503`, as for the other queue endpoints. With queueing switched off (`llm.enable_llm_queueing`), the response is an empty list with a note:
 
 ```json
 {
   "queues": [],
-  "note": "Queue service unavailable"
+  "note": "Queueing is switched off in the settings"
 }
 ```
 
@@ -631,6 +647,7 @@ As with [Get All Queue Stats](#get-all-queue-stats), `completed_recent` / `faile
 
 | Status | Description |
 |--------|-------------|
+| `404` | No such queue |
 | `503` | Queue service unavailable |
 
 #### curl Example
@@ -649,7 +666,7 @@ curl -s http://localhost/api/v1/queue/stats/operations
 GET /api/v1/queue/health
 ```
 
-Returns the health status of the queue system, including Valkey connectivity and worker configuration.
+Returns the health status of the queue system, including Valkey connectivity and worker configuration. Cortex asks Valkey each time and waits at most two seconds. The answer is `200` also while Valkey is down: read `status`. The container's own health check does not look at the queue, so a Valkey outage does not mark Cortex unhealthy.
 
 #### Response
 
@@ -715,7 +732,8 @@ Triggers an immediate queue reconciliation pass. This self-healing admin endpoin
 {
   "recovered_orphans": 3,
   "recovered_crashed": 1,
-  "failed_unrecoverable": 0
+  "failed_unrecoverable": 0,
+  "recovered_stranded": 0
 }
 ```
 
@@ -724,6 +742,7 @@ Triggers an immediate queue reconciliation pass. This self-healing admin endpoin
 | `recovered_orphans` | integer | Task IDs found in the running set with no backing hash — removed |
 | `recovered_crashed` | integer | Tasks abandoned by a crashed worker that were requeued |
 | `failed_unrecoverable` | integer | Abandoned tasks that exhausted retries or had `retry_on_crash=false` — marked failed |
+| `recovered_stranded` | integer | Queued tasks lost between the pending and running sets — put back in the queue. Checked at most once a minute, and a task must stay lost for 30 seconds first |
 
 #### Errors
 
@@ -788,9 +807,8 @@ curl -s -X POST http://localhost/api/v1/queue/tasks \
   -H "Content-Type: application/json" \
   -d '{
     "queue": "operations",
-    "operation": "import_ccx",
-    "data": {"source_id": "src-uuid-1"},
-    "metadata": {"source_id": "src-uuid-1"}
+    "operation": "export_by_sources",
+    "data": {"source_ids": ["src-uuid-1"]}
   }'
 ```
 

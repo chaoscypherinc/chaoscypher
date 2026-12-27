@@ -16,12 +16,13 @@ Sites covered (10 total):
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from chaoscypher_core.exceptions import (
     ChaosCypherException,
+    NotFoundError,
     OperationError,
     ValidationError,
 )
@@ -269,120 +270,27 @@ class TestStepExecutorUnknownToolType:
 
 
 # ---------------------------------------------------------------------------
-# step_executor.py:~203 — unknown system tool in _execute_system_tool()
-# ValidationError when the tool is not in the ToolRegistry.
+# step_executor.py — a tool nobody registered, and inputs its schema refuses
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-class TestStepExecutorUnknownSystemTool:
-    """ValidationError is raised when the system tool is not found in the registry."""
+class TestStepExecutorSystemTool:
+    """What ``execute_tool`` raises reaches the caller, on the shipped plugins."""
 
     @pytest.mark.asyncio
-    async def test_raises_validation_error_for_unknown_tool(self) -> None:
-        executor = _make_step_executor()
-
-        with patch(
-            "chaoscypher_core.services.workflows.engine.step_executor.get_tool_discovery"
-        ) as mock_registry:
-            instance = mock_registry.return_value
-            instance.get.return_value = None  # tool not found in registry
-
-            with pytest.raises(ValidationError) as exc_info:
-                await executor._execute_system_tool(
-                    tool_id="nonexistent.tool", inputs={}, thinking_mode=None
-                )
-            exc = exc_info.value
-            assert isinstance(exc, ChaosCypherException)
-            assert exc.code == "VALIDATION_ERROR"
-            assert "nonexistent.tool" in exc.message
+    async def test_an_unknown_tool(self) -> None:
+        with pytest.raises(NotFoundError, match=r"nonexistent\.tool"):
+            await _make_step_executor()._execute_system_tool(
+                tool_id="nonexistent.tool", inputs={}, thinking_mode=None
+            )
 
     @pytest.mark.asyncio
-    async def test_validation_error_is_chaoscypher_exception_unknown_tool(self) -> None:
-        executor = _make_step_executor()
-
-        with patch(
-            "chaoscypher_core.services.workflows.engine.step_executor.get_tool_discovery"
-        ) as mock_registry:
-            instance = mock_registry.return_value
-            instance.get.return_value = None
-
-            with pytest.raises(ChaosCypherException):
-                await executor._execute_system_tool(
-                    tool_id="ghost.tool", inputs={}, thinking_mode=None
-                )
-
-
-# ---------------------------------------------------------------------------
-# step_executor.py:~209 — invalid inputs for system tool
-# ValidationError when validate_inputs() returns is_valid=False.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestStepExecutorInvalidToolInputs:
-    """ValidationError is raised when inputs fail the tool's schema validation."""
-
-    @pytest.mark.asyncio
-    async def test_raises_validation_error_for_invalid_inputs(self) -> None:
-        executor = _make_step_executor()
-
-        mock_plugin = MagicMock()
-        mock_plugin.input_schema = {}
-
-        mock_validation = MagicMock()
-        mock_validation.is_valid = False
-        mock_validation.errors = ["field 'text' is required", "field 'mode' is required"]
-
-        with (
-            patch(
-                "chaoscypher_core.services.workflows.engine.step_executor.get_tool_discovery"
-            ) as mock_registry,
-            patch(
-                "chaoscypher_core.services.workflows.engine.step_executor.validate_inputs",
-                return_value=mock_validation,
-            ),
-        ):
-            instance = mock_registry.return_value
-            instance.get.return_value = mock_plugin
-
-            with pytest.raises(ValidationError) as exc_info:
-                await executor._execute_system_tool(
-                    tool_id="ai.prompt", inputs={"bad": "data"}, thinking_mode=None
-                )
-            exc = exc_info.value
-            assert isinstance(exc, ChaosCypherException)
-            assert exc.code == "VALIDATION_ERROR"
-            assert "ai.prompt" in exc.message
-            assert "text" in exc.message or "mode" in exc.message
-
-    @pytest.mark.asyncio
-    async def test_validation_error_is_chaoscypher_exception_invalid_inputs(self) -> None:
-        executor = _make_step_executor()
-
-        mock_plugin = MagicMock()
-        mock_plugin.input_schema = {}
-
-        mock_validation = MagicMock()
-        mock_validation.is_valid = False
-        mock_validation.errors = ["required field missing"]
-
-        with (
-            patch(
-                "chaoscypher_core.services.workflows.engine.step_executor.get_tool_discovery"
-            ) as mock_registry,
-            patch(
-                "chaoscypher_core.services.workflows.engine.step_executor.validate_inputs",
-                return_value=mock_validation,
-            ),
-        ):
-            instance = mock_registry.return_value
-            instance.get.return_value = mock_plugin
-
-            with pytest.raises(ChaosCypherException):
-                await executor._execute_system_tool(
-                    tool_id="any.tool", inputs={}, thinking_mode=None
-                )
+    async def test_inputs_the_schema_refuses(self) -> None:
+        with pytest.raises(ValidationError, match=r"ai\.prompt.*prompt"):
+            await _make_step_executor()._execute_system_tool(
+                tool_id="ai.prompt", inputs={"bad": "data"}, thinking_mode=None
+            )
 
 
 # ---------------------------------------------------------------------------

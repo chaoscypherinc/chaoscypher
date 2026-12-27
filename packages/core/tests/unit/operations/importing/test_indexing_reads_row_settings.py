@@ -4,7 +4,7 @@
 """Workstream 1: indexing handler reads upload settings from the source row.
 
 Verifies that when the queue payload (``file_info``) omits per-source
-settings, ``handle_index_document`` falls back to the persisted row
+settings, ``handle_index_document`` reads the persisted row
 state. This is the recovery / retry contract: a re-dispatched handler
 must use whatever the user actually picked at upload time, not the
 hardcoded defaults that the queue payload provided in legacy paths.
@@ -15,6 +15,8 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
+
+from chaoscypher_core.settings import PathSettings
 
 
 @pytest.mark.asyncio
@@ -65,11 +67,13 @@ async def test_indexing_uses_row_settings_when_payload_omits(monkeypatch, tmp_pa
         lambda: settings,
     )
 
-    # Pin the MagicMock's data_dir so any Path(engine_settings.paths.data_dir)
-    # construction lands inside tmp_path instead of stringifying the mock into
-    # a literal "<MagicMock ...>" directory at the repo root (issue #249).
+    # Real paths inside tmp_path, never a mock's: one was once made into a
+    # literal "<MagicMock ...>" directory at the repo root (issue #249).
     engine_settings = MagicMock()
-    engine_settings.paths.data_dir = str(tmp_path)
+    engine_settings.paths = PathSettings(data_dir=str(tmp_path))
+    staged = tmp_path / "databases" / "default" / "sources" / "src_recovered" / "recovered.txt"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("recovered")
 
     # Adapter returns a row whose values diverge from any payload defaults
     # so we can prove the handler actually read from the row.
@@ -77,6 +81,7 @@ async def test_indexing_uses_row_settings_when_payload_omits(monkeypatch, tmp_pa
     adapter.get_source.return_value = {
         "id": "src_recovered",
         "database_name": "default",
+        "filepath": str(staged),
         "extraction_depth": "quick",
         "enable_normalization": False,
         "enable_vision": False,
@@ -90,7 +95,6 @@ async def test_indexing_uses_row_settings_when_payload_omits(monkeypatch, tmp_pa
     payload = {
         "file_id": "src_recovered",
         "file_info": {
-            "filepath": "/tmp/recovered.txt",
             "filename": "recovered.txt",
         },
     }

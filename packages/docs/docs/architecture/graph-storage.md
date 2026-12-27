@@ -141,7 +141,7 @@ nodes_map = {n.id: n for n in all_fetched}
 
 ### Pattern 2 — multi-hop: rustworkx
 
-**When to use:** Shortest path, PageRank, connected components, bridge detection, betweenness centrality, clustering coefficient.
+**When to use:** Shortest path, PageRank, connected components, clustering coefficient.
 
 The traversal layer bulk-loads nodes and edges out of SQLite, builds a `rustworkx.PyGraph` (or `PyDiGraph` for directed algorithms), runs the algorithm in compiled Rust on integer indices, and maps the result back to string node IDs.
 
@@ -193,9 +193,7 @@ The same `build_graph` / `build_digraph` entry points feed the algorithms in `se
 | Shortest path | `rx.dijkstra_shortest_paths()` (`traversal.py`) |
 | Connected components | `rx.connected_components()` |
 | PageRank | `rx.pagerank()` |
-| Betweenness centrality | `rx.betweenness_centrality()` |
 | Clustering coefficient | Triangle counting on `rx.PyGraph` |
-| Bridges | Tarjan's DFS in pure Python (`traversal.py`) |
 
 Every load goes through `list_nodes(minimal=True)` / `list_edges(minimal=True)` to keep the projection narrow — `embedding` (a fat JSON column on nodes) and `properties` are excluded from analytics loads.
 

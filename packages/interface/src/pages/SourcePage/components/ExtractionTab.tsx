@@ -20,6 +20,8 @@ interface ExtractionTabProps {
   entitiesCount: number;
   relationshipsCount: number;
   templatesCount: number;
+  /** The packs the source was extracted with (`sourcePacks`). */
+  packs: string[] | null;
 }
 
 export function ExtractionTab({
@@ -27,6 +29,7 @@ export function ExtractionTab({
   entitiesCount,
   relationshipsCount,
   templatesCount,
+  packs,
 }: ExtractionTabProps) {
   const {
     subTab,
@@ -77,6 +80,7 @@ export function ExtractionTab({
       {/* Entities View */}
       {!loading && subTab === 0 && (
         <EntitiesView
+          packs={packs}
           entities={entities}
           entitiesCount={entitiesCount}
           entitiesPage={entitiesPage}

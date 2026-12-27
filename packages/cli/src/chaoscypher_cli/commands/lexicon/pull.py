@@ -40,15 +40,14 @@ def download_package(
     import asyncio
 
     from chaoscypher_cli.commands.lexicon.login import get_auth_config, get_lexicon_url
+    from chaoscypher_cli.utils.packages import package_filename
     from chaoscypher_core.services.lexicon import LexiconClient
 
     auth = get_auth_config()
     lexicon_url = get_lexicon_url()
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = package.replace("/", "-")
-    filename = f"{safe_name}-{version}.ccx" if version else f"{safe_name}.ccx"
-    archive_path = output_dir / filename
+    archive_path = output_dir / package_filename(package, version)
     if archive_path.exists() and not force:
         raise PackageExistsError(str(archive_path))
 
@@ -78,19 +77,29 @@ def download_package(
 @click.argument("package")
 @click.option("--version", "-v", help="Specific version to pull (default: latest)")
 @click.option("--force", "-f", is_flag=True, help="Overwrite existing files")
-@click.option("--output", "-o", default=".", help="Output directory")
-@click.option("--extract", "-x", is_flag=True, help="Extract package after download")
+@click.option(
+    "--output",
+    "-o",
+    default=None,
+    help="Output directory (default: the packages directory, where `lexicon list` looks)",
+)
+@click.option("--extract", "-x", is_flag=True, help="Also unpack it into a folder to look inside")
 def pull(
     package: str,
     version: str | None,
     force: bool,
-    output: str,
+    output: str | None,
     extract: bool,
 ) -> None:
     """Download a package from the Lexicon Hub.
 
     PACKAGE should be in format: username/packagename
     or just packagename for official packages.
+
+    The package is saved in the packages directory, so `lexicon list` shows it
+    and `lexicon remove` deletes it. With --output it is saved there instead,
+    and they do not see it. --extract unpacks into the --output directory, or
+    the current one.
 
     Example:
         chaoscypher pull medical-ontology
@@ -102,26 +111,33 @@ def pull(
     # Defer heavy imports to runtime (not completion time)
     import sys
 
+    from rich.markup import escape
     from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn
 
-    from chaoscypher_cli.commands.lexicon.login import get_auth_config, get_lexicon_url
+    from chaoscypher_cli.commands.lexicon.login import (
+        get_auth_config,
+        get_lexicon_url,
+        why_not_signed_in,
+    )
     from chaoscypher_cli.utils.console import get_console, print_error, print_success
+    from chaoscypher_cli.utils.paths import get_packages_dir
     from chaoscypher_core.exceptions import ExternalServiceError
     from chaoscypher_core.services.lexicon import LexiconClientError
     from chaoscypher_core.services.package import extract_archive, format_size
 
     console = get_console()
     lexicon_url = get_lexicon_url()
+    output_dir = Path(output) if output else get_packages_dir()
 
     if not get_auth_config():
         console.print(
-            "[yellow]Warning:[/yellow] Not logged in. Some packages may require authentication."
+            f"[yellow]Warning:[/yellow] {why_not_signed_in()}. Some packages may require authentication."
         )
         console.print("Run 'chaoscypher lexicon login' to authenticate.\n")
 
-    console.print(f"[cyan]Pulling package:[/cyan] {package}")
-    console.print(f"  [dim]Version:[/dim] {version or 'latest'}")
-    console.print(f"  [dim]Output:[/dim] {output}")
+    console.print(f"[cyan]Pulling package:[/cyan] {escape(package)}")
+    console.print(f"  [dim]Version:[/dim] {escape(version or 'latest')}")
+    console.print(f"  [dim]Output:[/dim] {escape(str(output_dir))}", soft_wrap=True)
 
     try:
         with Progress(
@@ -130,22 +146,22 @@ def pull(
             DownloadColumn(),
             transient=True,
         ) as progress:
-            task = progress.add_task(f"Downloading {package}...", total=None)
+            task = progress.add_task(f"Downloading {escape(package)}...", total=None)
             archive_path, actual_version = download_package(
-                package, version, Path(output), force=force
+                package, version, output_dir, force=force
             )
             size = archive_path.stat().st_size
             progress.update(task, completed=size, total=size)
 
         print_success(f"Downloaded {package} v{actual_version}")
-        console.print(f"  [dim]File:[/dim] {archive_path}")
+        console.print(f"  [dim]File:[/dim] {escape(str(archive_path))}", soft_wrap=True)
         console.print(f"  [dim]Size:[/dim] {format_size(size)}")
 
         # Extract if requested
         if extract:
             safe_name = package.replace("/", "-")
-            extract_dir = Path(output) / safe_name
-            console.print(f"\n[dim]Extracting to {extract_dir}...[/dim]")
+            extract_dir = Path(output or ".") / safe_name
+            console.print(f"\n[dim]Extracting to {escape(str(extract_dir))}...[/dim]")
 
             extract_archive(archive_path, extract_dir)
             print_success(f"Extracted to {extract_dir}")
@@ -153,8 +169,10 @@ def pull(
         # The importer reads the .ccx archive itself — never the extracted
         # directory (extraction is for inspection only).
         console.print("\n[dim]Next steps:[/dim]")
-        console.print(f"  chaoscypher graph package load {archive_path}")
-        console.print(f"  chaoscypher mount {archive_path}")
+        console.print(
+            f"  chaoscypher graph package load {escape(str(archive_path))}", soft_wrap=True
+        )
+        console.print(f"  chaoscypher mount {escape(str(archive_path))}", soft_wrap=True)
 
     except PackageExistsError as e:
         print_error(f"File already exists: {e}")

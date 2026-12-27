@@ -183,6 +183,7 @@ def _patch_handler_deps(
     exporter = MagicMock()
     exporter.export.return_value = ccx_bytes
     exporter.get_export_filename.return_value = filename
+    exporter.warnings = []
 
     mock_get_settings = MagicMock(return_value=settings)
     mock_build_engine = MagicMock(return_value=engine_settings)
@@ -260,6 +261,47 @@ class TestExportGraphHandler:
         assert ev_args[0] == "task_completed"
         assert ev_kwargs["source"] == "worker"
         assert ev_kwargs["details"]["filename"] == "graph_export.ccx"
+
+    @pytest.mark.asyncio
+    async def test_clean_export_reports_no_warnings(self) -> None:
+        service = _make_service()
+        cms, mock_event_bus, _exporter = _patch_handler_deps(
+            ccx_bytes=_real_ccx_bytes(),
+            filename="f.ccx",
+        )
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for cm in cms:
+                stack.enter_context(cm)
+            result = await service._export_graph_handler(data={})
+
+        assert result["warnings"] == []
+        _, ev_kwargs = mock_event_bus.emit.call_args
+        assert "warnings" not in ev_kwargs["details"]
+        assert ev_kwargs["action"] == "Graph export complete"
+
+    @pytest.mark.asyncio
+    async def test_exporter_warnings_reach_the_result_and_event(self) -> None:
+        """Unreadable triggers must not look like a clean export (chaoscypher#32)."""
+        service = _make_service()
+        cms, mock_event_bus, exporter = _patch_handler_deps(
+            ccx_bytes=_real_ccx_bytes(),
+            filename="f.ccx",
+        )
+        message = "Workflows were requested but workflow triggers could not be read"
+        exporter.warnings = [message]
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for cm in cms:
+                stack.enter_context(cm)
+            result = await service._export_graph_handler(data={"include_workflows": True})
+
+        assert result["warnings"] == [message]
+        _, ev_kwargs = mock_event_bus.emit.call_args
+        assert ev_kwargs["details"]["warnings"] == [message]
+        assert ev_kwargs["action"] == "Graph export complete with warnings"
 
     @pytest.mark.asyncio
     async def test_defaults_when_data_empty(self) -> None:

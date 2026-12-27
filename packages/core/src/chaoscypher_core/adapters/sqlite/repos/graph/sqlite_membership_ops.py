@@ -22,7 +22,7 @@ in ``test_ci_config_guards.py`` holds every other module to it).
 
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import case, delete, func, or_, update
@@ -35,13 +35,28 @@ from chaoscypher_core.adapters.sqlite.models import (
     GraphNode,
     GraphNodeSource,
     GraphTemplate,
+    HeldPersonEdits,
     RelationshipCitation,
     SourceCitation,
     SourceRow,
 )
 from chaoscypher_core.adapters.sqlite.repos.graph.graph_mixin_base import GraphMixinBase
-from chaoscypher_core.adapters.sqlite.utils import SQL_IN_BATCH, id_batches, json_property_path
-from chaoscypher_core.models import Edge, EdgeCreate, Node, NodeCreate, ReleasedRows
+from chaoscypher_core.adapters.sqlite.repos.search import drop_template_rows
+from chaoscypher_core.adapters.sqlite.utils import (
+    SQL_IN_BATCH,
+    id_batches,
+    json_property_is_true,
+    json_property_path,
+)
+from chaoscypher_core.models import (
+    Edge,
+    EdgeCreate,
+    Node,
+    NodeCreate,
+    ReleasedRows,
+    RestoredEdits,
+    SourceStatus,
+)
 from chaoscypher_core.services.graph.resolution.apply import (
     ABSORBED_KEY,
     edge_create_snapshot,
@@ -50,6 +65,18 @@ from chaoscypher_core.services.graph.resolution.apply import (
     node_record,
     snapshot_reading,
 )
+from chaoscypher_core.services.graph.resolution.person_edits import (
+    Content,
+    join,
+    lay_over,
+    record,
+)
+from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
+    ORPHAN_KEY,
+    is_orphan_record,
+    with_pipeline_flag,
+)
+from chaoscypher_core.settings import GraphSettings
 
 
 #: Rows per INSERT: three bound parameters each, inside the limit of any SQLite build.
@@ -64,10 +91,52 @@ _ROWS_PER_INSERT = SQL_IN_BATCH // 3
 #: Snapshot fields that say where a reading sits, not what the source wrote.
 _PLACEMENT_KEYS = frozenset({"id", "source", "target"})
 
+#: Columns of a drawn edge that are not held with it: where it sat, and what is held beside it.
+_NOT_DRAWN = {
+    "id",
+    "database_name",
+    "template_id",
+    "source_node_id",
+    "target_node_id",
+    "person_made",
+    "person_edits",
+    "updated_at",
+}
+
+#: Columns of its template that are not held: whose it was, its vector and its times.
+_NOT_A_TYPE = {
+    "database_name",
+    "source_id",
+    "embedding",
+    "embedding_model",
+    "embedding_dimensions",
+    "created_at",
+    "updated_at",
+}
+
+#: The type of a held edge whose own went with its source. Every database has it, by this id
+#: (``ensure_system_templates``).
+_DEFAULT_TYPE = {
+    "id": GraphSettings().default_edge_template,
+    "name": "link",
+    "template_type": "edge",
+}
+
 
 def _without_absorbed(snapshot: dict[str, Any]) -> dict[str, Any]:
     """The snapshot without the readings it absorbed from same-source merges."""
     return {k: v for k, v in snapshot.items() if k != ABSORBED_KEY}
+
+
+def _canonical(name: str) -> str:
+    """A name as the stable ids read it: case and outer spaces aside."""
+    return name.strip().lower()
+
+
+def _reading_names(snapshot: dict[str, Any] | None) -> list[str]:
+    """Every label a source's membership snapshot holds, its absorbed readings' too, canonical."""
+    readings = [snapshot, *(snapshot.get(ABSORBED_KEY) or [])] if snapshot else []
+    return sorted({_canonical(str(r["label"])) for r in readings if r.get("label")})
 
 
 def _reading(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -321,18 +390,534 @@ class MembershipOperationsMixin(GraphMixinBase):
         )
 
     def attest_edges(self, edges: Iterable[GraphEdge]) -> None:
-        """Record each edge's home-source membership, snapshotting what it holds now."""
+        """Record each edge's home-source membership, snapshotting what it holds now.
+
+        Every write of an edge passes here, with a source or without one, so this is also
+        where its two ends stop being unconnected (:meth:`_connect`).
+        """
+        edges = list(edges)
         self.record_edge_sources(
             [(e.id, e.source_id, edge_snapshot(e)) for e in edges if e.source_id]
         )
+        self._connect({end for e in edges for end in (e.source_node_id, e.target_node_id)})
+
+    # ---- The orphan flag (``ORPHAN_KEY``): off a node that has an edge ----
+
+    def _connect(self, node_ids: Collection[str]) -> None:
+        """Take the orphan flag off the nodes an edge has just been written to.
+
+        The row only: what the source wrote, flag included, stays its reading, so a rebuild
+        that finds the node without an edge again says so.
+        """
+        for batch in id_batches(sorted(node_ids)):
+            flagged = select(GraphNode).where(
+                GraphNode.database_name == self.database_name,
+                col(GraphNode.id).in_(batch or []),
+                json_property_is_true(GraphNode.properties, ORPHAN_KEY),
+            )
+            for node in self.session.exec(flagged).all():
+                node.properties = with_pipeline_flag(node.properties, ORPHAN_KEY, on=False)
+                self.session.add(node)
+
+    def _drop_stale_orphan_flag(self, row: GraphNode | GraphEdge) -> None:
+        """Take the orphan flag off a node just written with it that has an edge.
+
+        A source's reading, a package or an editor opened before the link still carries it.
+        """
+        if not isinstance(row, GraphNode) or not is_orphan_record(row.properties):
+            return
+        an_edge = select(GraphEdge.id).where(
+            GraphEdge.database_name == self.database_name,
+            or_(GraphEdge.source_node_id == row.id, GraphEdge.target_node_id == row.id),
+        )
+        if self.session.exec(an_edge.limit(1)).first() is not None:
+            row.properties = with_pipeline_flag(row.properties, ORPHAN_KEY, on=False)
+
+    # ---- A person's edits (person_edits, migration 0032) ----
+
+    def node_person_edits(self, node_id: str) -> dict[str, Any]:
+        """What a person changed on this node (``resolution.person_edits``); empty when nothing."""
+        return self._person_edits_of(GraphNode, node_id)
+
+    def edge_person_edits(self, edge_id: str) -> dict[str, Any]:
+        """:meth:`node_person_edits` for an edge."""
+        return self._person_edits_of(GraphEdge, edge_id)
+
+    def _person_edits_of(
+        self, model: type[GraphNode] | type[GraphEdge], row_id: str
+    ) -> dict[str, Any]:
+        """What a person changed on this row, by field; empty when nothing or no row."""
+        found = self.session.exec(
+            select(model.person_edits).where(
+                model.id == row_id, model.database_name == self.database_name
+            )
+        ).first()
+        return dict(found or {})
+
+    def _typed_in(self, row: GraphNode | GraphEdge) -> None:
+        """Record a new row's label and properties as the person's: they typed it in.
+
+        ``person_made`` cannot say it: the agents' create tools set it too, for a row no
+        source holds.
+        """
+        typed = (row.label, dict(row.properties or {}))
+        row.person_edits = record(None, ("", {}), typed, None) or None
+
+    def _settle_person_edits(
+        self,
+        row: GraphNode | GraphEdge,
+        before: Content,
+        *,
+        by_person: bool,
+        sources_say: Content | None,
+    ) -> None:
+        """After an update wrote ``row``: record it as the person's, or lay their edits over it."""
+        if by_person:
+            self._drop_stale_orphan_flag(row)  # first: the program's flag is no person's edit
+            after = (row.label, dict(row.properties or {}))
+            row.person_edits = record(row.person_edits, before, after, sources_say) or None
+        else:
+            self._lay_person_edits(row)
+
+    def _lay_person_edits(self, row: GraphNode | GraphEdge) -> None:
+        """Put the person's edits back over a row something else has just written."""
+        if row.person_edits:
+            row.label, row.properties = lay_over(row.person_edits, row.label, row.properties or {})
+        self._drop_stale_orphan_flag(row)
+
+    def _absorb_person_edits(
+        self, model: type[GraphNode] | type[GraphEdge], keep_id: str, drop_id: str
+    ) -> None:
+        """The kept row takes the dropped one's edits; its own win where both have one.
+
+        A row a person made is all the person's already: it takes none.
+        """
+        if keep_id == drop_id:
+            return
+        dropped = self._person_edits_of(model, drop_id)
+        keep = self.session.get(model, keep_id) if dropped else None
+        if keep is None or keep.person_made:
+            return
+        keep.person_edits = join(keep.person_edits, dropped)
+        self._lay_person_edits(keep)
+        self.session.add(keep)
+        self.session.flush()
+
+    def deleting_takes_person_edits(self, node_id: str) -> bool:
+        """Whether a person typed in or changed this node, or an edge that would go with it."""
+        if self._person_edits_of(GraphNode, node_id):
+            return True
+        edited = select(GraphEdge.id).where(
+            GraphEdge.database_name == self.database_name,
+            or_(GraphEdge.source_node_id == node_id, GraphEdge.target_node_id == node_id),
+            col(GraphEdge.person_edits).is_not(None),
+        )
+        return self.session.exec(edited.limit(1)).first() is not None
+
+    # ---- Edits held while a source is read again (held_person_edits, migration 0032) ----
+
+    def hold_person_edits(self, source_id: str) -> None:
+        """Keep the edits of the rows only ``source_id`` attests until its next commit.
+
+        Call before the release that deletes them, in its transaction, when the source is to
+        be read again; a source deleted for good holds nothing. Edits held earlier stay, so a
+        second release before any commit loses none. An edge someone drew (``person_made``)
+        that would go with an end of its own is held whole, to be drawn again.
+        """
+        self.session.flush()
+        for edge in self._drawn_edges_going(source_id):
+            self._hold(source_id, edge, self._drawing(edge))
+        for node in self._edited_rows_of(GraphNode, GraphNodeSource, "node_id", source_id):
+            item = {
+                "type": self._type_name(node.template_id),
+                "names": self._names_by(source_id, node.id),
+            }
+            self._hold(source_id, node, item)
+        for edge in self._edited_rows_of(GraphEdge, GraphEdgeSource, "edge_id", source_id):
+            item = {
+                "type": self._type_name(edge.template_id),
+                "from": self._names_by(source_id, edge.source_node_id),
+                "to": self._names_by(source_id, edge.target_node_id),
+            }
+            self._hold(source_id, edge, item)
+        self.session.flush()
+
+    def _hold(self, source_id: str, row: GraphNode | GraphEdge, item: dict[str, Any]) -> None:
+        """Keep the row's edits under ``source_id`` until its next commit; ``item`` finds the row again."""
+        held = HeldPersonEdits(
+            source_id=source_id, row_id=row.id, edits=dict(row.person_edits or {}), item=item
+        )
+        self.session.merge(held)
+
+    def _edited_rows_of[Row: (GraphNode, GraphEdge)](
+        self,
+        model: type[Row],
+        table: type[GraphNodeSource] | type[GraphEdgeSource],
+        owner: str,
+        source_id: str,
+    ) -> list[Row]:
+        """The edited rows a release of ``source_id`` deletes (:meth:`_going_with`)."""
+        return list(
+            self.session.exec(
+                select(model).where(
+                    col(model.person_edits).is_not(None),
+                    *self._going_with(model, table, owner, source_id),
+                )
+            ).all()
+        )
+
+    def _going_with(
+        self,
+        model: type[GraphNode] | type[GraphEdge],
+        table: type[GraphNodeSource] | type[GraphEdgeSource],
+        owner: str,
+        source_id: str,
+    ) -> tuple[Any, ...]:
+        """The conditions of a row a release of ``source_id`` deletes: no other member, not person-made."""
+        member = select(table.source_id).where(col(getattr(table, owner)) == model.id)
+        return (
+            model.database_name == self.database_name,
+            col(model.person_made).is_(False),
+            or_(
+                col(model.source_id) == source_id,
+                member.where(col(table.source_id) == source_id).exists(),
+            ),
+            ~member.where(col(table.source_id) != source_id).exists(),
+        )
+
+    # ---- An edge someone drew, held whole while an end of it is read again ----
+
+    def _drawn_edges_going(self, source_id: str) -> list[GraphEdge]:
+        """The person-made edges a release of ``source_id`` takes with one of their ends."""
+        going = select(GraphNode.id).where(
+            *self._going_with(GraphNode, GraphNodeSource, "node_id", source_id)
+        )
+        return list(
+            self.session.exec(
+                select(GraphEdge).where(
+                    GraphEdge.database_name == self.database_name,
+                    col(GraphEdge.person_made).is_(True),
+                    or_(
+                        col(GraphEdge.source_node_id).in_(going),
+                        col(GraphEdge.target_node_id).in_(going),
+                    ),
+                )
+            ).all()
+        )
+
+    def _drawing(self, edge: GraphEdge) -> dict[str, Any]:
+        """All it takes to draw ``edge`` again: its columns, its template and how to know its ends."""
+        template = self.session.get(GraphTemplate, edge.template_id)
+        return {
+            "drawn": edge.model_dump(mode="json", exclude=_NOT_DRAWN),
+            **self._held_type(template),
+            "from": self._end(edge.source_node_id),
+            "to": self._end(edge.target_node_id),
+        }
+
+    @staticmethod
+    def _held_type(template: GraphTemplate | None) -> dict[str, Any]:
+        """A held edge's type and the source that wrote it; without one, the default type."""
+        if template is None:
+            return {"template": _DEFAULT_TYPE, "type_from": None}
+        return {
+            "template": template.model_dump(mode="json", exclude=_NOT_A_TYPE),
+            "type_from": template.source_id,
+        }
+
+    def _end(self, node_id: str) -> dict[str, Any]:
+        """How to know a node again: its id, or its type and a name one of its sources gave it.
+
+        The names are kept by source, so a deleted source's can go (:meth:`forget_in_held_edges`).
+        """
+        node = self.session.get(GraphNode, node_id)
+        called: dict[str, list[str]] = {node.source_id: []} if node and node.source_id else {}
+        for source_id, said in self.node_members(node_id).items():
+            called[source_id] = _reading_names(said)
+        return {
+            "id": node_id,
+            "type": self._type_name(node.template_id if node else None),
+            "called": dict(sorted(called.items())),
+        }
+
+    def _end_without(self, end: dict[str, Any], source_id: str) -> dict[str, Any]:
+        """A held edge's end without ``source_id``'s words.
+
+        Which source wrote the end's type is not held, so the type's name goes once no type of
+        the graph has it. Names held without their sources (no ``called``) go too: such an end
+        is known by its id only.
+        """
+        kept = {"id": end["id"], "type": end.get("type", "")}
+        if "called" in end:
+            kept["called"] = {s: names for s, names in end["called"].items() if s != source_id}
+        if kept["type"] and self.session.get(GraphNode, end["id"]) is None:
+            names = self.session.exec(
+                select(GraphTemplate.name).where(
+                    GraphTemplate.database_name == self.database_name,
+                    GraphTemplate.template_type == "node",
+                )
+            ).all()
+            if kept["type"] not in map(_canonical, names):
+                kept["type"] = ""
+        return kept
+
+    def forget_in_held_edges(self, source_id: str) -> frozenset[str]:
+        """Take a source that is deleted for good out of every edge held to be drawn again.
+
+        Its id, what it called an end and the types it wrote go: the edge takes a type of the
+        same name that is still there, or the default one. An end no other source mentioned,
+        and that is not in the graph, will not return: the edge goes whole. One held for the
+        source itself is drawn now, or waits for another source that still brings an end back.
+        Call after the source's release and before its row goes, in the delete's transaction.
+        A second call finds nothing left to do.
+
+        Only drawn edges need it: the other held edits say what their own source called the
+        item, and go with that source.
+
+        Returns:
+            The types put back with an edge drawn now: they need a vector once this is committed.
+        """
+        put_back: set[str] = set()
+        ours = select(SourceRow.id).where(SourceRow.database_name == self.database_name)
+        rows = self.session.exec(
+            select(HeldPersonEdits).where(col(HeldPersonEdits.source_id).in_(ours))
+        ).all()
+        for held in rows:
+            if "drawn" not in held.item:
+                continue
+            item = dict(held.item)
+            for side in ("from", "to"):
+                item[side] = self._end_without(item[side], source_id)
+            if item["drawn"]["source_id"] == source_id:
+                item["drawn"] = {**item["drawn"], "source_id": None}
+            if item.get("type_from", source_id) == source_id:  # not said: it may be this one's
+                item |= self._held_type(self._template_now(item["template"], held.source_id))
+            held.item = item
+            ends = (item["from"], item["to"])
+            lost = any(end.get("called") == {} and self._end_now(end) is None for end in ends)
+            if lost or held.source_id == source_id:
+                if not lost and (template_id := self._draw_again(held)) is not None:
+                    put_back.add(template_id)
+                self.session.delete(held)
+        self.session.flush()
+        return frozenset(put_back)
+
+    def _draw_again(self, held: HeldPersonEdits) -> str | None:
+        """Draw a held edge again between its ends, when both are in the graph.
+
+        An end that is missing while another source that mentions it is being read again may
+        still return: the edge then waits for that source's commit. Otherwise it is gone. So
+        is one whose two ends are one node by now. Returns the id of the type put back with
+        it, if one had to be.
+        """
+        if self.session.get(GraphEdge, held.row_id) is not None:
+            return None
+        item = dict(held.item)
+        was_a_loop = item["from"]["id"] == item["to"]["id"]
+        waits_for: list[str | None] = []
+        for side in ("from", "to"):
+            found = self._end_now(item[side])
+            if found is None:
+                waits_for.append(self._read_again_by(item[side], besides=held.source_id))
+            else:
+                item[side] = {**item[side], "id": found}
+        if waits_for:
+            if all(waits_for):
+                self.session.merge(
+                    HeldPersonEdits(
+                        source_id=waits_for[0], row_id=held.row_id, edits=held.edits, item=item
+                    )
+                )
+            return None
+        if item["from"]["id"] == item["to"]["id"] and not was_a_loop:
+            return None
+        template_id, put_back = self._template_again(item["template"], held.source_id)
+        drawn = dict(item["drawn"])
+        home = drawn.pop("source_id")
+        edge = GraphEdge(
+            **drawn | {"created_at": datetime.fromisoformat(drawn["created_at"])},
+            id=held.row_id,
+            database_name=self.database_name,
+            template_id=template_id,
+            source_node_id=item["from"]["id"],
+            target_node_id=item["to"]["id"],
+            source_id=home if home and self.session.get(SourceRow, home) else None,
+            person_made=True,
+            person_edits=held.edits or None,
+        )
+        self.session.add(edge)
+        self.session.flush()
+        self._connect({edge.source_node_id, edge.target_node_id})
+        return template_id if put_back else None
+
+    def _end_now(self, end: dict[str, Any]) -> str | None:
+        """The node a held edge's end is now: the same id, or the one node its sources call that.
+
+        An end whose type's name went with a deleted source (:meth:`_end_without`) is known by
+        its name alone: two nodes of that name, whatever their types, are none.
+        """
+        node = self.session.get(GraphNode, end["id"])
+        if node is not None and node.database_name == self.database_name:
+            return node.id
+        called = end.get("called", {})
+        known_as = {name for names in called.values() for name in names}
+        fits = [
+            node_id
+            for node_id, (type_name, names) in self._called(called).items()
+            if end["type"] in ("", type_name) and not names.isdisjoint(known_as)
+        ]
+        return fits[0] if len(fits) == 1 else None
+
+    def _read_again_by(self, end: dict[str, Any], *, besides: str) -> str | None:
+        """A source of ``end`` other than ``besides`` whose next commit is still to come, if any."""
+        for source_id in sorted(end.get("called", {})):
+            source = self.session.get(SourceRow, source_id) if source_id != besides else None
+            if source and not source.commit_complete and source.status != SourceStatus.COMMITTED:
+                return source.id
+        return None
+
+    def _template_again(self, held: dict[str, Any], source_id: str) -> tuple[str, bool]:
+        """The template a held edge is drawn with, and whether it had to be put back.
+
+        A source's own template goes with its last user (:meth:`_release_templates`), and the
+        source's new reading need not write it again.
+        """
+        now = self._template_now(held, source_id)
+        if now is not None:
+            return now.id, False
+        self.session.add(GraphTemplate(**held, database_name=self.database_name))
+        self.session.flush()
+        return str(held["id"]), True
+
+    def _template_now(self, held: dict[str, Any], source_id: str) -> GraphTemplate | None:
+        """A held type's template, else one of its kind and name: ``source_id``'s first, a system one last."""
+        own = self.session.get(GraphTemplate, held["id"])
+        if own is not None:
+            return own
+        return self.session.exec(
+            select(GraphTemplate)
+            .where(
+                GraphTemplate.database_name == self.database_name,
+                GraphTemplate.template_type == held["template_type"],
+                GraphTemplate.name == held["name"],
+            )
+            .order_by(
+                col(GraphTemplate.is_system),
+                case((col(GraphTemplate.source_id) == source_id, 0), else_=1),
+                GraphTemplate.id,
+            )
+        ).first()
+
+    def _type_name(self, template_id: str | None) -> str:
+        """The template's name in canonical form; empty without a template."""
+        template = self.session.get(GraphTemplate, template_id) if template_id else None
+        return _canonical(template.name) if template else ""
+
+    def _names_by(self, source_id: str, node_id: str) -> list[str]:
+        """What ``source_id`` called this node, canonical: its reading's label and those it absorbed."""
+        return _reading_names(self.node_members(node_id).get(source_id))
+
+    def restore_person_edits(self, source_id: str) -> RestoredEdits:
+        """Lay the edits held for ``source_id`` on what its commit wrote; what that changed.
+
+        A commit's ids come from the source, the type and the name, so the same item mostly
+        gets the same id. One whose id differs (it had been merged under another source's) is
+        known by its type and name, an edge by its type and its ends' names, when exactly one
+        row of the source fits. What did not come back loses its edits: nothing stays held.
+        A held edge someone drew is drawn again (:meth:`_draw_again`). Joins the caller's
+        transaction.
+        """
+        held = self.session.exec(
+            select(HeldPersonEdits).where(HeldPersonEdits.source_id == source_id)
+        ).all()
+        nodes: set[str] = set()
+        templates: set[str] = set()
+        for one in held:
+            if "drawn" in one.item:
+                if (put_back := self._draw_again(one)) is not None:
+                    templates.add(put_back)
+                self.session.delete(one)
+                continue
+            row = self._come_back(one)
+            if row is not None and not row.person_made:
+                row.person_edits = join(row.person_edits, one.edits)
+                self._lay_person_edits(row)
+                self.session.add(row)
+                if isinstance(row, GraphNode):
+                    nodes.add(row.id)
+            self.session.delete(one)
+        self.session.flush()
+        return RestoredEdits(node_ids=frozenset(nodes), template_ids=frozenset(templates))
+
+    def drop_held_person_edits(self) -> None:
+        """Forget the edits held for every source of this database (the graph is cleared)."""
+        ours = select(SourceRow.id).where(SourceRow.database_name == self.database_name)
+        self.session.exec(delete(HeldPersonEdits).where(col(HeldPersonEdits.source_id).in_(ours)))
+
+    def _come_back(self, held: HeldPersonEdits) -> GraphNode | GraphEdge | None:
+        """The row the held edits belong on now, or None when it did not come back."""
+        model: type[GraphNode] | type[GraphEdge] = GraphNode if "names" in held.item else GraphEdge
+        row = self.session.get(model, held.row_id)
+        if row is not None and row.database_name == self.database_name:
+            return row
+        called = self._called([held.source_id])
+
+        def is_called(node_id: str, names: list[str]) -> bool:
+            return node_id in called and not called[node_id][1].isdisjoint(names)
+
+        if model is GraphNode:
+            fits = [
+                node_id
+                for node_id, (type_name, _names) in called.items()
+                if type_name == held.item["type"] and is_called(node_id, held.item["names"])
+            ]
+        else:
+            fits = [
+                edge_id
+                for edge_id, source_node, target_node, type_name in self.session.execute(
+                    select(
+                        GraphEdge.id,
+                        GraphEdge.source_node_id,
+                        GraphEdge.target_node_id,
+                        GraphTemplate.name,
+                    )
+                    .join(GraphEdgeSource, col(GraphEdgeSource.edge_id) == GraphEdge.id)
+                    .outerjoin(GraphTemplate, col(GraphTemplate.id) == GraphEdge.template_id)
+                    .where(
+                        GraphEdge.database_name == self.database_name,
+                        GraphEdgeSource.source_id == held.source_id,
+                    )
+                ).all()
+                if _canonical(type_name or "") == held.item["type"]
+                and is_called(source_node, held.item["from"])
+                and is_called(target_node, held.item["to"])
+            ]
+        return self.session.get(model, fits[0]) if len(fits) == 1 else None
+
+    def _called(self, source_ids: Collection[str]) -> dict[str, tuple[str, set[str]]]:
+        """Each node ``source_ids`` attest: its type's name and what they called it, canonical."""
+        called: dict[str, tuple[str, set[str]]] = {}
+        for node_id, type_name, snapshot in self.session.execute(
+            select(GraphNode.id, GraphTemplate.name, GraphNodeSource.snapshot)
+            .join(GraphNodeSource, col(GraphNodeSource.node_id) == GraphNode.id)
+            .outerjoin(GraphTemplate, col(GraphTemplate.id) == GraphNode.template_id)
+            .where(
+                GraphNode.database_name == self.database_name,
+                col(GraphNodeSource.source_id).in_(source_ids),
+            )
+        ).all():
+            _type, names = called.setdefault(node_id, (_canonical(type_name or ""), set()))
+            names.update(_reading_names(snapshot))
+        return called
 
     def absorb_node(self, keep_id: str, drop_id: str) -> None:
-        """Fold ``drop_id``'s memberships and entity citations into ``keep_id``.
+        """Fold ``drop_id``'s memberships, entity citations and person's edits into ``keep_id``.
 
         Call before the dropped node is deleted (its memberships cascade with it).
         Joins the caller's transaction: nothing is committed here.
         """
         self._absorb(GraphNodeSource, "node_id", keep_id, drop_id)
+        self._absorb_person_edits(GraphNode, keep_id, drop_id)
         self.session.execute(
             update(SourceCitation)
             .where(col(SourceCitation.entity_uri) == drop_id)
@@ -341,11 +926,12 @@ class MembershipOperationsMixin(GraphMixinBase):
         )
 
     def absorb_edge(self, keep_id: str, drop_id: str) -> None:
-        """Fold ``drop_id``'s memberships and relationship citations into ``keep_id``.
+        """Fold ``drop_id``'s memberships, relationship citations and person's edits into ``keep_id``.
 
         Same rules and transaction as :meth:`absorb_node`.
         """
         self._absorb(GraphEdgeSource, "edge_id", keep_id, drop_id)
+        self._absorb_person_edits(GraphEdge, keep_id, drop_id)
         self.session.execute(
             update(RelationshipCitation)
             .where(col(RelationshipCitation.edge_id) == drop_id)
@@ -672,9 +1258,11 @@ class MembershipOperationsMixin(GraphMixinBase):
                 )
             ).all()
         )
+        gone: list[str] = []
         for template in owned:
             owner = self._template_member_source(template.id)
             if owner is None and not self._template_used(template.id):
+                gone.append(template.id)
                 self.session.delete(template)
                 continue
             twin = self._twin_template(template, owner)
@@ -690,8 +1278,10 @@ class MembershipOperationsMixin(GraphMixinBase):
                     .execution_options(synchronize_session="fetch")
                 )
             self.session.flush()
+            gone.append(template.id)
             self.session.delete(template)
         self.session.flush()
+        drop_template_rows(self.session.connection(), gone)
 
     def _template_used(self, template_id: str) -> bool:
         """Whether any node or edge still points at the template."""

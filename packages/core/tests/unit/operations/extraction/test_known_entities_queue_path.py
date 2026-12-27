@@ -18,6 +18,7 @@ extractor faked at its boundary.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -193,6 +194,26 @@ async def test_queue_task_builds_the_list_from_completed_lower_chunks_only(
     assert result["success"] is True
     assert kwargs["known"].block() == f"{KNOWN_ENTITIES_HEADER}\n- Pierre Bezukhov (Person)"
     assert metrics["known_entities"] == {"groups": 1, "entities": 1}
+
+
+@pytest.mark.asyncio
+async def test_the_list_is_built_off_the_event_loop(sqlite_adapter: SqliteAdapter) -> None:
+    """Reading and folding every lower chunk takes longer with each chunk: not on the loop."""
+    _seed_job(sqlite_adapter)
+    read_on: list[int] = []
+    real = sqlite_adapter.get_completed_chunk_entities
+
+    def _read(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        read_on.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    with patch.object(sqlite_adapter, "get_completed_chunk_entities", new=_read):
+        result, _kwargs, metrics = await _run_chunk(sqlite_adapter, 3)
+
+    assert result["success"] is True
+    assert metrics["known_entities"] == {"groups": 2, "entities": 2}
+    assert len(read_on) == 1
+    assert read_on[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio

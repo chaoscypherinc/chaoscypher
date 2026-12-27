@@ -272,12 +272,19 @@ class ExportOperationsService:
         encoded_content = base64.b64encode(zip_content).decode("utf-8")
 
         filename = exporter.get_export_filename()
+        # Data the export asked for but could not carry (e.g. unreadable
+        # workflow triggers): the package is still produced, but the result
+        # says what is missing so it never reads as a clean export.
+        warnings = list(exporter.warnings)
 
+        details: dict[str, Any] = {"filename": filename, "size_bytes": len(zip_content)}
+        if warnings:
+            details["warnings"] = warnings
         event_bus.emit(
             "task_completed",
-            action="Graph export complete",
+            action="Graph export complete with warnings" if warnings else "Graph export complete",
             source="worker",
-            details={"filename": filename, "size_bytes": len(zip_content)},
+            details=details,
             database_name=database_name,
         )
 
@@ -285,6 +292,7 @@ class ExportOperationsService:
             "filename": filename,
             "content": encoded_content,
             "size_bytes": len(zip_content),
+            "warnings": warnings,
         }
 
     async def queue_export_by_sources(
@@ -404,15 +412,19 @@ class ExportOperationsService:
 
         filename = f"sources_export_{len(source_ids)}_{exporter.get_export_filename()}"
 
+        warnings = list(exporter.warnings)
+        details: dict[str, Any] = {
+            "filename": filename,
+            "source_count": len(source_ids),
+            "size_bytes": len(zip_content),
+        }
+        if warnings:
+            details["warnings"] = warnings
         event_bus.emit(
             "task_completed",
-            action="Source export complete",
+            action="Source export complete with warnings" if warnings else "Source export complete",
             source="worker",
-            details={
-                "filename": filename,
-                "source_count": len(source_ids),
-                "size_bytes": len(zip_content),
-            },
+            details=details,
             database_name=database_name,
         )
 
@@ -420,4 +432,5 @@ class ExportOperationsService:
             "filename": filename,
             "content": encoded_content,
             "size_bytes": len(zip_content),
+            "warnings": warnings,
         }

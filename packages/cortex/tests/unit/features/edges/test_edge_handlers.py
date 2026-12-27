@@ -82,16 +82,24 @@ class TestListEdges:
             edge_service=mock_service,
             pagination=(1, 50),
             source_node_id=None,
+            target_node_id=None,
             source_ids=None,
             minimal=False,
+            with_nodes=False,
+            sort_by=None,
+            sort_order="asc",
         )
 
         mock_service.list_edges.assert_called_once_with(
             source_node_id=None,
+            target_node_id=None,
             source_ids=None,
             page=1,
             page_size=50,
             minimal=False,
+            with_nodes=False,
+            sort_by=None,
+            descending=False,
         )
         assert len(result.data) == 2
         assert result.data[0].id == "e-1"
@@ -100,7 +108,7 @@ class TestListEdges:
 
     @pytest.mark.asyncio
     async def test_passes_filters_to_service(self) -> None:
-        """Handler forwards source_node_id, source_ids, and minimal to the service."""
+        """Handler forwards the filters, the flags and the sort to the service."""
         mock_service = MagicMock()
         mock_service.list_edges.return_value = _paginated_edges("e-1")
 
@@ -109,16 +117,24 @@ class TestListEdges:
             edge_service=mock_service,
             pagination=(2, 10),
             source_node_id="n-src",
+            target_node_id="n-tgt",
             source_ids=["doc-1", "doc-2"],
             minimal=True,
+            with_nodes=True,
+            sort_by="target",
+            sort_order="desc",
         )
 
         mock_service.list_edges.assert_called_once_with(
             source_node_id="n-src",
+            target_node_id="n-tgt",
             source_ids=["doc-1", "doc-2"],
             page=2,
             page_size=10,
             minimal=True,
+            with_nodes=True,
+            sort_by="target",
+            descending=True,
         )
 
     @pytest.mark.asyncio
@@ -315,6 +331,7 @@ class TestBatchEdgesOperation:
         mock_queue.enqueue_task.assert_called_once()
         call_kwargs = mock_queue.enqueue_task.call_args.kwargs
         assert call_kwargs["operation"] == "bulk_edges"
+        assert call_kwargs["metadata"]["database_name"] == mock_settings.current_database
         assert len(call_kwargs["data"]["operations"]) == 2
 
         assert isinstance(result, BulkResponse)

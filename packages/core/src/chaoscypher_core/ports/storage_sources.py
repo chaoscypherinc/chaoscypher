@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from chaoscypher_core.ports.types import DocumentListing
+    from chaoscypher_core.ports.types import DocumentListing, DocumentTagCount
 
 
 @runtime_checkable
@@ -106,6 +106,20 @@ class SourceStorageProtocol(Protocol):
         self, source_ids: list[str], database_name: str
     ) -> dict[str, str]:
         """Map source id -> ``filename`` in one narrow query (missing ids absent)."""
+        ...
+
+    def source_names_starting(self, prefix: str, database_name: str) -> set[str]:
+        """The titles and file names in the database that start with ``prefix``."""
+        ...
+
+    def get_source_pack_rows(
+        self, source_ids: list[str], database_name: str
+    ) -> list[dict[str, Any]]:
+        """What ``domains.packs.source_packs`` reads of each source, in narrow queries (missing ids absent).
+
+        Keys: ``id``, ``forced_packs``, ``forced_domain``, ``extraction_packs``,
+        ``extraction_domain``.
+        """
         ...
 
     def get_source_full_text(self, source_id: str, database_name: str) -> str | None:
@@ -262,6 +276,16 @@ class SourceStorageProtocol(Protocol):
         """
         ...
 
+    def list_source_scopes(self, source_type: str | None = None) -> list[dict[str, Any]]:
+        """What the memory tools pick by, of every source (of ``source_type`` when given).
+
+        Each row has ``id``, ``source_type``, ``memory_scope``, ``memory_by``,
+        ``valid_from``, ``created_at`` (an ISO string, as :meth:`list_sources`
+        writes it) and ``enabled`` only, newest first, then by id: one query,
+        no paging, no stage progress.
+        """
+        ...
+
     def list_sources(
         self,
         page: int = 1,
@@ -284,7 +308,7 @@ class SourceStorageProtocol(Protocol):
             source_type: Filter by type (document/url/note/etc)
             status: Filter by status (active/archived)
             enabled: Filter by enabled status ('enabled' or 'disabled')
-            search: Search in title/origin_url
+            search: Search in title/filename/origin_url
             tag_id: Filter by tag assignment
             site_id: Only the pages of this imported site
             in_site: True: only pages of imported sites; False: only sources
@@ -310,6 +334,8 @@ class SourceStorageProtocol(Protocol):
         match: TagMatch = TagMatch.ANY,
         limit: int,
         offset: int,
+        source_ids: Sequence[str] | None = None,
+        enabled_only: bool = False,
     ) -> tuple[list[DocumentListing], int]:
         """List the documents (every source but memories), newest first, then by id.
 
@@ -319,9 +345,28 @@ class SourceStorageProtocol(Protocol):
             match: ``ANY`` or ``ALL`` of ``tags``.
             limit: Page size (applied in SQL).
             offset: Rows to skip (applied in SQL).
+            source_ids: Only these documents; None means every one.
+            enabled_only: Leave out the documents switched off.
 
         Returns:
             The page and the total number of matching documents.
+
+        """
+        ...
+
+    def document_tag_counts(
+        self,
+        database_name: str,
+        *,
+        source_ids: Sequence[str] | None = None,
+        enabled_only: bool = False,
+    ) -> list[DocumentTagCount]:
+        """The tags some document carries, most used first and then by name, with how many carry each.
+
+        Args:
+            database_name: Database to read.
+            source_ids: Only these documents; None means every one.
+            enabled_only: Leave out the documents switched off.
 
         """
         ...

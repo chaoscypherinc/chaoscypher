@@ -5,6 +5,10 @@
 
 Adapts backend services to implement engine's ToolExecutor Protocol.
 Bridges backend (SQLModel services) to engine (Protocol-based workflow execution).
+
+A step names a tool plugin (``ai.prompt``, ``data.merge``: the ids of the tool
+list) or one of the chat's tools (``search_nodes``). Either way a tool that
+fails raises, so the engine's retry, continue-on-error and stop apply.
 """
 
 from __future__ import annotations
@@ -13,7 +17,14 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.services.workflows.tools.engine import ToolExecutorService
+from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.app_config.engine_factory import build_engine_settings
+from chaoscypher_core.exceptions import OperationError
+from chaoscypher_core.services.workflows.tools.engine import (
+    ToolExecutorService,
+    execute_tool,
+    get_tool_discovery,
+)
 from chaoscypher_core.services.workflows.tools.engine.chat_callbacks import queued_chat_callback
 
 
@@ -37,6 +48,9 @@ class BackendToolExecutorAdapter:
         llm_provider: Any,
         tool_service: Any = None,
         discovery_service: Any = None,
+        build_embedding_provider: Any = None,
+        source_storage: Any = None,
+        database_name: str = "default",
     ) -> None:
         """Initialize adapter with backend services.
 
@@ -51,10 +65,21 @@ class BackendToolExecutorAdapter:
                 every tool that called it failed.
             tool_service: Optional ToolService for user tool resolution
             discovery_service: Optional DiscoveryService for research tools
+            build_embedding_provider: Builds the tools' embedding provider from the
+                settings (``embedding_provider_for``); it is handed in because
+                services do not import adapters.
+            source_storage: The storage adapter ``graphrag_search`` reads the sources'
+                packs and the relationships' citations from; without one it reads
+                names by the universal tables
+            database_name: The database ``source_storage`` is read for
 
         """
         self.tool_service = tool_service
         self.discovery_service = discovery_service
+        self.build_embedding_provider = build_embedding_provider
+        self.graph_repository = graph_repository
+        self.search_repository = search_repository
+        self.llm_provider = llm_provider
 
         # Create research agent callback if discovery service available
         research_agent_callback = None
@@ -86,6 +111,8 @@ class BackendToolExecutorAdapter:
             search_repository=search_repository,
             llm_chat_callback=chat,
             research_agent_callback=research_agent_callback,
+            source_storage=source_storage,
+            scope={"database_name": database_name},
         )
 
     async def execute_tool(
@@ -94,23 +121,40 @@ class BackendToolExecutorAdapter:
         """Execute a tool (implements ToolExecutor Protocol).
 
         Args:
-            tool_id: System tool ID (e.g., 'search_nodes', 'create_node')
+            tool_id: A tool plugin's id ('ai.prompt') or a chat tool's name ('search_nodes')
             inputs: Tool parameters
-            thinking_mode: Optional AI thinking mode
+            thinking_mode: Optional AI thinking mode, for the plugins that take one
 
         Returns:
             Tool execution result
+
+        Raises:
+            OperationError: The tool answered with an error.
+            ValidationError: The inputs do not fit the plugin's input schema.
+            Exception: Whatever a plugin raised.
 
         """
         logger.debug(
             "backend_tool_executor_executing", tool_id=tool_id, thinking_mode=thinking_mode
         )
 
-        # Delegate to engine ToolExecutorService
-        return await self.tool_executor.execute_tool(tool_id, inputs)
+        if get_tool_discovery().get(tool_id):
+            return await execute_tool(
+                tool_id,
+                inputs,
+                graph_manager=self.graph_repository,
+                llm_service=self.llm_provider,
+                discovery_service=self.discovery_service,
+                search_repository=self.search_repository,
+                settings=build_engine_settings(get_settings()),
+                build_embedding_provider=self.build_embedding_provider,
+                thinking_mode=thinking_mode,
+            )
 
-        # Note: thinking_mode is passed but not currently used by ToolExecutorService
-        # This is for future enhancement when tools support different thinking modes
+        result = await self.tool_executor.execute_tool(tool_id, inputs)
+        if result.get("error"):
+            raise OperationError(str(result["error"]), operation=tool_id)
+        return result
 
     def get_user_tool(self, tool_id: str) -> dict[str, Any] | None:
         """Resolve user tool configuration.

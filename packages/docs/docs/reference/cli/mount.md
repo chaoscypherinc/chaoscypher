@@ -15,7 +15,7 @@ chaoscypher mount [OPTIONS] PACKAGE
 
 ## What a mount does
 
-1. **Resolve the package.** A local `.ccx` path is used as-is. A hub reference is downloaded into the packages directory (the same one `chaoscypher lexicon list` scans), so a second mount of the same version is a local read.
+1. **Resolve the package.** A local `.ccx` path is used as-is, and the file name of a [pulled](lexicon.md#download-a-package) package is found from any folder. A hub reference is downloaded into the packages directory (the same one `chaoscypher lexicon list` scans), so a second mount of the same version is a local read.
 2. **Import it into its own database.** The database name is derived from the package (`acme/eu-ai-act` becomes `acme-eu-ai-act`; `research.ccx` becomes `research`) unless you pass `--database`. Templates, entities, relationships, **sources, chunks, and citations** are all imported, so answers on the far side of the mount still trace back to the text they came from.
 3. **Index it for search.** With vector search on (the default), imported nodes and chunks are embedded with your configured embedding model (the command names it; the default local model downloads on first use) and pushed into the vector index. With vector search off (`search.enable_vector_search: false`), nothing is embedded and the mount is keyword-only. If indexing fails (say, the embedding model cannot be downloaded), the mount still works with keyword search, and the command tells you indexing was skipped and will retry on the next launch.
 4. **Serve it.** The command hands the database to the same stdio MCP server `chaoscypher mcp` starts, with the configured profile and allowlist (`mcp.profile`, `mcp.tools`; by default all 27 read tools, and the write tools if you ask for `--mode write`).
@@ -106,7 +106,7 @@ A mounted package is an ordinary database. To unmount it, delete the database:
 chaoscypher db delete acme-eu-ai-act
 ```
 
-The downloaded `.ccx` stays in the packages directory; mount it again any time.
+The downloaded `.ccx` stays in the packages directory; mount it again any time, or delete it with [`chaoscypher lexicon remove`](lexicon.md#remove-a-package).
 
 ## No LLM required
 

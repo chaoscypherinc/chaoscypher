@@ -15,13 +15,13 @@ is extractable from it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from chaoscypher_core.benchmark.scorers.probes import ProbeScorer
+from chaoscypher_core.utils.fast_yaml import load_yaml
 
 
 # Entity-free filler: weather and landscape with no proper nouns, so padding a
@@ -119,7 +119,7 @@ def load_probe_sections(pack_dir: Path, section_files: list[str]) -> list[Probe]
     seen: set[str] = set()
     for name in section_files:
         path = pack_dir / name
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = load_yaml(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or "probes" not in data:
             msg = f"{path}: section file must be a mapping with a 'probes' list"
             raise ValueError(msg)
@@ -212,12 +212,159 @@ def probe_node_templates(probe: Probe, default_node_templates: str) -> str:
     return default_node_templates
 
 
+PROBE_PARSE_KWARGS: tuple[str, ...] = (
+    "entity_exclusions",
+    "valid_entity_type_names",
+    "named_referent_types",
+    "normalization_rules",
+    "property_type_mapping",
+)
+"""The ``extract_single_chunk`` keywords the entity checks read beside the harvest limits:
+what ``parse_entity_harvest`` and ``parse_harvest_outputs`` take (:func:`probe_parse_kwargs`)."""
+
+
+def probe_stack_inputs(stack: Any, engine_settings: Any) -> dict[str, Any]:
+    """Every ``extract_single_chunk`` input the probes take from their pack stack: the plan's.
+
+    The extraction plan a stored source on ``stack`` runs with
+    (``build_extraction_plan`` with the stored row's preset, as the queue
+    and the extraction recipe plan it), whole: everything that shapes the two
+    prompts (the type lists, the guidance, the examples, the exclusions and
+    the strict-type line) and everything the per-chunk checks read (the
+    vocabularies, the floor's keyword tier, the named-referent types, the
+    property mapping, the limits and the filtering mode). Nothing is picked
+    here, so an input the plan gains reaches the probes without an edit.
+    Until 2026-12-21 the checks read the core types alone (every
+    ``Person/character`` came back flagged ``unplaced_type``); until
+    2026-12-23 the prompt lacked the stack's guidance, exclusions and strict
+    line, so the probes tested the core instructions, not the product's
+    prompt. The local runner (``ProbeDataset``), the MCP probe suite and the
+    rescore script's reparse all read this.
+
+    Args:
+        stack: The probes' ``DomainStack`` (the floor and the manifest's packs).
+        engine_settings: ``EngineSettings``.
+    """
+    from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
+        build_extraction_plan,
+        stored_source_row,
+    )
+
+    plan = build_extraction_plan(stack, engine_settings, source_row=stored_source_row())
+    return dict(plan.chunk_kwargs)
+
+
+def probe_chunk_kwargs(probe: Probe, stack_inputs: dict[str, Any]) -> dict[str, Any]:
+    """The ``extract_single_chunk`` keywords for one probe (all but ``chunk_content``).
+
+    The plan's inputs (:func:`probe_stack_inputs`) unchanged for a probe that
+    declares nothing of its own: its prompt is byte for byte the product's
+    for that text. What a probe declares is laid over them the way a pack
+    adds to a stack: its exclusions join the stack's (which every product
+    prompt carries; replacing them would send a prompt no source ever gets),
+    and it can switch strict types on, never off. Only a type list replaces
+    the stack's (:func:`probe_node_templates`): "no type outside this list"
+    needs the list to be the probe's.
+    """
+    from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
+        ExclusionRule,
+    )
+
+    return {
+        **stack_inputs,
+        "node_templates_formatted": probe_node_templates(
+            probe, stack_inputs["node_templates_formatted"]
+        ),
+        "entity_exclusions": [
+            *(stack_inputs["entity_exclusions"] or []),
+            *(ExclusionRule(**e) for e in probe.entity_exclusions),
+        ]
+        or None,
+        "strict_entity_types": probe.strict_types or stack_inputs["strict_entity_types"],
+        "valid_entity_type_names": (
+            set(probe.entity_types) or stack_inputs["valid_entity_type_names"]
+        ),
+    }
+
+
+def probe_harvest_limits(extractor: Any, chunk_kwargs: dict[str, Any]) -> Any:
+    """The harvest limits a probe's answers are parsed under, without an LLM call.
+
+    Resolved from the same keywords ``extract_single_chunk`` resolves them
+    from (the plan's limits, filtering mode, evidence mode and
+    vocabularies). Read by the MCP probe suite and the rescore script's
+    reparse.
+    """
+    return extractor.resolve_harvest_limits(
+        domain_extraction_limits=chunk_kwargs["domain_extraction_limits"],
+        filtering_mode=chunk_kwargs["filtering_mode"],
+        evidence_validation_mode=chunk_kwargs["evidence_validation_mode"],
+        type_vocabulary=chunk_kwargs["type_vocabulary"],
+        relation_vocabulary=chunk_kwargs["relation_vocabulary"],
+        name_conventions=chunk_kwargs["name_conventions"],
+    )
+
+
+def probe_parse_kwargs(chunk_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The entity-check keywords of a probe's :func:`probe_chunk_kwargs` (:data:`PROBE_PARSE_KWARGS`)."""
+    return {name: chunk_kwargs[name] for name in PROBE_PARSE_KWARGS}
+
+
+_PROMPT_SAMPLE = Probe(
+    id="prompt-sample",
+    probe="prompt-sample",
+    section="A",
+    tier="easy",
+    instruction="",
+    passage="",
+    checks=(),
+    entity_exclusions=({"description": "A sample exclusion", "examples": ["Sample Name"]},),
+    entity_types=("SampleType",),
+    strict_types=True,
+)
+"""A probe that declares all it can: what :func:`probe_prompt_recipe` renders beside a plain one."""
+
+
+def probe_prompt_recipe(extractor: Any, stack_inputs: dict[str, Any]) -> str:
+    """A hash of the prompts the probes send, stamped on every probe row (:data:`PROBE_PROMPT_KEY`).
+
+    The system prompt and both passes' templates (the text and the pass-1
+    entities as placeholders) for a probe that declares nothing and for one
+    that declares its own types and exclusions, rendered as extraction
+    renders them. Two rows with different recipes answered different
+    prompts: no rescore makes them one measurement
+    (``results.probe_comparability_findings``). Computed, not bumped by
+    hand, so a changed template, guidance, pack or setting moves it.
+    """
+    plain = replace(_PROMPT_SAMPLE, entity_exclusions=(), entity_types=(), strict_types=False)
+    parts: list[str] = []
+    for probe in (plain, _PROMPT_SAMPLE):
+        # the empty text renders the system prompt; the templates carry the rest
+        kw = probe_chunk_kwargs(probe, stack_inputs)
+        parts.append(extractor.render_chunk_prompts(kw, "", []).system_prompt)
+        parts.extend(extractor.render_plan_templates(kw, known_entities=""))
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def probe_guard_recipe(extractor: Any, stack_inputs: dict[str, Any]) -> str:
+    """The output guard a probe's answers are made under (:data:`~chaoscypher_core.benchmark.results.PROBE_GUARD_KEY`).
+
+    The limits the product resolves for the probes' packs, and what the guard
+    does to fixed samples under them. Two rows with different recipes were cut
+    by different rules: no rescore makes them one measurement.
+    """
+    from chaoscypher_core.benchmark.extraction_recipe import output_guard_recipe
+
+    limits = probe_harvest_limits(extractor, stack_inputs)
+    return output_guard_recipe(extractor.settings, limits.max_entity_count)
+
+
 def completion_counters(records: list[dict[str, Any]]) -> tuple[int, int]:
-    """Count probe runs cut off by the token limit and by the loop detector.
+    """Count probe runs cut off by the token limit and by the output guard.
 
     Probe rows must carry the same integrity counters as corpus rows so the
     leaderboard's truncation warning fires for them: measured 2026-09-24, GLM
-    4.7 Flash hit the limit or the loop guard on 19/21 carrier probes and
+    4.7 Flash hit the limit or the output guard on 19/21 carrier probes and
     rendered as a clean row because the counters stayed at zero.
     """
     truncated = sum(1 for r in records if r.get("finish_reason") == "length")
@@ -226,11 +373,18 @@ def completion_counters(records: list[dict[str, Any]]) -> tuple[int, int]:
 
 
 __all__ = [
+    "PROBE_PARSE_KWARGS",
     "Probe",
     "completion_counters",
     "load_probe_sections",
     "pad_with_filler",
     "prepare_probe_passage",
+    "probe_chunk_kwargs",
+    "probe_guard_recipe",
+    "probe_harvest_limits",
     "probe_node_templates",
+    "probe_parse_kwargs",
+    "probe_prompt_recipe",
+    "probe_stack_inputs",
     "splice_into_carrier",
 ]

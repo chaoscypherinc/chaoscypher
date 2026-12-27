@@ -1,7 +1,7 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { apiClient, isApiError } from '../services/api/client';
 import { BATCH_CONFIG } from '../constants/config';
 import { BulkProgressDialog } from '../components/BulkProgressDialog';
@@ -31,7 +31,8 @@ interface BulkOperationResult {
 interface UseBulkOperationReturn {
   execute: (resource: string, operations: BulkOperation[]) => Promise<BulkOperationResult>;
   progress: BulkProgress;
-  ProgressDialog: React.FC;
+  /** The dialog as an element: a component made here would remount on every step. */
+  progressDialog: React.ReactElement;
 }
 
 /**
@@ -39,7 +40,7 @@ interface UseBulkOperationReturn {
  *
  * Usage:
  * ```tsx
- * const { execute, ProgressDialog } = useBulkOperation();
+ * const { execute, progressDialog } = useBulkOperation();
  *
  * const handleBulkDelete = async () => {
  *   const operations = selectedIds.map(id => ({ operation: 'delete', data: { id } }));
@@ -49,7 +50,7 @@ interface UseBulkOperationReturn {
  * return (
  *   <>
  *     <Button onClick={handleBulkDelete}>Delete Selected</Button>
- *     <ProgressDialog />
+ *     {progressDialog}
  *   </>
  * );
  * ```
@@ -64,11 +65,20 @@ export function useBulkOperation(): UseBulkOperationReturn {
     isComplete: false,
   });
 
+  // One closing timer at a time: an earlier run's must not close a later run's dialog.
+  const closeTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const closeAfter = useCallback((ms: number) => {
+    clearTimeout(closeTimer.current);
+    closeTimer.current = setTimeout(() => setProgress((prev) => ({ ...prev, open: false })), ms);
+  }, []);
+  useEffect(() => () => clearTimeout(closeTimer.current), []);
+
   const execute = useCallback(
     async (
       resource: string, // 'nodes', 'edges', 'templates'
       operations: BulkOperation[]
     ): Promise<BulkOperationResult> => {
+      clearTimeout(closeTimer.current);
       setProgress({
         open: true,
         current: 0,
@@ -188,9 +198,7 @@ export function useBulkOperation(): UseBulkOperationReturn {
         // If no errors, close dialog after brief delay
         // If there are errors, keep dialog open so user can see them
         if (combinedResult.failed === 0) {
-          setTimeout(() => {
-            setProgress((prev) => ({ ...prev, open: false }));
-          }, 1500);
+          closeAfter(1500);
         }
 
         return combinedResult;
@@ -204,24 +212,21 @@ export function useBulkOperation(): UseBulkOperationReturn {
         }));
 
         // Keep dialog open to show error
-        setTimeout(() => {
-          setProgress((prev) => ({ ...prev, open: false }));
-        }, 3000);
+        closeAfter(3000);
 
         throw error;
       }
     },
-    []
+    [closeAfter]
   );
 
   const handleClose = useCallback(() => {
     setProgress((prev) => ({ ...prev, open: false }));
   }, []);
 
-  // Thin wrapper that renders the extracted component with current state
-  const ProgressDialogWrapper: React.FC = () => (
-    <BulkProgressDialog progress={progress} onClose={handleClose} />
-  );
-
-  return { execute, progress, ProgressDialog: ProgressDialogWrapper };
+  return {
+    execute,
+    progress,
+    progressDialog: <BulkProgressDialog progress={progress} onClose={handleClose} />,
+  };
 }

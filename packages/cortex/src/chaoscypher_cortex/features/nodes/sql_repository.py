@@ -7,7 +7,7 @@ Data access layer for node-related SQL queries (citations, sources, chunks).
 """
 
 import structlog
-from sqlalchemy import literal, union_all
+from sqlalchemy import union_all
 from sqlalchemy.orm import load_only
 from sqlmodel import Session, func, select
 
@@ -118,49 +118,6 @@ class SqlNodeRepository:
         total = self.session.exec(count_query).one()
 
         return results, total
-
-    def get_source_id_for_node(
-        self, node_id: str, node_label: str, node_definition: str | None
-    ) -> str | None:
-        """Check if a node is a source document and return its source_id.
-
-        Strategy: Query SourceRow table for matching source nodes.
-        Source nodes are created with node IDs that can be traced back.
-
-        Args:
-            node_id: Node ID to check
-            node_label: Node label for matching
-            node_definition: Node definition property for source detection
-
-        Returns:
-            source_id if found, None otherwise
-
-        """
-        try:
-            # Check if this is a source document node
-            if not node_definition or not node_definition.startswith("Source document:"):
-                return None
-
-            # Use SQL instr() to find sources whose title appears in the node label,
-            # avoiding loading all sources into Python for substring matching.
-            query = (
-                select(SourceRow.id)
-                .where(
-                    SourceRow.database_name == self.database_name,
-                    SourceRow.title != None,  # noqa: E711
-                    func.instr(literal(node_label), SourceRow.title) > 0,
-                )
-                .limit(1)
-            )
-            return self.session.exec(query).first()
-        except Exception as e:
-            logger.warning(
-                "source_id_lookup_failed",
-                node_id=node_id,
-                error_type=type(e).__name__,
-                error_message=str(e),
-            )
-            return None
 
     def get_node_stats_batch(self, node_ids: list[str]) -> dict[str, dict[str, int]]:
         """Get edge and citation stats for multiple nodes in batch.

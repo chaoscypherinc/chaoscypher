@@ -131,6 +131,8 @@ def main() -> int:
                 "username": _ADMIN_USERNAME,
                 "password": _ADMIN_PASSWORD,
                 "email": _ADMIN_EMAIL,
+                # The snapshot runs behind the e2e runner, which is another machine.
+                "network_access": "home_network",
             }
         ).encode(),
         headers={"Content-Type": "application/json"},

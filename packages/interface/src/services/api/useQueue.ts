@@ -8,7 +8,7 @@
  *   - `DashboardPage`'s activity-log (one-shot snapshot + adaptive
  *     poll); reads tasks and stats but no mutations.
  *   - `QueueMonitorPage` (paginated table + 5s auto-refresh, plus
- *     cancel and clear-history mutations).
+ *     cancel, retry and clear-history mutations).
  *
  * Both pages share cache when query keys line up (same params = same
  * key). Polling is opt-in via `refetchInterval` so callers decide
@@ -16,62 +16,23 @@
  *
  * Mutations:
  *   - `useCancelTask` — DELETE /queue/tasks/{id}
+ *   - `useRetryTask` — POST /queue/tasks/{id}/retry
  *   - `useCancelAllTasks` — DELETE /queue/tasks (server-side cancel-all)
  *   - `useClearTaskHistory` — DELETE /queue/tasks/history
- * All invalidate the tasks + stats keys on success so the UI re-syncs.
+ * All invalidate the tasks + stats keys on success (a retry always) so the UI re-syncs.
  */
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from './client';
+import type { components } from '../../types/generated/api';
 
 const QUEUE_TASKS_QUERY_KEY = 'queue-tasks';
 const QUEUE_STATS_QUERY_KEY = ['queue', 'stats'] as const;
 
-export interface QueueTask {
-  task_id: string;
-  queue: string;
-  operation: string;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'retried';
-  priority: number;
-  attempts: number;
-  /** ISO-8601 UTC timestamps — the backend stores and returns strings. */
-  created_at: string;
-  started_at?: string;
-  completed_at?: string;
-  error?: string;
-  error_type?: string;
-  data?: Record<string, unknown>;
-  metadata?: Record<string, unknown>;
-}
-
-export interface QueueStatsEntry {
-  queue: string;
-  queued: number;
-  running: number;
-  completed_recent: number;
-  failed_recent: number;
-  workers: number;
-}
-
-interface QueueTasksResponse {
-  data: QueueTask[];
-  pagination?: {
-    page: number;
-    page_size: number;
-    total: number;
-    total_pages: number;
-    has_next: boolean;
-    has_prev: boolean;
-  };
-  /** Active (queued + running) count; null = unknown (stats unavailable). */
-  total_in_queue?: number | null;
-  queues?: string[] | null;
-}
-
-interface QueueStatsResponse {
-  queues: QueueStatsEntry[];
-  note?: string | null;
-}
+export type QueueTask = components['schemas']['TaskDetailResponse'];
+export type QueueStatsEntry = components['schemas']['QueueStatsByName'];
+type QueueTasksResponse = components['schemas']['TaskListResponse'];
+type QueueStatsResponse = components['schemas']['QueueStatsResponse'];
 
 interface QueueTasksParams {
   page: number;
@@ -122,10 +83,17 @@ export function useCancelTask() {
   });
 }
 
-interface CancelAllTasksResponse {
-  cancelled: number;
-  queue: string | null;
+/** Queue a failed task again; the failed row then reads "retried". */
+export function useRetryTask() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (taskId: string) => apiClient.post(`/queue/tasks/${taskId}/retry`),
+    // Also when it fails: another tab may have retried the task first.
+    onSettled: () => invalidateQueue(qc),
+  });
 }
+
+type CancelAllTasksResponse = components['schemas']['CancelAllResponse'];
 
 /**
  * Cancel ALL active tasks server-side via `DELETE /queue/tasks` —
@@ -143,9 +111,7 @@ export function useCancelAllTasks() {
   });
 }
 
-interface ClearHistoryResponse {
-  cleared: number;
-}
+type ClearHistoryResponse = components['schemas']['ClearHistoryResponse'];
 
 export function useClearTaskHistory() {
   const qc = useQueryClient();

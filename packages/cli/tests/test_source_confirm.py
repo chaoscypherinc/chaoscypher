@@ -203,3 +203,71 @@ def test_confirm_on_a_real_sqlite_adapter_stamps_and_extracts(tmp_path: Path) ->
     assert row["forced_packs"] == ["technical"]
     # The adapter's dict serialises the DateTime column; it must be set.
     assert datetime.fromisoformat(row["extraction_confirmed_at"])
+
+
+def _adapter_with_old_parked_source(tmp_path: Path) -> tuple[Any, str]:
+    """A real adapter holding one parked source older than 100 newer committed ones."""
+    from datetime import UTC, timedelta
+
+    from sqlmodel import SQLModel
+
+    from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
+    from chaoscypher_core.adapters.sqlite.engine import get_engine
+
+    db = tmp_path / "test.db"
+    SQLModel.metadata.create_all(get_engine(str(db)), checkfirst=True)
+    adapter = SqliteAdapter(str(db), database_name="default")
+    adapter.connect()
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    parked_id = "if_oldparked001"
+    for i in range(101):
+        adapter.create_source(
+            {
+                "id": parked_id if i == 0 else f"if_committed{i:03d}",
+                "database_name": "default",
+                "filename": f"doc{i}.pdf",
+                "filepath": str(tmp_path / f"doc{i}.pdf"),
+                "file_type": "pdf",
+                "file_size": 100,
+                "content_hash": f"h{i}",
+                "status": "awaiting_confirmation" if i == 0 else "committed",
+                "confirmation_required": i == 0,
+                "detection_proposal": _awaiting_source()["detection_proposal"],
+                "created_at": start + timedelta(minutes=i),
+            }
+        )
+    return adapter, parked_id
+
+
+def test_confirm_all_reaches_a_parked_source_older_than_the_newest_100(tmp_path: Path) -> None:
+    """``--all`` filters by status in SQL.
+
+    A Python filter over ``list_files``' default 100 newest rows printed "No sources
+    awaiting confirmation." here and exited 0.
+    """
+    adapter, parked_id = _adapter_with_old_parked_source(tmp_path)
+    svc = _make_service()
+    svc.get_file_status.side_effect = lambda sid: adapter.get_file(sid, "default")
+    svc.ctx.storage_adapter = adapter
+
+    with patch("chaoscypher_cli.context.get_context", return_value=MagicMock()):
+        with patch("chaoscypher_cli.sources.CLISourceProcessingService", return_value=svc):
+            result = CliRunner().invoke(confirm_cmd, ["--all", "--yes", "--quiet"])
+
+    assert result.exit_code == 0, result.output
+    assert "1 source awaiting confirmation" in result.output
+    svc.extract_entities.assert_called_once()
+    row = adapter.get_file(parked_id, "default")
+    assert row is not None
+    assert row["status"] == "indexed"
+
+
+def test_resume_picker_lists_a_pending_source_older_than_the_newest_100(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from chaoscypher_cli.commands.source.add import _get_pending_files
+
+    adapter, parked_id = _adapter_with_old_parked_source(tmp_path)
+    ctx = SimpleNamespace(storage_adapter=adapter, database_name="default")
+
+    assert [f["id"] for f in _get_pending_files(ctx)] == [parked_id]  # type: ignore[arg-type]

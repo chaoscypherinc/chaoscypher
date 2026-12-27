@@ -73,7 +73,8 @@ class FilteringConfig:
             flagged. When False (default), the commit drops only an orphan that
             carries no evidence (``commit.service.flag_orphan_entities``).
         semantic_dedup_threshold: Cosine similarity threshold for semantic dedup.
-        loop_max_entity_count: Max entities per chunk before aborting.
+        loop_max_entity_count: Entities in one answer before it is checked for repeated
+            entities (only an answer that repeats itself is stopped).
         minimum_alias_length: Minimum alias character length.
         enable_direction_correction: When True (default), swap source/target of
             relationships that violate type constraints. When False, drop them.
@@ -222,7 +223,7 @@ _PRESET_OVERRIDES: dict[str, dict[str, Any]] = {
 VALID_PRESETS: frozenset[str] = frozenset(_PRESET_OVERRIDES.keys())
 
 # Fields on FilteringConfig that can be overridden
-_VALID_FIELDS: frozenset[str] = frozenset(f for f in FilteringConfig.__dataclass_fields__)
+VALID_FIELDS: frozenset[str] = frozenset(f for f in FilteringConfig.__dataclass_fields__)
 
 
 def _check_mode(mode: str) -> None:
@@ -248,7 +249,7 @@ def preset_value(mode: str, field: str) -> Any:
     Raises:
         ValueError: If ``mode`` is not a preset or ``field`` not a ``FilteringConfig`` field.
     """
-    if field not in _VALID_FIELDS:
+    if field not in VALID_FIELDS:
         raise ValueError(  # nosemgrep: cc-045-bare-stdlib-raise-in-core - programmer-error guard for invalid public API input
             f"{field!r} is not a FilteringConfig field."
         )
@@ -368,7 +369,7 @@ def resolve_filtering_config(
                 "extraction_filtering_mode is the preset selector and must be "
                 "passed via the mode= argument, not as a domain_overrides key."
             )
-        unknown_keys = set(domain_overrides) - _VALID_FIELDS
+        unknown_keys = set(domain_overrides) - VALID_FIELDS
         if unknown_keys:
             logger.warning(
                 "domain_config_unknown_keys_dropped",
@@ -380,13 +381,13 @@ def resolve_filtering_config(
                     f"{sorted(unknown_keys)}. Set strict_validation=False "
                     f"to log + drop instead of raise."
                 )
-        domain_overrides = {k: v for k, v in domain_overrides.items() if k in _VALID_FIELDS}
+        domain_overrides = {k: v for k, v in domain_overrides.items() if k in VALID_FIELDS}
 
     # The preset, then the domain overrides, then the source overrides (highest priority).
     config = _layered(
         mode,
         domain_overrides or {},
-        {k: v for k, v in (source_overrides or {}).items() if k in _VALID_FIELDS},
+        {k: v for k, v in (source_overrides or {}).items() if k in VALID_FIELDS},
     )
 
     logger.info(
@@ -404,6 +405,7 @@ def resolve_filtering_config(
 
 __all__: list[str] = [
     "DOMAIN_FIELDS_FOLLOWING_SLIDER",
+    "VALID_FIELDS",
     "VALID_PRESETS",
     "FilteringConfig",
     "FilteringMode",

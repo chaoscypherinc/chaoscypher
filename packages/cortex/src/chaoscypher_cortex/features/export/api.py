@@ -86,6 +86,8 @@ async def create_export(
     1. Note the returned `task_id`
     2. Poll `GET /api/v1/queue/tasks/{task_id}` for status
     3. When status is "complete", download via `GET /api/v1/queue/tasks/{task_id}/result`
+       (`filename`, base64 `content`, `size_bytes`, and `warnings`: data that was
+       requested but could not be included, e.g. unreadable workflow triggers)
 
     **Export Contents:**
     - Templates: User-created node/edge templates

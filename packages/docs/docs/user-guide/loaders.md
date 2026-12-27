@@ -25,7 +25,7 @@ Document loaders parse different file formats into text for indexing and extract
 | **Image** | `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.tiff`, `.tif`, `.bmp` | Pillow | Extracts dimensions/format; vision LLM handles description |
 | **Audio** | `.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.wma`, `.aac` | faster-whisper, ffmpeg | Transcription via Whisper (CPU, no GPU required); every chunk records the seconds of the recording it came from (`start_time` / `end_time`), so citations point at a moment, not just a file |
 | **Video** | `.mp4`, `.mkv`, `.avi`, `.mov`, `.webm`, `.wmv`, `.flv` | faster-whisper, ffmpeg | Extracts audio track, then transcribes; chunks carry `start_time` / `end_time` like audio |
-| **Archive** | `.zip`, `.tar.gz`, `.tgz` | Built-in | Auto-detects format and dispatches to handler |
+| **Archive** | `.zip` (stored or deflate), `.tar.gz`, `.tgz` | Built-in | Auto-detects format and dispatches to handler |
 
 :::info[Encoding detection]
 
@@ -33,8 +33,7 @@ Text-shaped loaders (Text, JSON, CSV, HTML, RST) all share one
 `detect_encoding()` helper. It tries UTF-8 strict, then cp1252 strict
 (the most common Windows export), then `charset-normalizer` for unusual
 files, and finally Latin-1 — which always succeeds. The encoding it
-actually used is recorded on the source's `loader_encoding_used` quality
-counter so you can see whether a file decoded cleanly or fell back.
+actually used is recorded on the source as `loader_encoding_used`, so you can see whether a file decoded cleanly or fell back.
 
 :::
 

@@ -14,6 +14,7 @@ import sqlite3
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from sqlalchemy import event
@@ -24,6 +25,11 @@ from chaoscypher_core.adapters.sqlite.engine import get_engine
 from chaoscypher_core.adapters.sqlite.models import GraphEdge, GraphNode
 from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_repository import GraphRepository
 from chaoscypher_core.models import EdgeCreate, NodeCreate, TemplateCreate
+
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Result
+    from sqlalchemy.orm import ORMExecuteState
 
 
 DB = "test"
@@ -95,12 +101,16 @@ def test_embeddings_written_while_another_writer_deletes_a_node_never_fail(
 
     Another process merging a node away between that read and the write made the UPDATE
     match no row (``StaleDataError``), and the memory's link failed. The other writer here
-    tries its delete at the worst moment, as the batch flushes; it waits for the lock.
+    tries its delete right after the read, so the read itself runs under the lock.
     """
     first, _second = pair
     attempts: list[str] = []
 
-    def delete_from_another_process(*_args: object) -> None:
+    def delete_from_another_process(orm_execute_state: ORMExecuteState) -> Result[Any] | None:
+        holds_lock = first.session.connection().connection.driver_connection.in_transaction  # type: ignore[union-attr]
+        if attempts or not orm_execute_state.is_select or not holds_lock:
+            return None
+        result = orm_execute_state.invoke_statement().freeze()
         other = sqlite3.connect(tmp_path / "app.db", timeout=0.1)
         try:
             other.execute("DELETE FROM graph_edges WHERE id = 'e1'")
@@ -111,11 +121,22 @@ def test_embeddings_written_while_another_writer_deletes_a_node_never_fail(
             attempts.append(str(error))
         finally:
             other.close()
+        return result()
 
-    event.listen(first.session, "before_flush", delete_from_another_process, once=True)
+    event.listen(first.session, "do_orm_execute", delete_from_another_process)
     changed = first.update_node_embeddings_batch({"pierre": [0.1] * 8, "lyon": [0.2] * 8})
     assert attempts == ["database is locked"]  # the read and the write held the lock
     assert changed == 2
+
+
+def test_embeddings_for_no_node_take_no_lock(
+    pair: tuple[GraphRepository, GraphRepository],
+) -> None:
+    """With nothing to write, the batch must not wait for another writer."""
+    first, second = pair
+    with second.write_locked():
+        first.session.connection().exec_driver_sql("PRAGMA busy_timeout = 50")
+        assert first.update_node_embeddings_batch({"gone": [0.1] * 8}) == 0
 
 
 def test_write_locked_without_a_session_is_a_typed_error(tmp_path: Path) -> None:

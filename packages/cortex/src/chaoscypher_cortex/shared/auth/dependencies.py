@@ -24,6 +24,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Mapping
 from typing import Annotated
+from urllib.parse import quote, unquote
 
 import structlog
 from fastapi import Depends, HTTPException, Request, status
@@ -39,6 +40,15 @@ _AUTH_USER_HEADER = "X-Auth-User"
 _DEV_USERNAME = "dev"
 
 
+def encode_auth_user(username: str) -> str:
+    """``username`` as the ``X-Auth-User`` header carries it.
+
+    A header holds Latin-1 and no line break, a name may hold anything: it goes
+    percent-encoded, and ``read_auth_header_optional`` decodes it.
+    """
+    return quote(username, safe="")
+
+
 def _read_auth_header(request: Request) -> str | None:
     """Pull X-Auth-User off the request, normalizing whitespace.
 
@@ -47,8 +57,7 @@ def _read_auth_header(request: Request) -> str | None:
     raw = request.headers.get(_AUTH_USER_HEADER)
     if raw is None:
         return None
-    value = raw.strip()
-    return value or None
+    return unquote(raw.strip()) or None
 
 
 def read_auth_header_optional(request: Request) -> str | None:

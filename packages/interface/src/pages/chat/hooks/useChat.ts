@@ -88,12 +88,10 @@ interface UseChatReturn {
   pendingScope: string[];
   /** Set pending scope for the next new chat */
   setPendingScope: (sourceIds: string[]) => void;
-  /** Pending tool-approval request from the backend, if any. */
+  /** The oldest unanswered tool-approval question of the chat, if any. */
   pendingApproval: PendingToolApproval | null;
   /** Approve or reject the currently pending tool call. */
   decideToolApproval: (decision: 'approve' | 'reject') => Promise<void>;
-  /** Dismiss the pending approval locally (does not notify backend). */
-  clearPendingApproval: () => void;
 }
 
 /**
@@ -164,6 +162,5 @@ export function useChat(): UseChatReturn {
     setPendingScope: msg.setPendingScope,
     pendingApproval: msg.pendingApproval,
     decideToolApproval: msg.decideToolApproval,
-    clearPendingApproval: msg.clearPendingApproval,
   };
 }

@@ -322,32 +322,43 @@ class SourceExtractionJobsMixin(ExtractionJobQueryBase, SqliteMixinBase):
                 orphaned=orphaned_count,
             )
 
-    def fail_extraction_job(self, job_id: str, error_message: str) -> None:
+    def fail_extraction_job(self, job_id: str, error_message: str) -> bool:
         """Mark extraction job as failed and cascade non-terminal tasks to orphaned.
 
         Both the job update and the task cascade run in the same transaction
         so the DB is never left with the job failed but tasks still in flight.
         Terminal tasks (completed, failed, cancelled, orphaned) are unchanged.
 
+        A ``cancelled`` or ``failed`` job is left as it is, in one conditional
+        UPDATE: it was settled before, together with its source and its slot.
+
         Args:
             job_id: Job identifier
             error_message: Error description
+
+        Returns:
+            True when this call failed the job; False when the job was already
+            cancelled or failed, or does not exist. A caller that gets False
+            must not fail the source for this job.
         """
         self._ensure_connected()
 
         self.session.expire_all()
 
-        statement = select(ChunkExtractionJob).where(ChunkExtractionJob.id == job_id)
-        job = self.session.exec(statement).first()
-
-        if job is None:
-            logger.warning("extraction_job_not_found_on_fail", job_id=job_id)
-            return
-
-        job.status = "failed"
-        job.error_message = error_message
-        job.completed_at = datetime.now(UTC)
-        self.session.add(job)
+        failed = self.session.execute(
+            sqla_update(ChunkExtractionJob)
+            .where(ChunkExtractionJob.id == job_id)
+            .where(ChunkExtractionJob.status.not_in(("cancelled", "failed")))
+            .values(
+                status="failed",
+                error_message=error_message,
+                completed_at=datetime.now(UTC),
+            )
+        )
+        if not failed.rowcount:
+            self._maybe_commit()
+            logger.info("extraction_job_fail_refused", job_id=job_id, reason="settled_or_missing")
+            return False
 
         orphan_stmt = (
             sqla_update(ChunkExtractionTask)
@@ -362,7 +373,6 @@ class SourceExtractionJobsMixin(ExtractionJobQueryBase, SqliteMixinBase):
         orphaned_count = result.rowcount
 
         self._maybe_commit()
-        self.session.refresh(job)
 
         if orphaned_count:
             logger.info(
@@ -370,6 +380,7 @@ class SourceExtractionJobsMixin(ExtractionJobQueryBase, SqliteMixinBase):
                 job_id=job_id,
                 orphaned=orphaned_count,
             )
+        return True
 
     def cancel_extraction_job_cascade(self, job_id: str) -> int:
         """Mark an extraction job as cancelled and cascade non-terminal tasks.

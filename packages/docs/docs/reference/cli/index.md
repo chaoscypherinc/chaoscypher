@@ -41,6 +41,7 @@ Options:
 Commands:
   benchmark             Run and inspect the extraction benchmark
   chat                  Chat with AI using your knowledge graph
+  network-access        Show or change who can reach this installation's server
   completions           Generate shell completion script (bash, zsh, fish)
   compose               Multi-package orchestration and composition
   config                View and manage CLI configuration
@@ -125,6 +126,7 @@ See [Configuration](config.md) for details.
 | Command | Description |
 |---------|-------------|
 | [`config`](config.md) | View and manage CLI configuration |
+| [`network-access`](#network-access) | Show or change who can reach this installation's server |
 | [`completions`](#shell-completions) | Generate shell completion scripts (bash, zsh, fish) |
 | [`doctor`](utilities.md#doctor) | Run a comprehensive system diagnostic sweep (superset of `health`) |
 | `diagnostics` | Export a diagnostic bundle for bug reports |
@@ -158,7 +160,7 @@ chaoscypher health
   -----------------------------------
   + Ollama          Connected at http://localhost:11434
   + Chat Model      qwen3.8:27b
-  + Extraction      gemma4:26b
+  + Extraction      muse-glimmer-1.5:30b
   + Embeddings      qwen3-embedding:4b configured
   + Search Index    18,432 docs / 18,432 vectors
   + Database        247 entities / 612 relationships
@@ -240,7 +242,7 @@ Press Ctrl+C to stop
 | Option | Description |
 |--------|-------------|
 | `--port, -p` | API port (default: `8081`) |
-| `--host, -h` | Host to bind to (default: `localhost`) |
+| `--host, -h` | Address to listen on (default: `localhost`, or what [`network-access`](#network-access) says) |
 | `--database, -d` | Database to serve (default: the current database) |
 | `--reload` | Auto-reload on file changes (dev mode) |
 
@@ -305,6 +307,7 @@ chaoscypher compose build
 |--------|-------------|
 | `--config, -c` | Path to composition config file (default: `axiomatize.yaml`) |
 | `--clean / --no-clean` | Replace the composed database before building (default: on) |
+| `--replace` | Delete a database in the output directory that no finished build made, and build in its place |
 
 ```bash
 # Build from a custom config file
@@ -391,7 +394,7 @@ The top-level CLI supports these options:
 | `--version` | Show the version and exit |
 | `--help` | Show the help message and exit |
 
-Most commands additionally support these output options:
+Many commands also take some of these options; the page of each command lists the ones it has:
 
 | Flag | Description |
 |------|-------------|
@@ -416,6 +419,20 @@ When a command's `--database`/`-d` flag is omitted, the CLI resolves the databas
 4. **`default`** — the fallback when none of the above are set
 
 One surprising consequence: passing `-d default` explicitly is treated as *no override* (it is Click's default value, so the CLI cannot tell it apart from an omitted flag). If you have switched to another database and want a single command to hit `default`, set `CHAOSCYPHER_DATABASE=default` for that invocation or run `chaoscypher db switch default` first.
+
+## network-access
+
+Show or change who can reach this installation's server. `chaoscypher setup` asks the same question.
+
+```bash
+chaoscypher network-access                 # show the setting
+chaoscypher network-access this-computer   # only this computer
+chaoscypher network-access home-network    # other computers on your home network too
+```
+
+If you run `chaoscypher serve` in a container of your own, it cannot tell another device from this computer. The published port then decides who gets in: publish it on `127.0.0.1` for this computer only.
+
+Start `chaoscypher serve` again after a change. In the Chaos Cypher container, use `cc-cortex network-access`; see [First login](../../getting-started/first-login.md#who-can-reach-it).
 
 ## Shell Completions
 
@@ -467,7 +484,7 @@ chaoscypher completions bash --uninstall
 
 ## Configuration
 
-All configuration lives in a single `settings.yaml` inside the data directory — the same file the web UI **Settings** page edits, so the CLI, the workers, and the web app always read one config. Manage it with [`chaoscypher config`](config.md) and [`chaoscypher setup`](config.md#setup-wizard); change the active database with [`chaoscypher db switch`](database.md#switch-database). Lexicon login state (token, username) is stored separately in `auth.json` in the config directory.
+All configuration lives in a single `settings.yaml` inside the data directory — the same file the web UI **Settings** page edits, so the CLI, the workers, and the web app always read one config. Manage it with [`chaoscypher config`](config.md) and [`chaoscypher setup`](config.md#setup-wizard); change the active database with [`chaoscypher db switch`](database.md#switch-database). The Lexicon login is stored there too.
 
 The data directory holding `settings.yaml` is platform-specific:
 

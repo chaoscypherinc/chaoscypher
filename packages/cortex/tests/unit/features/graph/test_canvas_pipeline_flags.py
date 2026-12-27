@@ -93,15 +93,16 @@ def repo(tmp_path: Path) -> Generator[GraphRepository]:
         )
     repo.create_template(TemplateCreate(name="knows", template_type="edge"), custom_id="knows")
     for eid, (src, tgt), props in (
-        ("e-plain", ("julie", "marya"), {"confidence": 0.9}),
+        # none touches marya or visitor: a node with an edge is no orphan, and loses the flag
+        ("e-plain", ("julie", "room"), {"confidence": 0.9}),
         ("e-capped", ("julie", "count"), {CAPPED_KEY: True, "cap_pass": "degree"}),
         ("e-text", ("julie", "sonya"), {CAPPED_KEY: "true"}),  # the text's value
         (
             "e-unevidenced",
-            ("julie", "visitor"),
+            ("julie", "one"),
             {UNEVIDENCED_KEY: True, EVIDENCE_REASON_KEY: REASON, "justification": "She waits."},
         ),
-        ("e-both", ("marya", "room"), {CAPPED_KEY: True, UNEVIDENCED_KEY: True}),
+        ("e-both", ("count", "room"), {CAPPED_KEY: True, UNEVIDENCED_KEY: True}),
         ("e-text-unevidenced", ("one", "glorp"), {UNEVIDENCED_KEY: "true"}),  # the text's
         (
             "e-unmatched",

@@ -12,6 +12,7 @@ export interface LexiconAuthStatus {
   username: string | null;
   lexicon_url: string | null;
   token_present: boolean;
+  note?: string | null;
 }
 
 export interface LexiconDeviceCodeRequest {
@@ -40,6 +41,7 @@ export interface LexiconAuthResponse {
   username: string | null;
   lexicon_url: string;
   message: string;
+  note?: string | null;
 }
 
 // ============================================================================

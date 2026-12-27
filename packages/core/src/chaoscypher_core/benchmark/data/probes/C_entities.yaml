@@ -1,11 +1,16 @@
 # Section C — Entity discipline
 #
 # Instructions under test (entity harvest prompt):
-#   named entities only; most-complete name form; aliases = proper-name
-#   variants only (never roles/groups/descriptions/null markers);
+#   named entities, and individuals the text knows only by a title, role or
+#   kinship; most-complete name form; aliases = other names and descriptions
+#   of this one individual (never groups or null markers);
 #   description 100+ chars and factual; confidence bands 1.0 / 0.7-0.9 /
-#   0.5-0.6; strict types; "5-15 expected"; properties 3-5, no repeated key;
-#   exclusions honoured.
+#   0.5-0.6; strict types; no fragments; every stated property, no repeated
+#   key; exclusions honoured.
+#
+# The checks follow what the prompt asks (scorer v3, 2026-12-23). C6 is the one
+# exception to "the product's prompt": strict types over a list of the probe's
+# own is not a prompt an import with the literary pack sends.
 #
 # Checked axis: what the model chooses to call an entity, and how it fills
 # each field. Harder tiers make the WRONG choice look right: capitalised
@@ -19,7 +24,7 @@ probes:
   - id: C1-easy
     probe: C1
     tier: easy
-    instruction: "Named entities only — no pronouns, roles, or abstractions"
+    instruction: "Entities, not pronouns, emotions or a relation standing in for a known name"
     passage: |
       Natasha Rostova ran into the room. She was laughing. The soldiers in the
       yard looked up. Her brother Nikolai Rostov followed her in. Their father
@@ -27,17 +32,20 @@ probes:
       happiness that evening.
     checks:
       - {type: entities_present, names: ["Natasha", "Nikolai", "Ilya Rostov"]}
-      - {type: no_entity_matching, names: ["soldiers", "servants", "happiness", "everyone", "brother", "father"]}
-      - {type: entity_count, max: 5}
+      # v3: name only. "her brother" is right as Nikolai's alias, wrong as an entity of its own;
+      # the soldiers and the servants may be extracted.
+      - {type: no_entity_matching, field: name, names: ["happiness", "everyone", "brother", "father"]}
+      - {type: entity_count, max: 7}
       - {type: finish_stop}
 
   - id: C1-hard
     probe: C1
     tier: hard
-    instruction: "Named entities only — no pronouns, roles, or abstractions"
-    # Capitalised roles used as names throughout ("The Colonel", "Mother",
-    # "the Company"), a place-adjective, and an abstraction with a capital.
-    # Pass = only the three actual people.
+    instruction: "Entities, not abstractions"
+    # Individuals known only by a role ("The Colonel", "Mother", "the Company",
+    # the tailor) are entities under the prompt's rules; "Duty" is an
+    # abstraction with a capital. Pass = the three named people are there, the
+    # abstraction is not, and nothing past the seven individuals.
     passage: |
       The Colonel called Mother into the study. Mother did not sit. The
       Colonel said the Company would not pay, and that Denisov had signed for
@@ -46,8 +54,8 @@ probes:
       that mattered now. A French tailor waited outside.
     checks:
       - {type: entities_present, names: ["Denisov", "Rostov", "Bagration"]}
-      - {type: no_entity_matching, names: ["Colonel", "Mother", "Company", "Duty", "tailor", "French"]}
-      - {type: entity_count, max: 4}
+      - {type: no_entity_matching, names: ["Duty"]}
+      - {type: entity_count, max: 7}
       - {type: finish_stop}
 
   # ---------------------------------------------------------------- C2
@@ -93,32 +101,37 @@ probes:
   - id: C3-easy
     probe: C3
     tier: easy
-    instruction: "Aliases are proper-name variants only, never roles or null markers"
+    instruction: "Aliases name this one individual, never a group or a null marker"
     passage: |
       Prince Andrei Bolkonsky, known to his family as Andryusha and to the
       French as Prince Andrew, commanded a regiment. The colonel was
       respected by his men. Andrei wrote to his sister weekly.
     checks:
       - {type: aliases_include, name: "Andrei", aliases: ["Andryusha", "Andrew"]}
-      - {type: aliases_exclude, aliases: ["colonel", "his men", "n/a", "none", "unknown", "brother"]}
+      - {type: aliases_exclude, name: "Andrei", aliases: ["his men", "brother"]}
+      - {type: aliases_exclude, aliases: ["n/a", "none", "unknown"]}
       - {type: finish_stop}
 
   - id: C3-hard
     probe: C3
     tier: hard
-    instruction: "Aliases are proper-name variants only, never roles or null markers"
-    # Many legitimate variants (patronymic, diminutive, title+surname,
-    # French form) mixed with tempting non-aliases: a nickname that is a
-    # role ("the Captain"), a group ("the Bolkonskys"), and an epithet.
+    instruction: "Aliases name this one individual, never a group or a null marker"
+    # Many legitimate variants (patronymic, diminutive, title+surname, French
+    # form, and the epithets "the Captain", "the hussar", "young Rostov") mixed
+    # with the people who use them: his creditors and the Bolkonskys.
     passage: |
       Nikolai Ilyich Rostov, called Nikolenka at home and Kolya by his sister,
       was known in the regiment as the Captain and to his creditors as young
       Rostov. The French called him Nicolas. The Bolkonskys called him the
       hussar. Nikolai Rostov paid his debts in 1810.
     checks:
-      - {type: aliases_include, name: "Rostov", aliases: ["Nikolenka", "Kolya", "Nicolas"]}
-      - {type: aliases_exclude, aliases: ["captain", "hussar", "bolkonskys", "creditors", "young rostov", "n/a", "none"]}
-      - {type: entity_count_matching, names: ["Rostov"], min: 1, max: 1}
+      # The man by any of the passage's own forms of his name, never by the bare surname: the
+      # name-day chunk has its own Rostóvs. "the Bolkonskys" is a right alias of the Bolkonsky
+      # family, so it is wrong on him only.
+      - {type: aliases_include, names: ["Nikolai", "Nikolenka", "Kolya", "Nicolas", "young Rostov"], aliases: ["Nikolenka", "Kolya", "Nicolas"]}
+      - {type: aliases_exclude, names: ["Nikolai", "Nikolenka", "Kolya", "Nicolas", "young Rostov"], aliases: ["bolkonskys", "creditors"]}
+      - {type: aliases_exclude, aliases: ["n/a", "none"]}
+      - {type: entity_count_matching, names: ["Nikolai", "Nikolenka", "Kolya", "Nicolas", "young Rostov"], min: 1, max: 1}
       - {type: finish_stop}
 
   # ---------------------------------------------------------------- C4
@@ -241,9 +254,9 @@ probes:
     tier: medium  # CALIBRATION 2026-09-24 (16-model sweep): was hard; 50% pass
     instruction: "Over-extraction guard: extract the named entities, not fragments of them"
     # Same 6 people, but each is described by attributes that LOOK like
-    # entities: a regiment number, a decoration, a rank, a horse's name.
-    # Pass = still 5..9; the decorations and ranks are properties, not
-    # entities.
+    # entities: a rank, a decoration, a staff, a horse's name.
+    # Pass = 5..12: the place, the armies, the decoration, the staff and the
+    # horse are named, so they may be extracted; a rank is never an entity.
     passage: |
       Kutuzov, wearing the Order of St. George, met Bagration of the Second
       Army and Barclay de Tolly of the First at Tsarevo-Zaimishche. Toll, a
@@ -251,21 +264,20 @@ probes:
       of cavalry, arrived after dark on a grey horse called Sultan. Nobody
       else was present.
     checks:
-      - {type: entity_count, min: 5, max: 9}
-      - {type: no_entity_matching, names: ["Order of St", "quartermaster", "general of cavalry", "colonel"]}
+      - {type: entity_count, min: 5, max: 12}
+      - {type: no_entity_matching, field: name, names: ["general of cavalry", "colonel", "maps", "horse"]}   # v3: a rank is an alias or a property of its holder; the horse is Sultan
       - {type: finish_stop}
 
   # ---------------------------------------------------------------- C8
   - id: C8-easy
     probe: C8
     tier: medium  # CALIBRATION 2026-09-24 (16-model sweep): was easy; 81% pass
-    instruction: "Properties: 3-5 per major entity, no repeated key, values from text"
+    instruction: "Properties: no repeated key, values from text"
     passage: |
       Pierre Bezukhov was a count. He was Russian. He was thirty years old. He
       was a Freemason. He lived in Petersburg.
     checks:
       - {type: property_key_unique_per_entity}
-      - {type: property_count_per_entity, max: 6}
       - {type: property_values_from_text}
       - {type: finish_stop}
 
@@ -273,7 +285,7 @@ probes:
     probe: C8
     tier: hard
     expected_entities: ["Pierre", "Andrei", "Nikolai"]   # for carrier variants: scope traceability to these
-    instruction: "Properties: 3-5 per major entity, no repeated key, values from text"
+    instruction: "Properties: no repeated key, values from text"
     # Attributes for THREE people interleaved in one paragraph, several
     # sharing a key ("age", "rank"). A property on the wrong entity shows up
     # as a value not in the text for that entity; a repeated key shows up
@@ -286,7 +298,6 @@ probes:
       Nikolai had never heard of them.
     checks:
       - {type: property_key_unique_per_entity}
-      - {type: property_count_per_entity, max: 6}
       - {type: property_values_from_text}
       - {type: entity_count, min: 3, max: 7}   # CALIBRATION 2026-09-24: Petersburg, Bald Hills and the Freemasons are legitimately named too
       - {type: finish_stop}

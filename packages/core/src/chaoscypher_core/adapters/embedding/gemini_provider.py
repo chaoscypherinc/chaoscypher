@@ -15,8 +15,9 @@ import time
 import httpx
 import structlog
 
-from chaoscypher_core.adapters.embedding._retry import request_with_retry
-from chaoscypher_core.adapters.embedding.vectors import fit_provider_vector
+from chaoscypher_core.adapters.embedding._retry import PROBE_ERRORS, RetryArgs, request_with_retry
+from chaoscypher_core.adapters.embedding.vectors import check_vector_count, fit_provider_vector
+from chaoscypher_core.constants import GEMINI_API_BASE
 from chaoscypher_core.exceptions import LLMError
 from chaoscypher_core.models import BatchEmbedResult, EmbedResult
 from chaoscypher_core.ports.embedding import EmbeddingHealthStatus
@@ -63,6 +64,7 @@ class GeminiEmbeddingProvider:
         vector_dimensions: int,
         api_key: str,
         api_base: str | None = None,
+        retry: RetryArgs | None = None,
     ) -> None:
         """Initialize Gemini embedding provider configuration.
 
@@ -71,12 +73,14 @@ class GeminiEmbeddingProvider:
             vector_dimensions: Target vector dimensions for output dimensionality.
             api_key: Google API key for authentication.
             api_base: Optional custom API base URL.
+            retry: Retry and backoff values (the settings' class defaults when left out).
 
         """
+        self.retry: RetryArgs = retry or {}
         self.model_name = model_name
         self.vector_dimensions = vector_dimensions
         self.api_key = api_key
-        self.api_base = (api_base or "https://generativelanguage.googleapis.com").rstrip("/")
+        self.api_base = (api_base or GEMINI_API_BASE).rstrip("/")
         self._client: httpx.AsyncClient | None = None
 
     @property
@@ -139,6 +143,7 @@ class GeminiEmbeddingProvider:
             request_fn=lambda: client.post(url, json=payload, headers=headers),
             provider="gemini",
             auth_error_codes=(401, 403),
+            **self.retry,
         )
 
         if response.status_code != 200:
@@ -224,7 +229,9 @@ class GeminiEmbeddingProvider:
             payload: dict = {"requests": requests}
 
             data = await self._request_with_retry(url, payload, headers)
-            all_embeddings.extend(self._fit(emb["values"]) for emb in data["embeddings"])
+            answered = data.get("embeddings", [])
+            check_vector_count(len(answered), len(chunk), provider="gemini")
+            all_embeddings.extend(self._fit(emb.get("values", [])) for emb in answered)
 
         return BatchEmbedResult(
             embeddings=all_embeddings,
@@ -235,19 +242,16 @@ class GeminiEmbeddingProvider:
     async def check_health(self) -> EmbeddingHealthStatus:
         """Check Gemini embedding provider health with a cheap probe.
 
-        Hits ``GET {api_base}/v1beta/models`` (key in the
-        ``x-goog-api-key`` header, matching every other Gemini call —
-        query-string keys leak into proxy/access logs) and verifies the
-        configured model appears in the response. Deliberately does NOT
-        run a real ``embed()`` round-trip: live probes burn Google's
+        Asks for the configured model itself, ``GET
+        {api_base}/v1beta/models/<name>`` (the list comes in pages, and a
+        model past the first one looked missing), with the key in the
+        ``x-goog-api-key`` header, matching every other Gemini call:
+        query-string keys leak into proxy/access logs. Deliberately does
+        NOT run a real ``embed()`` round-trip: live probes burn Google's
         quota, consume billable tokens, and stack up under load when
-        upstream is slow. A model-listing call shares none of that.
-
-        Gemini returns model ids as ``models/<name>``; we match the
-        configured ``model_name`` against either the full id or its
-        trailing segment so both naming conventions work.
+        upstream is slow. A model lookup shares none of that.
         """
-        url = f"{self.api_base}/v1beta/models"
+        url = f"{self.api_base}/v1beta/{self._model_path()}"
         headers = {"x-goog-api-key": self.api_key}
         timeout = httpx.Timeout(5.0, connect=2.0)
         try:
@@ -264,7 +268,7 @@ class GeminiEmbeddingProvider:
                     message=f"Gemini API key rejected ({response.status_code})",
                     response_time_ms=elapsed_ms,
                 )
-            if response.status_code != 200:
+            if response.status_code not in (200, 404):
                 return EmbeddingHealthStatus(
                     healthy=False,
                     provider="gemini",
@@ -273,13 +277,7 @@ class GeminiEmbeddingProvider:
                     response_time_ms=elapsed_ms,
                 )
 
-            available: set[str] = set()
-            for m in response.json().get("models", []):
-                full_id = m.get("name", "")
-                available.add(full_id)
-                tail = full_id.rsplit("/", 1)[-1] if "/" in full_id else full_id
-                available.add(tail)
-            if self.model_name not in available:
+            if response.status_code == 404 or not response.json().get("name"):
                 return EmbeddingHealthStatus(
                     healthy=False,
                     provider="gemini",
@@ -297,7 +295,7 @@ class GeminiEmbeddingProvider:
                 dimensions=self.vector_dimensions,
                 response_time_ms=elapsed_ms,
             )
-        except (httpx.ConnectError, httpx.TimeoutException) as e:
+        except PROBE_ERRORS as e:
             return EmbeddingHealthStatus(
                 healthy=False,
                 provider="gemini",

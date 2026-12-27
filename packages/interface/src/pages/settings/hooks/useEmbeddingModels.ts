@@ -40,6 +40,8 @@ export interface CloudEmbeddingModel {
 }
 
 interface EmbeddingModelsResponse {
+  /** The model a new setup starts from, per provider. */
+  defaults: Record<'ollama' | 'local', { model: string; dimensions: number }>;
   curated: CuratedEmbeddingModel[];
   cloud: Record<string, CloudEmbeddingModel[]>;
 }
@@ -69,21 +71,25 @@ const LOCAL_EMBEDDING_MODELS_QUERY_KEY = ['settings', 'embedding', 'local-models
 // Registry hook
 // ---------------------------------------------------------------------------
 
-/**
- * Fetch the embedding model registry. Returns `null` until loaded (or on
- * error) to preserve the original component contract — callers fall back to
- * empty curated/cloud lists when this is null.
- */
-export function useEmbeddingModels(): EmbeddingModelsResponse | null {
-  const { data } = useQuery<EmbeddingModelsResponse>({
+/** The embedding model registry as a query, for a caller that must tell "not yet" from "failed". */
+export function useEmbeddingModelsQuery(enabled = true) {
+  return useQuery<EmbeddingModelsResponse>({
     queryKey: EMBEDDING_MODELS_QUERY_KEY,
     queryFn: async () => {
       const res = await apiClient.get<EmbeddingModelsResponse>('/settings/embedding/models');
       return res.data;
     },
+    enabled,
     staleTime: 5 * 60_000,
   });
-  return data ?? null;
+}
+
+/**
+ * The embedding model registry, or `null` until loaded (or on error) — callers
+ * fall back to empty curated/cloud lists when this is null.
+ */
+export function useEmbeddingModels(): EmbeddingModelsResponse | null {
+  return useEmbeddingModelsQuery().data ?? null;
 }
 
 // ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ from typing import Annotated, Any
 from fastapi import Depends, Query
 
 from chaoscypher_core.app_config import Settings, get_settings
+from chaoscypher_core.utils.pagination import page_info
 
 
 # ============================================================================
@@ -110,18 +111,8 @@ def paginate_list(
         Dict with ``data`` and ``pagination`` keys.
 
     """
-    total = len(items)
-    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
     start = (page - 1) * page_size
-    end = start + page_size
     return {
-        "data": items[start:end],
-        "pagination": {
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-            "total_pages": total_pages,
-            "has_next": page < total_pages,
-            "has_prev": page > 1,
-        },
+        "data": items[start : start + page_size],
+        "pagination": page_info(total=len(items), page=page, page_size=page_size),
     }

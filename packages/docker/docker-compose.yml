@@ -17,11 +17,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      # Default 0.0.0.0 — accessible from your LAN, matches the self-hosted
-      # convention (Vaultwarden / Jellyfin / Home Assistant / Gitea).
-      # First-arrival admin race is documented in
-      # docs/security/self-hosted-threat-model.md. For loopback-only
-      # deployment set CHAOSCYPHER_BIND=127.0.0.1 in your .env.
+      # CHAOSCYPHER_BIND in your .env decides: 127.0.0.1 (as .env.example has it) for
+      # this computer only, 0.0.0.0 for your home network too. Without a .env it is
+      # 0.0.0.0, as it always was, so that an update cuts nobody off. Setup then asks
+      # for the setup code before it creates the account.
       - "${CHAOSCYPHER_BIND:-0.0.0.0}:${HOST_PORT_HTTP:-80}:80"
       - "${CHAOSCYPHER_BIND:-0.0.0.0}:${HOST_PORT_HTTPS:-443}:443"
     volumes:
@@ -29,6 +28,9 @@ services:
     environment:
       # Data directory (must match volume mount path)
       - CHAOSCYPHER_DATA_DIR=/data
+      # Not used in the container, only compared with settings.yaml (same value as
+      # stop_grace_period below).
+      - CHAOSCYPHER_STOP_GRACE_PERIOD=${CHAOSCYPHER_STOP_GRACE_PERIOD:-60s}
       # Application log level (cortex + neuron) — hot-reloadable via Settings > Logs
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - USE_JSON_LOGGING=${USE_JSON_LOGGING:-false}
@@ -39,8 +41,12 @@ services:
       # Rate limiting is now controlled by RateLimitSettings.enabled in settings.yaml
       - VALKEY_LOGLEVEL=${VALKEY_LOGLEVEL:-warning}
       - SUPERVISOR_LOGLEVEL=${SUPERVISOR_LOGLEVEL:-warn}
-      # Host header allow-list — required when CHAOSCYPHER_BIND=0.0.0.0 so
-      # LAN clients reaching the app via hostname/IP aren't rejected with 421.
+      # What `ports` above says, for setup: the container cannot see it itself.
+      # On a loopback address, creating the account needs no setup code.
+      - CHAOSCYPHER_PUBLISHED_ON=${CHAOSCYPHER_BIND:-0.0.0.0}
+      # A setup code of your own (10 characters or more) in place of the made one.
+      - CHAOSCYPHER_SETUP_CODE=${CHAOSCYPHER_SETUP_CODE:-}
+      # Host header allow-list — the names (not addresses) other computers may use.
       - CHAOSCYPHER_ALLOWED_HOSTS=${CHAOSCYPHER_ALLOWED_HOSTS:-}
       # User-plugin kill switch. Must be declared here: compose only injects
       # host variables a service lists, and there is no env_file, so without
@@ -78,15 +84,6 @@ services:
       # avoids platform-specific compose files.
       - DAC_OVERRIDE
       - NET_BIND_SERVICE
-      # KILL: supervisord runs as root but its managed children (cortex,
-      # neuron, valkey, nginx) all run as appuser. Sending a signal across
-      # UIDs requires CAP_KILL when the container has dropped capabilities
-      # and `no-new-privileges` is set — without it, supervisord's SIGTERM
-      # delivery on shutdown fails with EPERM for every child and the
-      # container only exits once Docker's grace period elapses and SIGKILL
-      # is sent from outside. The processes lose their chance to flush /
-      # checkpoint state cleanly.
-      - KILL
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped

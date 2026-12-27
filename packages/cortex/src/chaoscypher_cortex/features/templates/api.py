@@ -18,10 +18,13 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from sqlmodel import Session
 
 from chaoscypher_core.app_config import Settings, get_settings
+from chaoscypher_core.exceptions import ConflictError
 from chaoscypher_core.models import (
+    ElementKind,
     TemplateCreate,
     TemplateUpdate,
 )
+from chaoscypher_core.operations.queue_utils import queue_template_embeddings
 from chaoscypher_core.services.graph.management.template import TemplateService
 from chaoscypher_cortex.features.templates.models import (
     PaginatedTemplatesResponse,
@@ -70,7 +73,7 @@ async def list_templates(
     _: CurrentUsername,
     template_service: Annotated[TemplateService, Depends(get_template_service)],
     pagination: PageParams,
-    template_type: str | None = Query(None, description="Filter by type (node/edge)"),
+    template_type: ElementKind | None = Query(None, description="Filter by type (node/edge)"),
 ) -> PaginatedTemplatesResponse:
     """List all templates with pagination.
 
@@ -84,7 +87,7 @@ async def list_templates(
     """
     page, page_size = pagination
     result = template_service.list_templates(
-        template_type=template_type, page=page, page_size=page_size
+        template_type=template_type, page=page, page_size=page_size, include_usage=False
     )
     # Convert dict results to Pydantic models
     return PaginatedTemplatesResponse(
@@ -162,8 +165,11 @@ async def update_template(
     template_id: str,
     template_update: TemplateUpdate,
     template_service: Annotated[TemplateService, Depends(get_template_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> TemplateResponse:
     """Update an existing template.
+
+    A new name or description queues a new embedding for the template.
 
     **Request Body:**
     - `name`: New name (optional, cannot start with 'system_')
@@ -172,9 +178,15 @@ async def update_template(
 
     **Errors:**
     - 400: Invalid template name (system prefix)
+    - 403: The template is a built-in one
     - 404: Template not found
     """
     template_dict = template_service.update_template(template_id, template_update)
+    await queue_template_embeddings(
+        template_service.take_reworded(),
+        database_name=settings.current_database,
+        settings=settings,
+    )
     return TemplateResponse(**template_dict)
 
 
@@ -203,13 +215,14 @@ async def delete_template(
     - 204 No Content on success
 
     **Errors:**
+    - 403: The template is a built-in one (force or not)
     - 404: Template not found
     - 409: Template is in use (nodes or edges reference it)
     """
     try:
         template_service.delete_template(template_id, force=force)
-    except ValueError as e:
-        # Template is in use by nodes or edges
+    except ConflictError as e:
+        # In use by nodes or edges, under the code the web page offers a forced delete on
         raise create_error_response(
             status_code=status.HTTP_409_CONFLICT,
             error_code="TEMPLATE_IN_USE",
@@ -350,6 +363,7 @@ async def batch_templates_operation(
     - If one operation fails, subsequent operations may still execute
     - Check the task result for individual operation outcomes
     - Template names cannot start with 'system_' prefix
+    - Built-in templates cannot be updated or deleted
     - Delete operations may fail if templates are in use (unless force=true)
     """
     # Import queue_client here to avoid circular dependencies
@@ -362,7 +376,10 @@ async def batch_templates_operation(
         operation="bulk_templates",
         data={"operations": [op.model_dump() for op in request.operations]},
         priority=settings.priorities.background,
-        metadata={"operation_type": "bulk_templates"},
+        metadata={
+            "operation_type": "bulk_templates",
+            "database_name": settings.current_database,
+        },
     )
 
     return BulkResponse(

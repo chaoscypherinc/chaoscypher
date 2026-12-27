@@ -34,6 +34,7 @@ Example:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -44,7 +45,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.database.engine import remove_database_dir
+from chaoscypher_core.database.engine import evict_engines_under, remove_database_dir
 from chaoscypher_core.database.errors import describe_database_error
 from chaoscypher_core.exceptions import ChaosCypherException
 from chaoscypher_core.services.compose.models import (
@@ -68,6 +69,122 @@ COMPOSED_DATABASE_NAME = "default"
 
 # Written next to ``databases/`` after a successful merge: what went in.
 COMPOSITION_MANIFEST_FILENAME = "composition.json"
+
+# In a finished clean build's folder: the composition it replaces, until the swap is done.
+_REPLACED = "replaced"
+
+# The first thing a clean build writes in its folder, and the last thing to go: a folder
+# of that name without it is somebody else's, and is neither moved nor deleted.
+_BUILD_MARKER = ".compose-build"
+
+
+def composition_is_complete(output_dir: Path) -> bool:
+    """Whether ``output_dir`` holds a composition whose last build finished.
+
+    An upsert build keeps a copy of the composition beside it until it is done, and a
+    clean build waits in :func:`ready_dir` until it is swapped in: either one still
+    there means a build was cut off.
+    """
+    return (
+        (output_dir / "databases" / COMPOSED_DATABASE_NAME).exists()
+        and (output_dir / COMPOSITION_MANIFEST_FILENAME).exists()
+        and not snapshot_dir(output_dir).exists()
+        and not ready_dir(output_dir).exists()
+    )
+
+
+def snapshot_dir(output_dir: Path) -> Path:
+    """The pre-build copy of the composition an upsert build may restore."""
+    return output_dir / f".{COMPOSED_DATABASE_NAME}.pre-build"
+
+
+def staging_dir(output_dir: Path) -> Path:
+    """Where a clean build writes; nothing in it is ever served."""
+    return output_dir / f".{COMPOSED_DATABASE_NAME}.building"
+
+
+def ready_dir(output_dir: Path) -> Path:
+    """A finished clean build on its way to the composition's place (:func:`finish_swap`)."""
+    return output_dir / f".{COMPOSED_DATABASE_NAME}.ready"
+
+
+def unmarked_database(output_dir: Path) -> Path | None:
+    """The database folder here that no build is known to have made, or None.
+
+    A build leaves its manifest, so a database without one may be anybody's (an output
+    directory that is a normal data folder). An empty folder holds nothing to lose.
+    """
+    database = output_dir / "databases" / COMPOSED_DATABASE_NAME
+    if not database.is_dir() or not any(database.iterdir()):
+        return None
+    marks = (output_dir, snapshot_dir(output_dir))
+    if any((mark / COMPOSITION_MANIFEST_FILENAME).exists() for mark in marks):
+        return None
+    return database
+
+
+def finish_swap(output_dir: Path) -> bool:
+    """Put a finished clean build in the composition's place; False when none is waiting.
+
+    Renames only, each step skipped when it is already done, so a swap that was cut off
+    is finished by the next build. The manifest goes last, so a folder that holds one is
+    a finished build with something left to move, and nothing is moved out of any other.
+
+    Raises:
+        OSError: When a step fails; :func:`ready_dir` then still holds what is not in place.
+        MergerError: When the folder there is not known to be a build's.
+    """
+    ready = ready_dir(output_dir)
+    if not ready.exists():
+        return False
+    live = output_dir / "databases" / COMPOSED_DATABASE_NAME
+    built = ready / "databases" / COMPOSED_DATABASE_NAME
+    manifest = ready / COMPOSITION_MANIFEST_FILENAME
+    if manifest.exists():
+        if built.exists():
+            evict_engines_under(live)
+            if live.exists():
+                live.rename(ready / _REPLACED)
+            live.parent.mkdir(parents=True, exist_ok=True)
+            built.rename(live)
+        (ready / _BUILD_MARKER).touch()
+        manifest.replace(output_dir / COMPOSITION_MANIFEST_FILENAME)
+    elif built.exists() or not (ready / _BUILD_MARKER).exists():
+        raise MergerError(_not_a_builds_folder(ready))
+    # Under the staging name it no longer counts as waiting, and the next build clears it.
+    ready.rename(staging_dir(output_dir))
+    return True
+
+
+def _not_a_builds_folder(folder: Path) -> str:
+    """The refusal of a folder that has a build's name and is not known to be one's."""
+    return (
+        f"{folder} is not known to be left by `compose build`, so it was left alone and "
+        "nothing was built. Move it away, or delete it if you do not need it, and build again"
+    )
+
+
+def clear_staging(output_dir: Path) -> None:
+    """Delete the staging folder, if any: a cut-off build's output, or a replaced composition.
+
+    Raises:
+        OSError: When it cannot be deleted.
+        MergerError: When a build did not make it (no marker, and not empty).
+    """
+    staging = staging_dir(output_dir)
+    if not staging.exists():
+        return
+    marker = staging / _BUILD_MARKER
+    held = [entry for entry in staging.iterdir() if entry != marker]
+    if held and not marker.exists():
+        raise MergerError(_not_a_builds_folder(staging))
+    evict_engines_under(staging)
+    for entry in held:  # the marker last, so a clearing that is cut off can be repeated
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    remove_database_dir(staging)
 
 
 class MergerError(ChaosCypherException):
@@ -124,6 +241,9 @@ class NamespaceMerger:
         self.output_dir = output_dir
         self.strategy = strategy
         self.settings = settings
+        # The folder the current merge writes: the composition's own for an upsert build,
+        # one in the staging folder for a clean build.
+        self._build_dir = self.database_dir
         # Import stats of the current merge, consumed by the indexing pass.
         self._import_stats: list[Any] = []
 
@@ -134,8 +254,13 @@ class NamespaceMerger:
 
     @property
     def database_file(self) -> Path:
-        """The composed SQLite file (the ``app.db`` the build's Engine opens)."""
+        """The composed SQLite file."""
         return self.database_dir / "app.db"
+
+    @property
+    def build_file(self) -> Path:
+        """The SQLite file the current merge writes (:attr:`database_file` for an upsert build)."""
+        return self._build_dir / "app.db"
 
     def package_failure_message(self, package_name: str, exc: BaseException) -> str:
         """The one-line error a failed package import adds to the build result.
@@ -146,7 +271,7 @@ class NamespaceMerger:
         keeps its own message. The full exception goes to the log.
         """
         detail = describe_database_error(
-            exc, db_path=self.database_file, step=f"importing package {package_name}"
+            exc, db_path=self.build_file, step=f"importing package {package_name}"
         )
         return f"Failed to merge {package_name}: {detail or exc}"
 
@@ -159,7 +284,9 @@ class NamespaceMerger:
 
         Args:
             packages: List of resolved packages to merge, in order.
-            clean: Whether to clean the output directory before merging.
+            clean: Whether the result replaces the composition there. It is built in a
+                staging folder and swapped in at the end, so a build that fails leaves
+                the previous composition as it was.
 
         Returns:
             CompositionResult with merge statistics.
@@ -190,34 +317,21 @@ class NamespaceMerger:
                 warnings=warnings,
             )
         try:
-            # "Clean" means the artefacts a build owns: the composed database
-            # and the composition manifest. The resolver cache (filled moments
-            # ago), the runtime settings, the pid record and the server log
-            # all live in the same output directory and must survive.
+            # Only the composed database and its manifest are ever replaced. The
+            # resolver cache (filled moments ago), the runtime settings, the pid
+            # record and the server log all live in the same output directory.
             if clean:
-                try:
-                    self._remove_build_artefacts()
-                except OSError as exc:
-                    # Nothing is built yet: the old composition is in the way, not a
-                    # half-built one, so there is nothing to discard either.
-                    path, reason = self._log_cleanup_failure(exc, None)
-                    return CompositionResult(
-                        success=False,
-                        output_dir=self.output_dir,
-                        errors=[
-                            f"could not remove the previous composition at {path} "
-                            f"before building: {reason}"
-                        ],
-                        warnings=warnings,
-                    )
-            self.database_dir.mkdir(parents=True, exist_ok=True)
+                staging = staging_dir(self.output_dir)
+                staging.mkdir(parents=True, exist_ok=True)
+                (staging / _BUILD_MARKER).touch()
+            self._build_dir.mkdir(parents=True, exist_ok=True)
 
             # The Engine builds the schema through the Alembic runner (never a
             # bare create_all), so the database `compose up` serves is exactly
             # what Cortex's own init_database would produce.
             from chaoscypher_core.bootstrap import Engine
 
-            engine = Engine(data_dir=self.database_dir, settings=self.settings)
+            engine = Engine(data_dir=self._build_dir, settings=self._build_settings(clean))
             try:
                 for pkg in packages:
                     try:
@@ -260,15 +374,16 @@ class NamespaceMerger:
                 engine.close()
 
             if errors:
-                # Never leave a half-built database behind: `up` keys on the
-                # database directory's existence and would serve the partial
-                # composition without rebuilding.
+                # Never leave a half-built database behind.
                 self._discard_after_failure(snapshot, errors)
             else:
                 self._write_composition_manifest(
                     package_records, total_entities, total_relationships
                 )
-                self._drop_snapshot()
+                if clean:
+                    self._swap_in(errors, warnings)
+                else:
+                    self._retire_snapshot(warnings)
 
             success = not errors
             logger.info(
@@ -291,7 +406,7 @@ class NamespaceMerger:
         except Exception as e:
             logger.exception("merger_failed")
             described = describe_database_error(
-                e, db_path=self.database_file, step="building the composed database"
+                e, db_path=self.build_file, step="building the composed database"
             )
             # The packages that failed before this keep their own lines, first.
             failure = [*errors, f"Merge failed: {described or e}"]
@@ -315,19 +430,31 @@ class NamespaceMerger:
             raise
 
     def _prepare_build(self, clean: bool, warnings: list[str]) -> tuple[Path | None, str | None]:
-        """Recover from an interrupted build, then copy aside what an upsert build may restore.
+        """Recover from an interrupted build, then set up where this one writes.
 
         An upsert build (``clean=False``) merges into the composition that
         already exists — and into whatever an MCP host wrote into it since —
         so a failure must put that composition back, not delete it. A clean
-        build's directory holds nothing but this run's output, so it takes
-        no copy.
+        build writes in the staging folder and leaves the composition alone until
+        it is done, so it takes no copy.
 
         Returns:
             ``(snapshot, None)`` to go ahead (``snapshot`` None when there is
             nothing to restore), or ``(None, error)`` when the build must not
             start; the composition is then left as it was.
         """
+        self._build_dir = self.database_dir
+        try:
+            finish_swap(self.output_dir)
+            clear_staging(self.output_dir)
+        except OSError as e:
+            path, reason = self._log_cleanup_failure(e, None)
+            return None, (
+                f"could not clear what an earlier build left at {path}: {reason}. "
+                "The composition was not touched"
+            )
+        except MergerError as e:
+            return None, e.message
         try:
             if self._restore_interrupted_build():
                 warnings.append(
@@ -343,6 +470,8 @@ class NamespaceMerger:
                 f"without --no-clean."
             )
         if clean:
+            staging = staging_dir(self.output_dir)
+            self._build_dir = staging / "databases" / COMPOSED_DATABASE_NAME
             return None, None
         try:
             return self._snapshot_build_artefacts(), None
@@ -351,6 +480,51 @@ class NamespaceMerger:
             return None, (
                 f"Could not copy the existing composition aside before merging into it, "
                 f"so nothing was changed: {e}"
+            )
+
+    def _build_settings(self, clean: bool) -> EngineSettings | None:
+        """The settings the build opens its database with.
+
+        A clean build's data folder is the staging one, which goes away: its caches are
+        pointed at the output directory's, where the next build finds them.
+        """
+        if self.settings is None or not clean:
+            return self.settings
+        settings = self.settings.model_copy(deep=True)
+        settings.cache.dir = str(settings.cache.resolved_dir(self.output_dir))
+        return settings
+
+    def _swap_in(self, errors: list[str], warnings: list[str]) -> None:
+        """Put the finished clean build in place; a failure is added to ``errors``.
+
+        When the new database could not be moved in, the previous composition is put back.
+        """
+        staging, ready = staging_dir(self.output_dir), ready_dir(self.output_dir)
+        try:
+            evict_engines_under(staging)
+            staging.rename(ready)
+            finish_swap(self.output_dir)
+        except OSError as exc:
+            path, reason = self._log_cleanup_failure(exc, None)
+            replaced = ready / _REPLACED
+            if (ready / "databases" / COMPOSED_DATABASE_NAME).exists():
+                with contextlib.suppress(OSError):
+                    if replaced.exists() and not self.database_dir.exists():
+                        replaced.rename(self.database_dir)
+                    if not replaced.exists():
+                        ready.rename(staging)
+            errors.append(
+                f"the composition was built but could not be put in place ({path}: {reason})"
+                + ("; the next build finishes it" if ready.exists() else "; nothing was changed")
+            )
+            return
+        try:
+            clear_staging(self.output_dir)
+        except OSError as exc:
+            path, reason = self._log_cleanup_failure(exc, None)
+            warnings.append(
+                f"the replaced composition at {staging} could not be removed ({path}: {reason}); "
+                "the next build removes it"
             )
 
     def _remove_build_artefacts(self) -> None:
@@ -363,7 +537,7 @@ class NamespaceMerger:
     @property
     def _snapshot_dir(self) -> Path:
         """Pre-build copy of the build artefacts an upsert build may restore."""
-        return self.output_dir / f".{COMPOSED_DATABASE_NAME}.pre-build"
+        return snapshot_dir(self.output_dir)
 
     @property
     def _partial_snapshot_dir(self) -> Path:
@@ -414,7 +588,10 @@ class NamespaceMerger:
     def _discard_failed_build(self, snapshot: Path | None) -> None:
         """Remove a failed build's output, restoring the pre-build composition."""
         if snapshot is None:
-            self._remove_build_artefacts()
+            if self._build_dir == self.database_dir:
+                self._remove_build_artefacts()  # an upsert build that found no composition
+            else:
+                clear_staging(self.output_dir)
             return
         saved_database = snapshot / "database"
         # Absent only when a restore was itself interrupted after putting the
@@ -473,6 +650,26 @@ class NamespaceMerger:
             snapshot=str(snapshot) if snapshot is not None else None,
         )
         return path, reason
+
+    def _retire_snapshot(self, warnings: list[str]) -> None:
+        """Drop the pre-build copy of a build that succeeded; a failure is only a warning.
+
+        A ``.pre-build`` folder left behind reads as an interrupted build, and the
+        next build would restore it over this good one. So it first takes the
+        partial copy's name, in one rename: from then on it is never restored, only
+        removed.
+        """
+        if not self._snapshot_dir.exists():
+            return
+        self._snapshot_dir.rename(self._partial_snapshot_dir)
+        try:
+            shutil.rmtree(self._partial_snapshot_dir)
+        except OSError as exc:
+            path, reason = self._log_cleanup_failure(exc, self._partial_snapshot_dir)
+            warnings.append(
+                f"the copy of the previous composition at {self._partial_snapshot_dir} could "
+                f"not be removed ({path}: {reason}); it is not used any more, so delete it by hand"
+            )
 
     def _drop_snapshot(self) -> None:
         """Delete the pre-build copy, if any."""
@@ -583,7 +780,7 @@ class NamespaceMerger:
             # The knowledge is in the database and FTS keyword search works
             # without vectors; a missing embedding model must not fail the build.
             described = describe_database_error(
-                e, db_path=self.database_file, step="indexing the composed database for search"
+                e, db_path=self.build_file, step="indexing the composed database for search"
             )
             warnings.append(f"search indexing skipped: {described or e}")
             logger.warning("merger_index_skipped", error=str(e))
@@ -603,7 +800,9 @@ class NamespaceMerger:
             "total_relationships": total_relationships,
             "packages": package_records,
         }
-        (self.output_dir / COMPOSITION_MANIFEST_FILENAME).write_text(
+        staged = self._build_dir != self.database_dir
+        folder = staging_dir(self.output_dir) if staged else self.output_dir
+        (folder / COMPOSITION_MANIFEST_FILENAME).write_text(
             json.dumps(payload, indent=2), encoding="utf-8"
         )
 
@@ -613,4 +812,10 @@ __all__ = [
     "COMPOSITION_MANIFEST_FILENAME",
     "MergerError",
     "NamespaceMerger",
+    "composition_is_complete",
+    "finish_swap",
+    "ready_dir",
+    "snapshot_dir",
+    "staging_dir",
+    "unmarked_database",
 ]

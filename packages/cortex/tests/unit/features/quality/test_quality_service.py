@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from chaoscypher_core.settings import EngineSettings
 from chaoscypher_cortex.features.quality import service as service_module
 from chaoscypher_cortex.features.quality.service import QualityService
 
@@ -34,7 +35,9 @@ _CURRENT_VERSION = service_module.SCORING_VERSION
 
 def _make_service(adapter: MagicMock | None = None) -> QualityService:
     """Return a QualityService wired with a MagicMock adapter."""
-    return QualityService(adapter=adapter or MagicMock(), database_name="default")
+    return QualityService(
+        adapter=adapter or MagicMock(), database_name="default", engine_settings=EngineSettings()
+    )
 
 
 def _cached_source(
@@ -222,11 +225,17 @@ class TestScoreSource:
         adapter.list_source_entities.assert_not_called()
         adapter.list_source_relationships.assert_not_called()
 
-    def test_zero_score_when_no_entities_and_no_relationships(self) -> None:
-        """score_source returns the all-zero result when extraction data is empty."""
+    @pytest.mark.parametrize("extracted", [False, True])
+    def test_zero_score_when_no_entities_and_no_relationships(self, extracted: bool) -> None:
+        """All zeros when there is nothing; cached only when the extraction is finished.
+
+        A finished one that found nothing was not cached, so it was outdated for good.
+        """
         adapter = MagicMock()
         # Source with no valid cache so we fall through to the data load.
-        adapter.get_file.return_value = _cached_source("src-1", version=1, cached_at=None)
+        adapter.get_file.return_value = _cached_source(
+            "src-1", version=1, cached_at=None, extraction_complete=extracted
+        )
         adapter.list_source_entities.return_value = []
         adapter.list_source_relationships.return_value = []
         service = _make_service(adapter)
@@ -240,6 +249,10 @@ class TestScoreSource:
         assert result["quality_label"] == "Low"
         assert result["entity_scores"] == []
         assert result["relationship_scores"] == []
+        written = [c.kwargs["updates"] for c in adapter.update_file.call_args_list]
+        assert [w["cached_scores_version"] for w in written] == (
+            [_CURRENT_VERSION] if extracted else []
+        )
 
     def test_fresh_calculation_path(self) -> None:
         """score_source calculates fresh when cache invalid and data present."""
@@ -390,7 +403,9 @@ class TestQualityConfigForDomain:
 
         assert (
             result
-            == DomainStack.from_domain_name(get_domain_registry(), "medical").get_quality_scoring()
+            == DomainStack.from_domain_name(
+                get_domain_registry(None), "medical"
+            ).get_quality_scoring()
         )
         assert result["entity_scores"]["Person"] == 25
 
@@ -423,24 +438,26 @@ class TestRecalculate:
         assert result == {"total_score": 1.0}
 
     def test_recalculate_all_skips_and_counts(self) -> None:
-        """recalculate_all_scores honours domain filter and entity-count skip."""
+        """recalculate_all_scores honours the domain filter and skips what is not extracted."""
         adapter = MagicMock()
         adapter.list_files.return_value = [
             # Recalculated: matches domain, has entities.
             {"id": "a", "extraction_domain": "med", "extraction_entities_count": 5},
             # Skipped: wrong domain.
             {"id": "b", "extraction_domain": "law", "extraction_entities_count": 5},
-            # Skipped: zero entities.
+            # Skipped: not extracted.
             {"id": "c", "extraction_domain": "med", "extraction_entities_count": 0},
+            # Recalculated: extracted, nothing found.
+            {"id": "d", "extraction_domain": "med", "extraction_complete": True},
         ]
         service = _make_service(adapter)
 
         with patch.object(service, "recalculate_source_scores", return_value={}) as mock_recalc:
             result = service.recalculate_all_scores(domain="med")
 
-        assert result["recalculated_count"] == 1
+        assert result["recalculated_count"] == 2
         assert result["errors"] == []
-        mock_recalc.assert_called_once_with("a")
+        assert [c.args for c in mock_recalc.call_args_list] == [("a",), ("d",)]
 
     def test_recalculate_all_records_errors(self) -> None:
         """recalculate_all_scores collects per-source errors without aborting."""

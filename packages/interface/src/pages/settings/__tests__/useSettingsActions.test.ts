@@ -56,8 +56,9 @@ vi.mock('../../../contexts/useSettings', () => ({
 }));
 
 // useConfirmDialog — minimal stub
+const mockConfirmOpen = vi.fn();
 vi.mock('../../../hooks/useConfirmDialog', () => ({
-  useConfirmDialog: () => ({ open: vi.fn(), close: vi.fn(), state: null }),
+  useConfirmDialog: () => ({ open: mockConfirmOpen, close: vi.fn(), state: null }),
 }));
 
 // ---------------------------------------------------------------------------
@@ -116,11 +117,14 @@ describe('useSettingsActions — handleExport validation', () => {
     );
   });
 
-  it('calls dataApi.export when Package Name is set', async () => {
+  it('exports when Package Name is set, and shows what the package left out', async () => {
     mockSettingsApi.get.mockResolvedValue(makeSettings('org/my-package'));
 
     // Return a minimal blob
-    mockDataApi.export.mockResolvedValue(new Blob(['fake'], { type: 'application/zip' }));
+    mockDataApi.export.mockImplementation((_options, _signal, onWarnings) => {
+      onWarnings(['triggers could not be read']);
+      return Promise.resolve(new Blob(['fake'], { type: 'application/zip' }));
+    });
 
     // jsdom doesn't implement URL.createObjectURL — stub it
     const createObjectURL = vi.fn().mockReturnValue('blob:fake');
@@ -144,6 +148,12 @@ describe('useSettingsActions — handleExport validation', () => {
 
     expect(mockDataApi.export).toHaveBeenCalledOnce();
     expect(result.current.importError).toBeNull();
+    expect(createObjectURL).toHaveBeenCalledOnce();
+    expect(result.current.alertDialog).toEqual({
+      open: true,
+      title: 'Export incomplete',
+      message: 'triggers could not be read',
+    });
 
     appendSpy.mockRestore();
     removeSpy.mockRestore();
@@ -183,6 +193,35 @@ describe('useSettingsActions — handleSave', () => {
     const sent = mockSettingsApi.update.mock.calls[0][0] as Record<string, unknown>;
     expect(sent).not.toHaveProperty('cache');
     expect(sent).toHaveProperty('export');
+  });
+
+  it('asks before a save that locks this device out, and sends the word only after a yes', async () => {
+    const loaded = makeSettings('org/pkg');
+    mockSettingsApi.get.mockResolvedValue(loaded);
+    mockSettingsApi.update.mockRejectedValueOnce({
+      response: { status: 409, data: { error: 'WOULD_LOSE_ACCESS', message: 'locked out' } },
+    });
+    const { useSettingsActions } = await import('../useSettingsActions');
+    const { result } = renderHook(() => useSettingsActions(), { wrapper: makeWrapper() });
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      await result.current.handleSave();
+    });
+
+    expect(mockSettingsApi.update.mock.calls[0]?.[1]).toBe(false);
+    expect(result.current.alertDialog.open).toBe(false);
+    const asked = mockConfirmOpen.mock.calls[0]?.[0] as { title: string; onConfirm: () => void };
+    expect(asked.title).toMatch(/lock out this device/i);
+
+    mockSettingsApi.update.mockResolvedValueOnce({ settings: loaded, warnings: [] });
+    await act(async () => {
+      asked.onConfirm();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(mockSettingsApi.update.mock.calls[1]?.[1]).toBe(true);
+    expect(result.current.alertDialog.message).toMatch(/cannot open Chaos Cypher any more/i);
   });
 
   it('toggling the chat-context switch, then saving the page, keeps the toggle', async () => {

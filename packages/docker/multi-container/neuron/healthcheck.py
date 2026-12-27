@@ -16,7 +16,7 @@ import sys
 import valkey
 
 
-host = os.environ.get("QUEUE_HOST", "valkey")
+host = os.environ.get("QUEUE_HOST", "127.0.0.1")
 port = int(os.environ.get("QUEUE_PORT", "6379"))
 db = int(os.environ.get("QUEUE_DB", "0"))
 password = os.environ.get("QUEUE_PASSWORD") or None

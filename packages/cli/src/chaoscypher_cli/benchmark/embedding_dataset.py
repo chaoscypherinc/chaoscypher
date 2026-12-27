@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_cli.benchmark.dataset import DatasetSource, RawOutput
+from chaoscypher_cli.benchmark.embedder_build import no_builds
 from chaoscypher_cli.benchmark.scorers.embedding import EmbeddingRetrievalScorer
 from chaoscypher_core.benchmark.queries import BOARD_BANDS
 
@@ -157,9 +158,11 @@ class EmbeddingRetrievalDataset:
         """
         t0 = time.perf_counter()
         per_query: list[dict[str, Any]] = []
+        builds = no_builds()
         try:
             async with self.graph_provider.indexed_graph(embedder=model) as graph:
                 ctx = graph.ctx
+                builds = dict(graph.builds)
                 entities = _live_entities(ctx)
                 for q in self.queries.queries:
                     if q.band not in BOARD_BANDS or q.band == "out_of_scope":
@@ -202,7 +205,7 @@ class EmbeddingRetrievalDataset:
                 input_tokens=0,
                 output_tokens=0,
                 error=None,
-                extras={"per_query": per_query, "top_k": self.top_k},
+                extras={"per_query": per_query, "top_k": self.top_k, **builds},
             )
         except Exception as exc:
             elapsed = int((time.perf_counter() - t0) * 1000)
@@ -218,7 +221,7 @@ class EmbeddingRetrievalDataset:
                 input_tokens=0,
                 output_tokens=0,
                 error=f"{type(exc).__name__}: {exc}",
-                extras={"per_query": per_query, "top_k": self.top_k},
+                extras={"per_query": per_query, "top_k": self.top_k, **builds},
             )
 
 

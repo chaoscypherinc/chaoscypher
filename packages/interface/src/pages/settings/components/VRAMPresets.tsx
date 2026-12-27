@@ -73,7 +73,7 @@ export default function VRAMPresets({
                 setSettings({ ...settings, llm: { ...settings.llm, ollama_num_batch: e.target.value ? parseInt(e.target.value) : null } })
               }
               fullWidth
-              helperText="Batch size for processing"
+              helperText="Empty means 512, the size our model tests ask for. Another size can change a model's answers, and a larger one needs more VRAM."
               slotProps={{ htmlInput: { min: 128, max: 8192, step: 128 } }}
             />
 

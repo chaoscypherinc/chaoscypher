@@ -177,6 +177,13 @@ class TestAlternateAddressSpellings:
             "http://3221225664/opc/v2/instance/",  # Oracle 192.0.0.192, integer
             "http://[::ffff:161.26.0.1]/",  # IBM Cloud, v4-mapped
             "http://[::ffff:169.254.169.254]/",  # AWS, v4-mapped (control)
+            "http://[fd00:ec2:0::254]/latest/meta-data/",  # AWS over IPv6, spelled another way
+            "http://[fd00:0ec2:0:0:0:0:0:254]/",  # AWS over IPv6, in full
+            "http://[64:ff9b::a9fe:a9fe]/",  # AWS, through NAT64
+            "http://[64:ff9b::100.100.100.200]/",  # Alibaba, through NAT64
+            "http://[::169.254.169.254]/",  # AWS, v4-compatible
+            "http://[::161.26.0.1]/",  # IBM Cloud, v4-compatible
+            "http://[2002:a9fe:a9fe::1]/",  # AWS, 6to4
         ],
     )
     @pytest.mark.parametrize("strict", [False, True])
@@ -208,3 +215,26 @@ class TestAlternateAddressSpellings:
     def test_public_v4_mapped_allowed_strict(self) -> None:
         """A v4-mapped *public* address is still allowed under strict."""
         assert validate_url_safety("http://[::ffff:93.184.216.34]/", strict=True) is True
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_name_leading_to_ipv6_metadata_blocked(
+        self, monkeypatch: pytest.MonkeyPatch, strict: bool
+    ) -> None:
+        """A name whose address is the IPv6 metadata service is refused too."""
+        monkeypatch.setattr(
+            "socket.getaddrinfo",
+            lambda *_a, **_k: [(10, 1, 6, "", ("fd00:ec2::254", 0, 0, 0))],
+        )
+        assert validate_url_safety("http://model-server.example/", strict=strict) is False
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://[::1]:11434/",  # this computer
+            "http://[fd00:ec2::255]/",  # a private neighbour of the metadata address
+            "http://[64:ff9b::10.0.0.5]/",  # private, through NAT64
+        ],
+    )
+    def test_other_ipv6_allowed_default_policy(self, url: str) -> None:
+        """The permissive policy refuses no more than the metadata addresses."""
+        assert validate_url_safety(url) is True

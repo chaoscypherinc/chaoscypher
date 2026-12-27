@@ -4,8 +4,7 @@
 """Tests for SqlNodeRepository SQLModel query builders.
 
 These exercise the real SQL emitted by ``get_citations_for_node``,
-``get_source_id_for_node``, ``get_connected_nodes``, and
-``get_node_stats_batch`` against a live in-memory SQLite database with the
+``get_connected_nodes``, and ``get_node_stats_batch`` against a live in-memory SQLite database with the
 SQLModel tables created. Rows are seeded directly (FK enforcement is off by
 default for SQLite, so only the rows under test need to exist).
 """
@@ -274,54 +273,6 @@ class TestNodeCitationsStatementBudget:
             (float(i), float(i) + 0.5) for i in range(rows)
         }
         assert len(statements) == 2, statements
-
-
-# ---------------------------------------------------------------------------
-# get_source_id_for_node
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestGetSourceIdForNode:
-    def test_returns_none_when_definition_not_source_document(self, session: Session) -> None:
-        repo = _repo(session)
-        assert (
-            repo.get_source_id_for_node(
-                node_id="n1", node_label="Alice", node_definition="A person"
-            )
-            is None
-        )
-
-    def test_returns_none_when_definition_missing(self, session: Session) -> None:
-        repo = _repo(session)
-        assert (
-            repo.get_source_id_for_node(node_id="n1", node_label="Alice", node_definition=None)
-            is None
-        )
-
-    def test_returns_source_id_when_title_in_label(self, session: Session) -> None:
-        session.add(_source("src-99", title="Annual Report"))
-        session.commit()
-
-        repo = _repo(session)
-        source_id = repo.get_source_id_for_node(
-            node_id="n1",
-            node_label="Document: Annual Report 2026",
-            node_definition="Source document: uploaded by user",
-        )
-        assert source_id == "src-99"
-
-    def test_returns_none_when_title_not_in_label(self, session: Session) -> None:
-        session.add(_source("src-99", title="Annual Report"))
-        session.commit()
-
-        repo = _repo(session)
-        source_id = repo.get_source_id_for_node(
-            node_id="n1",
-            node_label="Completely unrelated label",
-            node_definition="Source document: uploaded by user",
-        )
-        assert source_id is None
 
 
 # ---------------------------------------------------------------------------

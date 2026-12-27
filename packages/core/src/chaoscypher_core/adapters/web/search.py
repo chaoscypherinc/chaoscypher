@@ -35,6 +35,7 @@ from chaoscypher_core.exceptions import MaxBytesExceeded, ValidationError
 from chaoscypher_core.ports.web import FetchResult, RawResponse
 from chaoscypher_core.settings import WebSettings
 from chaoscypher_core.utils.encoding import detect_encoding
+from chaoscypher_core.utils.http_body import read_capped
 from chaoscypher_core.utils.url_safety import resolve_pinned_ip, validate_url_safety
 
 
@@ -162,13 +163,7 @@ async def _get_capped(
         if response.is_redirect or response.status_code >= 400:
             response._content = b""  # noqa: SLF001 - documented httpx idiom for materialising a streamed body
             return response
-        accumulated = bytearray()
-        async for chunk in response.aiter_bytes():
-            accumulated.extend(chunk)
-            if len(accumulated) > max_bytes:
-                msg = f"Content exceeded max_bytes={max_bytes}"
-                raise MaxBytesExceeded(msg)
-        response._content = bytes(accumulated)  # noqa: SLF001 - documented httpx idiom for materialising a streamed body
+        await read_capped(response, max_bytes)
         return response
 
 

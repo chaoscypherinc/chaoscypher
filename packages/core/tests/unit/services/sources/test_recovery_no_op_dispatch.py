@@ -13,7 +13,7 @@ exhaustion cap on healthy long-running sources.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -194,3 +194,36 @@ async def test_back_compat_when_queue_client_lacks_in_flight_method(
     # Without the per-chunk filter, both chunks are dispatched (legacy behavior).
     assert stats.recovered == 1
     assert queue.enqueue.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_dispatched_when_the_queue_cannot_say(in_memory_adapter) -> None:
+    """A chunk that is in flight after all would be asked of the model twice."""
+    queue = AsyncMock()
+    queue.task_exists_for_source = AsyncMock(return_value=False)
+    queue.in_flight_chunk_task_ids = AsyncMock(side_effect=ConnectionError("queue away"))
+    _seed_non_terminal_source(in_memory_adapter, source_id="src", status="extracting")
+    in_memory_adapter.create_extraction_job(job_id="job", source_id="src", database_name="default")
+    in_memory_adapter.update_extraction_job("job", {"status": "running", "total_chunks": 1})
+    in_memory_adapter.create_chunk_task(
+        task_id="task", job_id="job", database_name="default", chunk_index=0
+    )
+
+    recovery = SourceRecovery(adapter=in_memory_adapter, queue_client=queue)
+    stats = await recovery.reconcile_database(database_name="default")
+
+    assert (stats.recovered, stats.skipped_healthy) == (0, 1)
+    queue.enqueue.assert_not_awaited()
+
+
+def test_a_commit_payload_that_cannot_be_read_waits_for_the_next_pass(
+    in_memory_adapter, monkeypatch
+) -> None:
+    """The rows lack the suggested templates, so they are no stand-in for it."""
+    monkeypatch.setattr(
+        in_memory_adapter,
+        "get_source_commit_payload",
+        MagicMock(side_effect=RuntimeError("database is locked")),
+    )
+    recovery = SourceRecovery(adapter=in_memory_adapter, queue_client=AsyncMock())
+    assert recovery._load_commit_data(source_id="src", database_name="default") is None

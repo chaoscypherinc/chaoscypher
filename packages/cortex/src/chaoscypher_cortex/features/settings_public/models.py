@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from chaoscypher_core.utils.network_access import PublishedOn
+
 
 class PublicSettings(BaseModel):
     """Operator-tunable settings exposed to the SPA. NEVER include secrets."""
@@ -104,3 +106,17 @@ class PublicSettings(BaseModel):
         description="Max chat message length (mirrors backend validator)."
     )
     pause_reason_max_chars: int = Field(description="Max pause reason length.")
+
+
+class AccessHint(BaseModel):
+    """What is known about how a caller reached the server."""
+
+    request_host: str = Field(description="The hostname the client used.")
+    is_loopback: bool = Field(description="Whether that hostname is a loopback one.")
+    in_container: bool = Field(description="Whether the server runs in a container.")
+    published_on: PublishedOn = Field(
+        description="Where the container's port is published, as the start command states it."
+    )
+    would_lose_access: bool = Field(
+        description="Whether this caller could not come back with 'only this computer'."
+    )

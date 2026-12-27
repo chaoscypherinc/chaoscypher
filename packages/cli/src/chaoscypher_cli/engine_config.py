@@ -53,8 +53,8 @@ def settings_yaml_path() -> Path:
 def peek_settings_yaml() -> dict[str, Any]:
     """Best-effort raw parse of settings.yaml — ``{}`` on any error.
 
-    Reads only the lower-case keys ConfigManager writes; this is a UX
-    helper (gating, default resolution), not a correctness path.
+    Its own keys are in lower case, as the loader takes them in any. This is a UX helper (gating, default resolution), not a
+    correctness path.
     """
     try:
         import yaml
@@ -62,7 +62,12 @@ def peek_settings_yaml() -> dict[str, Any]:
         raw = yaml.safe_load(settings_yaml_path().read_text(encoding="utf-8"))
     except Exception:
         return {}
-    return raw if isinstance(raw, dict) else {}
+    return _lower_keys(raw)
+
+
+def _lower_keys(section: Any) -> dict[str, Any]:
+    """``section`` with its keys in lower case; ``{}`` when it is no mapping."""
+    return {str(k).lower(): v for k, v in section.items()} if isinstance(section, dict) else {}
 
 
 def is_setup_completed() -> bool:
@@ -70,16 +75,22 @@ def is_setup_completed() -> bool:
 
     Satisfied by a truthy top-level ``setup_completed``, an explicit
     ``llm.chat_provider`` key in settings.yaml, or the
-    ``CHAOSCYPHER_LLM_PROVIDER`` env var (env-only deployments have no
-    file to inspect).
+    ``CHAOSCYPHER_LLM_PROVIDER`` or ``CHAOSCYPHER_LLM__CHAT_PROVIDER`` env var
+    (env-only deployments have no file to inspect).
     """
-    if os.getenv("CHAOSCYPHER_LLM_PROVIDER"):
+    # The loader reads the prefix as written and the rest in any case.
+    prefix = "CHAOSCYPHER_"
+    if os.getenv("CHAOSCYPHER_LLM_PROVIDER") or any(
+        value
+        and name.startswith(prefix)
+        and name.removeprefix(prefix).upper() == "LLM__CHAT_PROVIDER"
+        for name, value in os.environ.items()
+    ):
         return True
     data = peek_settings_yaml()
     if data.get("setup_completed"):
         return True
-    llm = data.get("llm")
-    return isinstance(llm, dict) and bool(llm.get("chat_provider"))
+    return bool(_lower_keys(data.get("llm")).get("chat_provider"))
 
 
 def read_current_database() -> str | None:

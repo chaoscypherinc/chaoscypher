@@ -20,9 +20,15 @@ from pathlib import Path
 from typing import Any
 
 import click
+from rich.markup import escape
 
-from chaoscypher_cli.commands.lexicon.login import get_auth_config, get_lexicon_url
+from chaoscypher_cli.commands.lexicon.login import (
+    get_auth_config,
+    get_lexicon_url,
+    why_not_signed_in,
+)
 from chaoscypher_cli.utils.console import (
+    echo_wait,
     get_console,
     print_error,
     print_failure,
@@ -93,8 +99,8 @@ def up(
     if port is not None:
         compose_config.settings.port = port
 
-    console.print(f"[cyan]Starting composition:[/cyan] {compose_config.name}")
-    console.print(f"  [dim]Config:[/dim] {config}")
+    console.print(f"[cyan]Starting composition:[/cyan] {escape(compose_config.name)}")
+    console.print(f"  [dim]Config:[/dim] {escape(config)}")
     console.print(f"  [dim]API port:[/dim] {compose_config.settings.port}")
 
     if rebuild:
@@ -110,13 +116,13 @@ def up(
 
     if not auth:
         console.print(
-            "[yellow]Note:[/yellow] Not logged in. Lexicon packages may require authentication."
+            f"[yellow]Note:[/yellow] {why_not_signed_in()}. Lexicon packages may require authentication."
         )
         console.print("Run 'chaoscypher lexicon login' to authenticate.\n")
 
     async def do_up() -> Any:
         """Run the async ComposeService.up call."""
-        service = ComposeService(auth=auth, lexicon_url=lexicon_url)
+        service = ComposeService(auth=auth, lexicon_url=lexicon_url, say=echo_wait)
         return await service.up(compose_config, rebuild=rebuild, detach=detach)
 
     try:
@@ -129,7 +135,7 @@ def up(
                     f"  [dim]Server:[/dim] http://localhost:{compose_config.settings.port}"
                 )
                 console.print("\n[dim]To stop:[/dim]")
-                console.print(f"  chaoscypher compose down -c {config}")
+                console.print(f"  chaoscypher compose down -c {escape(config)}")
             else:
                 print_success("Composition stopped")
         else:
@@ -140,7 +146,7 @@ def up(
         print_error(f"Failed to start: {e.message}")
         if e.details:
             for key, value in e.details.items():
-                console.print(f"  [dim]{key}:[/dim] {value}")
+                console.print(f"  [dim]{escape(str(key))}:[/dim] {escape(str(value))}")
         sys.exit(1)
     except ExternalServiceError as e:
         # A connection failure to the hub surfaces as a plain

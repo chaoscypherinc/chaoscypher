@@ -17,7 +17,10 @@ from typing import Any
 
 import pytest
 
-from chaoscypher_core.benchmark.probes import prepare_probe_passage, probe_node_templates
+from chaoscypher_core.benchmark.probes import (
+    prepare_probe_passage,
+    probe_chunk_kwargs,
+)
 from chaoscypher_core.benchmark.results import load_results
 from chaoscypher_core.mcp.benchmark import PROBE_SEED, BenchmarkBridge
 from chaoscypher_core.mcp.benchmark.errors import ERR_UNKNOWN_TASK
@@ -360,14 +363,23 @@ async def test_entity_prompt_is_byte_identical_to_the_pipeline_rendering(
     probe = suite._load_fixture()[1]["T1-easy-carrier"]
     passage, offset = prepare_probe_passage(probe, bridge.pack_dir, seed=PROBE_SEED)
     assert offset >= 2 and "Anna poured the tea." in passage  # spliced into the carrier
-    templates = suite._get_templates()
-    expected = suite._get_extractor().render_harvest_prompts(
-        passage,
-        probe_node_templates(probe, templates["node_templates"]),
-        entity_examples=templates.get("entity_examples"),
-        entity_exclusions=None,
-        strict_entity_types=probe.strict_types,
+    from chaoscypher_core.services.sources.engine.extraction.domains.registry import DomainRegistry
+    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
+    from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
+        build_extraction_plan,
+        stored_source_row,
     )
+
+    # What an import of this text would send, from the plan itself.
+    plan = build_extraction_plan(
+        DomainStack.resolve(DomainRegistry(), ("literary",)),
+        bridge.settings,
+        source_row=stored_source_row(),
+    )
+    entities = [{"name": "Kutuzov", "type": "Person"}, {"name": "Bagration", "type": "Person"}]
+    expected = suite._get_extractor().render_chunk_prompts(plan.chunk_kwargs, passage, entities)
+    assert plan.chunk_kwargs["entity_guidance"] in task["user_prompt"]
+    assert suite._relationship_prompt(probe, entities) == expected.relationship_prompt
     assert task["user_prompt"] == expected.entity_prompt
     assert task["system_prompt"] == expected.system_prompt
 
@@ -395,16 +407,10 @@ async def test_record_matches_what_extract_single_chunk_produces(
     prompts_seen = llm.prompts
     extractor = suite._get_extractor()
     extractor.call_llm = llm  # type: ignore[method-assign]
-    templates = suite._get_templates()
+    # The local runner's call (ProbeDataset._run_probe): the stack's prompt
+    # inputs and vocabularies, with the probe's own overlays.
     entities, relationships, _in, _out, metrics = await extractor.extract_single_chunk(
-        chunk_content=passage,
-        node_templates_formatted=probe_node_templates(probe, templates["node_templates"]),
-        edge_templates_formatted=templates["edge_templates"],
-        entity_examples=templates.get("entity_examples"),
-        relationship_examples=templates.get("relationship_examples"),
-        entity_exclusions=None,
-        strict_entity_types=probe.strict_types,
-        valid_entity_type_names=None,
+        chunk_content=passage, **probe_chunk_kwargs(probe, suite._get_stack_inputs())
     )
     assert json.loads(json.dumps(entities)) == rec["entities"]
     assert json.loads(json.dumps(relationships)) == rec["relationships"]
@@ -424,11 +430,11 @@ async def test_a_runaway_answer_is_cut_by_the_loop_detector(bridge: BenchmarkBri
     """An answer the stream guard would abort fails the completion gate."""
     run_id = (await bridge.start("probes", "claude-code", "m"))["run_id"]
     runaway = "".join(
-        f"E|Kutuzov {i}|Character||1.0|S1|Kutuzov commanded the Russian army in 1812.\n"
+        f"E|Kutuzov {i % 30}|Character||1.0|S1|Kutuzov commanded the Russian army in 1812.\n"
         for i in range(400)
     )
     await bridge.submit(run_id, "T1-easy", "entities", runaway)
-    # The detector stops reading at the entity cap, as the stream would.
+    # The guard stops reading when the names come back, as the stream would.
     assert 0 < len(_state(bridge, run_id)["stages"]["T1-easy"]["pass1_entities"]) < 400
     await bridge.submit(run_id, "T1-easy", "relationships", _RELATIONSHIPS)
     verdict = _verdict(bridge, run_id, "T1-easy")
@@ -437,6 +443,7 @@ async def test_a_runaway_answer_is_cut_by_the_loop_detector(bridge: BenchmarkBri
     state = _state(bridge, run_id)
     rec = state["records"]["T1-easy"]
     assert rec["aborted_by_loop"] is True
+    assert rec["abort_reason"] == "repeated_entities"
     assert rec["finish_reason"] == "unknown"
 
 
@@ -641,3 +648,56 @@ async def test_client_sessions_per_task_are_counted_on_the_row(bridge: Benchmark
     assert run["sessions"] == {"T1-easy": 3}
     assert run["extra_sessions"] == 2
     assert (await bridge.record_session(run_id, "T1-easy"))["error_code"] == "RUN_FINISHED"
+
+
+@pytest.mark.asyncio
+async def test_a_subtype_the_prompt_offers_is_placed_not_flagged(bridge: BenchmarkBridge) -> None:
+    """The checks read the vocabularies of the stack the prompt is built from.
+
+    Regression (2026-12-20 Glimmer 1.5 run): the prompt, built from the
+    literary pack, teaches ``Person/character``, but the probe checks read the
+    core types alone and flagged every such entity ``unplaced_type``.
+    """
+    from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
+        UNPLACED_TYPE_KEY,
+        WRITTEN_TYPE_KEY,
+    )
+
+    run_id = (await bridge.start("probes", "claude-code", "m"))["run_id"]
+    task = await bridge.next_task(run_id)
+    assert "Person/character" in task["user_prompt"]  # the prompt teaches the subtype
+    subtyped = _ENTITIES.replace("|Character|", "|Person/character|")
+    assert (await bridge.submit(run_id, "T1-easy", "entities", subtyped))["success"]
+    await bridge.submit(run_id, "T1-easy", "relationships", _RELATIONSHIPS)
+    rec = _state(bridge, run_id)["records"]["T1-easy"]
+    assert len(rec["entities"]) == 2
+    for entity in rec["entities"]:
+        props = entity.get("properties") or {}
+        assert UNPLACED_TYPE_KEY not in props and WRITTEN_TYPE_KEY not in props, entity
+        assert entity["type"] == "Person"
+
+
+@pytest.mark.asyncio
+async def test_the_row_records_the_prompt_and_the_guard_its_answers_were_given_under(
+    bridge: BenchmarkBridge,
+) -> None:
+    """One recipe each for a run served by one build; a run resumed across a change says so."""
+    from chaoscypher_core.benchmark.results import PROBE_GUARD_KEY, PROBE_PROMPT_KEY
+
+    run_id = (await bridge.start("probes", "claude-code", "m"))["run_id"]
+    await _answer_t1(bridge, run_id, "T1-easy")
+    done = await bridge.finish(run_id, allow_incomplete=True)
+    (row,) = load_results(Path(done["results_path"]))
+    recipes = bridge.suite("probes")._made_under()
+    assert set(recipes) == {PROBE_PROMPT_KEY, PROBE_GUARD_KEY} and row.scorer_version == 3
+    assert {key: row.extras[key] for key in recipes} == recipes
+
+    path = bridge.state_dir / f"{run_id}.json"
+    state = json.loads(path.read_text())
+    del state[PROBE_PROMPT_KEY]  # started before the recipe was recorded
+    state[PROBE_GUARD_KEY] = "0ld"  # and under another guard
+    path.write_text(json.dumps(state))
+    done = await bridge.finish(run_id, allow_incomplete=True)
+    (row,) = load_results(Path(done["results_path"]))
+    assert row.extras[PROBE_PROMPT_KEY] == f"mixed (unrecorded, then {recipes[PROBE_PROMPT_KEY]})"
+    assert row.extras[PROBE_GUARD_KEY] == f"mixed (0ld, then {recipes[PROBE_GUARD_KEY]})"

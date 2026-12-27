@@ -212,6 +212,9 @@ def test_the_request_models_read_packs_and_domain_alike() -> None:
     """``packs`` is the list; ``domain`` one element; reclassify needs one of them."""
     from pydantic import ValidationError as PydanticValidationError
 
+    from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
+        InvalidPacksError,
+    )
     from chaoscypher_cortex.features.sources.extraction_api import (
         ConfirmExtractionRequest,
         ReclassifyRequest,
@@ -220,10 +223,16 @@ def test_the_request_models_read_packs_and_domain_alike() -> None:
     from chaoscypher_cortex.features.sources.models import UrlImportRequest
 
     assert TriggerExtractionRequest(domain="legal").forced_packs() == ("legal",)
-    assert TriggerExtractionRequest(packs=["b", "a"]).forced_packs() == ("b", "a")  # given order
+    assert TriggerExtractionRequest(packs=["news", "legal"]).forced_packs() == (
+        "news",
+        "legal",
+    )  # given order
     assert TriggerExtractionRequest().forced_packs() is None
     assert ConfirmExtractionRequest(packs=[]).forced_packs() == ()
     assert ReclassifyRequest(domain="generic").forced_packs() == ()
     assert UrlImportRequest(url="https://x.test", packs=["news"]).forced_packs() == ("news",)
+    for unknown in ({"packs": ["no-such-pack"]}, {"domain": "no-such-pack"}):
+        with pytest.raises(InvalidPacksError, match="no-such-pack"):
+            TriggerExtractionRequest(**unknown).forced_packs()
     with pytest.raises(PydanticValidationError, match="needs 'packs'"):
         ReclassifyRequest()

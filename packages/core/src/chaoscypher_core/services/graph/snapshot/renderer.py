@@ -40,20 +40,8 @@ if TYPE_CHECKING:
 __all__ = ["SnapshotRenderer"]
 
 # ---------------------------------------------------------------------------
-# Palette — matches the original mockup script's PALETTE + GID
+# Colours and measurements
 # ---------------------------------------------------------------------------
-
-_PALETTE: tuple[str, ...] = (
-    "#00e5ff",
-    "#ffaa55",
-    "#d85fa5",
-    "#9573e0",
-    "#1de9b6",
-    "#ff5f8f",
-    "#5c9eff",
-    "#9cff57",
-    "#efebe0",
-)
 
 # Nebula atmospheric colours (hex, inner_opacity, edge_opacity)
 _NEBULA_COLOURS: tuple[tuple[str, float, float], ...] = (
@@ -96,16 +84,6 @@ def _hex_to_rgb(hex_colour: str) -> tuple[int, int, int]:
     return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
 
-def _color_idx(s: str) -> int:
-    """Deterministic palette index from a string — same hash as mockup."""
-    h = 0
-    for c in s:
-        h = (h * 31 + ord(c)) & 0xFFFFFFFF
-        if h >= 0x80000000:
-            h -= 0x100000000
-    return abs(h) % len(_PALETTE)
-
-
 # ---------------------------------------------------------------------------
 # Font loading
 # ---------------------------------------------------------------------------
@@ -115,7 +93,7 @@ def _load_fonts() -> tuple[
     ImageFont.FreeTypeFont | ImageFont.ImageFont,
     ImageFont.FreeTypeFont | ImageFont.ImageFont,
 ]:
-    """Return ``(title_font, mono_font)``. Falls back to PIL default if TTF absent."""
+    """Return ``(title_font, mono_font)``. Falls back to PIL's own font if a TTF is absent."""
     title_path = RESOURCES_DIR / "Inter-Light.ttf"
     mono_path = RESOURCES_DIR / "JetBrainsMono-Regular.ttf"
     try:
@@ -123,13 +101,13 @@ def _load_fonts() -> tuple[
             str(title_path), _TITLE_FONT_SIZE
         )
     except OSError:
-        title_font = ImageFont.load_default()
+        title_font = ImageFont.load_default(size=_TITLE_FONT_SIZE)
     try:
         mono_font: ImageFont.FreeTypeFont | ImageFont.ImageFont = ImageFont.truetype(
             str(mono_path), _STATS_FONT_SIZE
         )
     except OSError:
-        mono_font = ImageFont.load_default()
+        mono_font = ImageFont.load_default(size=_STATS_FONT_SIZE)
     return title_font, mono_font
 
 
@@ -518,13 +496,14 @@ def _draw_brand(
 class SnapshotRenderer:
     """Deterministic Pillow-based PNG renderer for a GraphBreakdown.
 
-    Seeds ``random`` from ``hash(breakdown.generated_at.isoformat())`` at
-    the start of each render so identical input produces identical output.
+    Seeds ``random`` from the text of ``breakdown.generated_at`` at the start of
+    each render, so identical input produces identical output in every process
+    (``hash()`` of a text differs from one process to the next).
     """
 
     def render_png(self, breakdown: GraphBreakdown, out_path: Path) -> None:
         """Render a 1080x1080 PNG to ``out_path``. Creates parent dirs as needed."""
-        random.seed(hash(breakdown.generated_at.isoformat()))
+        random.seed(breakdown.generated_at.isoformat())
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
 

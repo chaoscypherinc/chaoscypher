@@ -84,12 +84,13 @@ describe('useNodeDrag', () => {
       source_id: 's1', title: 'Doc', source_type: 'text', filename: 'd.txt',
       entity_count: 1, entity_node_ids: ['real'],
     }); // root at (0, 0); u1 is not a cited member, only its home is s1
-    syncUnresolvedBuckets(graph); // hub at (40, 0)
+    syncUnresolvedBuckets(graph);
+    const { x: hubX } = graph.getNodeAttributes(unresolvedBucketId('s1')); // beside u1, at y 0
     const { drag } = renderDrag(graph);
 
     drag(`${SOURCE_GROUP_PREFIX}s1`, { x: 10, y: 5 });
 
-    expect(graph.getNodeAttributes(unresolvedBucketId('s1'))).toMatchObject({ x: 50, y: 5 });
+    expect(graph.getNodeAttributes(unresolvedBucketId('s1'))).toMatchObject({ x: hubX + 10, y: 5 });
     expect(graph.getNodeAttributes('u1')).toMatchObject({ x: 50, y: 5 });
     expect(graph.getNodeAttributes('real')).toMatchObject({ x: 10, y: 5 });
   });

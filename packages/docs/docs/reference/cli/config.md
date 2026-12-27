@@ -44,9 +44,9 @@ Testing connection... Connected successfully
 
 How much GPU VRAM do you have?
 
-  [1]  16GB  (RTX 4080, 5080)        → qwen3.5:9b     → qwen2.5:14b-instruct
-  [2]  20GB  (RTX A4000, A4500)      → qwen3.5:9b     → qwen2.5:14b-instruct
-  [3]  24GB  (RTX 4090, 3090)        → qwen3.8:27b    → gemma4:26b
+  [1]  16GB  (RTX 4080, 5080)        → qwen3.5:9b     → gemma4:12b
+  [2]  20GB  (RTX A4000, A4500)      → qwen3.5:9b     → gemma4:12b
+  [3]  24GB  (RTX 4090, 3090)        → qwen3.8:27b    → muse-glimmer-1.5:30b
   [4]  32GB  (RTX 5090)              → qwen3.6:35b-a3b → gemma4:31b
   [5]  48GB  (A6000, 2x 4090)        → qwen3.6:35b-a3b → gemma4:31b
   [6]  96GB  (RTX 6000 Pro)          → gpt-oss:120b   → gemma4:31b
@@ -57,7 +57,7 @@ How much GPU VRAM do you have?
 Select VRAM tier [1/2/3/4/5/6/7/8] (3): 3
 Applying 24GB VRAM preset...
   Chat model: qwen3.8:27b
-  Extraction model: gemma4:26b
+  Extraction model: muse-glimmer-1.5:30b
   Vision model: qwen3-vl:30b
   Context window: 16384
 
@@ -65,7 +65,7 @@ Applying 24GB VRAM preset...
 │ Provider       ollama                     │
 │ URL            http://localhost:11434      │
 │ Chat Model     qwen3.8:27b                │
-│ Extraction     gemma4:26b                 │
+│ Extraction     muse-glimmer-1.5:30b       │
 │ Context Window 16384                      │
 │ Settings File  ~/.local/share/chaos.../settings.yaml │
 ╰──────────────────────────────────────────╯
@@ -77,7 +77,7 @@ Next steps:
 
 :::note[Embeddings]
 
-The default embedding provider runs locally on the CPU using sentence-transformers and does not require API keys. Alternative providers (Ollama, OpenAI, Gemini) are also available. The embedding model is configured via `embedding.model` in [`settings.yaml`](../../getting-started/configuration.md).
+With Ollama chosen, the wizard sets an embedding model that runs on Ollama, unless you pick another provider. Without any choice, embeddings are made locally on the CPU with sentence-transformers and need no API key. The embedding model is configured via `embedding.model` in [`settings.yaml`](../../getting-started/configuration.md).
 
 :::
 
@@ -118,7 +118,7 @@ chaoscypher setup --force
 
 ### Ollama VRAM Presets
 
-When using Ollama, specify `--vram` to auto-configure optimal models for your hardware.
+When using Ollama, specify `--vram` to configure suggested models for your hardware.
 
 | VRAM | GPUs | Chat Model |
 |------|------|------------|
@@ -375,7 +375,7 @@ Status: not created yet
 
 ### Reset to Defaults
 
-Remove operator overrides from `settings.yaml`, restoring the code defaults.
+Remove operator overrides from `settings.yaml`, restoring the code defaults. Only the answer who can reach the installation stays, with the names it answers to.
 
 ```bash
 chaoscypher config reset
@@ -424,7 +424,7 @@ llm:
       enabled: true
       healthy: true
   ollama_chat_model: qwen3.8:27b
-  ollama_extraction_model: gemma4:26b
+  ollama_extraction_model: muse-glimmer-1.5:30b
   ollama_vision_model: qwen3-vl:30b
   ollama_num_ctx: 16384
 
@@ -463,7 +463,9 @@ Settings are resolved in the following order (later sources override earlier one
 2. **Environment-variable fallbacks** -- well-known names like `OPENAI_API_KEY` supply the default when the key is absent from `settings.yaml`
 3. **`settings.yaml`** -- the unified config file in the data directory; an explicit file value wins over the env-var fallback
 
-Some variables sit outside this order: the Lexicon variables (`LEXICON_URL`, `CHAOSCYPHER_LEXICON_TIMEOUT`) override `settings.yaml`, so `config set lexicon.url …` has no effect while one is exported; `CHAOSCYPHER_DATABASE` genuinely overrides `current_database` when the CLI resolves which database to use, and the `CHAOSCYPHER_*_DIR` path variables effectively override everything because they decide which `settings.yaml` is loaded in the first place.
+Any setting can also be overridden with a variable named after its section and key, `CHAOSCYPHER_SECTION__KEY` with two underscores between them: `CHAOSCYPHER_LLM__CHAT_PROVIDER=openai` outranks `settings.yaml`.
+
+Some other variables sit outside this order: the Lexicon variables (`LEXICON_URL`, `CHAOSCYPHER_LEXICON_TIMEOUT`) override `settings.yaml`, so `config set lexicon.url …` has no effect while one is exported; `CHAOSCYPHER_DATABASE` genuinely overrides `current_database` when the CLI resolves which database to use, and the `CHAOSCYPHER_*_DIR` path variables effectively override everything because they decide which `settings.yaml` is loaded in the first place.
 
 ## Environment Variables
 
@@ -474,6 +476,7 @@ Most of these variables act as **fallback defaults** — they apply only when th
 | `LEXICON_URL` | `lexicon.url` | **True override** — outranks `settings.yaml` |
 | `CHAOSCYPHER_LEXICON_TIMEOUT` | `lexicon.timeout` | **True override** — outranks `settings.yaml` |
 | `CHAOSCYPHER_LLM_PROVIDER` | `llm.chat_provider` | Fallback default |
+| `CHAOSCYPHER_LLM__CHAT_PROVIDER` | `llm.chat_provider` | **True override** — outranks `settings.yaml`, as does every variable of the form `CHAOSCYPHER_<SECTION>__<SETTING>` |
 | `OPENAI_API_KEY` | `llm.openai_api_key` | Fallback default |
 | `ANTHROPIC_API_KEY` | `llm.anthropic_api_key` | Fallback default |
 | `GEMINI_API_KEY` | `llm.gemini_api_key` | Fallback default |

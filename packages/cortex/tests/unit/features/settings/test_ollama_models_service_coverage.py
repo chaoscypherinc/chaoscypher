@@ -230,8 +230,8 @@ async def test_list_models_generic_exception_marks_unhealthy() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_models_non_200_yields_no_models_but_healthy() -> None:
-    """A non-200 tags response leaves the instance healthy with zero models."""
+async def test_list_models_non_200_marks_unhealthy() -> None:
+    """A non-200 tags response is no answer, never an Ollama with zero models."""
     service = _make_service()
     response = MagicMock()
     response.status_code = 404
@@ -243,8 +243,7 @@ async def test_list_models_non_200_yields_no_models_but_healthy() -> None:
     with patch("httpx.AsyncClient", return_value=client):
         result = await service.list_models()
 
-    # No exception raised, so healthy stays True; models list is empty.
-    assert result.instances[0].healthy is True
+    assert result.instances[0].healthy is False
     assert result.instances[0].models == []
 
 

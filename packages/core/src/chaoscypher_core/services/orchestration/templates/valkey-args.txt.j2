@@ -1,6 +1,6 @@
 {# Valkey CLI arguments rendered from QueueSettings. The shell wrapper
-   (valkey-startup.sh, wired in PR1 Phase D) appends env-var-driven args
-   that Jinja can't process: --requirepass "$QUEUE_PASSWORD" and
+   (valkey-startup.sh) appends what depends on environment variables:
+   --aclfile (built from $QUEUE_PASSWORD) and
    --loglevel "${VALKEY_LOGLEVEL:-notice}". This file is intentionally
    partial — do not exec valkey-server with this output alone. #}
 --appendonly yes

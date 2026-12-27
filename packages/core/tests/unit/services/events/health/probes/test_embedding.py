@@ -40,6 +40,15 @@ class TestEmbeddingProbe:
         assert result.message == "nomic-embed-text ready (ollama)"
 
     @pytest.mark.asyncio
+    async def test_ok_with_vector_search_off(self) -> None:
+        async def fn() -> None:
+            return None
+
+        result = await EmbeddingProbe(fn).check()
+
+        assert (result.status, result.message) == ("ok", "Vector search is off")
+
+    @pytest.mark.asyncio
     async def test_role_prefixed_message_when_unhealthy(self) -> None:
         async def fn() -> SimpleNamespace:
             return _health(

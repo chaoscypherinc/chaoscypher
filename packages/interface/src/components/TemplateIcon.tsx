@@ -13,6 +13,7 @@ import {
   DEFAULT_NODE_ICON,
   DEFAULT_EDGE_ICON,
 } from '../utils/iconSprites';
+import type { ElementKind } from '../types';
 
 /**
  * Minimum shape TemplateIcon needs. Accepts both full `Template` objects and
@@ -31,7 +32,7 @@ interface TemplateIconProps {
   /** Fallback template id used to compute the color when `template` is null. */
   fallbackTemplateId?: string;
   /** Determines the fallback icon when `template` has no icon set. */
-  variant?: 'node' | 'edge';
+  variant?: ElementKind;
   /** Icon fontSize in px (default: 24). */
   size?: number;
   /** Outer container size in px (default: size + 16). */

@@ -59,7 +59,7 @@ async def setup_done(worker_harness: WorkerHarness) -> WorkerHarness:
     """Yield the harness after running both setup helpers.
 
     Mirrors the fixture from test_handler_registration.py: wires the stub
-    llm_service and patches create_embedding_provider so setup can complete
+    llm_service and patches get_embedding_service so setup can complete
     without real adapters.
 
     Async (rather than a sync fixture wrapping ``asyncio.run``) per CC041 —
@@ -98,7 +98,7 @@ async def setup_done(worker_harness: WorkerHarness) -> WorkerHarness:
     ].register_handlers.side_effect = _llm_service_register_handlers_side_effect
 
     with patch(
-        "chaoscypher_core.adapters.embedding.create_embedding_provider",
+        "chaoscypher_core.repo_factories.get_embedding_service",
         return_value=MagicMock(name="embedding_provider"),
     ):
         await setup_llm_handlers(worker_harness.ctx)

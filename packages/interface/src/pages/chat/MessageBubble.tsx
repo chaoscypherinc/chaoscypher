@@ -10,7 +10,7 @@
  * and advanced LLM debug information.
  */
 
-import { useState, useEffect, useRef } from 'react';
+import { memo, useState, useEffect, useRef } from 'react';
 import {
   Alert,
   Box,
@@ -54,7 +54,7 @@ interface MessageBubbleProps {
   messageIndex: number;
   /** Index of the first message still within the LLM context window */
   firstInContextIndex: number;
-  /** Callback for quick action buttons (approve/decline) */
+  /** Callback for the quick reply buttons (yes/no) */
   onQuickAction: (response: string) => void;
   /** Regenerate the answer (shown on the latest assistant bubble when idle) */
   onRegenerate?: () => void;
@@ -74,12 +74,12 @@ interface MessageBubbleProps {
  * - Out-of-context dimming for messages beyond the context window
  * - Rainbow glow animation during initial "Thinking..." phase
  * - Expandable thinking/reasoning section
- * - Quick action approve/decline buttons for confirmation prompts
+ * - Quick reply buttons (yes/no) for confirmation prompts
  * - Expandable tool call details with matched results
  * - Advanced LLM debug information panel
  * - Markdown rendering with interactive entity references
  */
-export default function MessageBubble({
+function MessageBubble({
   message,
   messageIndex,
   firstInContextIndex,
@@ -108,10 +108,9 @@ export default function MessageBubble({
   // Live thinking timer - only runs while actively streaming the latest message.
   // Stops when backend reports thinking duration OR when streaming ends.
   const hasThinking = !!message.thinking;
-  const streamingThinkingMs = (
-    message.extra_metadata as { streaming_timing?: { thinking_ms?: number } } | undefined
-  )?.streaming_timing?.thinking_ms;
-  const resolvedThinkingMs = message.llm_debug?.timing?.thinking_ms ?? streamingThinkingMs;
+  const finalTiming = message.llm_debug?.timing;
+  const streamingTiming = message.extra_metadata?.streaming_timing;
+  const resolvedThinkingMs = finalTiming?.thinking_ms ?? streamingTiming?.thinking_ms;
   const hasThinkingTiming = resolvedThinkingMs != null;
   const isActivelyStreaming = isLatest && loading;
   useEffect(() => {
@@ -394,7 +393,7 @@ export default function MessageBubble({
                 toolCalls={executedToolCalls}
                 cachedToolCalls={cachedToolCalls}
                 toolResults={toolResults as ToolResultLike[]}
-                toolTimings={message.llm_debug?.timing?.tool_calls}
+                toolTimings={finalTiming?.tool_calls ?? streamingTiming?.tool_calls}
               />
             )}
           </Collapse>
@@ -415,3 +414,36 @@ export default function MessageBubble({
     </Box>
   );
 }
+
+/** Every prop but the tool results, which are compared one by one. */
+const SCALAR_PROPS = [
+  'message',
+  'messageIndex',
+  'firstInContextIndex',
+  'onQuickAction',
+  'onRegenerate',
+  'onEditMessage',
+  'isLatest',
+  'loading',
+] as const satisfies readonly Exclude<keyof MessageBubbleProps, 'toolResults'>[];
+
+/** The props `sameBubble` would forget. */
+type Uncompared = Exclude<keyof MessageBubbleProps, 'toolResults' | (typeof SCALAR_PROPS)[number]>;
+/** Does not compile while a prop is missing above: a change of it would not be drawn. */
+const EVERY_PROP_COMPARED: [Uncompared] extends [never] ? true : Uncompared = true;
+
+/**
+ * Whether a bubble would look the same. The list builds a new `toolResults`
+ * array on each render, so its messages are compared, not the array.
+ */
+function sameBubble(prev: MessageBubbleProps, next: MessageBubbleProps): boolean {
+  return (
+    EVERY_PROP_COMPARED &&
+    SCALAR_PROPS.every((key) => prev[key] === next[key]) &&
+    prev.toolResults.length === next.toolResults.length &&
+    prev.toolResults.every((result, i) => result === next.toolResults[i])
+  );
+}
+
+/** Memoized, so a streamed token renders its own bubble and no other. */
+export default memo(MessageBubble, sameBubble);

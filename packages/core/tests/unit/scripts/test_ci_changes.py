@@ -37,7 +37,7 @@ CC = _load()
     ("paths", "code", "docker"),
     [
         (["internal/TODO.md", "internal/scripts/merge_train.py"], False, False),
-        (["internal/OPERATIONS.md"], False, False),
+        (["internal/TODO.md"], False, False),
         # The benchmark packs, holdouts, run archive and tools are read by shipped unit tests.
         (["internal/benchmarks/holdout/x.yaml"], True, False),
         (["internal/TODO.md", "packages/core/src/x.py"], True, False),

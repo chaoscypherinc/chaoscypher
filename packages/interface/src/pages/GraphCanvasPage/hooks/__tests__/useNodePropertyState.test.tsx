@@ -86,7 +86,7 @@ describe('useNodePropertyState', () => {
     expect(result.current.nodeTags).toEqual(['server-tag']);
   });
 
-  it('tracks unsaved changes via handlePropertyChange and clearChanges', () => {
+  it('names only what changed, and markSaved drops what was sent', () => {
     mockedApiClient.get.mockResolvedValue({ data: {} });
     const { result } = renderHook(() => useNodePropertyState(SELECTED), {
       wrapper: makeWrapper(),
@@ -97,7 +97,45 @@ describe('useNodePropertyState', () => {
     expect(result.current.hasChanges).toBe(true);
     expect(result.current.nodeProperties).toEqual({ canvasProp: 'edited' });
 
-    act(() => result.current.clearChanges());
+    const sent = result.current.edits;
+    expect(sent).toEqual({ properties: { canvasProp: 'edited' } });
+    act(() => result.current.setNodeTitle('Typed while saving'));
+    act(() => result.current.markSaved('n-1', sent));
+    expect(result.current.edits).toEqual({ label: 'Typed while saving' });
+    expect(result.current.hasChanges).toBe(true);
+  });
+
+  it('keeps unsaved typing when the full node arrives after it', async () => {
+    let answer: (node: unknown) => void = () => {};
+    mockedApiClient.get.mockImplementation((url: string) =>
+      url === '/nodes/n-1'
+        ? new Promise((resolve) => {
+            answer = (data) => resolve({ data });
+          })
+        : Promise.resolve({ data: {} }),
+    );
+    const { result } = renderHook(() => useNodePropertyState(SELECTED), {
+      wrapper: makeWrapper(),
+    });
+    act(() => result.current.handlePropertyChange('role', 'typed'));
+    act(() => result.current.setNodeTitle('Typed title'));
+
+    act(() => answer({ id: 'n-1', label: 'Stored', properties: { role: 'stored', age: 4 } }));
+
+    await waitFor(() => expect(result.current.nodeProperties).toEqual({ role: 'typed', age: 4 }));
+    expect(result.current.nodeTitle).toBe('Typed title');
+    expect(result.current.edits).toEqual({ label: 'Typed title', properties: { role: 'typed' } });
+  });
+
+  it('drops the edits when another node is selected', () => {
+    mockedApiClient.get.mockResolvedValue({ data: {} });
+    const { result, rerender } = renderHook(({ node }) => useNodePropertyState(node), {
+      wrapper: makeWrapper(),
+      initialProps: { node: SELECTED },
+    });
+    act(() => result.current.setNodeTitle('Typed'));
+    rerender({ node: { ...SELECTED, nodeId: 'n-2', title: 'Other' } });
+    expect(result.current.nodeTitle).toBe('Other');
     expect(result.current.hasChanges).toBe(false);
   });
 

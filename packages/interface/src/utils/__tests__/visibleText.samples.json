@@ -1,0 +1,37 @@
+{
+  "description": "What a person who is asked to approve a tool call sees for a text: [case, text, shown]. Pinned on both sides so the web dialog (visibleText.ts, visibleText.test.ts) and the terminal chat (the CLI's utils/console.py, test_console.py) cannot drift. text is plain text such as a tool name (visibleText, visible_text); json is a string value of the arguments, shown as JSON (visibleJson, visible_json). Each side goes by the Unicode version of its runtime: a character that one does not know yet shows as an escape there, so keep to characters both know.",
+  "text": [
+    ["escape sequence", "a\u001b[2Kb", "a\\x1b[2Kb"],
+    ["line breaks and tab", "a\r\n\tb", "a\\r\\n\\tb"],
+    ["other control characters", "\u0000\u007f\u009b", "\\x00\\x7f\\x9b"],
+    ["right-to-left override", "a\u202eb", "a\\u202eb"],
+    ["isolates and zero width", "\u2066\u200b\u200d\ufeff\u2028", "\\u2066\\u200b\\u200d\\ufeff\\u2028"],
+    ["unusual spaces", "a\u00a0b\u3000c", "a\\xa0b\\u3000c"],
+    ["fillers and selectors", "\u3164\ufe0f\u2800", "\\u3164\\ufe0f\\u2800"],
+    ["the other fillers", "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\ufe00\uffa0", "\\u034f\\u115f\\u1160\\u17b4\\u17b5\\u180b\\u180c\\u180d\\u180f\\ufe00\\uffa0"],
+    ["tag characters", "\udb40\udc41\udb40\udd00", "\\U000e0041\\U000e0100"],
+    ["private use and soft hyphen", "\ue000\u00ad", "\\ue000\\xad"],
+    ["half of a pair", "a\ud800b", "a\\ud800b"],
+    ["a typed escape", "a\\u202eb", "a\\\\u202eb"],
+    ["a trailing backslash", "C:\\dir\\", "C:\\\\dir\\\\"],
+    ["enclosing marks", "a\u20ddb", "a\\u20ddb"],
+    ["a mark on a digit, a sign or nothing", "\u03011\u0336-\u0338", "\\u03011\\u0336-\\u0338"],
+    ["a mark on a hidden character", "a\u200b\u0301", "a\\u200b\\u0301"],
+    ["marks on a blank letter", "\u3164\u0301\u0301", "\\u3164\\u0301\\u0301"],
+    ["marks after a selector or an enclosing mark", "a\ufe0f\u0301 b\u20dd\u0301", "a\\ufe0f\\u0301 b\\u20dd\\u0301"],
+    ["a mark on a typed escape", "\\n\u0301 \\u00ea\u0301", "\\\\n\\u0301 \\\\u00ea\\u0301"],
+    ["a mark after digits that no escape has", "\\u\u0660\u0660\u0660f\u0301", "\\\\u\u0660\u0660\u0660f\u0301"],
+    ["a pile of marks", "e\u0301\u0301\u0301\u0301\u0301\u0301", "e\u0301\u0301\u0301\u0301\\u0301\\u0301"],
+    ["marks that belong to a letter", "Vie\u0323\u0302t \u0939\u093f\u0928\u094d\u0926\u0940 \u0e17\u0e35\u0e48 \u05e9\u05c1\u05b8\u05dc\u05d5\u05b9\u05dd", "Vie\u0323\u0302t \u0939\u093f\u0928\u094d\u0926\u0940 \u0e17\u0e35\u0e48 \u05e9\u05c1\u05b8\u05dc\u05d5\u05b9\u05dd"],
+    ["ordinary text", "Zo\u00eb  \u540d\u524d [x] \ud83d\ude00", "Zo\u00eb  \u540d\u524d [x] \ud83d\ude00"]
+  ],
+  "json": [
+    ["ordinary text", "Zo\u00eb \u540d\u524d", "\"Zo\u00eb \u540d\u524d\""],
+    ["what JSON escapes itself", "a\n\t\u001b[2K\"\\", "\"a\\n\\t\\u001b[2K\\\"\\\\\""],
+    ["what JSON leaves raw", "a\u202e\u007f\u009b\u2028\u3164", "\"a\\u202e\\x7f\\x9b\\u2028\\u3164\""],
+    ["half of a pair", "a\ud800\u0301", "\"a\\ud800\\u0301\""],
+    ["a typed escape", "\\u202e", "\"\\\\u202e\""],
+    ["marks on characters that JSON escapes", "\n\u0336\u0336 \u001f\u0338", "\"\\n\\u0336\\u0336 \\u001f\\u0338\""],
+    ["marks on a letter", "e\u0301\u0301\u0301\u0301\u0301", "\"e\u0301\u0301\u0301\u0301\\u0301\""]
+  ]
+}

@@ -263,7 +263,7 @@ def load_worker_config(worker_type: str) -> dict[str, Any]:
             worker_type=worker_type,
         )
         try:
-            with open(user_config_path) as f:
+            with open(user_config_path, encoding="utf-8") as f:
                 user_config = yaml.safe_load(f)
 
             if user_config and worker_type in user_config:

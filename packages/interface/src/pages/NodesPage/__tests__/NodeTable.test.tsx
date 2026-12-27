@@ -23,6 +23,9 @@ function renderTable(nodes: Node[]) {
       nodes={nodes}
       templates={[]}
       selectedNodes={new Set()}
+      sortField="label"
+      sortDirection="asc"
+      onToggleSort={() => {}}
       page={1}
       totalPages={1}
       total={nodes.length}

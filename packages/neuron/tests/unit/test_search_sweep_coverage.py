@@ -452,14 +452,9 @@ def test_graph_node_to_pydantic_no_position() -> None:
 
 
 def _loop_adapter() -> MagicMock:
-    """A MagicMock adapter exposing an async session_scope CM."""
+    """A MagicMock adapter whose thread_session_scope lets an exception through."""
     adapter = MagicMock()
-
-    @contextlib.asynccontextmanager
-    async def _scope() -> Any:
-        yield None
-
-    adapter.session_scope = _scope
+    adapter.thread_session_scope = contextlib.nullcontext
     return adapter
 
 
@@ -480,6 +475,7 @@ async def test_search_sweep_loop_cancel_clean() -> None:
                 search_repo=MagicMock(),
                 interval_seconds=0.01,
                 max_attempts=5,
+                pass_timeout_seconds=60,
             )
         )
         await asyncio.sleep(0.05)
@@ -508,6 +504,7 @@ async def test_search_sweep_loop_swallows_sweep_exception() -> None:
                 search_repo=MagicMock(),
                 interval_seconds=0.001,
                 max_attempts=5,
+                pass_timeout_seconds=60,
             )
         )
         # Poll until the loop has demonstrably continued past the first raise

@@ -24,7 +24,8 @@ const WIZARD_SECRET_FIELDS: ReadonlyArray<readonly [section: keyof Settings, fie
   ['llm', 'openai_api_key'],
   ['llm', 'anthropic_api_key'],
   ['llm', 'gemini_api_key'],
-  ['embedding', 'api_key'],
+  ['embedding', 'openai_api_key'],
+  ['embedding', 'gemini_api_key'],
   ['queue', 'queue_password'],
 ];
 
@@ -106,7 +107,7 @@ export function embeddingStepHasMinimumInput(settings: Settings): boolean {
   if (!e || !e.model || e.model.trim().length === 0) return false;
   if (settings.search.vector_dimensions <= 0) return false;
   if (e.provider === 'openai' || e.provider === 'gemini') {
-    return Boolean(e.api_key && e.api_key.trim().length > 0);
+    return Boolean(e[`${e.provider}_api_key`]?.trim());
   }
   if (e.provider === 'ollama') {
     return settings.llm.ollama_instances.some(

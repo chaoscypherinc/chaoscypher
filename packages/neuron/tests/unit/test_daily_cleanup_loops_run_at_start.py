@@ -23,8 +23,8 @@ class _Adapter:
     def __init__(self) -> None:
         self.passes = 0
 
-    @contextlib.asynccontextmanager
-    async def session_scope(self):  # type: ignore[no-untyped-def]
+    @contextlib.contextmanager
+    def thread_session_scope(self):  # type: ignore[no-untyped-def]
         yield None
 
     def cleanup_orphaned_chunk_tasks(self, *, older_than_seconds: int) -> int:
@@ -45,7 +45,9 @@ async def _passes_before_first_sleep(loop: Any, adapter: _Adapter) -> int:
 @pytest.mark.asyncio
 async def test_orphan_task_cleanup_runs_before_its_first_sleep() -> None:
     adapter = _Adapter()
-    loop = _orphan_task_cleanup_loop(adapter=adapter, retention_days=7, interval_seconds=86400)
+    loop = _orphan_task_cleanup_loop(
+        adapter=adapter, retention_days=7, interval_seconds=86400, pass_timeout_seconds=60
+    )
     assert await _passes_before_first_sleep(loop, adapter) == 1
 
 
@@ -65,6 +67,7 @@ async def test_orphan_files_cleanup_runs_before_its_first_sleep(
     loop = _orphan_files_cleanup_loop(
         adapter=adapter,
         staging_dir=tmp_path,
+        data_dir=tmp_path,
         database_name="default",
         retention_days=1,
         interval_seconds=86400,

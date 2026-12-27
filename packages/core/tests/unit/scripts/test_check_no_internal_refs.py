@@ -3,10 +3,11 @@
 
 """Tests for the public-export internal-refs guard (scripts/check_no_internal_refs.py).
 
-The guard fails if any *shipped* file references a private ``internal/<subdir>/``
-path, which would become a dangling pointer (and leak private dir names) in the
-public export. These tests pin behavior: it catches refs across the full shipped
-set, ignores unreadable files instead of crashing, and passes on a clean tree.
+The guard fails if any *shipped* file references a private ``internal/<entry>``
+path, which would become a dangling pointer (and leak private names) in the
+public export. These tests pin behavior: what is private is read from the tree
+itself and a name it once had stays private, every kind of file is read in any
+encoding, a missing file is skipped instead of crashing, and a clean tree passes.
 """
 
 from __future__ import annotations
@@ -14,10 +15,15 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
+
+_ROOT = Path(__file__).resolve().parents[5]
+
 
 def _load_guard():
     """Import scripts/check_no_internal_refs.py as a module."""
-    script_path = Path(__file__).resolve().parents[5] / "scripts" / "check_no_internal_refs.py"
+    script_path = _ROOT / "scripts" / "check_no_internal_refs.py"
     spec = importlib.util.spec_from_file_location("check_no_internal_refs", script_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -27,64 +33,103 @@ def _load_guard():
 
 _GUARD = _load_guard()
 
-# A reference that MUST trip the guard (private subdir under internal/).
-# Assembled at runtime so this test file does not itself contain the forbidden
-# literal (the guard scans packages/, so a verbatim string would trip it on the
-# guard's own test — mirrors the runtime-assembly trick in the guard's source).
-_PRIVATE_REF = "/".join(("internal", "plans", "secret-thing.md"))
-_BAD = f"see {_PRIVATE_REF} for details"
-# A reference that must NOT trip it (internal/ but not a private subdir + slash).
-_OK = "the internal API of the module is documented here"
+# The private entries of the sample trees below. References are assembled at
+# runtime so this test file does not itself contain a forbidden literal (the
+# guard scans packages/, so a verbatim string would trip it on its own test).
+_PRIVATE = frozenset({"plans", "BASELINE.md"})
 
 
-def test_finds_ref_in_packages(tmp_path: Path) -> None:
-    pkg = tmp_path / "packages" / "core"
-    pkg.mkdir(parents=True)
-    (pkg / "thing.py").write_text(f"# {_BAD}\n", encoding="utf-8")
-    hits = _GUARD.find_internal_refs(tmp_path)
-    assert any("thing.py" in h for h in hits)
+def _ref(*parts: str) -> str:
+    return "/".join(("internal", *parts))
 
 
-def test_clean_tree_passes(tmp_path: Path) -> None:
-    pkg = tmp_path / "packages" / "core"
-    pkg.mkdir(parents=True)
-    (pkg / "thing.py").write_text(f"# {_OK}\n", encoding="utf-8")
-    assert _GUARD.find_internal_refs(tmp_path) == []
+_BAD = f"see {_ref('plans', 'secret-thing.md')} for details"
 
 
-def test_skips_unreadable_file(tmp_path: Path) -> None:
-    # A non-UTF-8 blob must be skipped (exercises the except branch), not crash.
-    pkg = tmp_path / "packages" / "core"
-    pkg.mkdir(parents=True)
-    blob = b"\xff\xfe\x00\x01 " + _PRIVATE_REF.encode("ascii")
-    (pkg / "blob.md").write_bytes(blob)
-    assert _GUARD.find_internal_refs(tmp_path) == []
+def _hits(root: Path, *paths: str) -> list[str]:
+    return _GUARD.find_internal_refs(root, list(paths), _PRIVATE)
 
 
-def test_finds_ref_in_root_file(tmp_path: Path) -> None:
-    (tmp_path / "Makefile").write_text(f"\t# {_BAD}\n", encoding="utf-8")
-    hits = _GUARD.find_internal_refs(tmp_path)
-    assert any("Makefile" in h for h in hits)
+def _put(root: Path, path: str, text: str) -> str:
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(text + "\n", encoding="utf-8")
+    return path
 
 
-def test_finds_ref_in_tools_and_github(tmp_path: Path) -> None:
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    (tools / "policy.yml").write_text(f"# {_BAD}\n", encoding="utf-8")
-    gh = tmp_path / ".github" / "workflows"
-    gh.mkdir(parents=True)
-    (gh / "ci.yml").write_text(f"# {_BAD}\n", encoding="utf-8")
-    hits = _GUARD.find_internal_refs(tmp_path)
-    assert any("policy.yml" in h for h in hits)
-    assert any("ci.yml" in h for h in hits)
+def test_what_is_private_is_read_from_the_tree() -> None:
+    """The names were a hand list, so a new folder or a top-level file was never looked for."""
+    paths = [
+        "README.md",
+        _ref("plans", "a.md"),
+        _ref("new-folder", "deep", "b.md"),
+        _ref("BASELINE.md"),
+        *(_ref(name) for name in _GUARD.MENTIONS_ALLOWED),
+    ]
+    assert _GUARD.private_entries(paths) == {"plans", "new-folder", "BASELINE.md"}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "packages/core/thing.py",
+        "Makefile",
+        ".github/workflows/ci.yml",
+        "tools/policy.yml",
+        # none of these was in the old lists of folders, root files and suffixes
+        ".gitignore",
+        "conftest.py",
+        ".claude/settings.json",
+        "packages/docker/config/nginx.conf",
+        "a-new-folder/x.txt",
+    ],
+)
+def test_finds_a_reference_in_any_shipped_file(tmp_path: Path, path: str) -> None:
+    hits = _hits(tmp_path, _put(tmp_path, path, f"# {_BAD}"))
+    assert len(hits) == 1
+    assert hits[0].startswith(f"{path}:1: ")
+
+
+@pytest.mark.parametrize(
+    ("line", "found"),
+    [
+        (f"in {_ref('BASELINE.md')}.", True),
+        (f"!{_ref('plans')}/*.log", True),
+        (f"../{_ref('plans', 'x.md')}", True),
+        ("the internal API of the module is documented here", False),
+        (_ref("plans-of-others", "x.md"), False),
+        ("@mui/material/" + _ref("Transition.mjs"), False),
+        (f"x{_ref('plans', 'a.md')}", False),
+        (_ref("TODO.md"), False),
+    ],
+)
+def test_which_lines_count_as_a_reference(tmp_path: Path, line: str, found: bool) -> None:
+    assert bool(_hits(tmp_path, _put(tmp_path, "packages/a.md", line))) is found
+
+
+@pytest.mark.parametrize("encoding", ["latin-1", "utf-16", "utf-16-be"])
+def test_finds_a_reference_in_any_encoding(tmp_path: Path, encoding: str) -> None:
+    """A file that was not UTF-8 used to be skipped without a word."""
+    (tmp_path / "notes.md").write_bytes(f"caf\xe9\n{_BAD}\n".encode(encoding))
+    (hit,) = _hits(tmp_path, "notes.md")
+    assert hit.startswith("notes.md:2: ")
+
+
+def test_skips_a_file_that_is_not_there(tmp_path: Path) -> None:
+    assert _hits(tmp_path, "deleted-but-still-tracked.md") == []
+
+
+@pytest.mark.parametrize("private", [frozenset(), frozenset({"BASELINE.md"})])
+def test_a_name_the_tree_no_longer_has_stays_forbidden(
+    tmp_path: Path, private: frozenset[str]
+) -> None:
+    """Also without a private tree at all: the public repository's own check."""
+    path = _put(tmp_path, "packages/a.md", _BAD)
+    assert len(_GUARD.find_internal_refs(tmp_path, [path], private)) == 1
 
 
 def test_does_not_scan_internal_tree(tmp_path: Path) -> None:
     # internal/ itself is never shipped, so refs inside it must be ignored.
-    internal = tmp_path / "internal" / "plans"
-    internal.mkdir(parents=True)
-    (internal / "x.md").write_text(f"# {_BAD}\n", encoding="utf-8")
-    assert _GUARD.find_internal_refs(tmp_path) == []
+    assert _hits(tmp_path, _put(tmp_path, _ref("plans", "x.md"), _BAD)) == []
 
 
 def test_finds_every_private_repo_name(tmp_path: Path) -> None:
@@ -92,39 +137,22 @@ def test_finds_every_private_repo_name(tmp_path: Path) -> None:
 
     Until 2026-10-17 only the weekly export gate looked for these, so a test docstring naming
     the dev repo passed every commit and PR check and blocked that week's public snapshot.
+    A checkout without the private tree still looks for them.
     """
-    pkg = tmp_path / "packages" / "core"
-    pkg.mkdir(parents=True)
-    workflows = tmp_path / ".github" / "workflows"
-    workflows.mkdir(parents=True)
     for i, marker in enumerate(_GUARD.PRIVATE_REPO_MARKERS):
-        (pkg / f"t{i}.py").write_text(f'"""Found on {marker} in October."""\n', encoding="utf-8")
-        (workflows / f"w{i}.yml").write_text(
-            f"if: github.repository == 'org/{marker}'\n", encoding="utf-8"
-        )
-    hits = _GUARD.find_internal_refs(tmp_path)
-    for i in range(len(_GUARD.PRIVATE_REPO_MARKERS)):
-        assert any(f"t{i}.py" in h for h in hits)
-        assert any(f"w{i}.yml" in h for h in hits)
+        path = _put(tmp_path, f"packages/core/t{i}.py", f'"""Found on {marker} in October."""')
+        assert len(_GUARD.find_internal_refs(tmp_path, [path], frozenset())) == 1
 
 
 def test_the_public_repo_name_is_not_private(tmp_path: Path) -> None:
-    pkg = tmp_path / "packages" / "core"
-    pkg.mkdir(parents=True)
     public = "/".join(("chaoscypherinc", "chaoscypher"))
-    (pkg / "thing.py").write_text(f"# see https://github.com/{public}/issues\n", encoding="utf-8")
-    assert _GUARD.find_internal_refs(tmp_path) == []
+    path = _put(tmp_path, "packages/core/thing.py", f"# see https://github.com/{public}/issues")
+    assert _hits(tmp_path, path) == []
 
 
-def test_tracked_limits_the_scan_to_tracked_files(tmp_path: Path) -> None:
-    """Untracked build output is not shipped, and in a checkout it names the checkout's path."""
-    docs = tmp_path / "packages" / "docs"
-    (docs / ".docusaurus").mkdir(parents=True)
-    marker = _GUARD.PRIVATE_REPO_MARKERS[0]
-    (docs / ".docusaurus" / "client-modules.js").write_text(
-        f'require("/home/me/{marker}/packages/docs/x.css");\n', encoding="utf-8"
-    )
-    (docs / "page.md").write_text(f"see {_PRIVATE_REF}\n", encoding="utf-8")
-    hits = _GUARD.find_internal_refs(tmp_path, tracked=frozenset({"packages/docs/page.md"}))
-    assert len(hits) == 1
-    assert "page.md" in hits[0]
+def test_the_allowed_mentions_are_entries_that_exist() -> None:
+    """An entry that is renamed or removed must not leave a hole behind in the allowed set."""
+    private_tree = _ROOT / "internal"
+    if not private_tree.is_dir():
+        pytest.skip("no private tree in this checkout")
+    assert {path.name for path in private_tree.iterdir()} >= _GUARD.MENTIONS_ALLOWED

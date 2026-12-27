@@ -9,37 +9,43 @@ message objects. Framework-agnostic response parsing lives in
 ``chaoscypher_core.utils.llm_response``.
 """
 
-import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
+from chaoscypher_core.utils.first_use import FirstUse
+from chaoscypher_core.utils.id import generate_tool_call_id
+from chaoscypher_core.utils.llm_response import parse_json_object
+
+
+if TYPE_CHECKING:
+    from langchain_core.messages import BaseMessage
 
 logger = structlog.get_logger(__name__)
 
+AIMessage = FirstUse("langchain_core.messages", "AIMessage")
+AIMessageChunk = FirstUse("langchain_core.messages", "AIMessageChunk")
+HumanMessage = FirstUse("langchain_core.messages", "HumanMessage")
+SystemMessage = FirstUse("langchain_core.messages", "SystemMessage")
+ToolMessage = FirstUse("langchain_core.messages", "ToolMessage")
 
-def _parse_tool_arguments(arguments: Any) -> dict[str, Any]:
-    """Normalize a tool call's ``function.arguments`` into a dict.
 
-    ``format_tool_calls_response`` stores arguments as a dict, but the
-    OpenAI wire format (and any history round-tripped through it) carries
-    a JSON string. Unparseable input degrades to an empty dict.
-    """
-    if isinstance(arguments, dict):
-        return arguments
-    if isinstance(arguments, str) and arguments:
-        try:
-            parsed = json.loads(arguments)
-        except ValueError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
+def message_chars(messages: list[dict[str, Any]]) -> int:
+    """Characters of text in ``messages``: what a log line may say about them."""
+    total = 0
+    for message in messages:
+        content = message.get("content") or ""
+        blocks = [content] if isinstance(content, str) else content
+        total += sum(
+            len(block if isinstance(block, str) else str(block.get("text") or ""))
+            for block in blocks
+        )
+    return total
 
 
 def convert_to_langchain_messages(
     messages: list[dict[str, Any]],
-) -> list[SystemMessage | AIMessage | HumanMessage | ToolMessage]:
+) -> list[BaseMessage]:
     """Convert standard message format to LangChain message objects.
 
     Args:
@@ -58,7 +64,7 @@ def convert_to_langchain_messages(
         True
 
     """
-    lc_messages: list[SystemMessage | AIMessage | HumanMessage | ToolMessage] = []
+    lc_messages: list[BaseMessage] = []
 
     for msg in messages:
         role = msg.get("role", "user")
@@ -73,8 +79,10 @@ def convert_to_langchain_messages(
             lc_tool_calls = [
                 {
                     "id": tc.get("id", ""),
-                    "name": tc.get("function", {}).get("name", ""),
-                    "args": _parse_tool_arguments(tc.get("function", {}).get("arguments")),
+                    "name": tc.get("function", {}).get("name") or "",
+                    # Text that does not parse cannot be sent back as a call; the
+                    # tool message that refused it quotes it.
+                    "args": parse_json_object(tc.get("function", {}).get("arguments")) or {},
                 }
                 for tc in tool_calls
             ]
@@ -93,27 +101,49 @@ def convert_to_langchain_messages(
     return lc_messages
 
 
-def format_tool_calls_response(tool_calls: list[dict]) -> list[dict]:
-    """Format LangChain tool calls to standard format.
+def format_tool_calls_response(message: Any) -> list[dict] | None:
+    """The tool calls of a LangChain answer in the standard format, None without any.
+
+    A call that came without an id (OpenAI-compatible local servers send such) gets
+    one here, on every provider and streamed or not: the approval question, the tool
+    result and the next request all name the call by it.
+
+    Arguments that are no JSON object stay the text the model wrote, for the caller
+    to refuse or repair. LangChain's own ``tool_calls`` leaves such a call out, and
+    on a streamed answer closes a cut-off one as if it were whole. In an answer that
+    was not streamed such calls come after the others, whatever the model's order.
 
     Args:
-        tool_calls: LangChain tool_calls list
+        message: The answer: a message, a chunk, or the sum of a stream's chunks
 
     Returns:
         Standardized tool calls format
 
     Example:
-        >>> lc_tools = [{"id": "123", "name": "search", "args": {"query": "test"}}]
-        >>> formatted = format_tool_calls_response(lc_tools)
+        >>> call = {"id": "123", "name": "search", "args": {"query": "test"}}
+        >>> formatted = format_tool_calls_response(AIMessage(content="", tool_calls=[call]))
         >>> formatted[0]["type"]
         'function'
 
     """
+    tool_calls: list[Any]
+    if isinstance(message, AIMessageChunk.load()):
+        tool_calls = []
+        for piece in message.tool_call_chunks:
+            parsed = parse_json_object(piece["args"])
+            tool_calls.append({**piece, "args": piece["args"] if parsed is None else parsed})
+    else:
+        tool_calls = [
+            *(getattr(message, "tool_calls", None) or []),
+            *(getattr(message, "invalid_tool_calls", None) or []),
+        ]
+    if not tool_calls:
+        return None
     return [
         {
-            "id": tc.get("id", ""),
+            "id": tc.get("id") or generate_tool_call_id(),
             "type": "function",
-            "function": {"name": tc.get("name", ""), "arguments": tc.get("args", {})},
+            "function": {"name": tc.get("name") or "", "arguments": tc.get("args", {})},
         }
         for tc in tool_calls
     ]

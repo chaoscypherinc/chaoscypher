@@ -10,6 +10,7 @@ for GraphRAG search, so no SQLite database or embedder is touched.
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,8 @@ from chaoscypher_core.settings import EngineSettings, PathSettings
 
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from chaoscypher_core.benchmark.retrieval import NaiveIndexSpec
 
 
@@ -775,6 +778,68 @@ def test_a_holdout_question_file_replaces_the_packs_and_is_recorded(
     assert [q.id for q in suite._queries().queries] == ["q001", "q002", "q003"]
     assert suite.queries_file == holdout
     assert ChatSuite(settings, pack).queries_file == pack.queries_path
+
+
+@pytest.mark.asyncio
+async def test_a_start_whose_first_prompt_fails_leaves_no_run_behind(data_dir: Path) -> None:
+    async def down(_question: str) -> dict[str, Any]:
+        msg = "the embedder is down"
+        raise RuntimeError(msg)
+
+    bridge = _bridge(data_dir, down)
+    assert not (await bridge.start("chat", "claude-code", "m"))["success"]
+    assert not list(bridge.state_dir.glob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router", ["llm", "rules_then_llm"])
+async def test_a_live_run_is_refused_when_its_router_has_no_model(
+    data_dir: Path, router: str
+) -> None:
+    """The rules would decide alone, and nothing on the row would say so."""
+    fake = _FakeRetriever()
+    bridge = _bridge(data_dir, fake)
+    bridge.settings.graphrag.router = router  # type: ignore[assignment]
+    refused = await bridge.start("chat", "claude-code", "m")
+    assert "graphrag.router" in refused["error"] and "'rules'" in refused["error"]
+    assert not fake.questions
+    # the other rungs ask no router
+    bridge.suite("chat", "tiny", "hybrid").retrieve = fake  # type: ignore[attr-defined]
+    assert (await bridge.start("chat", "claude-code", "m", retrieval="hybrid"))["success"]
+
+
+@pytest.mark.asyncio
+async def test_closing_the_bridge_closes_a_packs_engine_and_the_next_use_reopens_it(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[str] = []
+    closed: list[str] = []
+
+    @asynccontextmanager
+    async def indexed_engine(_self: Any, _settings: Any) -> AsyncIterator[object]:
+        opened.append("engine")
+        yield object()
+        closed.append("engine")
+
+    monkeypatch.setattr(
+        "chaoscypher_core.benchmark.reference.ReferencePack.indexed_engine", indexed_engine
+    )
+    bridge = _bridge(data_dir, _FakeRetriever())
+    suite: Any = bridge.suite("chat", "tiny")
+    bridge.suite("probes")
+    await suite._open_engine()
+    await bridge.aclose()
+    assert (len(opened), len(closed)) == (1, 1)
+    await suite._open_engine()
+    assert len(opened) == 2
+
+    async def fails() -> None:
+        raise RuntimeError("made up")
+
+    suite._stack.aclose = fails
+    await bridge.aclose()  # logged; the next use does not get the half-closed engine
+    await suite._open_engine()
+    assert len(opened) == 3
 
 
 @pytest.mark.asyncio

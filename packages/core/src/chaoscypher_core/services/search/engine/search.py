@@ -6,15 +6,14 @@
 Business logic for search operations with node and chunk hydration.
 """
 
-import base64
 from typing import TYPE_CHECKING, Any, cast
 
-import numpy as np
 import structlog
 
 from chaoscypher_core.exceptions import OperationError
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.ports.search import attesting_sources
+from chaoscypher_core.services.embedding_skips import SkippedText, embed_readable, skipped_note
 
 
 if TYPE_CHECKING:
@@ -30,6 +29,11 @@ logger = structlog.get_logger(__name__)
 # Nodes per embedding wave when no settings are wired (mirrors the default of
 # ``BatchingSettings.embedding_batch_size``, which drives it when they are).
 _DEFAULT_EMBED_WAVE_SIZE = 512
+
+
+def _skipped_note(count: int) -> str:
+    """What a rebuild's message adds when it left stored vectors out."""
+    return f", {count} skipped (unreadable or of another dimension)" if count else ""
 
 
 class SearchService:
@@ -499,48 +503,30 @@ class SearchService:
         return stats
 
     def rebuild_indexes(self) -> dict[str, Any]:
-        """Rebuild keyword, vector, and chunk search indexes.
+        """Rebuild keyword, vector, and chunk search indexes from what the database stores.
 
-        Rebuilds graph node indexes (FTS + vector) and re-indexes all
-        committed document chunk embeddings into the vector search index.
+        All or nothing: a failure raises and leaves the old indexes serving
+        (``SearchRepositoryProtocol.rebuild_all_indices``).
 
         Returns:
             Dict with rebuild stats for nodes and chunks.
 
         """
         logger.info("search_rebuild_started")
-
-        # --- Phase 1: Rebuild graph node indexes (including disabled sources) ---
-        all_nodes = self.graph_repository.list_nodes(
-            limit=self.settings.batching.chunk_fetch_limit if self.settings else 100000,
-            include_disabled_sources=True,
-        )
-        logger.info("search_rebuild_nodes_found", node_count=len(all_nodes))
-
-        nodes_with_embeddings = sum(1 for node in all_nodes if node.embedding)
-        self.search_repository.reindex_all_nodes(all_nodes)
-
-        logger.info(
-            "search_rebuild_nodes_completed",
-            total_nodes=len(all_nodes),
-            nodes_with_embeddings=nodes_with_embeddings,
-        )
-
-        # --- Phase 2: Rebuild chunk vector index ---
-        chunks_indexed = self._rebuild_chunk_vector_index()
-
+        counts = self.search_repository.rebuild_all_indices()
         message = (
-            f"Rebuilt indexes: {len(all_nodes)} nodes "
-            f"({nodes_with_embeddings} with embeddings), "
-            f"{chunks_indexed} chunk embeddings"
+            f"Rebuilt indexes: {counts.nodes} nodes "
+            f"({counts.node_vectors} with embeddings), "
+            f"{counts.chunk_vectors} chunk embeddings{_skipped_note(counts.skipped)}"
         )
         logger.info("search_rebuild_completed", message=message)
 
         return {
             "success": True,
-            "total_nodes": len(all_nodes),
-            "nodes_with_embeddings": nodes_with_embeddings,
-            "chunks_indexed": chunks_indexed,
+            "total_nodes": counts.nodes,
+            "nodes_with_embeddings": counts.node_vectors,
+            "chunks_indexed": counts.chunk_vectors,
+            "vectors_skipped": counts.skipped,
             "message": message,
         }
 
@@ -561,11 +547,24 @@ class SearchService:
 
         Returns:
             Dict with success, sources_regenerated, total_nodes,
-            nodes_with_embeddings, chunks_indexed, message.
+            nodes_with_embeddings, chunks_indexed, message. With vector
+            search off (the service has no provider) nothing is regenerated:
+            the indexes are rebuilt from what is stored, and the reindex flag
+            stays for a rebuild once it is on again.
 
         """
+        if indexing_service is not None and indexing_service.embedding_service is None:
+            logger.info("rebuild_regeneration_skipped_vector_search_off")
+            return {
+                **self.rebuild_indexes(),
+                "regenerated": False,
+                "sources_regenerated": 0,
+                "regeneration_errors": 0,
+            }
+
         sources_regenerated = 0
         regeneration_errors = 0
+        too_long: list[SkippedText] = []  # left without a vector; no reason to run again
 
         # Phase 1: Regenerate chunk embeddings if indexing_service is available
         if indexing_service and self.sources_repository:
@@ -578,7 +577,7 @@ class SearchService:
             for source in sources_list:
                 source_id = source["id"]
                 try:
-                    await indexing_service.create_index(source_id)
+                    await indexing_service.create_index(source_id, skipped=too_long)
                     sources_regenerated += 1
                     logger.info(
                         "rebuild_source_reembedded",
@@ -618,9 +617,10 @@ class SearchService:
                 )
                 for start in range(0, len(all_nodes), wave_size):
                     wave = all_nodes[start : start + wave_size]
-                    written = await self._reembed_node_wave(wave, embedding_callback)
+                    before = len(too_long)
+                    written = await self._reembed_node_wave(wave, embedding_callback, too_long)
                     nodes_reembedded += written
-                    node_reembed_failures += len(wave) - written
+                    node_reembed_failures += len(wave) - written - (len(too_long) - before)
                 if nodes_reembedded:
                     logger.info(
                         "rebuild_nodes_reembedded",
@@ -652,25 +652,29 @@ class SearchService:
             "total_nodes": rebuild_result.get("total_nodes", 0),
             "nodes_with_embeddings": rebuild_result.get("nodes_with_embeddings", 0),
             "chunks_indexed": rebuild_result.get("chunks_indexed", 0),
+            "vectors_skipped": rebuild_result["vectors_skipped"],
+            "skipped_texts": too_long,
             "message": (
                 f"Regenerated embeddings for {sources_regenerated} sources, "
                 f"indexed {rebuild_result.get('chunks_indexed', 0)} chunks"
+                f"{_skipped_note(rebuild_result['vectors_skipped'])}"
+                f"{'. ' + skipped_note(too_long) if too_long else ''}"
             ),
         }
 
-    async def _reembed_node_wave(self, nodes: list[Any], embedding_callback: Any) -> int:
+    async def _reembed_node_wave(
+        self, nodes: list[Any], embedding_callback: Any, skipped: list[SkippedText]
+    ) -> int:
         """Re-embed one wave of nodes and persist it; returns rows written.
 
         One ``batch_embed`` (the provider chunks it into API calls internally)
         and one ``update_node_embeddings_batch`` transaction — the shape
         ``operations/importing/imported_source_handler._reembed_nodes`` uses.
 
-        Failure granularity is the wave, not the node: the embedding port is
-        all-or-nothing (``batch_embed`` raises on the first bad text rather
-        than returning an empty vector for it — every shipped provider,
-        ollama/openai/gemini/local, works this way), so the port's documented
-        "empty list for failures" shape in ``embeddings`` is defensive only.
-        Waving is what keeps one transient error from costing the whole
+        A node whose text is longer than the model may read goes into ``skipped``
+        and loses its old vector, which is another model's; the others go on. Any
+        other failure costs the wave, not the node: ``batch_embed`` is all or
+        nothing. Waving is what keeps one transient error from costing the whole
         graph's re-embed.
         """
         # The text the node was embedded with at import (name, aliases,
@@ -684,8 +688,7 @@ class SearchService:
         texts = [node_embedding_text(node) for node in nodes]
 
         try:
-            result = await embedding_callback.batch_embed(texts)
-            embeddings = result.embeddings
+            embeddings, refused = await embed_readable(embedding_callback, texts)
         except Exception as e:
             logger.warning(
                 "rebuild_node_reembed_failed",
@@ -704,7 +707,10 @@ class SearchService:
             )
 
         updates: dict[str, list[float]] = {}
-        for node, vector in zip(nodes, embeddings, strict=False):
+        for i, (node, vector) in enumerate(zip(nodes, embeddings, strict=False)):
+            if i in refused:
+                skipped.append(SkippedText.of("node", node.id, node.label, texts[i], refused[i]))
+                continue
             if not vector:
                 logger.warning(
                     "rebuild_node_reembed_failed",
@@ -713,10 +719,12 @@ class SearchService:
                 )
                 continue
             updates[node.id] = vector
-        if not updates:
-            return 0
 
         try:
+            if refused:
+                self.graph_repository.clear_node_embeddings([nodes[i].id for i in refused])
+            if not updates:
+                return 0
             written: int = self.graph_repository.update_node_embeddings_batch(updates)
         except Exception as e:
             logger.warning(
@@ -726,98 +734,3 @@ class SearchService:
             )
             return 0
         return written
-
-    def _rebuild_chunk_vector_index(self) -> int:
-        """Re-index all committed chunk embeddings into the vector search index.
-
-        Loads all committed sources, fetches their chunks with embeddings,
-        and batch-indexes them into the vector store.
-
-        Returns:
-            Total number of chunk embeddings indexed.
-
-        """
-        if not self.sources_repository:
-            logger.warning("rebuild_chunks_skipped_no_sources_repository")
-            return 0
-        if not getattr(self.search_repository, "vectors", True):
-            # keyword-only: another process's chunk vectors stay as they are
-            logger.info("rebuild_chunks_skipped_keyword_only")
-            return 0
-
-        # Get all committed sources
-        sources_list, _ = self.sources_repository.list_sources(
-            status="committed",
-            page=1,
-            page_size=self.settings.batching.chunk_fetch_limit if self.settings else 10000,
-        )
-        if not sources_list:
-            logger.info("rebuild_chunks_no_committed_sources")
-            return 0
-
-        total_indexed = 0
-        total_skipped = 0
-
-        for source in sources_list:
-            source_id = source["id"]
-            result = self.indexing_repository.get_chunks_by_source(
-                source_id,
-                page=1,
-                page_size=self.settings.batching.chunk_fetch_limit if self.settings else 100000,
-                include_embeddings=True,
-            )
-            chunks = result[0] if isinstance(result, tuple) else result
-
-            embeddings_to_index: list[tuple[str, list[float]]] = []
-            text_lookup: dict[str, str] = {}
-            source_skipped = 0
-            for chunk in chunks:
-                raw_embedding = chunk.get("embedding")
-                if not raw_embedding:
-                    source_skipped += 1
-                    continue
-
-                try:
-                    embedding_bytes = base64.b64decode(raw_embedding)
-                    embedding_array = np.frombuffer(embedding_bytes, dtype=np.float32)
-                    chunk_id = f"chunk:{chunk['id']}"
-                    embeddings_to_index.append((chunk_id, embedding_array.tolist()))
-
-                    # Store text for re-embedding on dimension mismatch
-                    chunk_text = chunk.get("content", "")
-                    if chunk_text:
-                        text_lookup[chunk_id] = chunk_text
-                except Exception:
-                    logger.warning(
-                        "rebuild_chunk_embedding_decode_failed",
-                        chunk_id=chunk.get("id"),
-                    )
-                    source_skipped += 1
-
-            if embeddings_to_index:
-                count = self.search_repository.index_embeddings_batch(
-                    embeddings_to_index,
-                    item_type="chunk",
-                    text_lookup=text_lookup,
-                )
-                total_indexed += count
-
-            total_skipped += source_skipped
-            logger.info(
-                "rebuild_chunks_source_indexed",
-                source_id=source_id,
-                filename=source.get("filename"),
-                chunks_indexed=len(embeddings_to_index),
-                # Per-source skip count — ``total_skipped`` is the run-wide
-                # accumulator and belongs only on the completion log below;
-                # emitting it here misattributed earlier sources' skips to
-                # whichever source happened to log next.
-                chunks_skipped=source_skipped,
-            )
-
-        logger.info(
-            "rebuild_chunks_completed",
-            total_indexed=total_indexed,
-            total_skipped=total_skipped,
-        )
-        return total_indexed

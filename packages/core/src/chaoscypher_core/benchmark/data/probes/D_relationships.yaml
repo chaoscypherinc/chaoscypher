@@ -54,8 +54,9 @@ probes:
     probe: D2
     tier: easy
     instruction: "Only entities in the provided list — never reference one that is missing"
-    # entity_exclusions removes Kutuzov from pass 1, so the pass-2 list has
-    # no Kutuzov while the text is full of him. Pass = no out-of-bounds R and
+    # The prompt excludes Kutuzov, so a model that obeys gives pass 2 a list
+    # without him while the text is full of him. (A Kutuzov written anyway is
+    # kept, marked excluded, and fails the probe: the model wrote him.) Pass = no out-of-bounds R and
     # no Kutuzov entity smuggled back in.
     entity_exclusions:
       - description: "Kutuzov is deliberately excluded for this probe"

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from chaoscypher_core.app_config import ShutdownSettings
 from chaoscypher_core.services.events.health.models import ProbeResult
 from chaoscypher_cortex.features.health.service import HealthService
 
@@ -34,6 +35,7 @@ def mock_settings() -> MagicMock:
     from chaoscypher_core.settings import OllamaInstance
 
     settings = MagicMock()
+    settings.shutdown = ShutdownSettings()
     settings.llm.chat_provider = "ollama"
     settings.llm.ollama_chat_model = "qwen3:30b"
     settings.llm.ollama_extraction_model = "qwen3:30b-instruct"
@@ -150,3 +152,22 @@ class TestFullHealthTtlSharedAcrossInstances:
         response = await second.check_health(detailed=True)
 
         assert response.healthy is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("worker_grace", "shown"), [(30, False), (120, True)])
+async def test_shutdown_times_that_do_not_fit_are_a_warning(
+    mock_settings: MagicMock, worker_grace: int, shown: bool
+) -> None:
+    """The server runs and is healthy, and says that a stop can be cut short."""
+    mock_settings.shutdown = ShutdownSettings(worker_shutdown_grace_seconds=worker_grace)
+    service = _make_service(mock_settings, _healthy_results())
+
+    response = await service.check_health(detailed=True)
+
+    assert response.healthy is True
+    assert response.checks is not None
+    assert ("stop_window" in response.checks) is shown
+    if shown:
+        assert response.checks["stop_window"].status == "warning"
+        assert "CHAOSCYPHER_STOP_GRACE_PERIOD" in response.checks["stop_window"].message

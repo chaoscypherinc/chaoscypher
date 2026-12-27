@@ -64,12 +64,12 @@ function renderDialog(source: UnifiedSource, onConfirm = vi.fn()) {
 describe('<ConfirmExtractionDialog />', () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it('shows the proposed packs as selected chips, not the top-3 domains', () => {
+  it('shows the proposed packs as selected chips, not the top-3 domains', async () => {
     renderDialog(makeSource());
     expect(screen.getByTestId('proposed-packs')).toHaveTextContent(
       'Detection proposes Literary + Historical (two packs scored close together)',
     );
-    const packs = screen.getByRole('combobox', { name: /packs/i }).closest('.MuiAutocomplete-root') as HTMLElement;
+    const packs = (await screen.findByRole('combobox', { name: /packs/i })).closest('.MuiAutocomplete-root') as HTMLElement;
     expect(within(packs).getByRole('button', { name: /literary/i })).toBeInTheDocument();
     expect(within(packs).getByRole('button', { name: /historical/i })).toBeInTheDocument();
     // no ranking quick-picks or score chips any more
@@ -147,9 +147,9 @@ describe('<ConfirmExtractionDialog />', () => {
     expect(onConfirm.mock.calls[1][0].packs).toEqual(['literary', 'historical']);
   });
 
-  it('removing a chip sends the remaining packs; removing all sends the floor alone', () => {
+  it('removing a chip sends the remaining packs; removing all sends the floor alone', async () => {
     const onConfirm = renderDialog(makeSource());
-    const packs = screen.getByRole('combobox', { name: /packs/i }).closest('.MuiAutocomplete-root') as HTMLElement;
+    const packs = (await screen.findByRole('combobox', { name: /packs/i })).closest('.MuiAutocomplete-root') as HTMLElement;
     const historical = within(packs).getByRole('button', { name: /historical/i });
     fireEvent.click(within(historical).getByTestId('CancelIcon'));
     fireEvent.click(screen.getByRole('button', { name: /^confirm$/i }));
@@ -161,7 +161,7 @@ describe('<ConfirmExtractionDialog />', () => {
     expect(onConfirm.mock.calls[1][0].packs).toEqual([]);
   });
 
-  it('selects the floor alone when detection proposed no pack', () => {
+  it('selects the floor alone when detection proposed no pack', async () => {
     const onConfirm = renderDialog(
       makeSource({
         detection_low_confidence: true,
@@ -170,7 +170,7 @@ describe('<ConfirmExtractionDialog />', () => {
       }),
     );
     expect(screen.getByText(/found no pack above the floor/i)).toBeInTheDocument();
-    expect(screen.getByTestId('pack-select-helper')).toHaveTextContent(/floor only/i);
+    expect(await screen.findByTestId('pack-select-helper')).toHaveTextContent(/floor only/i);
     fireEvent.click(screen.getByRole('button', { name: /^confirm$/i }));
     expect(onConfirm.mock.calls[0][0].packs).toEqual([]);
   });
@@ -207,9 +207,9 @@ describe('<ConfirmExtractionDialog />', () => {
     expect(screen.getByRole('button', { name: /^confirm/i })).toBeDisabled();
   });
 
-  it('keeps the picker with the proposal chips, and no detect switch or explainer', () => {
+  it('keeps the picker with the proposal chips, and no detect switch or explainer', async () => {
     renderDialog(makeSource());
-    expect(screen.getByRole('combobox', { name: /packs/i })).toBeEnabled();
+    expect(await screen.findByRole('combobox', { name: /packs/i })).toBeEnabled();
     expect(screen.queryByRole('switch', { name: /detect packs automatically/i })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('What are packs?')).not.toBeInTheDocument();
   });

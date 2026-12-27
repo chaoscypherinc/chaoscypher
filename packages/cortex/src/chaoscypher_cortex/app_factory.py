@@ -19,6 +19,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from valkey.exceptions import ConnectionError as ValkeyConnectionError
+from valkey.exceptions import TimeoutError as ValkeyTimeoutError
 
 from chaoscypher_core.utils.secure_write import atomic_secret_write
 from chaoscypher_cortex.boot import APP_VERSION
@@ -109,21 +111,27 @@ def create_app(*, schema_only: bool = False) -> FastAPI:  # noqa: PLR0915 — ap
     from chaoscypher_core.app_config import get_settings
     from chaoscypher_core.exceptions import ChaosCypherException
     from chaoscypher_core.services.local_auth import CredentialsFile
+    from chaoscypher_core.utils.first_use import load_own_modules
     from chaoscypher_cortex.api.v1.router import create_api_router
     from chaoscypher_cortex.features.local_auth import LocalAuthService
     from chaoscypher_cortex.features.local_auth import build_router as build_local_auth_router
+    from chaoscypher_cortex.features.local_auth.setup_gate import build_setup_gate
     from chaoscypher_cortex.features.mcp.api import get_mcp_transport
     from chaoscypher_cortex.shared.api.errors import (
         chaoscypher_exception_handler,
         global_exception_handler,
         http_exception_handler,
+        queue_connection_exception_handler,
         validation_exception_handler,
     )
     from chaoscypher_cortex.shared.middleware.adapter_cleanup import AdapterCleanupMiddleware
     from chaoscypher_cortex.shared.middleware.correlation import CorrelationIdMiddleware
-    from chaoscypher_cortex.shared.middleware.host_header import HostHeaderCheckMiddleware
+    from chaoscypher_cortex.shared.middleware.network_access import NetworkAccessMiddleware
     from chaoscypher_cortex.shared.middleware.rate_limit import RateLimitMiddleware
     from chaoscypher_cortex.shared.middleware.security_headers import SecurityHeadersMiddleware
+
+    # Requests are answered in threads. The MCP server's module brings the import handlers' own.
+    load_own_modules("chaoscypher_core.mcp.server", "chaoscypher_core.services.llm")
 
     settings = get_settings()
 
@@ -132,8 +140,8 @@ def create_app(*, schema_only: bool = False) -> FastAPI:  # noqa: PLR0915 — ap
             "dev_mode=True detected at app construction. This disables auth checks "
             "in MCP and falls back to a synthetic 'dev' user — never safe to ship. "
             "If running uvicorn directly for local development, set "
-            "CHAOSCYPHER_ALLOW_DEV_MODE=1. In production, remove dev_mode: true "
-            "from settings.yaml instead."
+            "CHAOSCYPHER_ALLOW_DEV_MODE=1. In production, remove DEV_MODE "
+            "from the environment instead."
         )
         logger.critical("dev_mode_refused", detail=msg)
         raise SystemExit(msg)
@@ -196,14 +204,12 @@ def create_app(*, schema_only: bool = False) -> FastAPI:  # noqa: PLR0915 — ap
     app.add_middleware(CorrelationIdMiddleware)
     # Security headers on every response — covers dev / non-nginx deployments.
     app.add_middleware(SecurityHeadersMiddleware)
-    # Host-header check blocks DNS rebinding. The settings_provider closure
-    # re-reads Settings each request so admin PATCHes to
-    # security.allow_external_access / security.allowed_hosts take effect
-    # immediately without a container restart. Pre-setup (setup_completed=
-    # False), the middleware itself bypasses the check so the operator can
-    # reach /setup from any device on their LAN to complete first-run.
+    # Who may reach this installation: the Host header (DNS rebinding) and,
+    # with the answer "only this computer", the caller's address. Settings are
+    # re-read on each request, so a change works on the next one. Added after
+    # everything above, so a refused request reaches none of it.
     app.add_middleware(
-        HostHeaderCheckMiddleware,
+        NetworkAccessMiddleware,
         settings_provider=get_settings,
     )
     # AdapterCleanupMiddleware must be added after CorrelationIdMiddleware
@@ -223,6 +229,8 @@ def create_app(*, schema_only: bool = False) -> FastAPI:  # noqa: PLR0915 — ap
         session_secret=session_secret,
         cookie_ttl_seconds=settings.local_auth.cookie_ttl_seconds,
     )
+    setup_gate = build_setup_gate(settings.local_auth.credentials_path)
+    app.state.setup_gate = setup_gate
     # cookie_secure is re-resolved on every cookie write (not baked in at
     # construction) so enabling TLS at runtime upgrades session cookies to
     # Secure without a container restart.
@@ -231,6 +239,7 @@ def create_app(*, schema_only: bool = False) -> FastAPI:  # noqa: PLR0915 — ap
             local_auth_service,
             cookie_name=settings.local_auth.cookie_name,
             cookie_secure_provider=lambda: get_settings().local_auth.cookie_secure,
+            setup_gate=setup_gate,
         )
     )
 
@@ -243,6 +252,8 @@ def create_app(*, schema_only: bool = False) -> FastAPI:  # noqa: PLR0915 — ap
     app.add_exception_handler(ChaosCypherException, chaoscypher_exception_handler)  # type: ignore[arg-type]
     app.add_exception_handler(HTTPException, http_exception_handler)  # type: ignore[arg-type]
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    app.add_exception_handler(ValkeyConnectionError, queue_connection_exception_handler)
+    app.add_exception_handler(ValkeyTimeoutError, queue_connection_exception_handler)
     app.add_exception_handler(Exception, global_exception_handler)
 
     # ---- Feature Routers ----------------------------------------------

@@ -203,16 +203,33 @@ def format_numbered_sentences(sentences: list[str]) -> str:
     return "\n".join(f"S{i + 1}: {s}" for i, s in enumerate(sentences))
 
 
-_SENT_REF_TOKEN_RE = re.compile(r"^\s*S(\d+)(?:-S?(\d+))?\s*$")
+# The one grammar of a sentence reference: the line parser accepts a field by it
+# (``is_sent_ref``) and ``parse_sent_ref`` reads the same strings, so a spelling the parser
+# keeps is never unreadable later. Sentences and ranges in a list, any spacing, the ``S``
+# needed on the first only (``S3``, ``S2-S4``, ``S4 - 6``, ``S1,2``). ``;`` separates like
+# ``,``: the prompt teaches it as the alias delimiter and models carry it over (``S1;S15``).
+# The interface reads it too (``parseSentRef`` in ``chunkHighlight.tsx``); one table of samples
+# (``sentRefSamples.json``) tests both, so change them together.
+_SENT_REF_PATTERN = re.compile(r"S[0-9]{1,9}(?:\s*[-,;]\s*S?[0-9]{1,9})*")
+
+MAX_SENT_REF_SENTENCES = 10_000
+"""Sentences one reference may cite, its parts added up: far past any chunk, so a runaway
+range (or many ranges together) is unreadable, not a huge list."""
+
+
+def is_sent_ref(value: str) -> bool:
+    """Whether ``value`` is written as a sentence reference (:func:`parse_sent_ref`'s grammar)."""
+    return _SENT_REF_PATTERN.fullmatch(value.strip()) is not None
 
 
 def parse_sent_ref(ref: str) -> list[int] | None:
     """Parse a sentence reference string into 1-indexed sentence numbers.
 
-    Accepts comma-separated lists where each token is either a single
-    sentence (``S3``) or a range (``S2-S4`` or ``S3-5``). The returned
-    list is sorted and deduplicated; gaps between cited tokens are NOT
-    filled in (``S3,S5`` → ``[3, 5]``, not ``[3, 4, 5]``).
+    Accepts every string :func:`is_sent_ref` does: a list where each part is
+    a single sentence (``S3``) or a range (``S2-S4``, ``S3-5``, ``S4 - S6``;
+    written backwards, ``S5-S2``, it is the same range). The returned list is
+    sorted and deduplicated; gaps between cited parts are NOT filled in
+    (``S3,S5`` → ``[3, 5]``, not ``[3, 4, 5]``).
 
     Examples:
         ``"S3"`` → ``[3]``
@@ -225,27 +242,21 @@ def parse_sent_ref(ref: str) -> list[int] | None:
 
     Returns:
         Sorted, deduplicated list of 1-indexed sentence numbers, or
-        ``None`` if any token is unparseable or out of range.
+        ``None`` when it is not a reference, cites sentence 0, or its parts
+        add up to more than :data:`MAX_SENT_REF_SENTENCES` sentences.
 
     """
-    if not ref:
+    if not ref or not is_sent_ref(ref):
         return None
     indices: set[int] = set()
-    # Split on both ``,`` and ``;`` — see line_parser._SENT_REF_PATTERN for
-    # the rationale. The prompt's alias convention leaks into sent_ref
-    # output as ``;``; treating both as separators is unambiguous since
-    # neither has another valid meaning inside a sent_ref.
-    for token in re.split(r"[,;]", ref):
-        m = _SENT_REF_TOKEN_RE.match(token)
-        if not m:
-            return None
-        start = int(m.group(1))
-        end = int(m.group(2)) if m.group(2) else start
-        if start < 1 or end < 1 or start > end:
+    cited = 0
+    for part in re.split(r"[,;]", ref):
+        numbers = [int(n) for n in re.findall(r"[0-9]+", part)]
+        start, end = min(numbers), max(numbers)
+        cited += end - start + 1
+        if start < 1 or cited > MAX_SENT_REF_SENTENCES:
             return None
         indices.update(range(start, end + 1))
-    if not indices:
-        return None
     return sorted(indices)
 
 
@@ -443,6 +454,7 @@ __all__: list[str] = [
     "GROUP_TEXT_SEPARATOR",
     "evidence_snippet",
     "format_numbered_sentences",
+    "is_sent_ref",
     "local_sentence_index",
     "merge_evidence",
     "parse_sent_ref",

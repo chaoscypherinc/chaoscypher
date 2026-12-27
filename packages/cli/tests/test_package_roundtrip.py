@@ -20,6 +20,7 @@ CcxImporter with the repos/settings they have access to.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -38,10 +39,12 @@ from chaoscypher_core.adapters.sqlite.models import (
     GraphEdge,
     GraphNode,
     GraphTemplate,
+    SourceRow,
 )
 from chaoscypher_core.adapters.sqlite.repos import GraphRepository
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.app_config.engine_factory import build_engine_settings
+from chaoscypher_core.services.export.file_names import file_named_documents
 
 
 class _FakeCtx:
@@ -230,3 +233,35 @@ def test_load_is_idempotent_through_cli(
     # Two imports of the same bytes must NOT double the graph.
     assert dest_ctx.graph_repository.count_nodes() == 2
     assert dest_ctx.graph_repository.count_edges() == 1
+
+
+@pytest.mark.parametrize("title", [None, "scan [1].pdf"], ids=["no title", "an upload's"])
+@pytest.mark.parametrize("args", [[], ["--no-file-names"]])
+def test_export_lists_the_documents_named_by_their_file(
+    source_adapter: SqliteAdapter, tmp_path: Path, args: list[str], title: str | None
+) -> None:
+    """An upload is stored with its file name as its title: that is no title of its own."""
+    assert source_adapter.session is not None
+    source_adapter.session.add(
+        SourceRow(
+            id="src_1",
+            database_name="default",
+            title=title,
+            filename="scan [1].pdf",
+            filepath="",
+            source_type="upload",
+            status="committed",
+        )
+    )
+    source_adapter.session.commit()
+    out = tmp_path / "named.ccx"
+    with patch(
+        "chaoscypher_cli.commands.package.export.get_context",
+        return_value=_FakeCtx(source_adapter, "default"),
+    ):
+        result = CliRunner().invoke(export, ["-o", str(out), "--no-workflows", *args])
+    assert result.exit_code == 0, result.output
+    named = [] if args else ["scan [1].pdf"]
+    assert file_named_documents(ccx.open_package(out)) == named
+    assert ("scan [1].pdf" in result.output) is not bool(args)
+    assert ("scan [1].pdf" in json.dumps(ccx.open_package(out).sources())) is not bool(args)

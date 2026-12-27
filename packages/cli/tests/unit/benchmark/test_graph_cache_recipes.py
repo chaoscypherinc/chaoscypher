@@ -36,6 +36,7 @@ from chaoscypher_core.services.sources.engine.extraction.utils import (
     type_rescue,
 )
 from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.testing.recipe_watch import RecipeWatch
 
 
 DOMAIN = "literary"
@@ -105,15 +106,17 @@ EXTRACTION_ONLY: dict[str, Mutation] = {
 
 
 @pytest.fixture(scope="module")
-def baseline() -> tuple[str, str | None]:
+def baseline() -> tuple[RecipeWatch, str | None]:
     """Both recipes as the graph cache computes them today."""
-    settings = EngineSettings()
-    return extraction_recipe_for(settings, domain=DOMAIN), resolution_for(settings)
+    return (
+        RecipeWatch(lambda: extraction_recipe_for(EngineSettings(), domain=DOMAIN)),
+        resolution_for(EngineSettings()),
+    )
 
 
 @pytest.mark.parametrize("guard", list(NAME_RULE_GUARDS))
 def test_a_name_rule_guard_moves_both_recipes(
-    guard: str, baseline: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+    guard: str, baseline: tuple[RecipeWatch, str | None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Mutating the guard changes both keys of a graph-cache slot."""
     owner, attribute, replacement = NAME_RULE_GUARDS[guard]
@@ -121,24 +124,25 @@ def test_a_name_rule_guard_moves_both_recipes(
     settings = EngineSettings()
     extraction, resolution = baseline
     assert resolution is not None
-    assert extraction_recipe_for(settings, domain=DOMAIN) != extraction, guard
+    assert extraction.moved(), guard
     assert resolution_for(settings) != resolution, guard
 
 
 @pytest.mark.parametrize("step", list(EXTRACTION_ONLY))
 def test_an_extraction_step_moves_the_extraction_recipe(
-    step: str, baseline: tuple[str, str | None], monkeypatch: pytest.MonkeyPatch
+    step: str, baseline: tuple[RecipeWatch, str | None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The commit's steps and the relation words are in the extraction recipe, not the resolver's."""
     owner, attribute, replacement = EXTRACTION_ONLY[step]
     monkeypatch.setattr(owner, attribute, replacement)
     settings = EngineSettings()
     extraction, resolution = baseline
-    assert extraction_recipe_for(settings, domain=DOMAIN) != extraction, step
+    assert extraction.moved(), step
     assert resolution_for(settings) == resolution, step
 
 
-def test_the_recipes_are_stable(baseline: tuple[str, str | None]) -> None:
+def test_the_recipes_are_stable(baseline: tuple[RecipeWatch, str | None]) -> None:
     """Unmutated, both recipes repeat (a moved key above is the mutation, not noise)."""
-    settings = EngineSettings()
-    assert (extraction_recipe_for(settings, domain=DOMAIN), resolution_for(settings)) == baseline
+    extraction, resolution = baseline
+    assert not extraction.moved()
+    assert resolution_for(EngineSettings()) == resolution

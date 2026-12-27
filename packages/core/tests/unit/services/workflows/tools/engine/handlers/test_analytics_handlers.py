@@ -17,9 +17,11 @@ import pytest
 
 from chaoscypher_core.services.workflows.tools.engine.handlers.analytics_handlers import (
     AnalyticsToolHandlers,
+    _template_matches,
 )
 from chaoscypher_core.settings import EngineSettings
 from chaoscypher_core.utils.tool_failure import TOOL_FAILURES
+from tests.fakes.graph_edges import list_edges_over
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +105,7 @@ def _configure_graph_repo(
         repo: The ``MagicMock`` graph repository to configure.
         nodes: Node list to return from both ``list_nodes`` variants.
         edges: Edge list backing ``list_edges_minimal`` and ``list_edges``
-            (the latter honours its ``source_node_id``/``target_node_id`` filters).
+            (the latter honours its filters).
         batch_nodes: Optional node list for ``get_nodes_batch``; defaults to
             ``nodes`` when not provided.
 
@@ -111,21 +113,14 @@ def _configure_graph_repo(
     repo.list_nodes.return_value = nodes
     repo.list_nodes_minimal.return_value = nodes
 
-    def _list_edges(
-        source_node_id: str | None = None,
-        target_node_id: str | None = None,
-        **_kwargs: Any,
-    ) -> list[SimpleNamespace]:
-        return [
-            e
-            for e in edges
-            if (source_node_id is None or e.source_node_id == source_node_id)
-            and (target_node_id is None or e.target_node_id == target_node_id)
-        ]
-
-    repo.list_edges.side_effect = _list_edges
+    repo.list_edges.side_effect = list_edges_over(edges, repo)
     repo.list_edges_minimal.return_value = edges
     repo.get_nodes_batch.return_value = batch_nodes if batch_nodes is not None else nodes
+    repo.list_templates.return_value = [
+        SimpleNamespace(id=tid, name=tid.title()) for tid in sorted({n.template_id for n in nodes})
+    ]
+    # a worker thread's repository (its own session) reads the same graph
+    repo.own_session.return_value.__enter__.return_value = repo
 
 
 def _make_analytics_mock(
@@ -341,19 +336,6 @@ class TestAnalyzeGraphStructure:
         edge = make_edge("e1", "n1", "n2", label="works_at")
         _configure_graph_repo(graph_repo, nodes=[person, company], edges=[edge])
 
-        # Template lookup: graph.get_template returns a mock with .name
-        person_template = SimpleNamespace(name="Person")
-        company_template = SimpleNamespace(name="Company")
-
-        def get_template_side_effect(tid: str) -> SimpleNamespace | None:
-            if tid == "person":
-                return person_template
-            if tid == "company":
-                return company_template
-            return None
-
-        graph_repo.get_template.side_effect = get_template_side_effect
-
         analytics = _make_analytics_mock(
             communities={"communities": [], "num_communities": 0},
             pagerank={"top_nodes": []},
@@ -396,7 +378,6 @@ class TestAnalyzeGraphStructure:
         """
         node = make_node("n1", "Alice", template_id="person")
         _configure_graph_repo(graph_repo, nodes=[node], edges=[])
-        graph_repo.get_template.return_value = SimpleNamespace(name="Person")
 
         analytics = _make_analytics_mock(
             communities={"communities": [], "num_communities": 0},
@@ -534,10 +515,6 @@ class TestAnalyzeGraphStructure:
             graph_repo,
             nodes=[person_in, person_out, company_in],
             edges=[],
-        )
-
-        graph_repo.get_template.side_effect = lambda tid: (
-            SimpleNamespace(name="Person") if tid == "person" else SimpleNamespace(name="Company")
         )
 
         analytics = _make_analytics_mock(
@@ -845,9 +822,13 @@ class TestFindSimilarNodes:
         assert result["source_node"]["id"] == "n1"
 
         # vector_search called with limit+1 to account for self removal
+        # ...and for nodes only: unfiltered, document chunks took the result
+        # slots and vanished at hydration.
         search_repo.vector_search.assert_called_once_with(
             query_embedding=embedding,
             k=6,  # limit(5) + 1
+            item_type="node",
+            source_ids=None,
         )
 
     @pytest.mark.asyncio
@@ -991,7 +972,7 @@ class TestFindSimilarNodes:
         assert result["count"] == 1
         assert result["similar_nodes"][0]["id"] == "n2"
         graph_repo.list_nodes_minimal.assert_called_once_with(
-            limit=11, source_ids=["src1"], template_id="person"
+            limit=11, source_ids=["src1"], template_ids=["person"]
         )
 
     @pytest.mark.asyncio
@@ -1042,7 +1023,9 @@ class TestFindSimilarNodes:
         result = await handler.find_similar_nodes("n1", limit=3)
 
         # vector_search called with limit+1
-        search_repo.vector_search.assert_called_once_with(query_embedding=embedding, k=4)
+        search_repo.vector_search.assert_called_once_with(
+            query_embedding=embedding, k=4, item_type="node", source_ids=None
+        )
         # After self-removal (none in this case), results capped at limit
         assert result["count"] <= 3
 
@@ -1341,11 +1324,7 @@ class TestTraversePath:
         analytics_service: MagicMock,
         settings: EngineSettings,
     ) -> None:
-        """Source scope filtering removes out-of-scope nodes from traversal results.
-
-        Hydrated nodes that belong to excluded sources are filtered from the
-        final results, even though BFS discovered them.
-        """
+        """A scoped traversal never reaches a node of another source."""
         start = make_node("n1", "Alice")
         in_scope = make_node("n2", "Bob", source_id="src1")
         out_scope = make_node("n3", "Eve", source_id="src2")
@@ -1360,7 +1339,6 @@ class TestTraversePath:
             graph_repo,
             nodes=[start, in_scope, out_scope],
             edges=edges,
-            batch_nodes=[in_scope, out_scope],
         )
 
         handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
@@ -1482,280 +1460,53 @@ class TestTraversePath:
 class TestHelperMethods:
     """Tests for internal helper methods of AnalyticsToolHandlers."""
 
-    def test_load_nodes_prefers_minimal(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
+    @pytest.mark.parametrize(
+        ("template_id", "name", "wanted", "matches"),
+        [
+            ("person", "", ["person"], True),
+            ("person", "", ["per"], True),  # a part of the id
+            ("per", "", ["person"], True),  # or the id a part of it
+            ("person", "", ["PERSON"], True),
+            ("abc-123", "Person", ["person"], True),  # by name
+            ("person", "", ["place", "person"], True),
+            ("person", "Person", ["organization"], False),
+            ("person", "", [], False),
+        ],
+    )
+    def test_template_matches(
+        self, template_id: str, name: str, wanted: list[str], matches: bool
     ) -> None:
-        """_load_nodes prefers list_nodes_minimal when available.
+        """A template is named by its id or its name, in any case, in part or whole."""
+        assert _template_matches(template_id, name, wanted) is matches
 
-        Because MagicMock auto-creates attributes, hasattr always returns
-        True, so list_nodes_minimal should be the method called.
-        """
-        nodes = [make_node("n1", "Alice")]
-        _configure_graph_repo(graph_repo, nodes=nodes, edges=[])
-
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-        result = handler._load_nodes()
-
-        graph_repo.list_nodes_minimal.assert_called_once()
-        assert result == nodes
-
-    def test_load_edges_prefers_minimal(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
+    @pytest.mark.asyncio
+    async def test_a_repository_without_minimal_listings_is_scoped_too(
+        self, search_repo: MagicMock, analytics_service: MagicMock, settings: EngineSettings
     ) -> None:
-        """_load_edges prefers list_edges_minimal when available.
-
-        Because MagicMock auto-creates attributes, hasattr always returns
-        True, so list_edges_minimal should be the method called.
-        """
-        edges = [make_edge("e1", "n1", "n2")]
-        _configure_graph_repo(graph_repo, nodes=[], edges=edges)
-
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-        result = handler._load_edges()
-
-        graph_repo.list_edges_minimal.assert_called_once()
-        assert result == edges
-
-    def test_load_nodes_uses_custom_limit(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_load_nodes passes explicit limit parameter when provided.
-
-        When called with a limit argument, that limit should be forwarded
-        to the underlying repository method.
-        """
-        _configure_graph_repo(graph_repo, nodes=[], edges=[])
-
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-        handler._load_nodes(limit=100)
-
-        graph_repo.list_nodes_minimal.assert_called_once_with(limit=100)
-
-    def test_load_nodes_uses_default_limit(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_load_nodes uses self._node_limit when no explicit limit is given.
-
-        The default node limit should come from BatchingSettings.
-        """
-        _configure_graph_repo(graph_repo, nodes=[], edges=[])
-
+        """The plain listings take the limits; the scope is applied to what they return."""
+        repo = MagicMock(spec=["list_nodes", "list_edges", "list_templates", "own_session"])
+        nodes = [
+            make_node("n1", "Alice", template_id="person", source_id="src1"),
+            make_node("n2", "Acme", template_id="company", source_id="src1"),
+            make_node("n3", "Bob", template_id="person", source_id="src2"),
+        ]
+        repo.list_nodes.return_value = nodes
+        repo.list_edges.return_value = [make_edge("e1", "n1", "n2")]
+        repo.list_templates.return_value = [
+            SimpleNamespace(id="person", name="Person"),
+            SimpleNamespace(id="company", name="Company"),
+        ]
+        repo.own_session.return_value.__enter__.return_value = repo
         handler = _make_handler(
-            graph_repo, search_repo, analytics_service, settings, node_limit=5000
-        )
-        handler._load_nodes()
-
-        graph_repo.list_nodes_minimal.assert_called_once_with(limit=5000)
-
-    def test_build_template_name_map(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_build_template_name_map resolves template IDs to lowercase names.
-
-        Each unique template_id in the node list should be looked up via
-        graph.get_template, and the result name lowercased.
-        """
-        nodes = [
-            make_node("n1", "Alice", template_id="person_tmpl"),
-            make_node("n2", "Acme", template_id="company_tmpl"),
-            make_node("n3", "Bob", template_id="person_tmpl"),  # Duplicate template
-        ]
-
-        graph_repo.get_template.side_effect = lambda tid: (
-            SimpleNamespace(name="Person")
-            if tid == "person_tmpl"
-            else SimpleNamespace(name="Company")
+            repo, search_repo, analytics_service, settings, node_limit=5000, edge_limit=9000
         )
 
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-        name_map = handler._build_template_name_map(nodes)
+        result = await handler.analyze_graph_structure(template_ids=["person"], source_ids=["src1"])
 
-        assert name_map["person_tmpl"] == "person"
-        assert name_map["company_tmpl"] == "company"
-
-    def test_build_template_name_map_handles_lookup_failure(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_build_template_name_map skips templates that fail to look up.
-
-        If get_template raises an exception for a template_id, that entry
-        should be silently omitted from the map.
-        """
-        nodes = [make_node("n1", "Alice", template_id="broken_tmpl")]
-        graph_repo.get_template.side_effect = RuntimeError("DB error")
-
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-        name_map = handler._build_template_name_map(nodes)
-
-        assert "broken_tmpl" not in name_map
-
-    def test_build_template_name_map_skips_empty_template_ids(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_build_template_name_map ignores nodes with empty/None template_id.
-
-        Nodes with no template_id should not trigger a template lookup.
-        """
-        nodes = [
-            make_node("n1", "Alice", template_id=""),
-            make_node("n2", "Bob", template_id="person"),
-        ]
-        graph_repo.get_template.return_value = SimpleNamespace(name="Person")
-
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-        name_map = handler._build_template_name_map(nodes)
-
-        assert "" not in name_map
-        assert "person" in name_map
-
-    def test_matches_template_exact_match(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_matches_template returns True for exact template_id match.
-
-        An exact match between the filter tid and the node's template_id
-        should return True.
-        """
-        node = make_node("n1", "Alice", template_id="person")
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-
-        assert handler._matches_template(node, ["person"]) is True
-
-    def test_matches_template_partial_tid_in_node(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_matches_template returns True when tid is a substring of node template.
-
-        ``"per"`` should match a node with template_id ``"person"``.
-        """
-        node = make_node("n1", "Alice", template_id="person")
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-
-        assert handler._matches_template(node, ["per"]) is True
-
-    def test_matches_template_partial_node_in_tid(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_matches_template returns True when node template is substring of tid.
-
-        A node with template_id ``"per"`` should match filter ``"person"``.
-        """
-        node = make_node("n1", "Alice", template_id="per")
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-
-        assert handler._matches_template(node, ["person"]) is True
-
-    def test_matches_template_case_insensitive(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_matches_template is case-insensitive.
-
-        ``"PERSON"`` should match template_id ``"person"``.
-        """
-        node = make_node("n1", "Alice", template_id="person")
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-
-        assert handler._matches_template(node, ["PERSON"]) is True
-
-    def test_matches_template_by_name_map(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_matches_template matches against resolved template name.
-
-        When a template_name_map is provided, the filter is also checked
-        against the human-readable name.
-        """
-        # Node has UUID-like template_id, but the resolved name is "Person"
-        node = make_node("n1", "Alice", template_id="abc-123-uuid")
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-
-        name_map = {"abc-123-uuid": "person"}
-        assert handler._matches_template(node, ["person"], template_name_map=name_map) is True
-
-    def test_matches_template_no_match(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_matches_template returns False when nothing matches.
-
-        When neither the template_id nor the resolved name matches any
-        filter entry, the method should return False.
-        """
-        node = make_node("n1", "Alice", template_id="person")
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-
-        assert handler._matches_template(node, ["organization"]) is False
-
-    def test_matches_template_empty_template_id(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-        analytics_service: MagicMock,
-        settings: EngineSettings,
-    ) -> None:
-        """_matches_template handles node with empty template_id gracefully.
-
-        A node with no template_id should not match any filter unless
-        the filter also contains an empty string.
-        """
-        node = make_node("n1", "Alice", template_id="")
-        handler = _make_handler(graph_repo, search_repo, analytics_service, settings)
-
-        # Empty template_id: "" in "person" is True due to Python substring semantics
-        # The handler does `tid_lower in node_template_lower or node_template_lower in tid_lower`
-        # "" in "person" is True, so this actually matches
-        assert handler._matches_template(node, ["person"]) is True
+        repo.list_nodes.assert_called_once_with(limit=5000, minimal=True)
+        repo.list_edges.assert_called_once_with(limit=9000, minimal=True)
+        assert result["statistics"]["node_count"] == 1
+        assert result["statistics"]["edge_count"] == 0
 
 
 # ===========================================================================

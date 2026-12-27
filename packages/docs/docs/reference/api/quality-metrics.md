@@ -147,7 +147,7 @@ appear only inside `quality_metrics`.
 | Field | Type | Description |
 |-------|------|-------------|
 | `llm_chunks_truncated` | int | Chunks where the LLM hit its token cap and stopped mid-response. Some content was extracted; some was lost. Drives the `length` finish-reason. |
-| `llm_chunks_aborted_by_loop` | int | Chunks where the streaming loop detector aborted the LLM (degenerate repetition, out-of-bounds indices, runaway entity counts). |
+| `llm_chunks_aborted_by_loop` | int | Chunks whose answer was stopped early because it repeated itself. |
 | `llm_chunks_zero_yield` | int | Chunk groups whose kept extraction output held no entity at all. |
 | `llm_chunks_rescued_by_fallback` | int | Chunk groups whose kept output came from a rung of the decode-fallback ladder rather than the first attempt. |
 | `llm_chunks_timed_out` | int | Chunks abandoned after exceeding the per-call wall-clock timeout. |

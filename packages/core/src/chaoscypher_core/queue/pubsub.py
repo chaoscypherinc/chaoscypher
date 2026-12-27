@@ -154,7 +154,7 @@ async def subscribe_chat_events(chat_id: str) -> AsyncIterator[dict[str, Any]]:
                         logger.warning(
                             "chat_event_decode_failed",
                             chat_id=chat_id,
-                            raw=raw_data[:200] if isinstance(raw_data, str) else repr(raw_data),
+                            raw_length=len(raw_data),
                         )
                         continue
 

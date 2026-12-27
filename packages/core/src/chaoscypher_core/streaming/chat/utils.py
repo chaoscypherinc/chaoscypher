@@ -28,6 +28,7 @@ from chaoscypher_core.services.workflows.tools.engine.executor import ToolExecut
 from chaoscypher_core.services.workflows.tools.engine.schema_registry import (
     get_essential_tool_schemas,
 )
+from chaoscypher_core.utils.llm_response import parse_json_object
 
 
 if TYPE_CHECKING:
@@ -43,9 +44,8 @@ logger = structlog.get_logger(__name__)
 class SharedEmbedder:
     """Marks a chat whose embedder is the process's shared one (``get_embedding_service``).
 
-    The Docker stack's chat worker (D2 of the 2026-10-24 memory design) uses it;
-    an Engine-based process (the CLI) passes its own provider, or None with
-    vector search off.
+    The Docker stack's chat worker uses it; an Engine-based process (the CLI)
+    passes its own provider. Both are None with vector search off.
     """
 
 
@@ -212,8 +212,10 @@ def setup_chat_providers(
         llm_queue, priority=interactive_priority
     )
 
-    # Initialize tool executor with optional source scope
-    scope = {"source_ids": source_ids} if source_ids else None
+    # The tools read the chat's own database, and only its sources when it has a scope
+    scope: dict[str, Any] = {"database_name": graph_manager.database_name}
+    if source_ids:
+        scope["source_ids"] = source_ids
 
     tool_executor = ToolExecutorService(
         graph_repository=graph_manager,
@@ -290,10 +292,10 @@ def select_tools(
 
 
 def parse_tool_arguments(
-    arguments_raw: str | dict[str, Any],
+    arguments_raw: str | dict[str, Any] | None,
     tool_name: str,
     chat_id: str,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Parse tool call arguments from string or dict.
 
     Args:
@@ -302,23 +304,19 @@ def parse_tool_arguments(
         chat_id: Chat ID for logging
 
     Returns:
-        Parsed arguments dictionary
+        Parsed arguments dictionary, None when the text is no JSON object: such a
+        call must be refused, not run without its arguments
 
     """
-    if isinstance(arguments_raw, str):
-        try:
-            parsed: dict[str, Any] = json.loads(arguments_raw)
-            return parsed
-        except json.JSONDecodeError:
-            logger.warning(
-                "chat_stream_tool_arguments_parse_failed",
-                chat_id=chat_id,
-                tool_name=tool_name,
-                arguments_raw=str(arguments_raw)[:200],
-            )
-            return {}
-    # isinstance(arguments_raw, dict) is always True here (union[str, dict] with str handled above)
-    return arguments_raw
+    arguments = parse_json_object(arguments_raw)
+    if arguments is None:
+        logger.warning(
+            "chat_stream_tool_arguments_parse_failed",
+            chat_id=chat_id,
+            tool_name=tool_name,
+            arguments_length=len(str(arguments_raw)),
+        )
+    return arguments
 
 
 __all__ = [

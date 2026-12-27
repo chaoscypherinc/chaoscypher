@@ -13,7 +13,7 @@ from chaoscypher_cortex.features.local_auth.bearer_throttle import (
     BEARER_BLOCK_SECONDS,
     BEARER_FAILURE_LIMIT,
     BEARER_FAILURE_WINDOW_SECONDS,
-    BearerFailureThrottle,
+    FailureThrottle,
 )
 
 
@@ -30,8 +30,8 @@ class _Clock:
         self.now += seconds
 
 
-def _throttle(clock: _Clock) -> BearerFailureThrottle:
-    return BearerFailureThrottle(clock=clock)
+def _throttle(clock: _Clock) -> FailureThrottle:
+    return FailureThrottle(clock=clock)
 
 
 def test_constants_match_the_agreed_policy() -> None:

@@ -36,6 +36,7 @@ from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.operations.queue_utils import (
     queue_import_analysis,
 )
+from chaoscypher_core.services.embedding_skips import SkippedText, tell_skipped
 from chaoscypher_core.services.events import event_bus
 from chaoscypher_core.services.sources import source_heartbeat
 from chaoscypher_core.services.stage_progress import StageName, StageProgress
@@ -89,8 +90,19 @@ async def _embed_unembedded_chunks(
 
     Returns:
         Number of chunks newly embedded in this call. Zero means either
-        nothing to do (all already embedded) or the source has no chunks.
+        nothing to do (all already embedded, or vector search is off) or the
+        source has no chunks.
     """
+    if indexing_service.embedding_service is None:
+        # Keyword-only: the chunks wait without a vector for
+        # ``rebuild-search --embed-missing``.
+        logger.info(
+            "embedding_skipped_vector_search_off",
+            source_id=source_id,
+            database_name=database_name,
+        )
+        return 0
+
     total = adapter.count_unembedded_chunks(source_id=source_id, database_name=database_name)
     if total == 0:
         logger.info(
@@ -123,7 +135,8 @@ async def _embed_unembedded_chunks(
     expected_dimensions: int | None = None
     source_row = adapter.get_source(source_id, database_name)
     if source_row is not None:
-        expected_dimensions = source_row.get("embedding_dimensions")
+        # 0: indexed with vector search off, so no first pass yet.
+        expected_dimensions = source_row.get("embedding_dimensions") or None
 
     # Wrap the embedding stage in StageProgress so the user-facing "when is
     # my source searchable?" indicator reflects real chunk-embedding progress.
@@ -131,6 +144,7 @@ async def _embed_unembedded_chunks(
     # ``processed`` toward it. Embedding runs wave-by-wave so peak memory is
     # bounded by ``wave_size`` chunks rather than the whole document.
     embedded_total = 0
+    skipped: list[SkippedText] = []  # marked embedded with their wave, so never tried again here
     dimensions_recorded = False
     async with StageProgress(
         storage=adapter,
@@ -174,6 +188,8 @@ async def _embed_unembedded_chunks(
                 progress_callback=progress_callback,
                 cancellation_check=cancellation_check,
                 expected_dimensions=expected_dimensions,
+                stamp=False,  # marked below, once the source's dimension is recorded
+                skipped=skipped,
             )
 
             # First-pass dim recording (Phase 7 audit-remediation P1 #7):
@@ -219,6 +235,7 @@ async def _embed_unembedded_chunks(
             embedded_total += count
             after_chunk_index = wave[-1]["chunk_index"]
 
+    tell_skipped(skipped, database_name=database_name)
     logger.info(
         "embedding_complete",
         source_id=source_id,
@@ -449,8 +466,12 @@ async def _run_embedding(
                 "embedding_model": indexing_service.settings.embedding.model,
             }
 
-        embedding_model = indexing_service.settings.embedding.model
-        embedding_dimensions = indexing_service.settings.search.vector_dimensions
+        # Vector search off: no model embedded it (what ``create_index`` answers).
+        keyword_only = indexing_service.embedding_service is None
+        embedding_model = "" if keyword_only else indexing_service.settings.embedding.model
+        embedding_dimensions = (
+            0 if keyword_only else indexing_service.settings.search.vector_dimensions
+        )
 
         # Mark indexing stage as complete
         adapter.complete_indexing(

@@ -13,15 +13,15 @@ either side crossing package boundaries.
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import structlog
 from pydantic import BaseModel, Field
 
-from chaoscypher_core.database.backup import backup_database
+from chaoscypher_core.database.backup import backup_database, restore_database
 from chaoscypher_core.database.engine import get_db_path
 from chaoscypher_core.exceptions import NotFoundError, ValidationError
+from chaoscypher_core.database.migrations.gate import serving_state
 from chaoscypher_core.database.migrations.runner import (
     current_revision,
     ensure_stamped,
@@ -31,6 +31,8 @@ from chaoscypher_core.database.migrations.runner import (
 )
 from chaoscypher_core.database.migrations.startup import (
     build_if_new,
+    restoring,
+    settle_interrupted_restore,
     settle_nothing_pending,
     upgrade_lock,
 )
@@ -90,6 +92,13 @@ class PendingMigrationsResponse(BaseModel):
         default=False,
         description="True if a silently auto-applied migration changed data.",
     )
+    put_back: bool = Field(
+        default=False,
+        description=(
+            "True when a person restored a backup from before the pending migrations: "
+            "the app waits for the older version, or for the person to upgrade again."
+        ),
+    )
     first_build: bool = Field(
         default=False,
         description=(
@@ -129,7 +138,7 @@ class UpgradeService:
 
     def pending(self) -> PendingMigrationsResponse:
         """Return upgrade state and the list of unapplied migrations."""
-        state = get_upgrade_state(self.db_path)
+        state = serving_state(self.db_path)
         revisions = pending_revisions(self.db_path)
         infos = [read_migration_info(r) for r in revisions]
         first_build = bool(revisions) and is_first_build(self.db_path)
@@ -148,6 +157,7 @@ class UpgradeService:
             last_backup=state.last_backup,
             last_applied=state.last_applied,
             data_changing=state.data_changing,
+            put_back=state.put_back,
             first_build=first_build,
         )
 
@@ -161,6 +171,7 @@ class UpgradeService:
         A pre-Alembic one is stamped at the baseline first, as at startup.
         """
         with upgrade_lock(self.db_path):
+            settle_interrupted_restore(self.db_path)
             revisions = pending_revisions(self.db_path)
             if build_if_new(self.db_path):
                 logger.info("upgrade_built_new_database", revisions=revisions)
@@ -203,6 +214,7 @@ class UpgradeService:
                 message=state.message,
                 last_applied=state.last_applied,
                 data_changing=state.data_changing,
+                put_back=state.put_back,
             )
 
         upgrade_to_head(self.db_path)
@@ -237,7 +249,11 @@ class UpgradeService:
         )
 
     def rollback(self) -> RollbackResponse:
-        """Restore the database from the pre-upgrade backup.
+        """Restore the database from the pre-upgrade backup, and keep it there.
+
+        It stays blocked afterwards (``put_back``): the next start of this version
+        would otherwise apply the same upgrade again. The older version, once it
+        runs, clears the block.
 
         Raises:
             ValidationError: If no pre-upgrade backup is recorded (mapped
@@ -254,23 +270,12 @@ class UpgradeService:
         if not backup_path.exists():
             raise NotFoundError("Backup", str(backup_path))
 
-        # The app runs app.db in WAL mode. Before overwriting it we must
-        # dispose cached engines and delete the post-upgrade ``.db-wal`` /
-        # ``.db-shm`` sidecars — otherwise the next connection replays those
-        # stale frames onto the just-restored backup (SQLite restore
-        # corruption). Mirrors ``services/backup.py`` restore.
-        self._reset_database_files()
-
-        # Copy backup over the live DB file. The upgrade gate should
-        # already be keeping workers out; if not, SQLite's file lock
-        # will surface any lingering writers as an error.
-        shutil.copy2(backup_path, self.db_path)
-
-        # Dispose again so subsequent connections re-open the restored file.
-        self._dispose_engines("after_rollback")
+        # The upgrade gate should already be keeping workers out; a writer that
+        # got past it is waited for, and an interrupted copy changes nothing.
+        with restoring(self.db_path):
+            restore_database(backup_path, self.db_path)
 
         rev = current_revision(self.db_path)
-        clear_upgrade_state(self.db_path)
         logger.warning(
             "upgrade_rolled_back",
             restored_from=str(backup_path),
@@ -280,30 +285,6 @@ class UpgradeService:
             restored_from=str(backup_path),
             revision=rev,
         )
-
-    def _reset_database_files(self) -> None:
-        """Dispose cached engines and remove WAL/SHM sidecars before overwriting app.db.
-
-        WAL mode means a leftover ``.db-wal`` would replay onto a freshly
-        restored file (corruption); cached engines would otherwise keep stale
-        pooled connections (and hold the sidecars open on Windows).
-        """
-        self._dispose_engines("before_overwrite")
-        for suffix in (".db-wal", ".db-shm"):
-            sidecar = self.db_path.with_suffix(suffix)
-            if sidecar.exists():
-                sidecar.unlink()
-                logger.info("wal_file_removed_before_rollback", path=str(sidecar))
-
-    @staticmethod
-    def _dispose_engines(when: str) -> None:
-        """Invalidate cached SQLAlchemy engines so new connections re-open clean."""
-        try:
-            from chaoscypher_core.adapters.sqlite.engine import dispose_all_engines
-
-            dispose_all_engines()
-        except Exception:
-            logger.debug("engine_invalidation_skipped", when=when)
 
 
 __all__ = [

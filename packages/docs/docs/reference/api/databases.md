@@ -125,6 +125,7 @@ curl -X PATCH http://localhost/api/v1/databases/current \
 | Status | Condition | Error Code |
 |--------|-----------|------------|
 | `404` | Target database does not exist | `NOT_FOUND` |
+| `409` | Target database waits on an upgrade; the message says what to do. The app stays on the database it was on | `INVALID_STATE` |
 
 ```json
 {

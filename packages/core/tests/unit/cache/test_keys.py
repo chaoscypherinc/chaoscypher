@@ -124,11 +124,20 @@ def test_model_build_decoding_and_tools_each_change_the_key() -> None:
         {"seed": 43},
         {"temperature": 0.3},
         {"num_ctx": 8192},
+        {"num_batch": 512},
         {"max_tokens": 100},
         {"thinking": True},
         {"repeat_penalty": 1.15},
     ):
         assert completion_key(_BUILD, _msgs(), _dec(**change), None) != base, change
+
+
+def test_a_call_without_a_batch_size_keeps_the_key_it_had() -> None:
+    """A cloud provider takes none: its stored answers and recorded replays stay found."""
+    assert (
+        completion_key(_BUILD, _msgs(), _DEC, None)
+        == "9d5c76f57e7189485c2be5c034c63f78f08ccef19ff389a3dcccaa67f5ec0803"  # pragma: allowlist secret
+    )
 
 
 def test_keys_are_sha256_hex() -> None:

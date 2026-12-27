@@ -42,7 +42,8 @@ class RawEntity(BaseModel):
     ordinal position.
     """
 
-    model_config = ConfigDict(extra="allow")
+    # The error is logged and stored: it names the field, never the document's text.
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
     name: str = Field(..., description="Entity name as parsed from the E| line.")
     type: str = Field(..., description="Entity type (template name or 'UNKNOWN').")
@@ -66,7 +67,8 @@ class RawRelationship(BaseModel):
     they are remapped to global indices by ``aggregate_chunk_results``.
     """
 
-    model_config = ConfigDict(extra="allow")
+    # The error is logged and stored: it names the field, never the document's text.
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
     source: int = Field(..., ge=0, description="Chunk-local 0-based source entity index.")
     target: int = Field(..., ge=0, description="Chunk-local 0-based target entity index.")
@@ -76,14 +78,6 @@ class RawRelationship(BaseModel):
     sent_ref: str = Field(..., description="Sentence reference like 'S3' or 'S2-S5'.")
     # Added by chunk_extraction_service before persistence.
     chunk_index: int | None = Field(default=None, ge=0)
-
-
-def _truncate(payload: Any, *, limit: int = 500) -> str:
-    """Render *payload* as a short string suitable for log lines."""
-    text = repr(payload)
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3] + "..."
 
 
 def validate_raw_entities(
@@ -127,7 +121,6 @@ def validate_raw_entities(
                 stage=stage,
                 kind="entity",
                 index=index,
-                payload=_truncate(item),
                 error_type=type(exc).__name__,
                 error_message=str(exc),
             )
@@ -170,7 +163,6 @@ def validate_raw_relationships(
                 stage=stage,
                 kind="relationship",
                 index=index,
-                payload=_truncate(item),
                 error_type=type(exc).__name__,
                 error_message=str(exc),
             )

@@ -15,6 +15,7 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { TRIGGERS_QUERY_KEY } from './useTriggers';
 import {
   workflowsApi,
   type Workflow,
@@ -67,6 +68,8 @@ export function useDeleteWorkflow() {
     mutationFn: (workflowId: string) => workflowsApi.delete(workflowId),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: WORKFLOWS_QUERY_KEY });
+      // Its triggers went with it.
+      void qc.invalidateQueries({ queryKey: TRIGGERS_QUERY_KEY });
     },
   });
 }

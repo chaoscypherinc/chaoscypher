@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_core.services.embedding_skips import tell_skipped
 from chaoscypher_core.services.events import event_bus
 
 
@@ -77,6 +78,11 @@ async def handle_rebuild_search_indexes(
             )
         else:
             result = search_service.rebuild_indexes()
+
+        # The rows carry names: told and counted here, never logged or kept with the task.
+        skipped = result.pop("skipped_texts", [])
+        result["skipped_too_long"] = len(skipped)
+        tell_skipped(skipped)
 
         logger.info(
             "rebuild_search_indexes_completed",

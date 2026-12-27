@@ -6,13 +6,14 @@
 import json
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
+from chaoscypher_cli.utils.console import CommandConsole, print_json
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()
@@ -107,7 +108,7 @@ def analyze(
             continue
 
         # Get domain-specific quality config
-        quality_config = get_quality_config(source_domain, ctx.database_name)
+        quality_config = get_quality_config(source_domain, ctx)
 
         # Score the source
         scorer = QualityScorer(quality_config)
@@ -145,7 +146,7 @@ def analyze(
             total_relationship_quality += score.avg_relationship_quality
             count_with_relationships += 1
 
-    if not results:
+    if not results and not output_json:
         console.print("[yellow]No sources found matching criteria[/yellow]")
         return
 
@@ -159,7 +160,7 @@ def analyze(
 
     # Calculate averages
     total_score_sum = sum(r["total_score"] for r in results)
-    avg_score = total_score_sum / len(results)
+    avg_score = total_score_sum / len(results) if results else 0.0
     avg_entity_quality = total_entity_quality / count_with_entities if count_with_entities else 0.0
     avg_relationship_quality = (
         total_relationship_quality / count_with_relationships if count_with_relationships else 0.0
@@ -174,7 +175,7 @@ def analyze(
             "avg_entity_quality": round(avg_entity_quality, 2),
             "avg_relationship_quality": round(avg_relationship_quality, 2),
         }
-        console.print_json(json.dumps(output))
+        print_json(json.dumps(output, indent=2))
         return
 
     # Summary
@@ -216,8 +217,8 @@ def analyze(
             low_qual_indicator = " [red]*[/red]"
 
         table.add_row(
-            r["title"][:30],
-            r["domain"] or "-",
+            escape(r["title"][:30]),
+            escape(r["domain"] or "-"),
             str(r["entity_count"]) + low_qual_indicator,
             str(r["relationship_count"]),
             f"[{score_color}]{r['total_score']:.0f}[/{score_color}]",

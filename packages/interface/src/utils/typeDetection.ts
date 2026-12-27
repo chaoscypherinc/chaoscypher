@@ -87,6 +87,7 @@ export function detectValueType(value: unknown): ValueType {
     // Date (ISO format)
     if (ISO_DATE_PATTERN.test(trimmed)) {
       // Verify it's a valid date
+      // eslint-disable-next-line no-restricted-syntax -- text a person typed
       const date = new Date(trimmed);
       if (!isNaN(date.getTime())) {
         return 'date';
@@ -105,4 +106,3 @@ export function detectValueType(value: unknown): ValueType {
   // Fallback
   return 'text';
 }
-

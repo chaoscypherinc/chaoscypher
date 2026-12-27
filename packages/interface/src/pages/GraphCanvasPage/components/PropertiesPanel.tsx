@@ -21,6 +21,7 @@ import { Overlays } from '../../../theme/overlays';
 import type { GraphNodeData, GraphEdgeData, NodeAttributes, EdgeAttributes } from '../types';
 import { isSourceGroupNode, isUnresolvedBucketNode } from '../types';
 import { unresolvedBucketLabel } from '../utils/unresolvedBucket';
+import type { Edits } from '../../../services/api/edits';
 import type { SourceGroupState } from '../hooks/useSourceGroups';
 import { useNodePropertyState } from '../hooks/useNodePropertyState';
 import NodePropertiesForm from './NodePropertiesForm';
@@ -34,7 +35,8 @@ interface PropertiesPanelProps {
   selectedNodeData: GraphNodeData | null;
   selectedEdgeId: string | null;
   selectedEdgeData: GraphEdgeData | null;
-  onNodeUpdate: (nodeId: string, updates: { label?: string; properties?: Record<string, unknown> }) => void;
+  /** Save a node's edits; resolves to whether they were saved. */
+  onNodeUpdate: (nodeId: string, edits: Edits) => Promise<boolean>;
   onNodeDelete: (nodeId: string) => void;
   onEdgeDelete: (edgeId: string) => void;
   /** Get source group state for a given node */
@@ -74,13 +76,10 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   const [confirmDeleteNode, setConfirmDeleteNode] = useState(false);
   const [confirmDeleteEdge, setConfirmDeleteEdge] = useState(false);
 
-  const handleSaveNode = () => {
+  const handleSaveNode = async () => {
     if (!selectedNodeId) return;
-    onNodeUpdate(selectedNodeId, {
-      label: nodeState.nodeTitle,
-      properties: nodeState.nodeProperties,
-    });
-    nodeState.clearChanges();
+    const sent = nodeState.edits;
+    if (await onNodeUpdate(selectedNodeId, sent)) nodeState.markSaved(selectedNodeId, sent);
   };
 
   const handleConfirmDeleteNode = () => {
@@ -137,6 +136,7 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
             <SourceGroupProperties
               nodeId={selectedNodeId}
               nodeData={selectedNodeData}
+              group={getNodeSourceGroup?.(selectedNodeId)}
               onToggleSourceGroup={onToggleSourceGroup}
               onNavigate={onNavigate}
             />
@@ -166,7 +166,6 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
               onAddTag={nodeState.handleAddTag}
               onDeleteTag={nodeState.handleDeleteTag}
               hasChanges={nodeState.hasChanges}
-              onMarkChanged={nodeState.markChanged}
               template={nodeState.template}
               loadingTemplate={nodeState.loadingTemplate}
               onSave={handleSaveNode}

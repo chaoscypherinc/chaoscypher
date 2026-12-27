@@ -16,18 +16,27 @@ from chaoscypher_core.utils.id import generate_hex_id
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from sqlmodel import Session
 
 FORGET = "forget"
 
 
-def count_forgotten(session: Session, database_name: str, since: str) -> int:
-    """How many memories were forgotten in ``database_name`` on or after ``since`` (ISO date)."""
+def count_forgotten(
+    session: Session, database_name: str, since: str, scopes: Collection[str] | None = None
+) -> int:
+    """How many memories were forgotten in ``database_name`` on or after ``since`` (ISO date).
+
+    ``scopes`` counts the memories filed under one of them only; None counts every one.
+    """
     statement = select(func.count()).where(
         MemoryAuditRow.database_name == database_name,
         MemoryAuditRow.action == FORGET,
         col(MemoryAuditRow.at) >= since,
     )
+    if scopes is not None:
+        statement = statement.where(col(MemoryAuditRow.scope).in_(sorted(scopes)))
     return int(session.exec(statement).one())
 
 

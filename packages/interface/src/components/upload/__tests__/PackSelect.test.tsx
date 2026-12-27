@@ -13,7 +13,7 @@ const DOMAINS: ExtractionDomain[] = [
   { name: 'generic', description: 'The floor', builtin: true, role: 'floor', prompt_tokens: 1000 },
   { name: 'historical', description: 'History', builtin: true, role: 'pack', icon: 'HistoryEdu', prompt_tokens: 300 },
   { name: 'literary', description: 'Fiction', builtin: true, role: 'pack', icon: 'MenuBook', prompt_tokens: 400 },
-  { name: 'genomics', description: 'Genes', builtin: false, role: 'pack', prompt_tokens: 15000 },
+  { name: 'genomics', description: 'Genes', builtin: false, role: 'pack', prompt_tokens: 18000 },
 ];
 
 function renderSelect(props: Partial<Parameters<typeof PackSelect>[0]> = {}) {
@@ -51,6 +51,12 @@ describe('<PackSelect />', () => {
     expect(screen.getByTestId('pack-select-helper')).toHaveTextContent('Floor + Literary + Historical');
   });
 
+  it('counts the prompt once: the floor (a whole prompt), the packs and the chunk group', () => {
+    renderSelect();
+    // 1000 + 400 + 300 for the prompt, 1 × (100 + 1000) for the group, of 20000
+    expect(screen.getByTestId('pack-select-helper')).toHaveTextContent('~2.8k tokens (14%)');
+  });
+
   it('emits packs: [] when cleared (the floor alone)', () => {
     const onChange = renderSelect();
     // the clear button shows once the input has focus
@@ -82,6 +88,25 @@ describe('<PackSelect />', () => {
   it('warns when the selection would overflow the context window', () => {
     renderSelect({ value: ['genomics'] });
     expect(screen.getByTitle('Exceeds the context window')).toBeInTheDocument();
+  });
+
+  it('says which setting of a chosen pack is ignored', () => {
+    const warning = "extraction_limits 'max_degree' is not a setting: it is ignored";
+    const availableDomains = DOMAINS.map((d) =>
+      d.name === 'genomics' ? { ...d, warnings: [warning] } : d,
+    );
+    renderSelect({ value: ['genomics'], availableDomains });
+    expect(screen.getByText(`Genomics: ${warning}`)).toBeInTheDocument();
+  });
+
+  it('marks a pack with an ignored setting in the list', () => {
+    const availableDomains = DOMAINS.map((d) =>
+      d.name === 'genomics' ? { ...d, warnings: ['x is ignored'] } : d,
+    );
+    renderSelect({ value: ['literary'], availableDomains });
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: /packs/i }));
+    const listbox = screen.getByRole('listbox');
+    expect(within(listbox).getAllByTitle('x is ignored')).toHaveLength(1);
   });
 
   it('at upload, auto leaves the choice to detection and renders no picker', () => {

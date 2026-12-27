@@ -112,35 +112,19 @@ describe('dataApi.export', () => {
       '/exports',
       {},
       expect.objectContaining({
-        params: expect.objectContaining({
+        // Exactly these: the endpoint ignores a parameter it does not know (it did so
+        // with include_lenses, a choice the export dialog offered in vain).
+        params: {
           include_templates: true,
           include_knowledge: true,
-          include_lenses: true,
           include_workflows: true,
           include_sources: true,
           include_embeddings: false,
-        }),
+        },
       }),
     );
     expect(blob).toBeInstanceOf(Blob);
     expect(blob.type).toBe('application/zip');
-  });
-
-  it('includes lens_id in params when lensId option is provided', async () => {
-    mockPost.mockResolvedValueOnce(makeTaskQueuedResponse('task-2'));
-    mockGet
-      .mockResolvedValueOnce(makeStatusResponse('completed'))
-      .mockResolvedValueOnce(makeResultResponse(FAKE_BASE64));
-
-    await runWithTimers(() => dataApi.export({ lensId: 'lens-abc' }));
-
-    expect(mockPost).toHaveBeenCalledWith(
-      '/exports',
-      {},
-      expect.objectContaining({
-        params: expect.objectContaining({ lens_id: 'lens-abc' }),
-      }),
-    );
   });
 
   it('respects explicit options (includeEmbeddings true, includeTemplates false)', async () => {
@@ -230,6 +214,24 @@ describe('dataApi.export', () => {
 
     expect(mockGet).toHaveBeenNthCalledWith(1, '/queue/tasks/task-urls', expect.any(Object));
     expect(mockGet).toHaveBeenNthCalledWith(2, '/queue/tasks/task-urls/result', expect.any(Object));
+  });
+
+  it('hands on what the package had to leave out, and stays quiet for a complete one', async () => {
+    const onWarnings = vi.fn();
+    const exportWith = async (warnings: string[]) => {
+      const response = makeResultResponse(FAKE_BASE64);
+      Object.assign(response.data.result, { warnings });
+      mockPost.mockResolvedValueOnce(makeTaskQueuedResponse('task-w'));
+      mockGet.mockResolvedValueOnce(makeStatusResponse('completed')).mockResolvedValueOnce(response);
+      return runWithTimers(() => dataApi.export({}, undefined, onWarnings));
+    };
+
+    await exportWith([]);
+    expect(onWarnings).not.toHaveBeenCalled();
+
+    const blob = await exportWith(['triggers could not be read']);
+    expect(onWarnings).toHaveBeenCalledExactlyOnceWith(['triggers could not be read']);
+    expect(blob).toBeInstanceOf(Blob);
   });
 });
 

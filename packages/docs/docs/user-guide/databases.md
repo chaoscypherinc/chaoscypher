@@ -1,15 +1,18 @@
 ---
 id: databases
 title: Databases
-description: Manage multiple isolated Chaos Cypher databases — each is a self-contained workspace with its own knowledge graph, sources, chat history, search indices, and config.
+description: Manage multiple isolated Chaos Cypher databases — each is a self-contained workspace with its own knowledge graph, sources, chat history and search indices.
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 
 # Databases
 
-Chaos Cypher supports multiple isolated databases, each containing its own sources, knowledge graph, chat history, search indexes, and configuration.
+Chaos Cypher supports multiple isolated databases, each containing its own sources, knowledge graph, chat history and search indexes. The settings are shared: one `settings.yaml` serves all databases.
+
+<CallingTheApi />
 
 ## Multi-Database Architecture
 
@@ -17,7 +20,10 @@ Each database is a self-contained directory with:
 
 ```
 databases/{name}/
-└── app.db          # All data: sources, chats, workflows, graph, search indices (SQLite default)
+├── app.db          # Sources, chats, workflows, graph, search indices (SQLite default)
+├── sources/        # The files you uploaded
+├── images/         # Page images made from them
+└── backups/        # The copies made before an upgrade
 ```
 
 :::tip
@@ -65,7 +71,7 @@ chaoscypher db list
 
 
 ```bash
-curl http://localhost:8080/api/v1/databases
+curl http://localhost/api/v1/databases
 ```
 
 </TabItem>
@@ -80,7 +86,7 @@ Check which database is active:
 <TabItem value="web-ui" label="Web UI">
 
 
-The current database name is displayed in the header/navigation bar. You can also quickly switch databases from the sidebar dropdown without navigating to the Settings page.
+The current database name is shown in the header. You can also switch databases there, without opening the Settings page.
 
 </TabItem>
 <TabItem value="cli" label="CLI">
@@ -95,7 +101,7 @@ chaoscypher db current
 
 
 ```bash
-curl http://localhost:8080/api/v1/databases/current
+curl http://localhost/api/v1/databases/current
 ```
 
 </TabItem>
@@ -151,7 +157,7 @@ with Engine("./data/databases/research-project") as engine:
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/databases \
+curl -X POST http://localhost/api/v1/databases \
   -H "Content-Type: application/json" \
   -d '{"name": "research-project"}'
 ```
@@ -160,7 +166,7 @@ curl -X POST http://localhost:8080/api/v1/databases \
 </Tabs>
 
 
-New databases are automatically initialized with the required directory structure and a fresh database.
+A new database starts with the built-in templates and is otherwise empty. Opening a database for writing puts back any built-in template that is missing.
 
 ### Switch Database
 
@@ -169,6 +175,8 @@ New databases are automatically initialized with the required directory structur
 
 
 Click a database name in the **Database** selector on the **Settings** page to switch to it. The UI refreshes to load the new context.
+
+Work that is already queued (an import, a commit, a bulk edit) finishes in the database it was started in, also after you switch.
 
 </TabItem>
 <TabItem value="cli" label="CLI">
@@ -183,7 +191,7 @@ chaoscypher db switch research-project
 
 
 ```bash
-curl -X PATCH http://localhost:8080/api/v1/databases/current \
+curl -X PATCH http://localhost/api/v1/databases/current \
   -H "Content-Type: application/json" \
   -d '{"name": "research-project"}'
 ```
@@ -194,7 +202,7 @@ curl -X PATCH http://localhost:8080/api/v1/databases/current \
 
 :::note
 
-After switching databases, the web UI refreshes to load the new context. All subsequent API calls operate on the new database.
+After switching databases, the web UI refreshes to load the new context. All subsequent API calls operate on the new database. So do MCP calls to the running server: a call, an upload or a site import begun before the switch finishes on the database it began on, and a call after it reads and writes the new one. Linking of remembered text to the graph stops with the switch; it goes on when an MCP client next connects while that database is active.
 
 :::
 
@@ -223,7 +231,7 @@ chaoscypher db delete research-project --yes
 
 
 ```bash
-curl -X DELETE http://localhost:8080/api/v1/databases/research-project
+curl -X DELETE http://localhost/api/v1/databases/research-project
 ```
 
 </TabItem>
@@ -256,12 +264,12 @@ curl -X DELETE http://localhost:8080/api/v1/databases/research-project
 Chaos Cypher includes built-in database backup and restore from the **Settings** > **Backup** tab:
 
 - **Create backups** — Snapshot the current database to a timestamped backup file
-- **Scheduled backups** — Configure automatic backups on a schedule (these cover the active database only; see [Backup & Restore](../getting-started/backup-restore.md#worked-example-cron-backup-with-retention))
-- **Restore** — Restore a database from a previous backup
+- **Scheduled backups** — Configure automatic backups on a schedule (these cover every database; see [Backup & Restore](../getting-started/backup-restore.md#worked-example-cron-backup-with-retention))
+- **Restore** — Restore the active database from one of its backups
 - **Download** — Download backup files for offline storage
 - **Manage** — View, download, or delete existing backups
 
-Backups capture the full database state including sources, knowledge graph, chat history, and search indexes.
+A backup is a copy of `app.db`: sources with their text, knowledge graph, chat history and search indexes. It does not contain the files you uploaded, so keep your own copies.
 
 ## Use Cases
 

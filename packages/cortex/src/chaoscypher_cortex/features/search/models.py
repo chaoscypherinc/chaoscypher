@@ -106,6 +106,15 @@ class QueuedRebuildResponse(BaseModel):
     message: str = "Embedding regeneration and index rebuild queued"
 
 
+class SkippedEmbedding(BaseModel):
+    """A node left without a vector: its text is longer than the embedding model may read."""
+
+    node_id: str
+    label: str = Field(description="The node's name, cut short when long")
+    characters: int = Field(description="Length of the text to embed")
+    reason: str = Field(description="What it does not fit, and what helps")
+
+
 class GenerateEmbeddingsResponse(BaseModel):
     """Response from generating embeddings."""
 
@@ -113,6 +122,9 @@ class GenerateEmbeddingsResponse(BaseModel):
     total_nodes: int
     processed_count: int
     message: str
+    skipped: list[SkippedEmbedding] = Field(
+        default_factory=list, description="Nodes whose text is too long for the model"
+    )
 
 
 class IndexStatusResponse(BaseModel):

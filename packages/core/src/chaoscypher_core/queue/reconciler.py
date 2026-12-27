@@ -4,19 +4,22 @@
 """Queue self-healing reconciler.
 
 Scans queue:{queue}:running for orphan or abandoned task IDs and
-recovers them per handler policy. The classification matrix (orphan /
+recovers them per handler policy, then looks for queued tasks that sit in
+neither set. The classification matrix (orphan /
 timed-out / healthy / abandoned) and its rationale live in
 :func:`reconcile_queue`'s docstring below.
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import structlog
 
+from chaoscypher_core.queue.client import task_priority
 from chaoscypher_core.queue.utils import iso_now as _iso_now
 from chaoscypher_core.utils.id import generate_id
 
@@ -33,6 +36,14 @@ _UNLOCK_IF_OWNER = (
     "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
 )
 
+# The stranded sweep reads every task hash, so it runs at most this often per
+# queue however many callers reconcile.
+_STRANDED_SWEEP_SECONDS = 60
+
+# How long a queued task must be seen in neither set before it is requeued. The
+# worker's claim takes a few round trips; this is far longer.
+_STRANDED_GRACE_SECONDS = 30
+
 
 @dataclass
 class ReconcileStats:
@@ -46,21 +57,30 @@ class ReconcileStats:
         failed_unrecoverable: Tasks abandoned by a crashed worker that
             were marked failed (retry_on_crash=False or attempts
             exhausted).
+        recovered_stranded: Queued tasks found in neither the pending nor
+            the running set that were put back into pending.
     """
 
     recovered_orphans: int = 0
     recovered_crashed: int = 0
     failed_unrecoverable: int = 0
+    recovered_stranded: int = 0
 
     def total(self) -> int:
         """Total number of tasks acted on in this pass."""
-        return self.recovered_orphans + self.recovered_crashed + self.failed_unrecoverable
+        return (
+            self.recovered_orphans
+            + self.recovered_crashed
+            + self.failed_unrecoverable
+            + self.recovered_stranded
+        )
 
     def merge(self, other: ReconcileStats) -> None:
         """Accumulate counts from another ReconcileStats into this one."""
         self.recovered_orphans += other.recovered_orphans
         self.recovered_crashed += other.recovered_crashed
         self.failed_unrecoverable += other.failed_unrecoverable
+        self.recovered_stranded += other.recovered_stranded
 
     def to_dict(self) -> dict[str, int]:
         """Serialize for JSON API responses and Valkey persistence."""
@@ -68,6 +88,7 @@ class ReconcileStats:
             "recovered_orphans": self.recovered_orphans,
             "recovered_crashed": self.recovered_crashed,
             "failed_unrecoverable": self.failed_unrecoverable,
+            "recovered_stranded": self.recovered_stranded,
         }
 
 
@@ -104,7 +125,7 @@ async def reconcile_queue(
     max_tries: int = 5,
     timeout_seconds: int | None = None,
 ) -> ReconcileStats:
-    """Run one reconciliation pass over a queue's running set.
+    """Run one reconciliation pass over a queue's running set and its lost tasks.
 
     For each task ID in queue:{queue}:running, classify as:
 
@@ -114,6 +135,9 @@ async def reconcile_queue(
       the heartbeat firing while the actual work stalls)
     - healthy: hash present AND heartbeat present AND not timed out -> skip
     - abandoned: hash present but heartbeat missing -> recover per policy
+
+    Then, at most once a minute, put back queued tasks that are in neither the
+    pending nor the running set (:func:`_requeue_stranded`).
 
     Args:
         client: QueueClient instance (must have a live Valkey connection).
@@ -237,6 +261,12 @@ async def reconcile_queue(
                     stats=stats,
                 )
 
+        try:
+            stats.recovered_stranded = await _requeue_stranded(client, queue_name)
+        except Exception:
+            # The running set is already recovered; keep its counts.
+            logger.exception("stranded_task_sweep_failed", queue=queue_name)
+
         # Persist counters so every reconciler call site (startup, periodic,
         # Cortex safety net, admin API) contributes to the long-term trend.
         await _persist_counters(client, queue_name, stats)
@@ -244,6 +274,64 @@ async def reconcile_queue(
         return stats
     finally:
         await client.client.eval(_UNLOCK_IF_OWNER, 1, lock_key, lock_token)
+
+
+async def _requeue_stranded(client: QueueClient, queue_name: str) -> int:
+    """Put queued tasks that sit in neither set back into pending.
+
+    The worker takes a task out of pending before it adds it to running, and
+    puts one whose retry time has not come back in a second step. A kill or a
+    dropped connection between the two leaves a hash reading ``queued`` that
+    the running-set scan above never sees, and that every "is it still queued?"
+    check counts as alive.
+
+    The hashes are read before the sets, so a task enqueued during the scan is
+    in pending by the time pending is read. What is left is only a candidate:
+    ``requeue_stranded.lua`` decides on the state at that moment, and only for
+    a task that stayed a candidate for the grace period.
+
+    Returns:
+        How many tasks were requeued.
+    """
+    valkey = client.client
+    if valkey is None or not await valkey.set(
+        f"queue:{queue_name}:stranded_sweep", "1", nx=True, ex=_STRANDED_SWEEP_SECONDS
+    ):
+        return 0
+
+    candidates = {
+        task_id: float(record["priority"])
+        async for task_id, record in client._iter_task_records()  # noqa: SLF001 - the shared task scan
+        if record.get("queue") == queue_name and record.get("status") == "queued"
+    }
+    placed = [
+        *await valkey.zrange(f"queue:{queue_name}:pending", 0, -1),
+        *await valkey.smembers(f"queue:{queue_name}:running"),
+    ]
+    for raw_id in placed:
+        candidates.pop(raw_id.decode() if isinstance(raw_id, bytes) else raw_id, None)
+
+    # A task that found its way back starts a new wait if it is ever lost again.
+    seen_key = f"queue:{queue_name}:stranded"
+    seen = {k.decode() if isinstance(k, bytes) else k for k in await valkey.hkeys(seen_key)}
+    if settled := seen - candidates.keys():
+        await valkey.hdel(seen_key, *settled)
+
+    requeued = 0
+    now = time.time()
+    for task_id, priority in candidates.items():
+        if await client.requeue_stranded_task(
+            queue_name, task_id, priority, now=now, grace_seconds=_STRANDED_GRACE_SECONDS
+        ):
+            requeued += 1
+            logger.warning(
+                "task_recovered",
+                task_id=task_id,
+                queue=queue_name,
+                reason="stranded",
+                action="requeued",
+            )
+    return requeued
 
 
 async def _handle_abandoned(
@@ -282,7 +370,7 @@ async def _handle_abandoned(
     }
     operation = task.get("operation", "")
     attempts = int(task.get("attempts", "0"))
-    priority = float(task.get("priority", "0"))
+    priority = float(task_priority(task.get("priority")))
 
     retry_allowed = client.get_retry_policy(queue_name, operation)
 

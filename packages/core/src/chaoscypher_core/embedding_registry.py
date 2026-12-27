@@ -14,9 +14,18 @@ share :func:`same_embedding_model` from here without a port-compliance
 exception (import-linter CC012).
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from pydantic import BaseModel, ConfigDict, Field
 
+from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.utils.ollama_model_tags import normalize_ollama_tag
+
+
+if TYPE_CHECKING:
+    from chaoscypher_core.app_config import Settings
 
 
 class CuratedModel(BaseModel):
@@ -180,6 +189,26 @@ def get_default_model() -> CuratedModel:
     raise ValueError(msg)
 
 
+def get_local_default_model() -> CuratedModel:
+    """Return the curated model an untouched install embeds with, on the CPU.
+
+    Named by ``EmbeddingSettings.model``: lighter than :func:`get_default_model`,
+    which assumes a GPU.
+
+    Raises:
+        ValueError: If the settings default is not in the registry.
+
+    """
+    from chaoscypher_core.settings import EmbeddingSettings
+
+    name = EmbeddingSettings.model_fields["model"].default
+    model = _find_curated(name)
+    if model is None:
+        msg = f"The default embedding model {name} is not in CURATED_EMBEDDING_MODELS"
+        raise ValueError(msg)
+    return model
+
+
 def _find_curated(identifier: str) -> CuratedModel | None:
     """The curated entry an identifier names, or None.
 
@@ -279,6 +308,32 @@ def get_curated_dimensions(model_id: str) -> int | None:
     return None
 
 
+def refuse_too_many_dimensions(current: Settings, new: Settings) -> None:
+    """Refuse a settings change that stores more dimensions than the embedding model gives.
+
+    The provider refuses such a vector, so every embed would fail while the health
+    checks, which never look at dimensions, stay green. Checked only when the change
+    moves either side, so an install that is already wrong can still save its other
+    settings; a model outside the registry has no known size and passes.
+
+    Raises:
+        ValidationError: When ``search.vector_dimensions`` is above the registry size
+            of ``embedding.model``.
+    """
+    model, wanted = new.embedding.model, new.search.vector_dimensions
+    if (current.embedding.model, current.search.vector_dimensions) == (model, wanted):
+        return
+    native = get_curated_dimensions(model)
+    if native is None or wanted <= native:
+        return
+    msg = (
+        f"search.vector_dimensions is {wanted}, but the embedding model {model} gives only "
+        f"{native}: every embed would fail. Set search.vector_dimensions to {native} or less "
+        "first, or in the same change."
+    )
+    raise ValidationError(msg, field="search.vector_dimensions")
+
+
 __all__ = [
     "CLOUD_EMBEDDING_MODELS",
     "CURATED_EMBEDDING_MODELS",
@@ -287,6 +342,8 @@ __all__ = [
     "canonical_embedding_model",
     "get_curated_dimensions",
     "get_default_model",
+    "get_local_default_model",
+    "refuse_too_many_dimensions",
     "resolve_model_name",
     "same_embedding_model",
 ]

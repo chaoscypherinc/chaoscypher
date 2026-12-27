@@ -281,9 +281,10 @@ export function SourcesFilters({
           <Autocomplete
             multiple
             size="small"
-            options={tagNames}
+            // A chosen tag that was deleted since stays listed until it is taken off.
+            options={[...new Set([...tagNames, ...tagFilter])]}
             value={tagFilter}
-            onChange={(_e, value) => onTagsChange(value, tagMatch)}
+            onChange={(_e, value) => onTagsChange(value, value.length < 2 ? 'any' : tagMatch)}
             renderInput={(params) => <TextField {...params} label="Tags" />}
             sx={{ mb: tagFilter.length >= 2 ? 1 : 2 }}
           />

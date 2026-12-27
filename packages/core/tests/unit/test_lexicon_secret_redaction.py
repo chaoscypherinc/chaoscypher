@@ -8,13 +8,16 @@ These tests pin the dual invariant that motivated the migration:
    contain the plaintext token (logs / error messages / structlog
    events serialize via repr).
 2. ``model_dump()`` MUST emit the plaintext token, because the
-   settings.yaml + auth.json round-trip writes via model_dump and
+   settings.yaml round-trip writes via model_dump and
    reads via model_validate. Breaking this round-trip drops the user
    out of session on the next restart.
 """
 
-from pydantic import SecretStr
+import pytest
+from pydantic import SecretStr, ValidationError
 
+from chaoscypher_core.app_config import Settings
+from chaoscypher_core.services.lexicon.client import AuthConfig
 from chaoscypher_core.services.lexicon.models import LexiconAuthConfig
 from chaoscypher_core.settings import LexiconSettings
 
@@ -79,29 +82,16 @@ def test_lexicon_auth_config_roundtrip():
     assert revived.refresh_token.get_secret_value() == "rt_v"
 
 
-def test_file_lexicon_storage_disk_roundtrip_preserves_plaintext(tmp_path):
-    """Writing then reading auth.json preserves token plaintext.
+@pytest.mark.parametrize("model", [LexiconSettings, lambda **kw: Settings(lexicon=kw)])
+def test_a_refused_token_is_not_quoted_by_the_error(model):
+    """An unquoted digits-only token in settings.yaml is a number: refused, and logged."""
+    with pytest.raises(ValidationError) as exc:
+        model(token=8675309867)
+    assert "token" in str(exc.value)
+    assert "8675309867" not in str(exc.value)
 
-    save_credentials hand-builds a dict and json.dumps it, so it
-    bypasses model_dump_json. This pins that the file-on-disk path
-    still emits plaintext tokens (so the next startup can authenticate).
-    """
-    from chaoscypher_core.services.lexicon.storage import FileLexiconStorage
 
-    storage = FileLexiconStorage(tmp_path)
-    config = LexiconAuthConfig(token="tk_disk_value", refresh_token="rt_disk_value")
-    storage.save_credentials("https://lexicon.example", config)
-
-    # The on-disk file must contain plaintext (otherwise the next
-    # startup can't reuse the session).
-    raw = storage.auth_file.read_text(encoding="utf-8")
-    assert "tk_disk_value" in raw
-    assert "rt_disk_value" in raw
-
-    # Loading it back yields a config whose tokens are still usable.
-    revived = FileLexiconStorage(tmp_path).load_credentials()
-    assert revived is not None
-    assert revived.token is not None
-    assert revived.token.get_secret_value() == "tk_disk_value"
-    assert revived.refresh_token is not None
-    assert revived.refresh_token.get_secret_value() == "rt_disk_value"
+def test_client_auth_config_hides_tokens_in_repr():
+    c = AuthConfig(token="tk_secret_value", refresh_token="rt_secret_value", username="alice")
+    assert "secret_value" not in repr(c)
+    assert "alice" in repr(c)

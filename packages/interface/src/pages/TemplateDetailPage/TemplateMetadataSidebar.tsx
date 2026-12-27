@@ -7,6 +7,7 @@ import MetadataCard from '../../components/detail/MetadataCard';
 import MetadataRow from '../../components/detail/MetadataRow';
 import { ghostInfoAlertSx } from '../../theme/ghostStyles';
 import { ChaosCypherNeutrals } from '../../theme/palette';
+import { parseServerTime } from '../../utils/formatters';
 
 interface TemplateMetadataSidebarProps {
   template: Template;
@@ -37,13 +38,13 @@ export function TemplateMetadataSidebar({ template }: TemplateMetadataSidebarPro
       </MetadataRow>
       <MetadataRow label="Created">
         <Typography variant="body2">
-          {new Date(template.created_at).toLocaleString()}
+          {parseServerTime(template.created_at).toLocaleString()}
         </Typography>
       </MetadataRow>
       {template.updated_at && (
         <MetadataRow label="Updated">
           <Typography variant="body2">
-            {new Date(template.updated_at).toLocaleString()}
+            {parseServerTime(template.updated_at).toLocaleString()}
           </Typography>
         </MetadataRow>
       )}

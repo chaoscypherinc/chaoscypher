@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import ccx
 import pytest
 
 from chaoscypher_core.mcp.memory import memory_handle, remove_source
@@ -22,6 +23,11 @@ from chaoscypher_core.mcp.memory_pack import export_memory_pack
 from chaoscypher_core.models import MemoryLinkState
 from chaoscypher_core.operations.importing.imported_source_handler import index_imported_package
 from chaoscypher_core.services.export import CcxExporter
+from chaoscypher_core.services.export.file_names import (
+    file_named_documents,
+    names_on_entities,
+    without_file_names,
+)
 from chaoscypher_core.services.package.importer import CcxImporter, ImportOptions
 from tests.unit.mcp.memory_world import build_world, call, memory_sources
 from tests.unit.mcp.test_memory_supersession import LYON, PARIS, SCRIPT
@@ -152,7 +158,7 @@ async def test_forgetting_the_imported_lyon_memory_reopens_paris(
     await import_pack(target, export_memory_pack(origin.engine, scope="work"))
     handle = handle_of(target, LYON["text"])
     text = await call(target.server, "forget", {"handle": handle, "confirm": True})
-    assert text == f"Forgotten {handle}: 1 facts removed, 0 kept."
+    assert text.splitlines()[0] == f"Forgotten {handle}: 1 facts removed, 0 kept."
     (paris,) = [e for e in target.graph.list_edges() if e.label == "located_in"]
     assert paris.valid_to is None  # open again
     answer = await call(target.server, "recall", QUESTION)
@@ -177,8 +183,6 @@ async def test_an_imported_memory_is_superseded_by_a_later_one(
 
 
 async def test_the_pack_is_titled_by_its_scope(origin: SimpleNamespace) -> None:
-    import ccx
-
     assert ccx.open_package(export_memory_pack(origin.engine, scope="work")).manifest.title == (
         "memory:work"
     )
@@ -209,10 +213,8 @@ async def test_an_imported_document_stays_an_imported_source(
     assert list(target.graph.edge_members(born_in.id)) == [row["id"]]
     assert born_in.valid_from is None
     answer = await call(target.server, "recall", {"query": "Where was Pierre born?"})
-    # the pack's name is the source's title; a titleless upload is named by its id for now
-    # (internal/TODO.md, a pack passage named by an id)
-    assert answer.startswith("Passages:\n  [pack ")
-    assert answer.endswith('] "Pierre Bezukhov was born in Moscow."')
+    # the pack's name is the source's title; a titleless upload goes by its file name
+    assert answer == 'Passages:\n  [pack book.txt] "Pierre Bezukhov was born in Moscow."'
 
 
 async def test_an_imported_memory_reads_as_linked(
@@ -338,3 +340,125 @@ async def test_a_second_package_citing_an_edge_keeps_its_first_home(
     (after,) = [e for e in target.graph.list_edges() if e.label == "born_in"]
     assert after.id == born_in.id and after.source_id == home
     assert len(target.graph.edge_members(after.id)) == 2
+
+
+async def test_a_full_export_never_carries_a_memorys_made_up_file_name(
+    origin: SimpleNamespace,
+) -> None:
+    """The document's own file name goes out; the ones ``remember`` makes up do not."""
+    await origin.engine.process_document("Pierre Bezukhov was born in Moscow.", filename="book.txt")
+    made_up = [r["filename"] for r in memory_sources(origin.storage)]
+    assert len(made_up) == 2 and all(made_up)
+    exporter = CcxExporter(
+        graph_repository=origin.graph,
+        sources_repository=origin.storage,
+        settings=origin.engine.settings,
+    )
+    package = ccx.open_package(exporter.export())
+    everything = b"\n".join(package.container.read(name) for name in package.container.names())
+    assert b"book.txt" in everything
+    assert [name for name in made_up if name.encode() in everything] == []
+    assert exporter.file_named == file_named_documents(package) == ["book.txt"]
+
+
+async def test_file_names_can_be_left_out_at_export_and_later(
+    origin: SimpleNamespace, target: SimpleNamespace
+) -> None:
+    await origin.engine.process_document("Pierre Bezukhov was born in Moscow.", filename="book.txt")
+    exporter = CcxExporter(
+        graph_repository=origin.graph,
+        sources_repository=origin.storage,
+        settings=origin.engine.settings,
+    )
+    named = exporter.export()
+    without = ccx.open_package(exporter.export(include_file_names=False))
+    assert (exporter.file_named, file_named_documents(without)) == ([], [])
+    stripped = ccx.open_package(without_file_names(ccx.open_package(named)))
+    assert stripped.validate().ok
+    for package in (without, stripped):
+        assert b"book.txt" not in package.container.read("sources.jsonl")
+    assert len(stripped.sources()) == len(ccx.open_package(named).sources())
+    # an import keeps it a file name, so the next export lists it again
+    await import_pack(target, named)
+    again = CcxExporter(
+        graph_repository=target.graph,
+        sources_repository=target.storage,
+        settings=target.engine.settings,
+    )
+    again.export()
+    assert again.file_named == ["book.txt"]
+
+
+async def test_an_imported_documents_own_title_outlives_the_file_names(
+    origin: SimpleNamespace, target: SimpleNamespace
+) -> None:
+    """The next export leaves out the file name of the one, and keeps the title of the other."""
+    for name in ("named.txt", "layoffs.txt"):
+        await origin.engine.process_document("Pierre Bezukhov was born in Moscow.", filename=name)
+    (named,) = [
+        r for r in origin.storage.list_sources(page_size=10)[0] if r["filename"] == "named.txt"
+    ]
+    origin.storage.update_source(named["id"], {"title": "The Book"})
+    exporter = CcxExporter(
+        graph_repository=origin.graph,
+        sources_repository=origin.storage,
+        settings=origin.engine.settings,
+    )
+    await import_pack(target, exporter.export())
+
+    again = CcxExporter(
+        graph_repository=target.graph,
+        sources_repository=target.storage,
+        settings=target.engine.settings,
+    )
+    package = ccx.open_package(again.export(include_file_names=False))
+    assert [r["title"] for r in package.sources() if r.get("title")] == ["The Book"]
+    again.export()
+    assert again.file_named == ["layoffs.txt"]
+
+
+async def test_an_older_packages_file_names_on_entities_are_found_and_left_out(
+    origin: SimpleNamespace,
+) -> None:
+    """Up to 0.8 the name was on every entity, whatever the document's title.
+
+    An upload's title was its file name there too, with nothing to mark it.
+    """
+    exporter = CcxExporter(
+        graph_repository=origin.graph,
+        sources_repository=origin.storage,
+        settings=origin.engine.settings,
+    )
+    package = ccx.open_package(exporter.export())
+    graphs = package.graph_documents()
+    for graph in graphs:
+        for entity in graph.doc["@graph"]:
+            entity["source_document_name"] = "private.txt"
+    package.graph_documents = lambda: graphs
+    builder = ccx.PackageBuilder.from_package(package)
+    for n, title in enumerate(("private.txt", "A title of its own")):
+        builder.add_source({"@id": f"ccx:source/{n}", "@type": "ccx:Source", "title": title})
+    old = ccx.open_package(builder.build())
+    assert names_on_entities(old) == file_named_documents(old) == ["private.txt"]
+
+    kept = ccx.open_package(without_file_names(old, keep_titles=True))
+    assert (names_on_entities(kept), file_named_documents(kept)) == ([], ["private.txt"])
+
+    clean = ccx.open_package(without_file_names(old))
+    assert (names_on_entities(clean), file_named_documents(clean)) == ([], [])
+    assert not any(b"private.txt" in clean.container.read(n) for n in clean.container.names())
+    assert [r.get("title") for r in clean.sources()] == [None, "A title of its own"]
+
+
+async def test_an_imported_entity_names_its_local_document(
+    origin: SimpleNamespace, target: SimpleNamespace
+) -> None:
+    await origin.engine.process_document("Pierre Bezukhov was born in Moscow.", filename="book.txt")
+    exporter = CcxExporter(
+        graph_repository=origin.graph,
+        sources_repository=origin.storage,
+        settings=origin.engine.settings,
+    )
+    await import_pack(target, exporter.export())
+    (moscow,) = [n for n in target.graph.list_nodes(limit=100) if n.label == "Moscow"]
+    assert moscow.properties["source_document_name"] == "book.txt"

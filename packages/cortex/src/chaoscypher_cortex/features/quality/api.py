@@ -19,7 +19,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 
 from chaoscypher_core.app_config import Settings, get_settings
+from chaoscypher_core.app_config.engine_factory import build_engine_settings
 from chaoscypher_core.database import get_sqlite_adapter
+from chaoscypher_core.utils.pagination import page_info
 from chaoscypher_cortex.features.quality.models import (
     DomainComparisonResponse,
     OutdatedSourcesResponse,
@@ -58,7 +60,11 @@ def get_quality_service(
 ) -> QualityService:
     """Create QualityService with dependencies."""
     adapter = get_sqlite_adapter(database_name=settings.current_database)
-    return QualityService(adapter=adapter, database_name=settings.current_database)
+    return QualityService(
+        adapter=adapter,
+        database_name=settings.current_database,
+        engine_settings=build_engine_settings(settings),
+    )
 
 
 # ================================
@@ -331,24 +337,14 @@ async def analyze_sources_get(
         sort_order=sort_order,
     )
 
-    page_sources = result["sources"]
     total = result["total_sources"]
-    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
-
     return {
-        "sources": page_sources,
+        "sources": result["sources"],
         "total_sources": total,
         "avg_score": result["avg_score"],
         "avg_entity_quality": result["avg_entity_quality"],
         "avg_relationship_quality": result["avg_relationship_quality"],
-        "pagination": {
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": total_pages,
-            "has_next": page < total_pages,
-            "has_prev": page > 1,
-        },
+        "pagination": page_info(total=total, page=page, page_size=page_size),
     }
 
 

@@ -101,6 +101,8 @@ Goodbye!
 
 The LLM uses tools automatically to search and retrieve information. Tool calls are displayed in real-time as they execute. For complex queries, the LLM chains multiple tool calls before delivering a final answer.
 
+A call that changes the graph (such as `create_node`) is shown with every argument in full. A call that only reads may be shortened; it then ends in `[shortened]`. So does a call you just approved, because the question already showed all of it.
+
 **Example showing multi-step tool calls:**
 
 ```bash
@@ -137,6 +139,7 @@ The chat command has access to the following tools:
 |------|---------|
 | `graphrag_search` | GraphRAG retrieval -- community-aware search that combines graph structure with document context |
 | `search_chunks` | Find document text -- passages, statements, and definitions from source documents |
+| `list_documents` | List the documents the chat can search, with their tags and summaries, and the tags in use |
 | `search_nodes` | Find entities in the graph -- node IDs, labels, properties, and types |
 | `search_templates` | Find relevant templates by concept (e.g., "people" finds "character" template) |
 | `get_node` | Get detailed information about a specific node |
@@ -145,7 +148,7 @@ The chat command has access to the following tools:
 | `traverse_path` | Find paths between two nodes in the graph |
 | `resolve_node` | Resolve nicknames, aliases, or descriptions to the canonical entity node |
 | `create_node` | Create a new node in the graph |
-| `update_node` | Update a node's properties |
+| `update_node` | Update a node's properties, except those a person corrected by hand |
 | `create_edge` | Create a relationship between two nodes |
 | `analyze_graph_structure` | Get graph statistics and structure analysis |
 | `summarize` | Summarize large amounts of document content |
@@ -167,9 +170,11 @@ chaoscypher config set chat.tool_approval ask-on-write
 When a gated tool call occurs, the CLI prints an approval line and prompts:
 
 ```
-  Approval required: create_node(template_id=tmpl_a1b2c3, label=New Concept)
+  Approval required: create_node({"template_id": "tmpl_a1b2c3", "label": "New Concept"})
   Allow create_node to run? [y/n] (n):
 ```
+
+The line shows every argument in full, as JSON. Characters you could not see, or that reorder the text around them, are written as escapes such as `\u202e`. A call that cannot be shown is denied.
 
 The prompt is **fail-closed**: only an explicit yes runs the tool. Pressing Enter, sending EOF, or interrupting with Ctrl-C denies the call, and an unanswered request is automatically denied after `chat.tool_approval_timeout_seconds` (default: 120 seconds). Denied calls render as `✗ create_node denied (reject)` — or `(timeout)` when auto-denied — and the model is told the call was rejected so it can answer without it.
 
@@ -185,7 +190,7 @@ The chat loop also surfaces operational notices inline. `Warning:` lines (yellow
 |--------|-------------|
 | `--context, -c TEXT` | Node or document ID to use as context |
 | `--source, -s TEXT` | Scope to specific source ID (repeatable) |
-| `--tag, -t TEXT` | Scope to all sources with this tag (repeatable) |
+| `--tag, -t TEXT` | Scope to all sources with this tag; repeat it to add more (repeatable) |
 | `--system, -S TEXT` | Custom system prompt |
 | `--database, -d TEXT` | Database name (default: the current database — see [Database selection](index.md#database-selection)) |
 

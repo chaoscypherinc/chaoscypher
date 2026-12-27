@@ -172,6 +172,13 @@ class TestUpdateTrigger:
         assert call_args[1]["enabled"] is False
         assert "updated_at" in call_args[1]
 
+    def test_switching_on_takes_the_updates_mark_off(self, service, mock_storage) -> None:
+        mock_storage.get_trigger.return_value = {"id": "t1", "switched_off_by_update": True}
+        service.update_trigger("t1", {"enabled": True})
+        assert mock_storage.update_trigger.call_args[0][1]["switched_off_by_update"] is False
+        service.update_trigger("t1", {"enabled": False, "name": "N"})
+        assert "switched_off_by_update" not in mock_storage.update_trigger.call_args[0][1]
+
     def test_rejects_unknown_fields(self, service, mock_storage) -> None:
         mock_storage.get_trigger.return_value = {"id": "t1"}
         service.update_trigger("t1", {"name": "New", "hacked": "bad"})

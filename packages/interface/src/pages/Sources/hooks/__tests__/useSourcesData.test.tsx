@@ -17,7 +17,7 @@ import { installApiClientMock } from '../../../../test/mocks/apiClient';
 import { makeWrapper } from '../../../../test/renderWithProviders';
 import { apiClient } from '../../../../services/api/client';
 import { useSourcesData, hasProcessingSources } from '../useSourcesData';
-import type { Site } from '../../../../types';
+import type { Site, UnifiedSource } from '../../../../types';
 
 vi.mock('../../../../services/api/client', () => installApiClientMock());
 
@@ -157,6 +157,17 @@ describe('useSourcesData', () => {
     expect(result.current.qualityScores.size).toBe(0);
   });
 
+  it('a failed load is an error, never an empty library', async () => {
+    mockedApiClient.get.mockImplementation((url: string) =>
+      url === '/sources' ? Promise.reject(new Error('the server is down')) : routeGet(url),
+    );
+
+    const { result } = renderHook(() => useSourcesData(FILTERS), { wrapper: makeWrapper() });
+
+    await waitFor(() => expect(result.current.error).toEqual(new Error('the server is down')));
+    expect(result.current.ready).toBe(false);
+  });
+
   it('exposes a refresh that re-fetches the list', async () => {
     mockedApiClient.get.mockImplementation(routeGet);
     const { result } = renderHook(() => useSourcesData(FILTERS), { wrapper: makeWrapper() });
@@ -248,36 +259,27 @@ describe('useSourcesData — tag filter', () => {
   });
 });
 
-describe('useSourcesData — poll-terminal statuses', () => {
-  it('treats awaiting_confirmation as settled (no auto-poll)', () => {
-    expect(
-      hasProcessingSources([
-        {
-          id: 'a',
-          stage: 'queued',
-          title: 't',
-          source_type: 'pdf',
-          size: 1,
-          status: 'awaiting_confirmation',
-          created_at: '2026-05-28T00:00:00Z',
-        },
-      ]),
-    ).toBe(false);
+describe('useSourcesData — when it polls', () => {
+  const at = (status: string, more: Partial<UnifiedSource> = {}): UnifiedSource => ({
+    id: status, stage: 'queued', title: 't', source_type: 'pdf', size: 1, status, created_at: '2026-05-28T00:00:00Z', ...more,
   });
 
-  it('still polls while a genuinely processing source exists', () => {
-    expect(
-      hasProcessingSources([
-        {
-          id: 'b',
-          stage: 'processing',
-          title: 't',
-          source_type: 'pdf',
-          size: 1,
-          status: 'indexing',
-          created_at: '2026-05-28T00:00:00Z',
-        },
-      ]),
-    ).toBe(true);
+  it.each([
+    ['pending', at('pending')],
+    ['indexing', at('indexing', { stage: 'processing' })],
+    ['indexed, its analysis still to come', at('indexed', { auto_analyze: true })],
+    ['extracted, about to be committed', at('extracted')],
+  ])('polls for a source that is %s', (_name, source) => {
+    expect(hasProcessingSources([source])).toBe(true);
+  });
+
+  it.each([
+    ['committed', at('committed', { stage: 'active' })],
+    ['failed', at('error')],
+    ['waiting for its packs to be confirmed', at('awaiting_confirmation')],
+    ['indexed with no extraction asked for', at('indexed', { auto_analyze: false })],
+    ['paused', at('extracting', { stage: 'processing', is_paused: true })],
+  ])('does not poll for a source that is %s', (_name, source) => {
+    expect(hasProcessingSources([source])).toBe(false);
   });
 });

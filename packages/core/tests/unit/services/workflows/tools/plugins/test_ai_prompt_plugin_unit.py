@@ -246,11 +246,13 @@ def _make_llm_service(
     llm = AsyncMock()
     llm.queue_operation = AsyncMock(return_value="task-123")
     llm.wait_for_result = AsyncMock(
-        return_value={"content": content, "model": model, "tokens_used": tokens}
+        return_value={"content": content, "usage": {"total_tokens": tokens}}
     )
     # settings.timeouts.llm_chat_wait is read synchronously.
     llm.settings = MagicMock()
     llm.settings.timeouts.llm_chat_wait = 30
+    llm.settings.llm.chat_provider = "ollama"
+    llm.settings.llm.ollama_chat_model = model
     return llm
 
 

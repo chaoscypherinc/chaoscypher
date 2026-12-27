@@ -92,9 +92,29 @@ says?**
 - **A probe** is a short hand-written passage plus the instruction under
   test, run through the real extraction prompts and parser. Pure-function
   checks on the parsed output decide pass or fail; there is no judge model.
+- **The prompt is the product's**, byte for byte: the core instructions plus
+  the literary pack's types, guidance, examples, exclusions and strict-type
+  line, planned by the same code an import uses. A probe that tests an
+  exclusion adds its own after the pack's, as a second pack would; a probe
+  that tests strict types replaces the type list, so that prompt (C6) is
+  not one an import with the literary pack sends.
+- **What the model wrote is what counts.** The import pipeline keeps an
+  entity it doubts and marks it (an implausible name, a type it cannot
+  place, a sentence that does not name it, an excluded name). A marked
+  entity counts like any other. The marks themselves, and anything else the
+  pipeline adds, count neither for nor against the model. What the pipeline
+  takes away does not excuse the model either: the types and aliases it
+  wrote, a property key it gave one entity twice and a relationship it
+  repeated are read as written, before the pipeline corrects, moves or skips
+  them. The one exception is an entity with no description that a filter
+  drops: the checks on entities do not see it.
+- **The checks ask what the prompt asks.** A person the text knows only by a
+  role ("the Doctor") is an entity, a description of one individual is an
+  alias, and every property the text states is wanted. No check fails a model
+  for following those rules.
 - **Sections** follow the prompt: A format compliance, B evidence discipline
-  (sentence references, no world knowledge), C entity discipline (names, not
-  roles; aliases, not descriptions), D relationship discipline, E robustness
+  (sentence references, no world knowledge), C entity discipline (individuals,
+  not abstractions or groups; one entity per person; no repeated property), D relationship discipline, E robustness
   (runaway generation, decoys, pipes in names).
 - **Tiers**: `easy` isolates the instruction in a short passage; `hard`
   adds the phenomenon that trips models on real text (negation, reported
@@ -111,18 +131,111 @@ says?**
   instead of two. Two extra checks apply
   there: the carrier's own cast is still found, and nothing outside the
   input is invented. A row run on the first chunk only says so in its notes.
-- **Completion gate**: a probe whose response hit the token limit or the
-  loop detector fails regardless of what was parsed. Rows also carry the
-  truncation and loop counters, and the leaderboard shows them.
+- **Completion gate**: a probe whose response hit the token limit or was
+  stopped by the output guard fails regardless of what was parsed. Rows also
+  carry both counts, and the leaderboard shows them.
+- **The output guard** is the product's own, with its default limits. It stops
+  an answer that [repeats itself](../architecture/extraction-pipeline/entity-extraction.md#loop-detection),
+  and no other: from 50 entities, six lines for one pair, five values in a row
+  for one property or 200 relationship lines on, it looks for entities, values or
+  lines written before, word for word. An answer that does not repeat runs until it is finished or reaches
+  the token limit. A probe record names the rule in `abort_reason`, and a row
+  names the guard in `extras.probe_guard`. All local rows on the leaderboard ran
+  under this one. It reads whole lines, so an answer that repeats one sentence
+  inside a single line is not seen.
 - **Pinned**: thinking off (the runner probes each model to confirm it
   obeyed), temperature 0, seed 42. A model that thinks anyway is marked.
 
 Run it with `chaoscypher benchmark run probes --local-only` (the `probes`
 config; `--model-timeout 5400` caps a hung model at 90 minutes and moves on).
 `scripts/benchmark/rescore_probes.py` re-applies the current checkers to a
-saved run without touching the models, and
+saved run without touching the models (`--reparse` first reads the raw
+replies again with the current parser and filters), and
 `scripts/benchmark/export_leaderboard.py` turns a native run and a carrier
 run into the data file behind the leaderboard page.
+
+#### Probe scorer versions
+
+Two probe scores compare only when the same scorer graded them **and** the
+models answered the same prompt on the same passages under the same output
+guard. Each row records all four: `scorer_version`, `extras.probe_prompt` (a
+hash of the prompts it was sent), `extras.probe_guard` (a hash of the guard's
+limits and of what it does to fixed samples; "unrecorded" before 24 December
+2026) and `dataset_version` (the probe fixture's version, which moves when a
+passage does).
+
+| Rows | Prompt | Scorer |
+|---|---|---|
+| Before 23 December 2026, and the Claude rows on the leaderboard | core instructions with the pack's types and examples, without its guidance, exclusions and strict-type line; recorded as "unrecorded" | 1: versions up to 0.5.0 deleted doubted entities before grading, which flattered every model; later ones kept them but counted the pipeline's own marks as the model's properties |
+| From 23 December 2026, and the local rows on the leaderboard | the product's whole prompt | 3: as described above |
+
+Scorer 2 was a step between the two that no published score used.
+
+**The local extraction scores were replaced in December 2026.** 22 local models
+ran all 104 probes on 25 and 26 December 2026 (UTC), once each, with the whole prompt.
+Those scores took the place of the ones made with the shorter prompt, and of two
+earlier runs on the whole prompt: in the first the output guard also stopped answers
+that did not repeat, and in the second Ollama picked the batch size. A model that scores lower than in October did not get worse: it was
+asked for more, and graded on everything it wrote. What to know when you read
+the rows:
+
+- A score is for the model inside Chaos Cypher with its default limits, not for
+  the model alone. An answer the output guard stops fails whole. That happened
+  to 204 of the 2,288 answers, from 16 of the 22 models, because the answer wrote
+  the same entities or relationship lines again. Another 40 answers ran to the
+  token limit without being stopped, and fail as well.
+- The extraction probes asked Ollama for a batch size of 512 for every model. Chaos
+  Cypher asks for the same size, unless you set another one, so you get the size that
+  was measured. Versions up to 0.8 asked for none, and Ollama picked the size.
+- Muse Glimmer 1.5, GPT-OSS 20B and DeepSeek-R1 14B reasoned before answering
+  although thinking was off. Their rows say so.
+- Muse Glimmer 1.5 has not run the chat questions for the board, so it has no
+  Overall. Qwen3.5 9B was not in the new probe run, so it shows a chat score only.
+- The chat scores are the ones from October 2026.
+
+##### One run per model
+
+Each local score comes from one run, so a small gap between two rows says
+nothing. Three ways to see how small:
+
+- **Other probes.** We compared rows on the tasks they share, drawing the tasks
+  again 4,000 times. Gemma 4 31B (90.4) and Muse Glimmer 30B (89.9) are so
+  close that the gap runs from 4 points in Muse Glimmer's favor to nearly 6 in
+  Gemma's: neither is ahead. The same holds for every pair of neighbours from third
+  place (Qwen3.6 27B, 83.4) to the last.
+- **The same probes again.** With the same prompt, guard and batch size, seven
+  models ran twice, with an Ollama update from 0.40.25 to 0.40.26 in between. All
+  728 answers came out the same, letter for letter. Mistral Small 3.2 24B gave the
+  same 104 answers in three runs. Two things here are not in the published data:
+  Mistral's two earlier runs, which we did not archive, and the batch size of the
+  seven models' first run, which we read in Ollama's log. Not every
+  model can do that: GPT-OSS 20B has the day's date in its prompt template, and Muse
+  Glimmer 1.5 changed its answers for a reason we do not know.
+- **Another batch size.** This changes only how Ollama splits its work, and it says
+  nothing about how good a model is. Still, the other 15 models gave mostly new
+  answers when they went from 1,024 to 512, and 14 of them have an Overall. Seven
+  went up and seven went down. Twelve moved by less than 3 points, but Mistral Small
+  3.2 24B went from 64.3 to 71.4 and Qwen2.5 14B from 57.2 to 66.1.
+
+So read small gaps as nothing. From third place to the last, neighbours are up to
+5.3 points apart and none can be told from the next, and 2 of the 14 models moved by
+7 and 9 points against themselves. Only the extraction scores
+share one batch size. The chat scores, 40% of Overall, are from the runs of October 2026:
+those asked for no size, and Ollama picked it.
+
+The first two are about 7 points ahead of the third. The shared tasks bear that
+gap out, but two models moved as much through the batch size alone, so take it as
+likely, not as settled.
+
+The rendered leaderboard warns when its probe rows differ in any of them, and the
+exporter refuses to mix them among the local rows. The Claude rows are older than
+the local ones: those scores tend to run higher, cannot be put beside the local
+ones and are never ranked. An older row can be regraded with scorer 3
+(`rescore_probes.py --reparse`; without the flag it is refused), but **no
+regrade makes up for the changed prompt**: the stored replies answer the
+prompt they were sent, so the row stays "unrecorded" and only a new run
+compares with new rows. The same goes for the output guard: a reply an older
+guard cut stays cut.
 
 ### Grounded-chat probes
 
@@ -224,15 +337,18 @@ sorted by Overall, the page marks such a row with ≈ and the homepage
 teaser gives it a tied rank. One in-chunks verdict moves Overall by about a point, so most neighbouring rows are ties. Several
 runs of one model pool: the row shows the mean, says "mean of N runs" in
 its notes, and each cell is the fraction of runs that passed the task.
-Local rows at temperature 0 and seed 42 reproduce themselves, so repeats
-narrow nothing there; the interval is about the size of the suite.
+The interval is about the size of the suite. It does not hold what changes
+when the same model runs again, and that is not always small: see
+[one run per model](#one-run-per-model).
 **Extraction** blends the two probe boards as pass rates, in chunks counted
 twice and isolated once, because in chunks is the number that transfers to
 real data and isolated is the diagnostic behind it; the in-chunks strip (one
 cell per probe, orange = failed) is that column's bar. **Chat** is the
 grounded-chat pass rate. **Overall** is 0.6 × extraction + 0.4 × chat. A row
 needs both to get an Overall, and a chat run that did not finish counts as
-0, like any probe that does not finish. Speed is left out because it depends
+0, like any probe that does not finish. The extraction runs asked Ollama for a
+batch size of 512; the older chat runs asked for none, so theirs is what Ollama
+picked. Speed is left out because it depends
 on the GPU, so it stays its own column: a word on fixed anchors (fast under
 15 s per probe, moderate under 45 s, slow under 120 s, very slow above) with
 the median seconds and the run time in the hover. The blended numbers are
@@ -363,7 +479,7 @@ Two suites are available:
   `relationships` (the relationship prompt, built from the entities parsed
   out of the first answer, answered with `R|` lines). When the first answer
   leaves no entities, the pipeline would skip the second pass, and so does
-  the run. The answers go through the same parser, filters, loop detector and
+  the run. The answers go through the same parser, filters, output guard and
   checks as a local run.
 
   From a source's second group on, the pipeline's entity prompt also carries
@@ -430,7 +546,9 @@ answered once - a stage already answered, or a completed task, is refused
 (`TASK_FINAL`) and the refusal is counted on the result row - and a finished
 run takes no more answers. Run state is saved after every call, so a client
 that stops can pick up where it left off. The tools are offered in read mode
-too, since they never touch the graph. Drive a run with the client's tools
+too, since they never touch your graph. They do write files under
+`<data_dir>/benchmark/`, and a chat run copies the pack there and embeds it,
+which calls your embedding model. Drive a run with the client's tools
 restricted to the five benchmark tools, from a directory outside the
 ChaosCypher repository, so the model cannot read the fixture files.
 
@@ -484,6 +602,12 @@ them, and latency is not measured, so a harness row shows "—" in the VRAM and
 speed columns; it ignores the VRAM filter because the model runs in the
 client, not on your GPU.
 
+A score made from part of a suite never ranks above whole ones. The Claude rows
+ran 20 of the 39 in-chunks probes, on the older prompt, so they get no Overall. Their extraction
+score is shown with "20 of 39 probes" beside it, and sorts after every model
+that ran all 39, in either direction. The app's model picker orders partial runs
+last too.
+
 ## What's *not* measured (yet)
 
 - **Factual correctness against a ground truth.** The quality score is
@@ -525,7 +649,7 @@ if a pin did not take), so a leaderboard cannot silently mix configurations.
 | Seed | 42 | 42 | Pinned where the provider supports it (Ollama does). |
 | Attempts | single shot | single shot | No retries and no self-correction loop; production gets one answer per chunk too. |
 | Context window | the Ollama default for the preset (32k on the reference machine) | same | Enough for the largest production extraction group with room to spare; a smaller window would turn length into a hidden variable. |
-| Completion | a probe whose response hit the token limit or the loop detector **fails** | same | A partial answer can outscore a complete one on any additive metric; measured 2026-09-22 on the corpus grade. Rows also carry the counts and the leaderboard warns. |
+| Completion | a probe whose response hit the token limit or was stopped by the output guard **fails** | same | A partial answer can outscore a complete one on any additive metric; measured 2026-09-22 on the corpus grade. Rows also carry the counts and the leaderboard warns. |
 | Per-model cap | `--model-timeout 5400` (90 min) | same | One hung model must not stall the sweep; the row is recorded as failed and the next model runs. |
 | Reference machine | one 32 GB consumer GPU, models as pulled from Ollama | same | Every local model in the table fits this machine; the VRAM column is the model's weights, and the leaderboard's VRAM filter adds headroom for context. |
 
@@ -540,14 +664,15 @@ Every result row pins:
 - `benchmark_version` — the harness version (currently `2.0`).
 - `dataset_version` — bumps when a dataset's corpus or domain template
   changes.
-- `scorer_version` — currently `10`.
+- `scorer_version` — the version of the scorer that graded the row. Each kind of
+  benchmark (corpus extraction, extraction probes, chat probes) has a scorer and a
+  version of its own.
 - `seed` and `temperature` — deterministic decoding parameters.
 - `thinking` and `thinking_honoured` — whether thinking mode was requested,
   and (Ollama only, measured by a probe before the run) whether the model
   actually honoured the request; `null` when it could not be verified.
 - `chunks_truncated` and `chunks_aborted_by_loop` — chunks whose LLM call
-  ended on `finish_reason == "length"` or was cut short by the stream loop
-  detector. The renderer warns on any non-zero count: such a row scored
+  ended on `finish_reason == "length"` or was stopped by the output guard. The renderer warns on any non-zero count: such a row scored
   incomplete output.
 - `config_name` — the named config (e.g. `extraction`, `quick`) that
   produced the row.
@@ -562,9 +687,11 @@ comparability with older runs.
 
 | Dataset | Genre | ~Words | Corpus |
 |---|---|---|---|
-| `war_and_peace_tiny` | Literary fiction | 1,500 | Tolstoy, *War and Peace* (Project Gutenberg eBook 2600, public domain) |
-| `tech_encyclopedia_tiny` | Encyclopedic technical | 1,300 | Original passage on the origins of ARPANET (AGPL-3.0-only) |
-| `scientific_methods_tiny` | Scientific methods | 1,300 | Original passage describing soil microbiome profiling — real instruments and software, illustrative study design (AGPL-3.0-only) |
+| `war_and_peace_tiny` | Literary fiction | 1,300 | Tolstoy, *War and Peace* (Project Gutenberg eBook 2600, public domain) |
+| `tech_encyclopedia_tiny` | Encyclopedic technical | 1,000 | Original passage on the origins of ARPANET (AGPL-3.0-only) |
+| `scientific_methods_tiny` | Scientific methods | 800 | Original passage describing soil microbiome profiling — real instruments and software, illustrative study design (AGPL-3.0-only) |
+| `war_and_peace_book1` | Literary fiction | 20,000 | *War and Peace*, Book One (Project Gutenberg eBook 2600, public domain) |
+| `ollama_docs` | Technical documentation | 30,000 | 71 pages of Ollama's documentation, v0.40.8 (MIT) |
 
 These ship inside the pip package (under `chaoscypher_cli/benchmark/data/datasets/`)
 so `pip install chaoscypher-cli` is enough to run the canonical leaderboard.

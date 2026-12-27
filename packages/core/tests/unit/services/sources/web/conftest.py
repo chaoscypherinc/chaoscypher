@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+from chaoscypher_core.testing.database_copy import (  # noqa: F401 — autouse: a new database is copied
+    migrated_database,
+    new_databases_copied,
+)
 from chaoscypher_core.testing.fake_web import (
     PRIVATE_HOST,
     PUBLIC_HOSTS,

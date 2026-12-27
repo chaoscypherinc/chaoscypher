@@ -101,7 +101,7 @@ class TestListSourcesEnriched:
         assert result["total"] == 1
         assert result["sources"][0]["tags"] == [{"id": "t1", "name": "Research", "color": "#fff"}]
         engine.get_source_tags_batch.assert_called_once_with(["s1"])
-        mock_icons.assert_called_once_with("default")
+        mock_icons.assert_called_once_with(service.settings, "default")
         mock_enrich_icons.assert_called_once()
         mock_enrich_changed.assert_called_once()
 
@@ -141,20 +141,20 @@ class TestGetChunksByIds:
         adapter = MagicMock()
         service = _make_service(storage_adapter=adapter)
 
-        assert service.get_chunks_by_ids([]) == []
+        assert service.get_chunks_by_ids("s1", []) == []
         adapter.get_chunks_by_ids.assert_not_called()
 
     def test_delegates_to_adapter(self) -> None:
-        """Non-empty ids forward to adapter.get_chunks_by_ids with the db name."""
+        """Non-empty ids forward to adapter.get_chunks_by_ids with the db name and the source."""
         adapter = MagicMock()
         adapter.database_name = "default"
         adapter.get_chunks_by_ids.return_value = [{"id": "c1"}, {"id": "c2"}]
         service = _make_service(storage_adapter=adapter)
 
-        result = service.get_chunks_by_ids(["c1", "c2"])
+        result = service.get_chunks_by_ids("s1", ["c1", "c2"])
 
         adapter.get_chunks_by_ids.assert_called_once_with(
-            chunk_ids=["c1", "c2"], database_name="default"
+            chunk_ids=["c1", "c2"], database_name="default", source_id="s1"
         )
         assert result == [{"id": "c1"}, {"id": "c2"}]
 
@@ -477,7 +477,9 @@ class TestThinDelegations:
         service = _make_service(engine_service=engine)
 
         assert service.get_source_stats("s1") == {"total_chunks": 7}
-        engine.get_source_stats.assert_called_once_with("s1")
+        engine.get_source_stats.assert_called_once_with(
+            "s1", top_cited_entities_limit=service.settings.quality.top_cited_entities_limit
+        )
 
     def test_get_extraction_tasks_uses_configured_page_size_default(self) -> None:
         """get_extraction_tasks defaults page_size to extraction_tasks_page_size."""

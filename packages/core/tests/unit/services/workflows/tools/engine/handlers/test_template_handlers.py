@@ -80,6 +80,11 @@ def make_template(
         template_type=template_type,
         description=description,
         properties=properties or [],
+        is_system=False,
+        icon=None,
+        color=None,
+        created_at=None,
+        updated_at=None,
     )
 
 
@@ -374,6 +379,7 @@ class TestDeleteTemplate:
     @pytest.mark.asyncio
     async def test_delete_template_success(self, graph_repo: MagicMock) -> None:
         """Successful deletion returns success=True with a message."""
+        graph_repo.get_template.return_value = make_template()
         graph_repo.delete_template.return_value = True
 
         handler = _make_handler(graph_repo)
@@ -381,18 +387,18 @@ class TestDeleteTemplate:
 
         assert result["success"] is True
         assert "t1" in result["message"]
-        graph_repo.delete_template.assert_called_once_with("t1")
+        graph_repo.delete_template.assert_called_once_with("t1", force=False)
 
     @pytest.mark.asyncio
     async def test_delete_template_failure(self, graph_repo: MagicMock) -> None:
-        """Failed deletion (returns False) yields success=False with error."""
-        graph_repo.delete_template.return_value = False
+        """An unknown template yields success=False with a reason."""
+        graph_repo.get_template.return_value = None
 
         handler = _make_handler(graph_repo)
         result = await handler.delete_template("nonexistent")
 
         assert result["success"] is False
-        assert result["error"] == "Failed to delete template"
+        assert result["error"] == TOOL_FAILURES["NOT_FOUND"]
 
     @pytest.mark.asyncio
     async def test_delete_template_exception_wrapped(
@@ -400,6 +406,7 @@ class TestDeleteTemplate:
         graph_repo: MagicMock,
     ) -> None:
         """@tool_handler wraps delete exceptions into a failure dict."""
+        graph_repo.get_template.return_value = make_template()
         graph_repo.delete_template.side_effect = RuntimeError("db locked")
 
         handler = _make_handler(graph_repo)

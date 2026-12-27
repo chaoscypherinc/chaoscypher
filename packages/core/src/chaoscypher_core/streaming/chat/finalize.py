@@ -147,6 +147,7 @@ def finalize_chat_content(
     thinking: str | None,
     messages_for_llm: list[dict[str, Any]],
     tool_results: list[dict[str, Any]] | None = None,
+    turn_start: int = 0,
 ) -> FinalizedAnswer:
     """Clean a raw chat answer and extract its structured references.
 
@@ -160,6 +161,9 @@ def finalize_chat_content(
         tool_results: This turn's tool messages with their result JSON (the
             loop's ``pending_messages`` of role ``tool``); they stand in for
             the history's rendered copies (:func:`tool_result_messages`).
+        turn_start: Where this turn's messages begin in ``messages_for_llm``
+            (its length before the loop ran). The calls before it belong to
+            earlier turns and are not recorded on this answer.
 
     Returns:
         The finalized answer. Empty/blank content becomes the apology
@@ -245,10 +249,10 @@ def finalize_chat_content(
         entity_refs = enrich_entity_references_from_tool_results(entity_refs, tool_results)
     # ------------------------------------------------------------------------
 
-    # Collect all tool call objects from the message history
+    # Collect this turn's tool call objects from the message history
     all_tool_calls = [
         tc
-        for msg in messages_for_llm
+        for msg in messages_for_llm[turn_start:]
         if msg.get("role") == "assistant" and msg.get("tool_calls")
         for tc in msg["tool_calls"]
     ]

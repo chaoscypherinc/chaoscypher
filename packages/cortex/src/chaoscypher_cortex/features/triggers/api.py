@@ -101,6 +101,9 @@ async def list_triggers(
     _: CurrentUsername,
     event_source: str | None = Query(None, description="Filter by event source"),
     enabled: bool | None = Query(None, description="Filter by enabled flag"),
+    switched_off_by_update: bool | None = Query(
+        None, description="Filter by whether an update switched the trigger off"
+    ),
 ) -> PaginatedTriggersResponse:
     """List triggers with optional filters and pagination.
 
@@ -115,6 +118,10 @@ async def list_triggers(
         event_source=event_source,
         enabled=enabled,
     )
+    if switched_off_by_update is not None:
+        all_triggers = [
+            t for t in all_triggers if t["switched_off_by_update"] is switched_off_by_update
+        ]
     result = paginate_list(all_triggers, page, page_size)
     return PaginatedTriggersResponse(
         data=[TriggerSummaryResponse(**t) for t in result["data"]],
@@ -207,8 +214,8 @@ async def get_trigger_stats(
 ) -> TriggerStatsResponse:
     """Return aggregate execution statistics for a trigger.
 
-    Computed from the persisted ``trigger_executions`` history. Per-execution
-    duration is not yet persisted, so ``average_duration_ms`` is currently 0.
+    Computed from the persisted ``trigger_executions`` history, which keeps a
+    trigger's newest runs (``pagination.trigger_history_limit``).
     """
     stats = trigger_service.get_trigger_stats(trigger["id"])
     return TriggerStatsResponse(**stats)

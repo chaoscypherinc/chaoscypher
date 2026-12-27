@@ -10,14 +10,13 @@ Extracted from commit_service.py for SRP compliance.
 """
 
 import asyncio
-import base64
+import contextlib
 import dataclasses
 import hashlib
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-import numpy as np
 import structlog
 
 
@@ -79,7 +78,9 @@ def _stable_relationship_citation_id(
     return f"relcite_{digest}"
 
 
-from chaoscypher_core.models import ReleasedRows, TemplateUpdate
+from chaoscypher_core.exceptions import EmbeddingTextTooLongError, OperationError
+from chaoscypher_core.models import ReleasedRows
+from chaoscypher_core.services.embedding_skips import SkippedText, tell_skipped
 from chaoscypher_core.services.graph.memory.offered_nodes import OFFERED_NODES_KEY
 from chaoscypher_core.services.sources.engine.commit.entity import (
     EntityCommitHandler,
@@ -550,11 +551,13 @@ class SourceCommitService:
             from chaoscypher_core.repo_factories import get_transaction_graph_repository
             from chaoscypher_core.services.graph.management.release import release_source_graph
 
+            graph = get_transaction_graph_repository(
+                self.adapter,  # type: ignore[arg-type]
+                self.database_name,
+            )
+            graph.hold_person_edits(source_id)  # this commit lays them back
             released = release_source_graph(
-                get_transaction_graph_repository(
-                    self.adapter,  # type: ignore[arg-type]
-                    self.database_name,
-                ),
+                graph,
                 source_id,
                 sources=self.sources_repository,
                 database_name=self.database_name,
@@ -902,6 +905,9 @@ class SourceCommitService:
             _filtering_config = resolve_filtering_config(
                 mode=_filtering_mode, source_overrides=_source_overrides
             )
+            from chaoscypher_core.services.quality.counters import QualityCounter
+            from chaoscypher_core.services.quality.finalization import record_counts
+
             _orphans = flag_orphan_entities(
                 _raw_entities,
                 _raw_relationships,
@@ -910,27 +916,17 @@ class SourceCommitService:
             _entities_for_commit = _orphans.entities
             _relationships_for_commit = _orphans.relationships
             if _orphans.flagged or _orphans.dropped:
-                from chaoscypher_core.services.quality.counters import (
-                    QualityCounter,
-                    increment_quality_counter,
+                await record_counts(
+                    {
+                        # kept, flagged (until 2026-10-07: the ones deleted)
+                        QualityCounter.ORPHAN_ENTITIES_FILTERED: _orphans.flagged,
+                        # carrying neither a description nor an evidence sentence
+                        QualityCounter.EVIDENCE_LESS_ENTITIES_DROPPED: _orphans.dropped,
+                    },
+                    adapter=self.source_repository,
+                    source_id=file_id,
+                    database_name=self.database_name,
                 )
-
-                if _orphans.flagged:  # kept, flagged (until 2026-10-07: the ones deleted)
-                    await increment_quality_counter(
-                        adapter=self.source_repository,
-                        source_id=file_id,
-                        database_name=self.database_name,
-                        counter=QualityCounter.ORPHAN_ENTITIES_FILTERED,
-                        n=_orphans.flagged,
-                    )
-                if _orphans.dropped:  # carrying neither a description nor an evidence sentence
-                    await increment_quality_counter(
-                        adapter=self.source_repository,
-                        source_id=file_id,
-                        database_name=self.database_name,
-                        counter=QualityCounter.EVIDENCE_LESS_ENTITIES_DROPPED,
-                        n=_orphans.dropped,
-                    )
                 logger.info(
                     "orphan_entities_committed",
                     file_id=file_id,
@@ -1044,6 +1040,7 @@ class SourceCommitService:
                 else self.settings.extraction.enable_inverse_relationships
             )
 
+            unresolved: list[dict] = []
             (
                 edges_to_create,
                 created_edge_templates,
@@ -1058,6 +1055,18 @@ class SourceCommitService:
                 edge_visuals=edge_visuals,
                 inverse_relationships=inverse_relationships,
                 enable_inverse_relationships=_effective_inverse_relationships,
+                unresolved=unresolved,
+            )
+            # Beside the ones the orphan rule's remap dropped, an endpoint being no entity.
+            await record_counts(
+                {
+                    QualityCounter.RELATIONSHIPS_DROPPED_INVALID: len(unresolved)
+                    + len(_raw_relationships)
+                    - len(_orphans.relationships)
+                },
+                adapter=self.source_repository,
+                source_id=file_id,
+                database_name=self.database_name,
             )
 
             # Step 7: Batch create edges
@@ -1075,6 +1084,14 @@ class SourceCommitService:
             released = self._rebuild_reattested(
                 source_id, reattested_nodes, reattested_edges, released
             )
+            # What a person had changed on an item an earlier release of this source deleted
+            # (just now, or a re-extraction's) goes back on when the commit wrote it again.
+            restored = self.graph_repository.restore_person_edits(source_id)
+            if restored.node_ids:
+                base = released or ReleasedRows()
+                released = dataclasses.replace(
+                    base, stale_node_ids=base.stale_node_ids | restored.node_ids
+                )
 
             # Step 7b: Create relationship citations linking edges to source chunks
             await self._create_relationship_citations(
@@ -1139,8 +1156,6 @@ class SourceCommitService:
         # the session's auto-begun transaction — and rollback on failure
         # so a bad search write doesn't poison the session for the code
         # that runs next (e.g. _update_progress).
-        import contextlib
-
         from chaoscypher_core.services.quality.counters import (
             mark_search_indexing_degraded,
             mark_search_indexing_indexed,
@@ -1200,7 +1215,7 @@ class SourceCommitService:
                 indexing_failed = True
 
         try:
-            await self._index_chunks_to_vector_search(file_id, session=session)
+            self._index_chunks_to_vector_search(file_id, session=session)
             session.commit()
         except Exception:
             with contextlib.suppress(Exception):
@@ -1237,24 +1252,12 @@ class SourceCommitService:
                 database_name=self.database_name,
             )
 
-        # Generate embeddings for newly created templates (node + edge) so they
-        # are semantically searchable immediately after commit. Non-fatal: a
-        # failure here only means templates won't appear in semantic search
-        # until a background reindex runs. The embedding LLM calls happen
-        # before any session-mode writes inside _embed_created_templates,
-        # so no transaction is held across the await.
-        if all_created_templates:
-            try:
-                await self._embed_created_templates(all_created_templates, session=session)
-                session.commit()
-            except Exception:
-                with contextlib.suppress(Exception):
-                    session.rollback()
-                logger.exception(
-                    "template_embedding_failed_non_fatal",
-                    count=len(all_created_templates),
-                    file_id=file_id,
-                )
+        # Generate embeddings for newly created templates (node + edge), and for
+        # those put back with an edge someone drew, so they are semantically
+        # searchable immediately after commit.
+        await self._embed_templates_after_commit(
+            [*all_created_templates, *sorted(restored.template_ids)], file_id
+        )
 
         scope = {str(nid) for nid in entity_index_to_node_id.values() if nid}
         if released is not None:
@@ -1397,7 +1400,6 @@ class SourceCommitService:
         """
         from chaoscypher_core.models import is_memory_source
         from chaoscypher_core.services.graph.memory.supersession import (
-            single_valued_labels,
             supersede_memory_edges,
         )
 
@@ -1408,7 +1410,7 @@ class SourceCommitService:
             closures = supersede_memory_edges(
                 self.graph_repository,
                 file_id,
-                single_valued=single_valued_labels(self._relation_vocabulary()),
+                single_valued=self._single_valued(self._graph_packs(file_id)),
             )
         except Exception:
             logger.exception("memory_supersession_failed", source_id=file_id)
@@ -1417,13 +1419,11 @@ class SourceCommitService:
             logger.info("memory_supersession_done", source_id=file_id, closures=len(closures))
         return True
 
-    def _relation_vocabulary(self) -> Any:
-        """The graph's relation vocabulary (its sources' packs), for the single-valued flags."""
-        from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
-            EMPTY_RELATION_VOCABULARY,
-        )
+    def _single_valued(self, packs: tuple[str, ...]) -> frozenset[str]:
+        """The graph's single-valued labels: the memory path's own and what ``packs`` declare."""
+        from chaoscypher_core.services.graph.memory.supersession import single_valued_of_packs
 
-        return EMPTY_RELATION_VOCABULARY
+        return single_valued_of_packs(packs, self.settings, database_name=self.database_name)
 
     async def _resolve_identities(
         self, file_id: str, scope: set[str] | None = None, *, join: Collection[str] = ()
@@ -1452,10 +1452,17 @@ class SourceCommitService:
         is one coherent set of tables. Until
         2026-10-07 such a graph was skipped
         (``identity_resolution_skipped_mixed_domains``). Non-fatal: the commit
-        stands if the pass fails, and the next commit retries it. False when
-        the pass or its re-embedding raised.
+        stands if the pass fails. The next commit resolves what is left, but not
+        a failed re-embedding: the merge it was for is done. Those nodes' old
+        vectors are cleared, and ``chaoscypher source rebuild-search
+        --embed-missing`` embeds them. False when
+        the pass or its re-embedding raised; the pass raises when the packs'
+        naming tables cannot be read, before it merges anything.
         """
-        from chaoscypher_core.services.graph.management.release import refresh_node_search
+        from chaoscypher_core.services.graph.management.release import (
+            refresh_node_search,
+            tell_not_embedded,
+        )
         from chaoscypher_core.services.graph.memory.offered_nodes import join_offered_nodes
         from chaoscypher_core.services.graph.resolution import resolve_graph
         from chaoscypher_core.services.graph.resolution.apply import ResolutionReport
@@ -1471,12 +1478,19 @@ class SourceCommitService:
         def run_pass() -> tuple[str, ...]:
             """The blocking part of the pass: the whole-graph read, the merges, the joins."""
             graph_packs = self._graph_packs(file_id)
+            conventions = conventions_of_packs(
+                graph_packs, self.settings, database_name=self.database_name
+            )
+            if conventions is None:  # merging under other tables than the packs' cannot be undone
+                msg = f"the naming tables of the packs {list(graph_packs)} cannot be read"
+                raise OperationError(msg, operation="resolve_identities")
             resolve_graph(
                 self.graph_repository,
-                conventions=conventions_of_packs(graph_packs, self.settings),
+                conventions=conventions,
                 search=self.search_repository,
                 scope=scope,
                 report=report,
+                single_valued=self._single_valued(graph_packs),
             )
             join_offered_nodes(
                 self.graph_repository,
@@ -1497,12 +1511,20 @@ class SourceCommitService:
             # out of the index): their kept nodes are still re-embedded below
             logger.exception("identity_resolution_failed_non_fatal", file_id=file_id)
             failed = True
+        provider: EmbeddingProviderProtocol | None = None
+        if report.changed_node_ids:
+            try:
+                provider = self._get_embedding_provider()
+            except Exception:  # the changed nodes are still re-indexed for keywords
+                logger.exception("identity_resolution_embedder_unavailable", file_id=file_id)
+                tell_not_embedded(len(report.changed_node_ids))
+                failed = True
         try:
             if report.changed_node_ids:
                 reembedded = await refresh_node_search(
                     self.graph_repository,
                     sorted(report.changed_node_ids),
-                    self._get_embedding_provider(),
+                    provider,
                     search=self.search_repository,  # the vector rows follow too
                 )
         except Exception:
@@ -1569,6 +1591,9 @@ class SourceCommitService:
             self.source_repository.start_commit(file_id)
             if had_prior_commit_data:
                 released = self._cleanup_previous_commit(file_id, source_id)["released"]
+            # Nothing came back: the corrections go. An edge someone drew may still be drawn,
+            # between items other sources brought.
+            restored = self.graph_repository.restore_person_edits(source_id)
 
             await self._create_source_and_promote_chunks(
                 file_id=file_id,
@@ -1595,6 +1620,7 @@ class SourceCommitService:
 
         if released is not None:
             await self._refresh_released(released)
+        await self._embed_templates_after_commit(sorted(restored.template_ids), file_id)
 
         # Vector-search indexing runs outside the transaction, but passes
         # the adapter's session so the write shares the connection
@@ -1602,8 +1628,6 @@ class SourceCommitService:
         # under concurrent load). Explicit commit lands the write; explicit
         # rollback on failure clears any dirty session state before the
         # later _update_progress call.
-        import contextlib
-
         from chaoscypher_core.services.quality.counters import (
             mark_search_indexing_degraded,
             mark_search_indexing_indexed,
@@ -1621,7 +1645,7 @@ class SourceCommitService:
         )
 
         try:
-            await self._index_chunks_to_vector_search(file_id, session=session)
+            self._index_chunks_to_vector_search(file_id, session=session)
             session.commit()
             mark_search_indexing_indexed(
                 adapter=self.sources_repository,
@@ -2057,87 +2081,32 @@ class SourceCommitService:
 
         logger.info("chunk_status_updated", chunk_count=count, new_status=status, file_id=file_id)
 
-    async def _index_chunks_to_vector_search(
-        self, file_id: str, *, session: Any | None = None
-    ) -> None:
-        """Index document chunks to vector search index.
+    def _index_chunks_to_vector_search(self, file_id: str, *, session: Any) -> None:
+        """Push the source's stored chunk vectors into the vector index, in the caller's transaction.
 
-        Uses chunk ID prefix "chunk:" to distinguish from graph nodes.
-        Passes ``session`` through to SearchRepository so the write
-        shares the caller's connection when one is provided.
+        A failure raises (:func:`index_source_chunk_vectors`), so the commit
+        queues a retry.
 
         Args:
-            file_id: Import file ID
-            session: Optional caller session (SqlModel Session) to share
-                a transaction with. See SearchRepository.index_node.
+            file_id: The source whose chunks are pushed.
+            session: The commit's session; see ``SearchRepository.index_node``.
 
         """
-        try:
-            # Get chunks with embeddings (must include_embeddings=True for vector indexing)
-            _chunk_fetch_limit = self.settings.batching.chunk_fetch_limit
-            _result = self.indexing_repository.get_chunks_by_source(
-                file_id, page=1, page_size=_chunk_fetch_limit, include_embeddings=True
+        from chaoscypher_core.services.search.engine.index import index_source_chunk_vectors
+
+        pushed = index_source_chunk_vectors(
+            self.adapter,  # type: ignore[arg-type]
+            self.search_repository,
+            file_id,
+            page_size=self.settings.batching.chunk_fetch_limit,
+            session=session,
+        )
+        _, total = self.indexing_repository.get_chunks_by_source(file_id, page=1, page_size=1)
+        if total > pushed:
+            logger.warning(
+                "chunks_missing_embeddings_skipped", skipped_count=total - pushed, file_id=file_id
             )
-            chunks = _result[0] if isinstance(_result, tuple) else _result
-
-            if not chunks:
-                logger.warning("no_chunks_found_skipping_vector_indexing", file_id=file_id)
-                return
-
-            # Prepare embeddings and text lookup for batch indexing
-            embeddings_to_index = []
-            text_lookup: dict[str, str] = {}
-            skipped_count = 0
-            for chunk in chunks:
-                if not chunk.get("embedding"):
-                    skipped_count += 1
-                    continue
-
-                # Decode embedding from base64
-                embedding_bytes = base64.b64decode(chunk["embedding"])
-                embedding_array = np.frombuffer(embedding_bytes, dtype=np.float32)
-                embedding_list = embedding_array.tolist()
-
-                # Use "chunk:" prefix to distinguish from nodes
-                chunk_id = f"chunk:{chunk['id']}"
-                embeddings_to_index.append((chunk_id, embedding_list))
-
-                # Store text for re-embedding on dimension mismatch
-                chunk_text = chunk.get("content", "")
-                if chunk_text:
-                    text_lookup[chunk_id] = chunk_text
-
-            # Batch index all embeddings (single disk write)
-            indexed_count = 0
-            if embeddings_to_index:
-                indexed_count = self.search_repository.index_embeddings_batch(
-                    embeddings_to_index,
-                    item_type="chunk",
-                    text_lookup=text_lookup,
-                    session=session,
-                )
-
-            if skipped_count > 0:
-                logger.warning(
-                    "chunks_missing_embeddings_skipped",
-                    skipped_count=skipped_count,
-                    file_id=file_id,
-                )
-
-            logger.info(
-                "chunks_indexed_to_vector_search", indexed_count=indexed_count, file_id=file_id
-            )
-
-        except Exception as e:
-            logger.exception(
-                "vector_indexing_failed",
-                file_id=file_id,
-                error_type=type(e).__name__,
-                error_message=str(e),
-            )
-            # Re-raise so the commit step reports the error.
-            # Chunks can be recovered via POST /api/v1/search/indexes rebuild.
-            raise
+        logger.info("chunks_indexed_to_vector_search", indexed_count=pushed, file_id=file_id)
 
     def _enqueue_search_retry(
         self,
@@ -2188,6 +2157,26 @@ class SourceCommitService:
         except Exception:
             logger.exception("reindex_flush_failed_non_fatal")
 
+    async def _embed_templates_after_commit(self, template_ids: list[str], file_id: str) -> None:
+        """Embed the templates a commit wrote (:meth:`_embed_created_templates`), once it stands.
+
+        Non-fatal: a failure here only means templates won't appear in semantic
+        search until a background reindex runs. The embedding LLM calls happen
+        before any session-mode writes, so no transaction is held across the await.
+        """
+        if not template_ids:
+            return
+        session = self.adapter.session
+        try:
+            await self._embed_created_templates(template_ids, session=session)
+            session.commit()
+        except Exception:
+            with contextlib.suppress(Exception):
+                session.rollback()
+            logger.exception(
+                "template_embedding_failed_non_fatal", count=len(template_ids), file_id=file_id
+            )
+
     async def _embed_created_templates(
         self, template_ids: list[str], *, session: Any | None = None
     ) -> None:
@@ -2228,6 +2217,7 @@ class SourceCommitService:
         """
         from chaoscypher_core.services.graph.management.embedding import (
             TemplateEmbeddingService,
+            template_embedding_text,
         )
 
         try:
@@ -2260,24 +2250,33 @@ class SourceCommitService:
             # held, then write and commit immediately so the writer lock
             # never spans the next iteration's HTTP call.
             embedded_count = 0
+            too_long: list[SkippedText] = []
             for template_id, template in loaded_templates:
-                embedding = await template_service.generate_embedding(
-                    template.name, template.description
-                )
+                try:
+                    embedding = await template_service.generate_embedding(
+                        template.name, template.description
+                    )
+                except EmbeddingTextTooLongError as error:
+                    text = template_embedding_text(template.name, template.description)
+                    too_long.append(
+                        SkippedText.of("template", template_id, template.name, text, error.reason)
+                    )
+                    continue
                 if embedding:
                     self.graph_repository.update_template(
                         template_id,
-                        TemplateUpdate(
-                            embedding=embedding,
-                            embedding_model=template_service.get_embedding_model(),
-                            embedding_dimensions=len(embedding),
-                        ),
+                        {
+                            "embedding": embedding,
+                            "embedding_model": template_service.get_embedding_model(),
+                            "embedding_dimensions": len(embedding),
+                        },
                     )
                     self.search_repository.index_template(template_id, embedding, session=session)
                     if session is not None:
                         session.commit()
                     embedded_count += 1
 
+            tell_skipped(too_long)
             logger.info(
                 "commit_template_embeddings_generated",
                 embedded_count=embedded_count,

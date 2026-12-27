@@ -14,10 +14,10 @@ Components:
 - TemplateEmbeddingService: Embedding generation for templates
 
 Example:
-    from chaoscypher_core.services.graph.management import NodeService, EdgeService
+    from chaoscypher_core.services.graph.management import NodeService
 
-    node_service = NodeService(graph_repo, database_name)
-    nodes = node_service.list_nodes()
+    node_service = NodeService(graph_repository, search_repository, settings)
+    nodes = node_service.list_nodes()["data"]
 
 """
 

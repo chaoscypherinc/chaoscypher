@@ -50,7 +50,7 @@ describe('ApiKeysAccordion', () => {
     vi.clearAllMocks();
 
     // Default: auth status returns unauthenticated to keep AuthProvider happy
-    mockAuthApi.getStatus.mockResolvedValue({ authenticated: false, setup_needed: false, username: null });
+    mockAuthApi.getStatus.mockResolvedValue({ authenticated: false, setup_needed: false, setup_code_needed: false, username: null });
     mockAuthApi.getMe.mockRejectedValue(new Error('401'));
 
     // Default clipboard mock

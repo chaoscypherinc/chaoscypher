@@ -9,19 +9,17 @@
  * for field changes, filter changes, and applying updates.
  */
 
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import type { Node } from '@xyflow/react';
 import type {
   WorkflowStepNodeData,
   TriggerNodeData,
   EventTriggerNodeData,
-  ConditionalNodeData,
 } from '../types';
-import { jsonToCondition } from '../components/forms/conditionTypes';
 import { filtersToJson, jsonToFilters } from '../components/forms/filterTypes';
 
 /** Return type of the usePropertyPanelState hook. */
-interface PropertyPanelState {
+export interface PropertyPanelState {
   /** Local copy of the selected node's data, edited in-place. */
   localData: Record<string, unknown>;
   /** Whether local edits differ from the persisted node data. */
@@ -32,14 +30,12 @@ interface PropertyPanelState {
   toggleJsonEditor: () => void;
   /** Local filter rules (separate state to preserve incomplete filters). */
   localFilterRules: ReturnType<typeof jsonToFilters>;
-  /** Parsed condition group for the ConditionBuilder. */
-  conditionGroup: ReturnType<typeof jsonToCondition>;
   /** Update a single field in localData. */
   handleChange: (field: string, value: unknown) => void;
   /** Update filter rules (separate from localData). */
   handleFilterChange: (rules: ReturnType<typeof jsonToFilters>) => void;
-  /** Persist local changes back to the workflow graph. */
-  handleApply: () => void;
+  /** Put the local edits on the canvas. Returns its nodes with them, or null without any. */
+  handleApply: () => Node[] | null;
   /** Prompt user for a name and save the current node config as a template. */
   handleSaveAsTemplate: () => void;
 }
@@ -49,12 +45,14 @@ interface PropertyPanelState {
  *
  * When a different node is selected the hook seeds local state from the node's
  * data.  All edits stay local until `handleApply` is called, which merges the
- * local data (including filter rules) and pushes it upstream.
+ * local data (including filter rules) and pushes it upstream. `onEdit` hears of
+ * every one, so that the workflow counts as changed before that.
  */
 export function usePropertyPanelState(
   selectedNode: Node | null,
-  onNodeUpdate: (nodeId: string, data: Partial<WorkflowStepNodeData>) => void,
-  onSaveAsTemplate?: (name: string, nodeData: WorkflowStepNodeData) => void,
+  onNodeUpdate: (nodeId: string, data: Partial<WorkflowStepNodeData>) => Node[],
+  onSaveAsTemplate: (name: string, nodeData: WorkflowStepNodeData) => void,
+  onEdit: () => void,
 ): PropertyPanelState {
   const [localData, setLocalData] = useState<Record<string, unknown>>({});
   const [isDirty, setIsDirty] = useState(false);
@@ -82,13 +80,15 @@ export function usePropertyPanelState(
   const handleChange = useCallback((field: string, value: unknown) => {
     setLocalData((prev) => ({ ...prev, [field]: value }));
     setIsDirty(true);
-  }, []);
+    onEdit();
+  }, [onEdit]);
 
   /** Update filter rules (kept separate to preserve incomplete filters). */
   const handleFilterChange = useCallback((rules: ReturnType<typeof jsonToFilters>) => {
     setLocalFilterRules(rules);
     setIsDirty(true);
-  }, []);
+    onEdit();
+  }, [onEdit]);
 
   /** Toggle between JSON and visual editor. */
   const toggleJsonEditor = useCallback(() => {
@@ -97,21 +97,20 @@ export function usePropertyPanelState(
 
   /** Persist local changes back to the workflow graph. */
   const handleApply = useCallback(() => {
-    if (selectedNode) {
-      // Merge localData with converted filter rules
-      const dataToSave = {
-        ...localData,
-        // Convert filter rules to JSON format only when saving
-        filters: filtersToJson(localFilterRules),
-      };
-      onNodeUpdate(selectedNode.id, dataToSave as Partial<WorkflowStepNodeData>);
-      setIsDirty(false);
-    }
-  }, [selectedNode, localData, localFilterRules, onNodeUpdate]);
+    if (!selectedNode || !isDirty) return null;
+    // Merge localData with converted filter rules
+    const dataToSave = {
+      ...localData,
+      // Convert filter rules to JSON format only when saving
+      filters: filtersToJson(localFilterRules),
+    };
+    setIsDirty(false);
+    return onNodeUpdate(selectedNode.id, dataToSave as Partial<WorkflowStepNodeData>);
+  }, [selectedNode, isDirty, localData, localFilterRules, onNodeUpdate]);
 
   /** Prompt user for a name and save the current node config as a template. */
   const handleSaveAsTemplate = useCallback(() => {
-    if (!selectedNode || !onSaveAsTemplate) return;
+    if (!selectedNode) return;
     const data = localData as unknown as WorkflowStepNodeData;
     const templateName = prompt('Enter template name:', data.name || 'My Template');
     if (templateName) {
@@ -119,20 +118,12 @@ export function usePropertyPanelState(
     }
   }, [selectedNode, localData, onSaveAsTemplate]);
 
-  /** Parse condition for ConditionBuilder. */
-  const conditionGroup = useMemo(() => {
-    const nodeData = localData as unknown as ConditionalNodeData;
-    const condition = nodeData.condition as unknown as Record<string, unknown>;
-    return jsonToCondition(condition || null);
-  }, [localData]);
-
   return {
     localData,
     isDirty,
     showJsonEditor,
     toggleJsonEditor,
     localFilterRules,
-    conditionGroup,
     handleChange,
     handleFilterChange,
     handleApply,

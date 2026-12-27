@@ -24,13 +24,16 @@ between its own signature and the storage write.
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import pack_columns
+from chaoscypher_core.settings import EngineSettings
 
 
 # ---------------------------------------------------------------------
@@ -171,7 +174,7 @@ class _ParityEnv:
     """Bundle the shared storage with helpers for both upload paths."""
 
     def __init__(self, tmp_path: Path, sample_file: Path) -> None:
-        self.adapter = _ParityStorage()
+        self.adapter: Any = _ParityStorage()
         self.tmp_path = tmp_path
         self.sample_file = sample_file
         self.database_name = "default"
@@ -218,8 +221,6 @@ class _ParityEnv:
 
         # Patch the loader registry so .txt is supported without
         # spinning up the full plugin discovery chain.
-        from unittest.mock import patch
-
         loader_registry = MagicMock()
         loader_registry.list_supported_extensions.return_value = [
             ".txt",
@@ -281,7 +282,11 @@ class _ParityEnv:
             generate_embeddings=True,
             content_hash=content_hash,
             file_size=len(file_content),
-            **{key: options[key] for key in _PARITY_OPTION_KEYS if key in options},
+            **{
+                key: options[key]
+                for key in (*_PARITY_OPTION_KEYS, "forced_packs")
+                if key in options
+            },
         )
         return str(result["id"])
 
@@ -381,7 +386,93 @@ async def test_cli_and_api_default_options_match(
             f"CLI vs API default drift on {key!r}: cli={cli_row[key]!r} api={api_row[key]!r}"
         )
 
-    # Pin the shipped values too, so the two sides cannot drift together.
+    _assert_shipped_defaults(cli_row)
+
+
+@pytest.fixture
+def real_rows(parity_test_env: _ParityEnv, tmp_path: Path) -> Generator[_ParityEnv]:
+    """The parity env on a real database: the rows are what the adapter's write rule stores."""
+    from sqlmodel import SQLModel
+
+    from chaoscypher_core.adapters.sqlite import SqliteAdapter
+    from chaoscypher_core.adapters.sqlite.engine import get_engine
+
+    db_path = tmp_path / "parity.db"
+    SQLModel.metadata.create_all(get_engine(str(db_path)), checkfirst=True)
+    adapter = SqliteAdapter(str(db_path), database_name="default")
+    adapter.connect()
+    parity_test_env.adapter = adapter
+    yield parity_test_env
+    adapter.disconnect()
+
+
+async def _add_via_mcp(env: _ParityEnv, *, packs: list[str] | None, domain: str | None) -> str:
+    """Drive the MCP ``add_document`` tool (index only, no embeddings); return the source id."""
+    from chaoscypher_core.mcp.server import _create_pipeline_callback, _handle_add_document
+
+    engine = MagicMock()
+    engine.settings = EngineSettings(current_database="default")
+    engine.settings.paths.data_dir = str(env.tmp_path)
+    engine.storage_adapter = env.adapter
+    sandbox = engine.settings.paths.mcp_dir
+    sandbox.mkdir(parents=True, exist_ok=True)
+    (sandbox / "doc.txt").write_text("A document of its own.")
+    with patch(
+        "chaoscypher_core.mcp.server.index_source_text",
+        new=AsyncMock(side_effect=lambda _engine, *, file_id, **_kw: {"source_id": file_id}),
+    ):
+        (answer,) = await _handle_add_document(
+            MagicMock(),
+            {"file_path": "doc.txt"},
+            forced_domain=domain,
+            packs=packs,
+            pipeline=_create_pipeline_callback(engine, extract_entities=False),
+            sandbox_dir=sandbox,
+            engine=engine,
+        )
+    result = json.loads(answer.text)
+    assert result["success"] is True, result
+    return str(result["source_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("packs", "domain", "cli_values", "stored"),
+    [
+        # not alphabetical: the order given is the order stored
+        (["literary", "historical"], None, ["literary", "historical"], ["literary", "historical"]),
+        (["generic"], None, ["generic"], []),
+        (None, "literary", ["literary"], ["literary"]),
+        (None, "__auto__", ["auto"], None),
+        (None, None, [], None),
+    ],
+    ids=["two-packs", "floor-alone", "one-domain", "auto", "not-given"],
+)
+async def test_cli_api_and_mcp_store_the_same_packs(
+    real_rows: _ParityEnv,
+    packs: list[str] | None,
+    domain: str | None,
+    cli_values: list[str],
+    stored: list[str] | None,
+) -> None:
+    """One pack choice, read by each surface's own reader, is one row: ``None`` detects."""
+    from chaoscypher_cli.sources.domains import chosen_packs
+    from chaoscypher_core.services.sources.engine.extraction.domain_resolver import registered_packs
+
+    ids = {
+        "cli": real_rows.upload_via_cli({"forced_domain": chosen_packs(cli_values)}),
+        "api": await real_rows.upload_via_api(
+            {"forced_packs": registered_packs(packs, domain, settings=None)}
+        ),
+        "mcp": await _add_via_mcp(real_rows, packs=packs, domain=domain),
+    }
+    rows = {name: real_rows.adapter.get_source(sid, "default") for name, sid in ids.items()}
+    assert {name: row["forced_packs"] for name, row in rows.items()} == dict.fromkeys(ids, stored)
+    assert len({row["forced_domain"] for row in rows.values()}) == 1
+
+
+def _assert_shipped_defaults(cli_row: dict[str, Any]) -> None:
+    """Pin the shipped values too, so the two sides cannot drift together."""
     assert cli_row["auto_analyze"] is True
     assert cli_row["enable_vision"] is True
     assert cli_row["content_filtering"] is True

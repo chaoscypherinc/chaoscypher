@@ -48,7 +48,7 @@ from chaoscypher_core.settings import EngineSettings
 
 @pytest.fixture(scope="module")
 def registry() -> Any:
-    return get_domain_registry()
+    return get_domain_registry(None)
 
 
 @pytest.fixture(scope="module")
@@ -288,6 +288,31 @@ async def _filter(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["unfiltered", "balanced"])
+async def test_the_rescue_leaves_the_normalizer_nothing_untyped(
+    literary: DomainStack, mode: str
+) -> None:
+    """How the normalizer reads "no type" (any case, or empty) moves no extraction."""
+    written = ["", " ", "UNKNOWN", "Unknown", "unknown", "Thing", "Entity"]
+    entities = [
+        {"name": f"Name {n}", "type": t, "description": "The person met Pierre."}
+        for n, t in enumerate(written)
+    ]
+    config = resolve_filtering_config(mode)
+    config.evidence_validation_mode = "off"
+    config.enable_entity_exclusions = False
+    config.enable_plausibility_filter = False
+
+    filtered = await _filter(entities, literary, config, FilteringLog())
+
+    rescued = [e["type"] for e in filtered]
+    assert len(rescued) == len(written)
+    assert set(rescued) <= set(CORE_TYPES)
+    normalize_entity_types(filtered, {"Event": ["person"]})
+    assert [e["type"] for e in filtered] == rescued
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["unfiltered", "minimal", "balanced", "strict"])
 async def test_an_unknown_written_type_is_rescued_by_keywords_or_kept_flagged_never_unknown(
     literary: DomainStack, mode: str
@@ -425,7 +450,7 @@ def test_apply_type_aliases_writes_the_subtype_from_the_mapping_table() -> None:
 
 
 def test_the_generic_types_are_no_core_types() -> None:
-    assert {"UNKNOWN", "Unknown", "Thing", "Entity"} == _DEFAULT_GENERIC_TYPES
+    assert _DEFAULT_GENERIC_TYPES.isdisjoint(CORE_TYPES)
     rules = {"Person": ["person", "he"], "Object": ["thing"]}
     entities = [
         {"name": "Hope", "type": "Concept", "description": "the person he loved"},
@@ -435,6 +460,13 @@ def test_the_generic_types_are_no_core_types() -> None:
     # A floor template flagged generic is still a core type: the normalizer never retypes one.
     normalize_entity_types(entities, rules, generic_types={"Concept", "Object", "Thing"})
     assert [e["type"] for e in entities] == ["Concept", "Object", "Person"]
+
+
+@pytest.mark.parametrize("written", ["", " ", "UNKNOWN", "Unknown", "unknown", "Thing", "Entity"])
+def test_the_normalizer_types_what_states_no_type(written: str) -> None:
+    entities = [{"name": "X", "type": written, "description": "the person"}]
+    normalize_entity_types(entities, {"Person": ["person"]})
+    assert entities[0]["type"] == "Person"
 
 
 # --------------------------------------------------------------------------- edge constraints
@@ -508,8 +540,9 @@ def test_core_typed_places_a_stored_node_on_its_core_type() -> None:
     assert (carried["type"], carried["properties"]["entity_subtype"]) == ("Person", "narrator")
 
     # the packs' pack-qualified rows are read first, then the plain row
+    news = TypeVocabulary(packs=("news",))
     assert core_typed({"type": "Publication"})["type"] == "Work"
-    assert core_typed({"type": "Publication"}, ["news"])["type"] == "Organization"
+    assert core_typed({"type": "Publication"}, news)["type"] == "Organization"
 
     # a name the table does not hold: Concept, flagged, the written type kept
     unplaced = core_typed({"type": "Quux", "properties": {}})

@@ -21,4 +21,4 @@ Chaos Cypher offers an optional **Enterprise Edition** with additional features 
 
 ## Dependencies
 
-All direct dependencies use permissive licenses (MIT, BSD, Apache-2.0). See [ADR-0002](../architecture/adrs/0002-dependency-license-policy.md) for the dependency license policy.
+Dependencies use permissive licenses (such as MIT, BSD and Apache-2.0) or weak-copyleft ones (such as MPL-2.0 and LGPL). See [ADR-0002](../architecture/adrs/0002-dependency-license-policy.md) for the dependency license policy.

@@ -38,9 +38,14 @@ def test_an_unknown_profile_is_a_choice_error() -> None:
     assert "profile" in result.output and "notes" in result.output
 
 
-def test_serve_stdio_closes_the_memory_linker(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When the client disconnects, the links ``remember`` left running give their claims back."""
-    import sys
+@pytest.mark.parametrize("linker_fails", [False, True])
+def test_serve_stdio_closes_the_memory_linker(
+    monkeypatch: pytest.MonkeyPatch, linker_fails: bool
+) -> None:
+    """When the client disconnects, the links ``remember`` left running give their claims back.
+
+    The benchmark's pack is closed after them, also when closing the links fails.
+    """
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager
     from pathlib import Path
@@ -51,7 +56,6 @@ def test_serve_stdio_closes_the_memory_linker(monkeypatch: pytest.MonkeyPatch) -
     from chaoscypher_core.mcp.memory_link import MemoryLinker
 
     monkeypatch.setattr("chaoscypher_core.utils.logging.configure_logging", lambda **_k: None)
-    monkeypatch.setitem(sys.modules, "langchain_text_splitters", SimpleNamespace())
     monkeypatch.setattr(cmd, "get_database_name", lambda _o: "journal")
     monkeypatch.setattr(
         "chaoscypher_core.database.engine.get_db_path", lambda _n: Path("/data/app.db")
@@ -82,8 +86,12 @@ def test_serve_stdio_closes_the_memory_linker(monkeypatch: pytest.MonkeyPatch) -
         def create_initialization_options(self) -> None:
             return None
 
+    async def close_benchmark() -> None:
+        events.append("close benchmark")
+
     def create(engine: Any, **kwargs: Any) -> _Server:
         built.update(kwargs)
+        kwargs["closers"].append(close_benchmark)
         return _Server()
 
     monkeypatch.setattr("chaoscypher_core.mcp.server.create_mcp_server", create)
@@ -97,11 +105,50 @@ def test_serve_stdio_closes_the_memory_linker(monkeypatch: pytest.MonkeyPatch) -
     async def close(self: MemoryLinker) -> None:
         events.append("close")
         built["closed"] = self
+        if linker_fails:
+            raise RuntimeError("made up")
 
     monkeypatch.setattr(MemoryLinker, "close", close)
 
     cmd.serve_stdio(mode="write")
 
-    assert events == ["run", "close"]
+    assert events == ["run", "close", "close benchmark"]
     assert isinstance(built["linker"], MemoryLinker)
     assert built["closed"] is built["linker"]
+
+
+def test_profile_override_rechecks_the_configured_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--profile memory`` with a ``mcp.tools`` allowlist outside it fails at start, naming the tool.
+
+    Before ``MCPSettings`` validated assignment, the override skipped the validator and the
+    server started serving zero tools with no error.
+    """
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import chaoscypher_cli.mcp.command as cmd
+    from chaoscypher_core.settings import MCPSettings
+
+    monkeypatch.setattr("chaoscypher_core.utils.logging.configure_logging", lambda **_k: None)
+    monkeypatch.setattr(cmd, "get_database_name", lambda _o: "journal")
+    monkeypatch.setattr(
+        "chaoscypher_core.database.engine.get_db_path", lambda _n: Path("/data/app.db")
+    )
+    monkeypatch.setattr(
+        "chaoscypher_core.database.migrations.startup.run_startup_migrations", MagicMock()
+    )
+    monkeypatch.setattr(
+        "chaoscypher_core.database.migrations.state.get_upgrade_state",
+        lambda _p: SimpleNamespace(ready=True, blocked_on=[], message=""),
+    )
+    settings = SimpleNamespace(mcp=MCPSettings(tools=["graphrag_search"]))
+    ctx = SimpleNamespace(_engine=object(), database_name="journal", settings=settings)
+    monkeypatch.setattr(cmd, "get_context", MagicMock(return_value=ctx))
+    create = MagicMock()
+    monkeypatch.setattr("chaoscypher_core.mcp.server.create_mcp_server", create)
+
+    import click
+
+    with pytest.raises(click.ClickException, match="graphrag_search"):
+        cmd.serve_stdio(profile="memory")
+    create.assert_not_called()

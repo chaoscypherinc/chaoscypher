@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_core.models import PropertyDefinition, PropertyType, TemplateCreate
-from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import committed_type
+from chaoscypher_core.services.sources.engine.extraction.domain_resolver import packs_stack
+from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import core_typed
 
 
 if TYPE_CHECKING:
@@ -181,6 +182,13 @@ _INVALID_TEMPLATE_NAMES = frozenset({"unknown", "untitled template", "untitled",
 """Suggested template names that name no template (a model's placeholder): skipped."""
 
 
+def _floor_visuals(core_type: str) -> Mapping[str, Any]:
+    """The floor's node template of ``core_type`` (its ``icon`` and ``color``); empty when it cannot be read."""
+    floor = packs_stack((), None)
+    templates = floor.get_templates()["node_templates"] if floor is not None else []
+    return next((t for t in templates if t.get("name") == core_type), {})
+
+
 def template_from_suggestion(
     template_data: Mapping[str, Any], source_id: str | None = None
 ) -> TemplateCreate | None:
@@ -191,7 +199,9 @@ def template_from_suggestion(
     import of a bundle from before the core types (``CcxImporter``). One
     template per core type (spec 2026-10-07 § 6): a suggestion named by an
     old per-type name (a payload cached before the restructure:
-    ``Character``) is its core type's (``Person``, ``committed_type``). The
+    ``Character``) is named by the core type its nodes are stored under
+    (``Person``; ``Concept`` for a name no core type answers:
+    ``core_typed``), and takes that type's icon and colour. The
     description falls back to the suggestion's ``reason``; ``properties``
     may be names (a text property each) or ``PropertyDefinition`` dicts.
 
@@ -199,12 +209,11 @@ def template_from_suggestion(
         KeyError: When the suggestion has no ``name``.
         pydantic.ValidationError: When a property dict is malformed.
     """
-    template_name = str(template_data["name"]).strip()
-    typed = committed_type({"type": template_name})
-    if typed is not None:
-        template_name = typed[0]
-    if not template_name or template_name.lower() in _INVALID_TEMPLATE_NAMES:
+    suggested = str(template_data["name"]).strip()
+    if not suggested or suggested.lower() in _INVALID_TEMPLATE_NAMES:
         return None
+    template_name = str(core_typed({"type": suggested})["type"])
+    visuals = template_data if template_name == suggested else _floor_visuals(template_name)
     description = str(template_data.get("description") or "").strip()
     if not description:
         description = str(template_data.get("reason") or "").strip()
@@ -230,8 +239,8 @@ def template_from_suggestion(
         description=description,
         template_type="node",
         properties=properties,
-        icon=template_data.get("icon"),
-        color=template_data.get("color"),
+        icon=visuals.get("icon"),
+        color=visuals.get("color"),
         source_id=source_id,
     )
 

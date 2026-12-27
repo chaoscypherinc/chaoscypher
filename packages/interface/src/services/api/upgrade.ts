@@ -31,6 +31,8 @@ export interface PendingUpgradesResponse {
   last_backup: string | null;
   last_applied: string[];
   data_changing: boolean;
+  /** A person restored a backup from before the pending migrations; absent from an older server. */
+  put_back?: boolean;
 }
 
 interface ApplyResponse {

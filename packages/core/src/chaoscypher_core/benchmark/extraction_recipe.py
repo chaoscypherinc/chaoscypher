@@ -30,7 +30,8 @@ citation chunks, orphan filter and payload; and, since keep, flag, never delete
 flagged, folds and drops, and the commit's fold of a fact's copies into one edge;
 and, since known entities (2026-10-11), the list pass 1 is told the earlier
 groups named, its block and the alias and name guards it puts on the next
-group's records. An edit to any of them moves the key without anyone
+group's records; and, since the roster fix (2026-12-21), the repetition rules
+on answers that repeat and answers that do not, streamed and parsed. An edit to any of them moves the key without anyone
 remembering a number; ``EXT_PIPELINE_VERSION`` is left for schema-level breaks
 no sample can see.
 
@@ -43,15 +44,20 @@ moves no other corpus's key (2026-12-15).
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import copy
 import dataclasses
 import hashlib
+import inspect
 import json
 import math
-from collections.abc import Awaitable, Callable
+import textwrap
+from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+
+from chaoscypher_core.benchmark import recipe_hash
 
 
 EXTRACTION_SETTINGS_SECTIONS = (
@@ -116,9 +122,19 @@ def _engine_settings(settings: Any) -> Any:
     return build_engine_settings(settings)
 
 
-def _section(section: Any) -> dict[str, Any]:
+RETIRED_FIELDS: dict[str, dict[str, Any]] = {
+    "chunking": {"quick_mode_max_groups": 5},
+    "source_processing": {"source_processing_chunking_strategy": "hierarchical"},
+}
+"""Settings that shaped no graph, removed 2026-12-23, at the default every recorded graph has.
+
+They stay in the hash: without them every cached graph would be asked for again. Drop
+them with the next change that moves the recipe anyway."""
+
+
+def _section(name: str, section: Any) -> dict[str, Any]:
     """One settings section as sorted JSON, without the timing-only and separately keyed fields."""
-    dumped = section.model_dump(mode="json")
+    dumped = {**RETIRED_FIELDS.get(name, {}), **section.model_dump(mode="json")}
     return {
         k: v
         for k, v in sorted(dumped.items())
@@ -514,6 +530,202 @@ def _parser_sample() -> str:
 
     with capture_logs():
         return _parser_dumps(line_parser)
+
+
+_LOOP_ENTITY_COUNT = 12
+"""Entities the pair and roster samples know: more than the identical-line limit, so the
+roster is one the pre-2026-12-21 (source, relation) streak cut."""
+
+_LIST_ENTITY_COUNT = 40
+"""Entities the whole-list samples know: enough for a list past the default limit of 200 lines."""
+
+
+def _relationship_lines(facts: Iterable[tuple[int, int, str, str]]) -> str:
+    """``R|`` lines for ``(source, target, relation, evidence)``."""
+    return "".join(f"R|{s}|{t}|{relation}|0.9|S1|{said}\n" for s, t, relation, said in facts)
+
+
+def _entity_lines(numbers: Iterable[int]) -> str:
+    """``E|`` lines for persons named by number."""
+    return "".join(f"E|Person {n}|Person||0.9|S1|p\n" for n in numbers)
+
+
+_VARIED_LIST = [
+    (
+        n % _LIST_ENTITY_COUNT,
+        (n * 7 + n // 40 + 1) % _LIST_ENTITY_COUNT,
+        f"relation {n % 23}",
+        str(n),
+    )
+    for n in range(240)
+]
+"""240 different facts: many sources, many relations, no line twice."""
+
+_LOOP_SAMPLES: dict[str, tuple[int, str]] = {
+    # One source, one relation, every other entity: a roster, never a loop.
+    "roster": (
+        _LOOP_ENTITY_COUNT,
+        _relationship_lines((0, t, "wrote_to", "r") for t in range(1, _LOOP_ENTITY_COUNT)),
+    ),
+    # The same roster again: past the entity count plus the pair limit, a cycle.
+    "cycling_roster": (
+        _LOOP_ENTITY_COUNT,
+        _relationship_lines(
+            (0, t, "wrote_to", str(t)) for _ in range(3) for t in range(1, _LOOP_ENTITY_COUNT)
+        ),
+    ),
+    "identical_line": (_LOOP_ENTITY_COUNT, _relationship_lines([(0, 1, "knows", "r")] * 20)),
+    "near_loop": (
+        _LOOP_ENTITY_COUNT,
+        _relationship_lines((0, 1, w, "r") for w in ("knows", "loves", "met") * 7),
+    ),
+    # One relation for one pair, another sentence each time: ten letters, not a loop.
+    "pair_with_new_evidence": (
+        _LOOP_ENTITY_COUNT,
+        _relationship_lines((0, 1, "wrote_to", str(n)) for n in range(12)),
+    ),
+    "varied_pair": (
+        _LOOP_ENTITY_COUNT,
+        _relationship_lines((0, 1, f"relation {n}", str(n)) for n in range(12)),
+    ),
+    "numbers_out_of_range": (
+        _LOOP_ENTITY_COUNT,
+        _relationship_lines((0, 50 + n, "knows", str(n)) for n in range(15)),
+    ),
+    "varied_list": (_LIST_ENTITY_COUNT, _relationship_lines(_VARIED_LIST)),
+    "list_starts_over": (_LIST_ENTITY_COUNT, _relationship_lines(_VARIED_LIST * 2)),
+    # Every source given one relation to every entity: long, and no line twice.
+    "dense_list": (
+        _LIST_ENTITY_COUNT,
+        _relationship_lines(
+            (s, t, "interacts_with", str(s)) for s in range(8) for t in range(40) if s != t
+        ),
+    ),
+    "varied_entities": (0, _entity_lines(range(120))),
+    "entities_start_over": (0, _entity_lines([*range(70), *range(70)])),
+    "varied_values": (
+        0,
+        _entity_lines([0]) + "".join(f"P|0|nickname|Name {n}\n" for n in range(12)),
+    ),
+    "value_comes_back": (
+        0,
+        _entity_lines([0]) + "".join(f"P|0|nickname|Name {n % 8}\n" for n in range(12)),
+    ),
+}
+"""Answers the repetition rules must tell apart, with the entities known before each: every
+rule once from the side it stops and once from the side it lets through."""
+
+
+def _loop_guard_sample(engine: Any, *, max_entity_count: int | None = None) -> str:
+    """The stream's repetition check and the parser's on :data:`_LOOP_SAMPLES`.
+
+    The stream's verdict through ``replay_harvest_stream`` (the line it stops
+    at, and the rule) and what the post-hoc parser keeps, under ``engine``'s
+    limits. Until 2026-12-21 no sample reached the rules, so changing them (a
+    roster stopped being cut) moved no recipe; until 2026-12-24 none reached
+    the entity, property and whole-list rules.
+    """
+    from structlog.testing import capture_logs
+
+    from chaoscypher_core.services.sources.engine.extraction.utils import line_parser
+    from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
+        replay_harvest_stream,
+    )
+
+    cfg = engine.extraction
+    verdicts: dict[str, Any] = {}
+    # The detector logs every stop and the parser every skip: the sample's, not an extraction's.
+    with capture_logs():
+        for name, (known, text) in _LOOP_SAMPLES.items():
+
+            def _replay(text: str = text, known: int = known) -> Any:
+                return replay_harvest_stream(text, cfg, max_entity_count, known_entity_count=known)
+
+            result = _run_sync(_replay)
+            entities, kept, properties = line_parser.parse_extraction_output(
+                _entity_lines(range(known)),
+                text,
+                max_source_type_repeat=cfg.loop_max_source_type_repeat,
+                max_same_pair=cfg.loop_max_same_pair,
+            )
+            verdicts[name] = [
+                result.content.count("\n"),
+                result.finish_reason,
+                result.abort_reason,
+                len(entities) - known,
+                len(kept),
+                len(properties),
+            ]
+    return _dumps([verdicts, _repetition_signs()])
+
+
+def _repetition_signs() -> dict[str, float]:
+    """The numbers that say what "repeats" means: a sample shows only the ones it sits next to."""
+    from chaoscypher_core.services.sources.engine.extraction.utils import repetition
+
+    return {name: getattr(repetition, name) for name in repetition.__all__ if name.isupper()}
+
+
+def _guard_code() -> list[str]:
+    """The output guard's code without comments, docstrings and layout."""
+    from chaoscypher_core.services.sources.engine.extraction.utils import (
+        ai_entities,
+        line_parser,
+        repetition,
+    )
+
+    parts: tuple[Any, ...] = (
+        repetition,
+        ai_entities._StreamLoopDetector,  # noqa: SLF001 - the code to hash
+        ai_entities._consume_extraction_stream,  # noqa: SLF001 - the code to hash
+        line_parser.relationship_evidence,
+        line_parser.split_fields,
+    )
+    code = []
+    for part in parts:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(part)))
+        for node in ast.walk(tree):
+            body = getattr(node, "body", None)
+            if isinstance(body, list):
+                node.body = [  # type: ignore[attr-defined]
+                    line
+                    for line in body
+                    if not (isinstance(line, ast.Expr) and isinstance(line.value, ast.Constant))
+                ]
+        code.append(ast.unparse(tree))  # not ast.dump: its text differs between Pythons
+    return code
+
+
+def output_guard_recipe(settings: Any, max_entity_count: int) -> str:
+    """The output guard an answer was made under, as a hash (:data:`~chaoscypher_core.benchmark.results.PROBE_GUARD_KEY`).
+
+    The limits in force (``max_entity_count`` is the plan's, not the setting)
+    what the guard does to :data:`_LOOP_SAMPLES` under them, and its code: the
+    samples alone do not reach every rule from every side, and a missed change
+    would put rows of two guards under one version. So a rewrite that changes
+    nothing moves it too, which costs a run and hides nothing; comments and
+    docstrings do not. Answers made under two guards are not one measurement: the
+    text one of them cut is not there to be graded.
+    """
+    engine = _engine_settings(settings)
+    limits = {
+        name: getattr(engine.extraction, name)
+        for name in (
+            "loop_max_source_type_repeat",
+            "loop_max_property_repeat",
+            "loop_max_relationship_multiplier",
+            "loop_max_same_pair",
+        )
+    }
+    text = _dumps(
+        [
+            max_entity_count,
+            limits,
+            _loop_guard_sample(engine, max_entity_count=max_entity_count),
+            _guard_code(),
+        ]
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _parser_dumps(line_parser: Any) -> str:
@@ -1447,7 +1659,8 @@ def extraction_code_digest(settings: Any, *, domain: str | None = None) -> str:
     (:func:`_filter_sample`), every content category
     (:func:`_content_sample`), and the known-entities list of two groups
     under that plan, its block and its alias and name guards
-    (:func:`_known_entities_sample`).
+    (:func:`_known_entities_sample`), and the repetition rules on answers that
+    repeat and answers that do not, streamed and parsed (:func:`_loop_guard_sample`).
     """
     from chaoscypher_core.services.sources.engine.commit.relation import (
         RelationshipCommitHandler,
@@ -1465,34 +1678,48 @@ def extraction_code_digest(settings: Any, *, domain: str | None = None) -> str:
     for name in registry.recipe_domain_names(domain):
         fp = registry.get_domain_fingerprint(name)
         domains.append((name, fp.version if fp else None, fp.content_hash if fp else None))
-    evidence = _evidence_sample(engine, registry, evidence_validator, domain)
-    oriented = RelationshipCommitHandler.orient_relationships_for_commit(
-        [dict(r) for r in _ORIENTATION_RELATIONSHIPS],
-        symmetric_relationships=["friend_of", "sibling_of", "married_to"],
-        inverse_relationships={"child_of": "parent_of", "parent_of": "child_of"},
-        entity_name_to_node_id={"Pierre": "n2", "Andrew": "n1", "Lise": "n3"},
-        entity_index_to_node_id={0: "n1", 1: "n2"},
-    )
+
+    def oriented() -> str:
+        """The commit's relationship orientation on the fixed map."""
+        edges = RelationshipCommitHandler.orient_relationships_for_commit(
+            [dict(r) for r in _ORIENTATION_RELATIONSHIPS],
+            symmetric_relationships=["friend_of", "sibling_of", "married_to"],
+            inverse_relationships={"child_of": "parent_of", "parent_of": "child_of"},
+            entity_name_to_node_id={"Pierre": "n2", "Andrew": "n1", "Lise": "n3"},
+            entity_index_to_node_id={0: "n1", 1: "n2"},
+        )
+        return json.dumps(edges, ensure_ascii=False, sort_keys=True, default=str)
+
     # As the queue plans a stored source: with the row's preset, which wins over the domain's.
     plan = build_extraction_plan(
         _stack_for(registry, domain), engine, source_row=stored_source_row()
     )
-    parts = [
-        extraction_prompts_digest(engine, domain),
-        _dumps(_plain(plan)),
-        json.dumps(domains, ensure_ascii=False),
-        json.dumps(evidence, sort_keys=True),
-        json.dumps(oriented, ensure_ascii=False, sort_keys=True, default=str),
-        _parser_sample(),
-        _dedup_sample(engine, domain),
-        _commit_sample(registry, domain),
-        _text_sample(engine),
-        _filter_sample(engine, domain),
-        _content_sample(),
-        _known_entities_sample(engine, plan),
-        json.dumps({"domain": domain, "vector_dimensions": engine.search.vector_dimensions}),
-    ]
-    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:16]
+    parts: dict[str, Callable[[], str]] = {
+        "prompts": lambda: extraction_prompts_digest(engine, domain),
+        "plan": lambda: _dumps(_plain(plan)),
+        "domains": lambda: json.dumps(domains, ensure_ascii=False),
+        "evidence": lambda: json.dumps(
+            _evidence_sample(engine, registry, evidence_validator, domain), sort_keys=True
+        ),
+        "orientation": oriented,
+        "parser": _parser_sample,
+        "dedup": lambda: _dedup_sample(engine, domain),
+        "commit": lambda: _commit_sample(registry, domain),
+        "text": lambda: _text_sample(engine),
+        "filters": lambda: _filter_sample(engine, domain),
+        "content": _content_sample,
+        "known entities": lambda: _known_entities_sample(engine, plan),
+        "loop guard": lambda: _loop_guard_sample(engine),
+        "keys": lambda: json.dumps(
+            {"domain": domain, "vector_dimensions": engine.search.vector_dimensions}
+        ),
+    }
+    return recipe_hash.hash_parts({name: _one(part) for name, part in parts.items()})[:16]
+
+
+def _one(part: Callable[[], str]) -> recipe_hash.RecipePart:
+    """A part of one string, as :func:`~chaoscypher_core.benchmark.recipe_hash.hash_parts` takes it."""
+    return lambda: (part(),)
 
 
 LADDER_SAMPLE_RUNGS = 4
@@ -1538,7 +1765,7 @@ def extraction_recipe_payload(
     if thinking is not None:
         llm["thinking_for_extraction"] = thinking
     payload: dict[str, Any] = {
-        name: _section(getattr(engine, name)) for name in EXTRACTION_SETTINGS_SECTIONS
+        name: _section(name, getattr(engine, name)) for name in EXTRACTION_SETTINGS_SECTIONS
     }
     payload["llm"] = llm
     payload["search"] = {"vector_dimensions": engine.search.vector_dimensions}

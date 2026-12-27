@@ -31,9 +31,12 @@ from chaoscypher_core.adapters.sqlite.models import (
     SourceEntity,
     SourceRelationship,
     SourceRow,
+    SourceTag,
     SourceTagAssignment,
 )
 from chaoscypher_core.adapters.sqlite.repos.source_tag_scope import tagged_sources_sql
+from chaoscypher_core.adapters.sqlite.text_match import contains_text
+from chaoscypher_core.adapters.sqlite.utils import id_batches
 from chaoscypher_core.exceptions import NotFoundError
 from chaoscypher_core.models import MEMORY_SOURCE_TYPE, MemoryLinkState, TagMatch
 from chaoscypher_core.ports.storage_sources import SourceStorageProtocol
@@ -41,7 +44,7 @@ from chaoscypher_core.services.sources.engine.extraction.domains.packs import pa
 
 
 if TYPE_CHECKING:
-    from chaoscypher_core.ports.types import DocumentListing
+    from chaoscypher_core.ports.types import DocumentListing, DocumentTagCount
 
 
 logger = structlog.get_logger(__name__)
@@ -78,6 +81,21 @@ def carrying_tags(tags: Sequence[str], match: TagMatch, database_name: str) -> A
     sql, params = tagged_sources_sql(tags, match, database_name=database_name)
     carrying = text(sql).bindparams(**params).columns(source_id=String)
     return col(SourceRow.id).in_(carrying)
+
+
+def _documents(
+    database_name: str, source_ids: Sequence[str] | None, *, enabled_only: bool
+) -> list[Any]:
+    """The conditions of a document list: every source but memories, narrowed as asked."""
+    conditions: list[Any] = [
+        SourceRow.database_name == database_name,
+        col(SourceRow.source_type).is_distinct_from(MEMORY_SOURCE_TYPE),
+    ]
+    if source_ids is not None:
+        conditions.append(col(SourceRow.id).in_(source_ids))
+    if enabled_only:
+        conditions.append(col(SourceRow.enabled).is_(True))
+    return conditions
 
 
 def _utc_iso(moment: datetime) -> str:
@@ -153,8 +171,8 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
     ) -> dict[str, Any] | None:
         """Return source-level extraction metadata without entity/relationship rows.
 
-        Narrow projection (id, extraction_domain, chunk_count,
-        cross_chunk_filtering_log) used by the cortex quality and entity-
+        Narrow projection (id, extraction_complete, extraction_domain,
+        chunk_count, cross_chunk_filtering_log) used by the cortex quality and entity-
         list services to obtain the domain context they need before
         calling the per-source entity/relationship readers.
 
@@ -169,6 +187,7 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
                     SourceRow.id,
                     SourceRow.extraction_domain,
                     SourceRow.extraction_packs,
+                    SourceRow.extraction_complete,
                     SourceRow.chunk_count,
                     SourceRow.cross_chunk_filtering_log,
                 )
@@ -178,6 +197,7 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
         if not source:
             return None
         return {
+            "extraction_complete": source.extraction_complete,
             "extraction_domain": source.extraction_domain,
             "extraction_packs": source.extraction_packs,
             "chunk_count": source.chunk_count,
@@ -791,6 +811,10 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
         SQL cascade and then deletes files, leaving no transaction boundary
         for callers to wrap.
 
+        Only for a row that was never read, such as the placeholder of a web
+        page: it deletes neither page images nor the text as read. A person's
+        source goes through ``SourceService.delete_source``.
+
         Cascade order (respects FK constraints):
         1. SourceCitations (references source_id and chunk_id)
         2. RelationshipCitations (references source_id and chunk_id)
@@ -820,6 +844,33 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
             self.delete_source_files(filepath)
         return deleted
 
+    def list_source_scopes(self, source_type: str | None = None) -> list[dict[str, Any]]:
+        """What the memory tools pick by, of every source (of ``source_type`` when given), newest first.
+
+        They read all of them to choose: through :meth:`list_sources` that was
+        every wide row, a page at a time, 6 s over 40,000 memories.
+        """
+        self._ensure_connected()
+        stmt = (
+            select(  # type: ignore[call-overload]  # more columns than SQLModel's overloads
+                SourceRow.id,
+                SourceRow.source_type,
+                SourceRow.memory_scope,
+                SourceRow.memory_by,
+                SourceRow.valid_from,
+                SourceRow.created_at,
+                SourceRow.enabled,
+            )
+            .where(SourceRow.database_name == self.database_name)
+            .order_by(col(SourceRow.created_at).desc(), col(SourceRow.id).asc())
+        )
+        if source_type is not None:
+            stmt = stmt.where(SourceRow.source_type == source_type)
+        return [
+            {**row._mapping, "created_at": row.created_at.isoformat()}  # noqa: SLF001 - SQLAlchemy's public row API
+            for row in self.session.exec(stmt)
+        ]
+
     def list_sources(
         self,
         page: int = 1,
@@ -845,7 +896,7 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
             source_type: Filter by type (document/url/note/etc)
             status: Filter by processing_status (ready/indexing/extracting/error)
             enabled: Filter by enabled status ('enabled' or 'disabled')
-            search: Search in title/origin_url
+            search: Search in title/filename/origin_url
             tag_id: Filter by tag assignment
             site_id: Only the pages of this imported site
             in_site: True: only pages of imported sites; False: only sources
@@ -891,6 +942,8 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
                     SourceRow.embedding_model,
                     SourceRow.embedding_dimensions,
                     SourceRow.status,
+                    # Whether an indexed source still has its analysis to come
+                    SourceRow.auto_analyze,
                     SourceRow.enabled,
                     SourceRow.error_message,
                     SourceRow.error_stage,
@@ -928,6 +981,12 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
                     SourceRow.forced_domain,
                     SourceRow.forced_packs,
                     SourceRow.extraction_packs,
+                    SourceRow.domain_version,
+                    # The packs' hash at extraction (the domain changed since?)
+                    SourceRow.domain_content_hash,
+                    # Quality
+                    SourceRow.cached_quality_grade,
+                    SourceRow.cached_quality_label,
                     # MCP extraction progress
                     SourceRow.extraction_mode,
                     # Resumability observability
@@ -939,7 +998,7 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
                     SourceRow.paused_reason,
                     # Vector-search visibility (Workstream 10) — surfaced
                     # flat on SourceSummaryResponse so the list view can
-                    # render the SearchStatusBadge without loading the
+                    # show the search state without loading the
                     # full QualityMetrics object.
                     SourceRow.vector_indexed_at,
                     SourceRow.vector_indexing_status,
@@ -964,10 +1023,10 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
         if source_type is not None:
             stmt = stmt.where(SourceRow.source_type == source_type)
         if search is not None:
-            search_pattern = f"%{search}%"
             stmt = stmt.where(
-                (SourceRow.title.ilike(search_pattern))
-                | (SourceRow.origin_url.ilike(search_pattern))
+                contains_text(SourceRow.title, search)
+                | contains_text(SourceRow.filename, search)
+                | contains_text(SourceRow.origin_url, search)
             )
         if tag_id is not None:
             # Join with tag assignments to filter by tag
@@ -987,7 +1046,9 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
 
         # Apply pagination and ordering
         offset = (page - 1) * page_size
-        stmt = stmt.order_by(SourceRow.created_at.desc()).offset(offset).limit(page_size)
+        stmt = (
+            stmt.order_by(SourceRow.created_at.desc(), SourceRow.id).offset(offset).limit(page_size)
+        )
 
         results = self.session.exec(stmt)
         sources = self._entities_to_dicts(results.all())
@@ -1011,6 +1072,8 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
         match: TagMatch = TagMatch.ANY,
         limit: int,
         offset: int,
+        source_ids: Sequence[str] | None = None,
+        enabled_only: bool = False,
     ) -> tuple[list[DocumentListing], int]:
         """List the documents (every source but memories), newest first, then by id.
 
@@ -1029,10 +1092,7 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
                     SourceRow.created_at,
                 )
             )
-            .where(
-                SourceRow.database_name == database_name,
-                col(SourceRow.source_type).is_distinct_from(MEMORY_SOURCE_TYPE),
-            )
+            .where(*_documents(database_name, source_ids, enabled_only=enabled_only))
         )
         if tags:
             stmt = stmt.where(carrying_tags(tags, match, database_name))
@@ -1053,6 +1113,25 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
             }
             for row in rows
         ], total
+
+    def document_tag_counts(
+        self,
+        database_name: str,
+        *,
+        source_ids: Sequence[str] | None = None,
+        enabled_only: bool = False,
+    ) -> list[DocumentTagCount]:
+        """The tags some document carries, most used first, with how many carry each."""
+        self._ensure_connected()
+        rows = self.session.exec(
+            select(SourceTag.name, func.count())
+            .join(SourceTagAssignment, col(SourceTagAssignment.tag_id) == SourceTag.id)
+            .join(SourceRow, col(SourceTagAssignment.source_id) == SourceRow.id)
+            .where(*_documents(database_name, source_ids, enabled_only=enabled_only))
+            .group_by(SourceTag.name)
+            .order_by(func.count().desc(), SourceTag.name)
+        ).all()
+        return [{"tag": name, "documents": count} for name, count in rows]
 
     def source_ids_for_summary(self, database_name: str, *, missing_only: bool) -> list[str]:
         """The documents a summary run visits: indexed (chunks), not memories, oldest first.
@@ -1179,6 +1258,44 @@ class SourcesMixin(SqliteMixinBase, SourceStorageProtocol):
             SourceRow.database_name == database_name,
         )
         return dict(self.session.exec(stmt).all())
+
+    def source_names_starting(self, prefix: str, database_name: str) -> set[str]:
+        """The titles and file names in the database that start with ``prefix``."""
+        self._ensure_connected()
+        names: set[str] = set()
+        for column in (col(SourceRow.title), col(SourceRow.filename)):
+            stmt = select(column).where(
+                SourceRow.database_name == database_name,
+                column.startswith(prefix, autoescape=True),
+            )
+            names.update(name for name in self.session.exec(stmt).all() if name)
+        return names
+
+    def get_source_pack_rows(
+        self, source_ids: list[str], database_name: str
+    ) -> list[dict[str, Any]]:
+        """What ``domains.packs.source_packs`` reads of each source, one narrow query per id batch.
+
+        For a whole graph's sources (``release.graph_packs``): ``get_source``
+        would load ~160 columns plus a ``llm_stage_progress`` query each.
+        Sources not found are absent.
+        """
+        self._ensure_connected()
+        columns = (
+            SourceRow.id,
+            SourceRow.forced_packs,
+            SourceRow.forced_domain,
+            SourceRow.extraction_packs,
+            SourceRow.extraction_domain,
+        )
+        rows: list[dict[str, Any]] = []
+        for batch in id_batches(source_ids):
+            stmt = select(*columns).where(  # type: ignore[call-overload]
+                SourceRow.id.in_(batch),  # type: ignore[union-attr]
+                SourceRow.database_name == database_name,
+            )
+            rows.extend(dict(row._mapping) for row in self.session.exec(stmt).all())  # noqa: SLF001 - SQLAlchemy's public row API
+        return rows
 
     # ------------------------------------------------------------------
     # Bulk / reset operations (PR2a Task 4).

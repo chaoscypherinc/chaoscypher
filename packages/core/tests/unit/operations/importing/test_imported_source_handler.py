@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import base64
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
@@ -25,6 +25,8 @@ from chaoscypher_core.operations.importing.imported_source_handler import (
     handle_index_imported_source,
     node_ids_outside_sources,
 )
+from chaoscypher_core.testing.embedding import FakeEmbeddingProvider
+from chaoscypher_core.utils.logging.privacy import text_is_private
 
 
 def test_index_ops_routed_to_llm_queue() -> None:
@@ -307,6 +309,29 @@ async def test_handle_index_imported_nodes_reembeds_and_indexes() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reembed", [False, True])
+async def test_handle_index_imported_nodes_embeds_again_only_when_asked(reembed: bool) -> None:
+    """A changed node still has the vector of its old text: ``reembed`` replaces it."""
+    dim = get_settings().search.vector_dimensions
+    node = _node("n1", embedding=[0.1] * dim)
+    adapter, graph_repo, indexing_service, search_repo = _service_with(
+        nodes=[node], vectors=[[0.2] * dim]
+    )
+
+    result = await handle_index_imported_nodes(
+        data={"node_ids": ["n1"], "reembed": reembed},
+        source_repository=adapter,
+        graph_repository=graph_repo,
+        indexing_service=indexing_service,
+        search_repository=search_repo,
+        metadata={"database_name": "default"},
+    )
+
+    assert result["nodes_embedded"] == (1 if reembed else 0)
+    assert node.embedding == [0.2 if reembed else 0.1] * dim
+
+
+@pytest.mark.asyncio
 async def test_handle_index_imported_nodes_requires_node_ids() -> None:
     """A missing/non-list node_ids is a ValidationError on ``node_ids``."""
     with pytest.raises(ValidationError) as exc_info:
@@ -351,3 +376,82 @@ def test_nodes_outside_sources_reads_membership() -> None:
         "foreign",
         "unsourced",
     ]
+
+
+@pytest.mark.asyncio
+async def test_an_imported_source_keeps_its_chunks_status() -> None:
+    """The source arrives committed: embedding its chunks does not send them back to indexed."""
+    dim = get_settings().search.vector_dimensions
+    adapter, graph_repo, indexing_service, search_repo = _service_with(
+        nodes=[_node("n1")], vectors=[[0.1] * dim]
+    )
+
+    await handle_index_imported_source(
+        data={"source_id": "src1"},
+        source_repository=adapter,
+        graph_repository=graph_repo,
+        indexing_service=indexing_service,
+        search_repository=search_repo,
+        metadata={"database_name": "default"},
+    )
+
+    assert indexing_service.embed_chunks.await_args.kwargs["chunk_status"] is None
+
+
+@pytest.mark.parametrize("source_type", ["memory", "text", None])
+async def test_an_imported_memory_is_embedded_as_private_text(source_type: str | None) -> None:
+    """A memory pack's chunks and nodes: their vectors are not cached, a document's are."""
+    dim = get_settings().search.vector_dimensions
+    adapter, graph_repo, indexing_service, search_repo = _service_with(
+        nodes=[_node("n1")], vectors=[]
+    )
+    adapter.get_source.return_value = {"id": "src1", "source_type": source_type}
+    private: dict[str, bool] = {}
+
+    async def embed_nodes(texts: list[str]) -> SimpleNamespace:
+        private["nodes"] = text_is_private()
+        return SimpleNamespace(embeddings=[[0.1] * dim for _ in texts])
+
+    async def embed_chunks(**_kwargs: object) -> int:
+        private["chunks"] = text_is_private()
+        return 1
+
+    indexing_service.embedding_service.batch_embed = embed_nodes
+    indexing_service.embed_chunks = embed_chunks
+
+    result = await handle_index_imported_source(
+        data={"source_id": "src1"},
+        source_repository=adapter,
+        graph_repository=graph_repo,
+        indexing_service=indexing_service,
+        search_repository=search_repo,
+        metadata={"database_name": "default"},
+    )
+
+    assert (result["nodes_embedded"], result["chunks_embedded"]) == (1, 1)
+    assert private == dict.fromkeys(("nodes", "chunks"), source_type == "memory")
+    assert not text_is_private()
+
+
+@pytest.mark.asyncio
+async def test_one_node_too_long_for_the_model_does_not_cost_the_pack_its_vectors() -> None:
+    dim = get_settings().search.vector_dimensions
+    nodes = [_node(f"n{i}") for i in range(5)]
+    nodes[2].properties = {"definition": "long " * 1000}
+    adapter, graph_repo, indexing_service, search_repo = _service_with(nodes=nodes, vectors=[])
+    indexing_service.embedding_service = FakeEmbeddingProvider(dimensions=dim, max_chars=2048)
+
+    with patch("chaoscypher_core.services.embedding_skips.event_bus") as bus:
+        result = await handle_index_imported_source(
+            data={"source_id": "src1"},
+            source_repository=adapter,
+            graph_repository=graph_repo,
+            indexing_service=indexing_service,
+            search_repository=search_repo,
+            metadata={"database_name": "default"},
+        )
+
+    assert (result["success"], result["nodes_embedded"], result["skipped_too_long"]) == (True, 4, 1)
+    (updates,) = graph_repo.update_node_embeddings_batch.call_args.args
+    assert sorted(updates) == ["n0", "n1", "n3", "n4"]
+    assert "1 text was skipped (1 node): longer than" in bus.emit.call_args.kwargs["action"]

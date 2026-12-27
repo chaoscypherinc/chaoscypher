@@ -487,9 +487,9 @@ class MarkdownHandler:
         if yaml_match:
             frontmatter_text = yaml_match.group(1)
             try:
-                import yaml
+                from chaoscypher_core.utils.untrusted_yaml import load_untrusted_yaml
 
-                frontmatter = yaml.safe_load(frontmatter_text) or {}
+                frontmatter = load_untrusted_yaml(frontmatter_text) or {}
             except Exception:
                 logger.debug("yaml_frontmatter_parse_failed")
             content = content[yaml_match.end() :]

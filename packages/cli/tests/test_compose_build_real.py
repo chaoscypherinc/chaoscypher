@@ -35,8 +35,8 @@ from chaoscypher_core.testing.structlog_fixtures import forget_cached_loggers
 class _CurrentStdout:
     """A log stream that writes to whatever ``sys.stdout`` is now (CliRunner swaps it).
 
-    The CLI's logs go to stdout by default; this keeps them in the command's captured
-    output instead of the stdout the test process had when logging was configured.
+    It keeps the logs in the command's captured output instead of the stderr the test process
+    had when logging was configured.
     """
 
     def write(self, text: str) -> int:
@@ -156,7 +156,10 @@ def test_compose_build_database_failure_prints_no_sql_anywhere(
     last = _last_line(result.output)
     # The package is named by its manifest, not its file name.
     assert last.startswith("Build failed: Failed to merge "), last
-    assert f"the database at {out / 'databases' / 'default' / 'app.db'} has no" in last
+    assert (
+        f"the database at {out / '.default.building' / 'databases' / 'default' / 'app.db'} has no"
+        in last
+    )
     assert '"sources" table while importing package ' in last
 
 
@@ -294,3 +297,40 @@ def test_clean_build_into_the_data_folder_succeeds_twice(
     assert second.exit_code == 0, second.output
     assert "Built composition: pack-a-system" in second.output
     assert (out / "databases" / "default" / "app.db").exists()
+
+
+def test_a_data_folder_is_only_replaced_when_told_and_by_a_build_that_works(
+    tmp_path: Path, no_embedding: None, fresh_settings: None
+) -> None:
+    """``output_dir`` set to a normal data folder: the person's database and upload stay."""
+    out = tmp_path / "out"
+    database = out / "databases" / "default"
+    (database / "uploads").mkdir(parents=True)
+    (database / "app.db").write_bytes(b"mine")
+    (database / "uploads" / "notes.txt").write_bytes(b"my notes")
+
+    def config(package: Path) -> Path:
+        path = tmp_path / f"{package.stem}.yaml"
+        path.write_text(
+            f"name: test\nversion: 1.0.0\npackages:\n  - {package}\n"
+            f"settings:\n  output_dir: {out}\n",
+            encoding="utf-8",
+        )
+        return path
+
+    good = config(build_ccx_package(tmp_path, "alpha", ("Alice",)))
+    refused = _run_build(good)
+    assert refused.exit_code == 1, refused.output
+    assert str(database) in refused.output and "--replace" in refused.output
+
+    broken = tmp_path / "broken.ccx"
+    broken.write_bytes(b"not a package")
+    assert _run_build(config(broken), "--replace").exit_code == 1
+    assert (database / "app.db").read_bytes() == b"mine"
+    assert (database / "uploads" / "notes.txt").read_bytes() == b"my notes"
+
+    built = _run_build(good, "--replace")
+    assert built.exit_code == 0, built.output
+    assert (out / "composition.json").exists()
+    assert not (database / "uploads").exists()
+    assert _run_build(good).exit_code == 0  # its own composition needs no permission

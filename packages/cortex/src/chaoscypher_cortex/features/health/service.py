@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import structlog
 
+from chaoscypher_core.app_config.stop_window import stop_window_warnings
 from chaoscypher_core.services.events.health.probes import (
     CloudProviderProbe,
     DatabaseProbe,
@@ -29,6 +30,7 @@ from chaoscypher_core.services.events.health.probes import (
     WorkerProbe,
 )
 from chaoscypher_core.services.events.health.registry import HealthRegistry
+from chaoscypher_core.utils.ollama_auth import ollama_auth
 from chaoscypher_cortex.features.health.models import (
     HealthCheckItem,
     HealthCheckResponse,
@@ -122,6 +124,7 @@ class HealthService:
             ollama_probe = OllamaProbe(
                 base_url=self._settings.llm.primary_ollama_url,
                 timeout=self._settings.timeouts.ollama_verify_timeout,
+                auth=ollama_auth(self._settings.llm),
             )
             self._registry.register(ollama_probe)
             self._ollama_probe = ollama_probe
@@ -253,14 +256,14 @@ class HealthService:
         """Get embedding provider health via the shared singleton.
 
         Returns:
-            Embedding health result object.
+            Embedding health result object, or None with vector search off.
         """
         from chaoscypher_core.repo_factories.embedding_factory import (
             get_embedding_service,
         )
 
         provider = get_embedding_service()
-        return await provider.check_health()
+        return await provider.check_health() if provider is not None else None
 
     @staticmethod
     def _make_worker_health_fn(queue_client: Any, queue_name: str) -> Any:
@@ -427,6 +430,16 @@ class HealthService:
                     category="service",
                     auto_recoverable=True,
                 )
+
+        # Not a probe: it only changes with the settings, and is shown only when wrong.
+        stop_warnings = stop_window_warnings(self._settings.shutdown)
+        if stop_warnings:
+            checks["stop_window"] = HealthCheckItem(
+                status="warning",
+                message=" ".join(stop_warnings),
+                category="operational",
+                auto_recoverable=False,
+            )
 
         # Fold injected probe results into the response. Sibling-feature
         # probes (e.g. SearchHealthProbe) run here so HealthService itself

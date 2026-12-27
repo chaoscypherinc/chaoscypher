@@ -2,15 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * AccountStep — first-run account creation + network-access decision.
+ * AccountStep — creates the account, with the answer who may reach the installation.
  *
- * Submits the credential immediately so steps 1-3 of the wizard can use
- * auth-gated registry endpoints. The network-access selection is bubbled
- * up to the wizard via onComplete; the wizard seeds it into the working
- * Settings draft so it's persisted alongside the rest on Finish.
+ * Both go in one request, so there is never an account without an answer. A browser that is
+ * not known to be on the same computer is asked for the setup code from the server's log.
  */
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   Box,
   TextField,
@@ -21,37 +19,32 @@ import {
   IconButton,
   Typography,
   FormControlLabel,
-  Switch,
-  Accordion,
-  AccordionSummary,
-  AccordionDetails,
-  Chip,
-  Autocomplete,
+  Checkbox,
 } from '@mui/material';
 import VisibilityIcon from '@mui/icons-material/Visibility';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
-import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import { authApi } from '../../services/api/auth';
-import { settingsApi } from '../../services/api/settings';
-import { useAccessHint } from '../../services/api/useSetup';
+import { useAccessHint, useSetupCodeNeeded } from '../../services/api/useSetup';
+import ConfirmDialog from '../../components/ConfirmDialog';
+import {
+  LOSE_ACCESS_MESSAGE,
+  LOSE_ACCESS_TITLE,
+  NETWORK_ACCESS_LABEL,
+  NetworkAccessMeaning,
+  PublishedPortNote,
+} from '../../components/NetworkAccessNotes';
 import { useAuth } from '../../contexts/useAuth';
-import { ghostButtonSx, ghostSwitchSx } from '../../theme/ghostStyles';
+import { ghostButtonSx } from '../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../theme/palette';
-import { getApiErrorMessage } from '../../utils/errors';
-import { logger } from '../../utils/logger';
+import { getApiErrorCode, getApiErrorMessage } from '../../utils/errors';
+import { forgetSetupCode, setupCodeFromAddress } from '../../utils/setupCode';
 
 const MIN_USERNAME_LEN = 3;
 const MIN_PASSWORD_LEN = 8;
-const LOOPBACK_DEFAULTS = ['localhost', '127.0.0.1', '::1'];
-
-export interface AccountStepNetworkSelection {
-  allow_external_access: boolean;
-  allowed_hosts: string[];
-}
 
 interface AccountStepProps {
   /** Called once the credential is created and the cookie is live. */
-  onComplete: (network: AccountStepNetworkSelection) => void;
+  onComplete: () => void;
 }
 
 export default function AccountStep({ onComplete }: AccountStepProps) {
@@ -64,76 +57,80 @@ export default function AccountStep({ onComplete }: AccountStepProps) {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const [allowExternal, setAllowExternal] = useState<boolean | null>(null);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [allowedHosts, setAllowedHosts] = useState<string[]>(LOOPBACK_DEFAULTS);
+  // Never ticked by itself, also not for a person who came over the network.
+  const [othersMayReach, setOthersMayReach] = useState(false);
+  const [setupCode, setSetupCode] = useState(setupCodeFromAddress);
+  const [codeAskedFor, setCodeAskedFor] = useState(false);
+  const [confirmLosingAccess, setConfirmLosingAccess] = useState(false);
+  const [lostAccess, setLostAccess] = useState(false);
 
-  // Server hint for the network-access default. The query is server state;
-  // the switch + host list below are editable form state seeded from it once,
-  // so toggling the switch after load doesn't get clobbered by a refetch.
-  const { data: accessHint, isError: accessHintError, error: accessHintErr } = useAccessHint();
-  const seeded = useRef(false);
-  useEffect(() => {
-    if (seeded.current) return;
-    if (accessHint) {
-      seeded.current = true;
-      setAllowExternal(!accessHint.is_loopback);
-      if (!accessHint.is_loopback && accessHint.request_host) {
-        setAllowedHosts((prev) =>
-          prev.includes(accessHint.request_host) ? prev : [...prev, accessHint.request_host],
-        );
-      }
-    } else if (accessHintError) {
-      seeded.current = true;
-      logger.warn('access hint fetch failed; defaulting allowExternal to false', accessHintErr);
-      setAllowExternal(false);
-    }
-  }, [accessHint, accessHintError, accessHintErr]);
+  const { data: accessHint } = useAccessHint();
+  const { data: codeNeeded } = useSetupCodeNeeded();
+  const showCode = codeNeeded === true || codeAskedFor;
+  const access = othersMayReach ? 'home_network' : 'this_computer';
+  const wouldLoseAccess = !othersMayReach && accessHint?.would_lose_access === true;
 
   const trimmedUsername = username.trim();
   const usernameValid = trimmedUsername.length >= MIN_USERNAME_LEN;
   const passwordValid = password.length >= MIN_PASSWORD_LEN;
   const passwordsMatch = password.length > 0 && password === confirmPassword;
   const formValid =
-    usernameValid && passwordValid && passwordsMatch && allowExternal !== null;
+    usernameValid && passwordValid && passwordsMatch && (!showCode || setupCode.trim() !== '');
 
   const showMismatch = confirmPassword.length > 0 && !passwordsMatch;
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!formValid || submitting || allowExternal === null) return;
-
+  const createAccount = async (acceptLosingAccess: boolean) => {
+    setConfirmLosingAccess(false);
     setError(null);
     setSubmitting(true);
     try {
-      await authApi.setup(trimmedUsername, password);
-      await completeSetup();
-      // Persist the network-access choice immediately, before bubbling up
-      // to the wizard. Earlier versions routed this through the wizard's
-      // `working` draft and PATCH-on-Finish, but that path was racy across
-      // the auth → settings-context handoff and could silently drop the
-      // slice. Patching here is unambiguous: the slice is live before the
-      // user even sees step 1.
-      try {
-        await settingsApi.update({
-          security: {
-            allow_external_access: allowExternal,
-            allowed_hosts: allowedHosts,
-          },
-        });
-      } catch (err) {
-        logger.warn('Failed to persist network-access selection from wizard.', err);
-      }
-      onComplete({
-        allow_external_access: allowExternal,
-        allowed_hosts: allowedHosts,
+      await authApi.setup({
+        username: trimmedUsername,
+        password,
+        network_access: access,
+        ...(showCode && { setup_code: setupCode.trim() }),
+        ...(acceptLosingAccess && { accept_losing_access: true }),
       });
+      forgetSetupCode();
+      if (acceptLosingAccess) {
+        // From here on this browser is refused, so there is no next step.
+        setLostAccess(true);
+        return;
+      }
+      await completeSetup();
+      onComplete();
     } catch (err) {
+      const code = getApiErrorCode(err);
+      if (code === 'WOULD_LOSE_ACCESS') {
+        setConfirmLosingAccess(true);
+        return;
+      }
+      if (code === 'SETUP_CODE_NEEDED' || code === 'SETUP_CODE_WRONG') setCodeAskedFor(true);
       setError(getApiErrorMessage(err) || 'Setup failed. Please try again.');
     } finally {
       setSubmitting(false);
     }
   };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!formValid || submitting) return;
+    if (wouldLoseAccess) {
+      setConfirmLosingAccess(true);
+      return;
+    }
+    void createAccount(false);
+  };
+
+  if (lostAccess) {
+    return (
+      <Alert severity="success" role="status">
+        The account is created. Only the computer Chaos Cypher runs on can open it now. Go on with
+        the setup there: open <strong>http://localhost</strong> in its browser, with the port you
+        chose if it is another one, and sign in.
+      </Alert>
+    );
+  }
 
   return (
     <Box
@@ -201,63 +198,47 @@ export default function AccountStep({ onComplete }: AccountStepProps) {
         helperText={showMismatch ? "Passwords don't match" : ' '}
       />
 
-      <Box sx={{ mt: 1 }}>
-        <Typography variant="subtitle2" sx={{ mb: 1 }}>
-          Network access
-        </Typography>
-        <FormControlLabel
-          control={
-            <Switch
-              checked={allowExternal ?? false}
-              onChange={(e) => setAllowExternal(e.target.checked)}
-              sx={ghostSwitchSx}
-              disabled={allowExternal === null}
-              slotProps={{ input: { 'aria-label': 'Allow access from other devices' } }}
-            />
+      {showCode && (
+        <TextField
+          label="Setup code"
+          variant="outlined"
+          value={setupCode}
+          onChange={(e) => setSetupCode(e.target.value)}
+          fullWidth
+          required
+          autoComplete="off"
+          slotProps={{ htmlInput: { spellCheck: false, autoCapitalize: 'characters' } }}
+          helperText={
+            'It is in the log of the container (docker logs chaoscypher) or in the terminal the ' +
+            'server runs in. It makes sure that nobody else on the network creates your account.'
           }
-          label="Allow access from other devices"
         />
-        <Typography variant="body2" sx={{ color: 'text.secondary', ml: 6, mt: -0.5 }}>
-          When off, only the machine running Chaos Cypher can reach the app.
-        </Typography>
-        <Accordion
-          expanded={advancedOpen}
-          onChange={(_, isOpen) => setAdvancedOpen(isOpen)}
-          sx={{ mt: 1, boxShadow: 'none', '&:before': { display: 'none' } }}
-        >
-          <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-            <Typography variant="body2">
-              Advanced: allow specific hosts only
-            </Typography>
-          </AccordionSummary>
-          <AccordionDetails>
-            <Typography variant="body2" sx={{ color: 'text.secondary', mb: 1 }}>
-              Add LAN hostnames or IPs. Has no effect while "Allow access from
-              other devices" is on (which bypasses the list entirely).
-            </Typography>
-            <Autocomplete<string, true, false, true>
-              multiple
-              freeSolo
-              options={[] as string[]}
-              value={allowedHosts}
-              onChange={(_, value) => setAllowedHosts(value as string[])}
-              renderValue={(value, getItemProps) =>
-                value.map((host, index) => {
-                  const { key, ...tagProps } = getItemProps({ index });
-                  return <Chip key={key} label={host} size="small" {...tagProps} />;
-                })
-              }
-              renderInput={(params) => (
-                <TextField
-                  {...params}
-                  placeholder="Add host (e.g. 192.168.1.20)"
-                  variant="outlined"
-                  size="small"
-                />
-              )}
-            />
-          </AccordionDetails>
-        </Accordion>
+      )}
+
+      <Box sx={{ mt: 1, display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+        <Box>
+          <FormControlLabel
+            control={
+              <Checkbox
+                checked={othersMayReach}
+                onChange={(e) => setOthersMayReach(e.target.checked)}
+                slotProps={{ input: { 'aria-describedby': 'network-access-meaning' } }}
+              />
+            }
+            label={NETWORK_ACCESS_LABEL}
+          />
+          <NetworkAccessMeaning id="network-access-meaning" />
+          <Typography variant="body2" sx={{ color: 'text.secondary', ml: 4, mt: 0.5 }}>
+            You can change this later in the settings.
+          </Typography>
+        </Box>
+        {wouldLoseAccess && (
+          <Alert severity="warning" role="status">
+            You are on another device than Chaos Cypher. If you leave the box unticked, you cannot
+            open it from here any more.
+          </Alert>
+        )}
+        <PublishedPortNote access={access} hint={accessHint} />
       </Box>
 
       <Button
@@ -270,6 +251,16 @@ export default function AccountStep({ onComplete }: AccountStepProps) {
       >
         {submitting ? <CircularProgress size={24} color="inherit" /> : 'Create Account'}
       </Button>
+
+      <ConfirmDialog
+        open={confirmLosingAccess}
+        title={LOSE_ACCESS_TITLE}
+        message={LOSE_ACCESS_MESSAGE}
+        confirmLabel="Lock out this device"
+        confirmColor="warning"
+        onConfirm={() => void createAccount(true)}
+        onCancel={() => setConfirmLosingAccess(false)}
+      />
     </Box>
   );
 }

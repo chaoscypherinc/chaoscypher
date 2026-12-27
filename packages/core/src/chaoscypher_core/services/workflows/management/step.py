@@ -9,6 +9,7 @@ Uses WorkflowStorageProtocol for data access - all data is dict-based.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -249,12 +250,23 @@ class WorkflowStepsService:
         if not step or step.get("workflow_id") != workflow_id:
             raise NotFoundError("WorkflowStep", step_id)
 
-        # Delete step via protocol method
-        self.repository.delete_workflow_step(step_id)
-
-        # Update workflow's updated_at timestamp
+        # Drop the deleted step from its siblings' depends_on: a dependency on a
+        # step that no longer exists fails every later run at validation. One
+        # transaction, so a failed sibling update does not leave exactly that.
         now = datetime.now(UTC)
-        self.repository.update_workflow(workflow_id, {"updated_at": now})
+        transaction = getattr(self.repository, "transaction", nullcontext)
+        with transaction():
+            self.repository.delete_workflow_step(step_id)
+            for sibling in self.repository.get_workflow_steps(workflow_id):
+                depends_on = sibling.get("depends_on") or []
+                if step_id in depends_on:
+                    self.repository.update_workflow_step(
+                        sibling["id"],
+                        {"depends_on": [d for d in depends_on if d != step_id], "updated_at": now},
+                    )
+
+            # Update workflow's updated_at timestamp
+            self.repository.update_workflow(workflow_id, {"updated_at": now})
 
     def reorder_steps(
         self, workflow_id: str, step_order: list[str], user: Any | None = None
@@ -292,10 +304,13 @@ class WorkflowStepsService:
         workflow_step_ids = {s["id"] for s in existing_steps}
         order_step_ids = set(step_order)
 
-        if order_step_ids != workflow_step_ids:
+        duplicated = sorted({s for s in step_order if step_order.count(s) > 1})
+        if order_step_ids != workflow_step_ids or duplicated:
             missing = workflow_step_ids - order_step_ids
             extra = order_step_ids - workflow_step_ids
             error_parts = []
+            if duplicated:
+                error_parts.append(f"Duplicate step IDs: {', '.join(duplicated)}")
             if missing:
                 error_parts.append(f"Missing step IDs: {', '.join(missing)}")
             if extra:

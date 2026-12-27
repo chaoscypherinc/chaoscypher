@@ -1,7 +1,7 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useState, useCallback, useMemo } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { logger } from '../../utils/logger';
 import {
@@ -15,10 +15,12 @@ import {
 import AddIcon from '@mui/icons-material/Add';
 import DeleteSweepIcon from '@mui/icons-material/DeleteSweep';
 import { templateApi } from '../../services/api/templates';
-import type { Template } from '../../types';
+import { saveTemplateEdits } from '../../services/api/templateEdits';
+import type { ElementKind, Template } from '../../types';
 import type { PropertyDefinition } from '../../components/PropertyEditor';
-import { useCRUDPage } from '../../hooks/useCRUDPage';
+import { useCRUDPage, LIST_PAGE_SIZE } from '../../hooks/useCRUDPage';
 import { LoadingState } from '../../components/LoadingState';
+import { LoadFailed } from '../../components/LoadFailed';
 import { filterNonSystemTemplates } from '../../constants/templates';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import ConfirmDialog from '../../components/ConfirmDialog';
@@ -27,6 +29,12 @@ import GhostPagination from '../../components/GhostPagination';
 import { TemplateTable } from './TemplateTable';
 import { TemplateFormDialog } from './TemplateFormDialog';
 import type { TemplateFormData } from './TemplateFormDialog';
+import { combineLoads } from '../../utils/loadState';
+
+async function loadTemplates() {
+  const items = await templateApi.list();
+  return { items, total: items.length };
+}
 
 export default function TemplatesPage() {
   const navigate = useNavigate();
@@ -34,8 +42,6 @@ export default function TemplatesPage() {
   // Additional state not managed by useCRUDPage
   const [error, setError] = useState<string | null>(null);
   const [showSystemTemplates, setShowSystemTemplates] = useState(false);
-  const [page, setPage] = useState(1);
-  const [rowsPerPage] = useState(50);
   const [formData, setFormData] = useState<TemplateFormData>({
     name: '',
     description: '',
@@ -47,19 +53,18 @@ export default function TemplatesPage() {
   const deleteDialog = useConfirmDialog<Template>();
   const [confirmForceDelete, setConfirmForceDelete] = useState<{ open: boolean; template?: Template; message: string }>({ open: false, message: '' });
 
-  // Stable load function for useCRUDPage
-  const loadDataFn = useCallback(async () => {
-    const data = await templateApi.list();
-    return data;
-  }, []);
-
-  // Use CRUD hook for common state and operations
   const {
     data: templates,
-    loading,
+    loaded,
+    query,
+    total,
+    page,
+    totalPages,
+    setPage,
     selectedIds: selectedTemplates,
     dialogOpen,
     editingEntity: editingTemplate,
+    handleSelectAll,
     handleSelectItem: handleSelectTemplate,
     handleBulkDelete: performBulkDelete,
     confirmBulkDelete,
@@ -68,52 +73,21 @@ export default function TemplatesPage() {
     handleCreate: openCreateDialog,
     handleEdit: openEditDialog,
     handleCloseDialog,
-    loadData: loadTemplates,
-    setSelectedIds: setSelectedTemplates,
-    ProgressDialog,
+    reload,
+    progressDialog,
   } = useCRUDPage<Template>({
     entityName: 'templates',
-    entityDisplayName: 'Template',
-    loadDataFn,
+    singular: 'template',
+    plural: 'templates',
+    load: loadTemplates,
+    // Infrastructure templates (workflow, lens, workflow_step) are never
+    // shown; the built-in knowledge templates are, when the switch is on.
+    rowsToShow: (all) =>
+      filterNonSystemTemplates(all).filter((template) => showSystemTemplates || !template.is_system),
+    canSelect: (template) => !template.is_system,
   });
-
-  // First, always filter out infrastructure templates (workflow, lens, workflow_step)
-  // These are internal system templates that users should never see
-  const nonInfrastructureTemplates = filterNonSystemTemplates(templates);
-
-  // Then filter based on showSystemTemplates toggle for knowledge templates
-  const filteredTemplates = nonInfrastructureTemplates.filter(template =>
-    showSystemTemplates ? true : !template.is_system
-  );
-
-  // Count selectable templates (non-system)
-  const selectableTemplates = filteredTemplates.filter(t => !t.is_system);
-
-  // Client-side pagination
-  const paginatedTemplates = useMemo(() => {
-    const startIndex = (page - 1) * rowsPerPage;
-    const endIndex = startIndex + rowsPerPage;
-    return filteredTemplates.slice(startIndex, endIndex);
-  }, [filteredTemplates, page, rowsPerPage]);
-
-  const totalPages = Math.ceil(filteredTemplates.length / rowsPerPage);
-
-  // Reset to page 1 when filters change
-  const handleToggleSystemTemplates = (checked: boolean) => {
-    setShowSystemTemplates(checked);
-    setPage(1);
-  };
-
-  // Custom handleSelectAll that only selects non-system templates
-  const handleSelectAll = (event: React.ChangeEvent<HTMLInputElement>) => {
-    if (event.target.checked) {
-      // Only select non-system templates
-      const selectableTemplateIds = selectableTemplates.map(t => t.id);
-      setSelectedTemplates(new Set(selectableTemplateIds));
-    } else {
-      setSelectedTemplates(new Set());
-    }
-  };
+  const selectableCount = templates.filter((template) => !template.is_system).length;
+  const { loading, error: loadError, ready, retry } = combineLoads([query]);
 
   // Custom create handler with form initialization
   const handleCreate = () => {
@@ -139,7 +113,7 @@ export default function TemplatesPage() {
     setFormData({
       name: template.name,
       description: template.description || '',
-      template_type: template.template_type as 'node' | 'edge',
+      template_type: template.template_type as ElementKind,
       properties: template.properties as PropertyDefinition[],
       icon: template.icon || null,
       color: template.color || null,
@@ -163,7 +137,7 @@ export default function TemplatesPage() {
     await deleteDialog.confirm(async () => {
       try {
         await templateApi.delete(template.id);
-        await loadTemplates();
+        await reload();
         setError(null);
       } catch (error) {
         logger.error('Failed to delete template:', error);
@@ -191,7 +165,7 @@ export default function TemplatesPage() {
 
     try {
       await templateApi.delete(template.id, true); // force=true
-      await loadTemplates();
+      await reload();
       setError(null);
     } catch (forceError) {
       logger.error('Failed to force delete template:', forceError);
@@ -214,13 +188,7 @@ export default function TemplatesPage() {
       }
 
       if (editingTemplate) {
-        await templateApi.update(editingTemplate.id, {
-          name: formData.name,
-          description: formData.description,
-          properties: formData.properties,
-          icon: formData.icon,
-          color: formData.color,
-        });
+        await saveTemplateEdits(editingTemplate, formData);
       } else {
         await templateApi.create({
           name: formData.name,
@@ -233,7 +201,7 @@ export default function TemplatesPage() {
       }
 
       handleCloseDialog();
-      await loadTemplates();
+      await reload();
       setError(null);
     } catch (error) {
       logger.error('Failed to save template:', error);
@@ -278,6 +246,7 @@ export default function TemplatesPage() {
           </Button>
         </Box>
       </Box>
+      {loadError != null && <LoadFailed what="templates" error={loadError} onRetry={retry} />}
       {error && (
         <Alert severity="error" onClose={() => setError(null)} sx={{ mb: 2 }}>
           {error}
@@ -296,24 +265,25 @@ export default function TemplatesPage() {
           <Typography color="textSecondary">
             Templates define the structure of items and links in your knowledge graph.
           </Typography>
-          <Typography variant="caption" color="textSecondary">
-            Showing {filteredTemplates.length} of {templates.length} templates
-            {selectableTemplates.length > 0 && ` (${selectableTemplates.length} selectable)`}
-          </Typography>
+          {ready && (
+            <Typography variant="caption" color="textSecondary">
+              Showing {total} of {loaded.length} templates
+            </Typography>
+          )}
         </Box>
         <FormControlLabel
           control={
             <Switch
               checked={showSystemTemplates}
-              onChange={(e) => handleToggleSystemTemplates(e.target.checked)}
+              onChange={(e) => setShowSystemTemplates(e.target.checked)}
             />
           }
           label="Show system templates"
         />
       </Box>
-      <TemplateTable
-        templates={paginatedTemplates}
-        selectableCount={selectableTemplates.length}
+      {ready && <TemplateTable
+        templates={templates}
+        selectableCount={selectableCount}
         selectedTemplates={selectedTemplates}
         showSystemTemplates={showSystemTemplates}
         onSelectAll={handleSelectAll}
@@ -321,7 +291,7 @@ export default function TemplatesPage() {
         onEdit={handleEdit}
         onDelete={handleDelete}
         onNavigate={(path) => navigate(path)}
-      />
+      />}
       {/* Pagination Controls */}
       {totalPages > 1 && (
         <Box
@@ -333,8 +303,8 @@ export default function TemplatesPage() {
           <GhostPagination
             page={page}
             totalPages={totalPages}
-            total={filteredTemplates.length}
-            pageSize={rowsPerPage}
+            total={total}
+            pageSize={LIST_PAGE_SIZE}
             onPageChange={setPage}
           />
         </Box>
@@ -370,7 +340,7 @@ export default function TemplatesPage() {
         onCancel={cancelBulkDelete}
       />
       {/* Bulk Operation Progress Dialog */}
-      <ProgressDialog />
+      {progressDialog}
     </Box>
   );
 }

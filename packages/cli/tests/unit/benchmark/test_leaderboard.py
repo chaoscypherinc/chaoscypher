@@ -456,7 +456,7 @@ def test_render_leaderboard_no_integrity_warning_when_all_complete() -> None:
     out = render_leaderboard(rows)
 
     assert "WARNING truncated extraction" not in out
-    assert "aborted by loop detector" not in out
+    assert "stopped by the output guard" not in out
 
 
 def test_render_probes_section_shows_pass_rate_and_tier_columns() -> None:
@@ -595,3 +595,107 @@ def test_the_rendered_board_ends_with_exactly_one_newline():
     for rows in ([], [row]):
         md = render_leaderboard(rows)
         assert md.endswith("\n") and not md.endswith("\n\n")
+
+
+def test_probe_rows_of_two_scorers_or_prompts_are_never_ranked_silently() -> None:
+    """The warning names both sides; rows that share both stamps carry none."""
+    from dataclasses import replace
+
+    def probe_row(
+        label: str, version: int, prompt: str | None, guard: str | None = "g1"
+    ) -> BenchmarkResult:
+        stamps = {"probe_prompt": prompt, "probe_guard": guard}
+        base = _row(model_id=label, model_label=label, dataset_id="probes", headline_score=50.0)
+        return replace(
+            base,
+            dataset_kind="probes",
+            scorer_version=version,
+            metrics={"verdicts": [{"id": "A1-easy", "section": "A", "passed": True}]},
+            extras={key: value for key, value in stamps.items() if value},
+        )
+
+    new = probe_row("New", 2, "abc123")
+    same = render_leaderboard([new, probe_row("Other", 2, "abc123")])
+    assert "not one measurement" not in same
+    assert "Probe scorer v2; prompt abc123; output guard g1; passages 1.0." in same
+    rescored = render_leaderboard([new, probe_row("Old", 2, None)])
+    assert "not one measurement" in rescored and "unrecorded" in rescored and "(Old)" in rescored
+    for guard in ("g2", None):  # another guard, and the rows from before it was recorded
+        mixed = render_leaderboard([new, probe_row("Old", 2, "abc123", guard)])
+        assert "not one measurement" in mixed and "probe_guard: " in mixed
+    assert "scorer_version: v1 (Old); v2 (New)" in render_leaderboard(
+        [new, probe_row("Old", 1, "abc123")]
+    )
+
+
+def test_a_failed_stage_row_is_named_not_ranked_and_one_models_rows_say_what_they_ran_over() -> (
+    None
+):
+    """A run that failed was ranked last with zeros, and two graphs' rows shared one label."""
+    base = _row(model_id="ollama/m", model_label="M", dataset_id="d", headline_score=80.0)
+    for kind, section in (("embedding", "Embedding"), ("chat", "Chat")):
+        ids = {"mrr": 0.5, "faithfulness_avg": 4.0}
+        rows = [
+            replace(base, dataset_kind=kind, metrics={**ids, "extractor_id": "ollama/x"}),
+            replace(base, dataset_kind=kind, metrics={**ids, "extractor_id": "ollama/y"}),
+            replace(base, dataset_kind=kind, model_label="Solo", metrics=ids),
+            replace(
+                base,
+                dataset_kind=kind,
+                model_label="Broken",
+                success=False,
+                error="timed out",
+                headline_score=0.0,
+                metrics={},
+            ),
+        ]
+        table = render_leaderboard(rows).split(f"## {section} Leaderboard")[1]
+        assert "| M (over ollama/x) |" in table and "| M (over ollama/y) |" in table
+        assert "| Solo |" in table
+        assert "| Broken |" not in table
+        if kind == "chat":
+            assert "| Solo | 4.00 | - | - |" in table  # no score is not a score of 0
+        assert "Did not complete: Broken (timed out)" in table
+
+
+def test_a_grounded_probe_row_says_its_graph_also_when_it_failed() -> None:
+    """The Grounded Chat Probes table and the failed runs' line name the graph like the other tables."""
+    base = replace(
+        _row(model_id="ollama/m", model_label="M", dataset_id="d", headline_score=80.0),
+        dataset_kind="chat",
+        extras={"judge_model": None},
+    )
+    rows = [
+        replace(base, metrics={"extractor_id": "ollama/x"}),
+        replace(base, metrics={"extractor_id": "ollama/y"}, success=False, error="timed out"),
+    ]
+    table = render_leaderboard(rows).split("## Grounded Chat Probes")[1]
+    assert "| M (over ollama/x) |" in table
+    assert "Did not complete: M (over ollama/y) (timed out)" in table
+
+
+def test_rows_of_two_graphs_or_two_embedder_builds_are_warned_about() -> None:
+    """What a row records about its graph and its index is said above the tables, once."""
+    base = _row(model_id="ollama/m", model_label="M", dataset_id="d", headline_score=80.0)
+
+    def chat(build: str | None) -> BenchmarkResult:
+        return replace(
+            base,
+            dataset_kind="chat",
+            metrics={"embedder_id": "ollama/e"},
+            extras={"index_embedder_build": build},
+        )
+
+    assert "WARNING" not in render_leaderboard(
+        [replace(base, extras={"served_graph": {"own": True}}), chat("a" * 64), chat(None), base]
+    )
+    text = render_leaderboard(
+        [
+            replace(base, extras={"served_graph": {"own": False}}),
+            chat("sha256:" + "a" * 64),
+            chat("unrecorded"),
+            replace(chat("a" * 64), metrics=None, success=False),  # type: ignore[arg-type]
+        ]
+    )
+    assert "retrieval and chat run over another" in text
+    assert f"ollama/e ({'a' * 12}, unrecorded)" in text

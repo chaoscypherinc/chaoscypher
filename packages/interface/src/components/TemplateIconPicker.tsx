@@ -11,7 +11,7 @@
  * - Color palette with custom hex input
  *
  * NOTE: this component fundamentally relies on dynamic icon lookup by name
- * (`getMuiIcon(name)`), which React Compiler cannot statically analyse.
+ * (`findMuiIcon(name)`), which React Compiler cannot statically analyse.
  * The `static-components` rule is disabled file-wide for that reason.
  */
 /* eslint-disable react-hooks/static-components */
@@ -30,9 +30,9 @@ import SearchIcon from '@mui/icons-material/Search';
 import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome';
 import CheckIcon from '@mui/icons-material/Check';
 import ClearIcon from '@mui/icons-material/Clear';
-import type { SvgIconComponent } from '@mui/icons-material';
-import { ICON_REGISTRY, PICKER_CURATED_ICONS } from '../utils/iconRegistry';
+import { PICKER_CURATED_ICONS } from '../utils/iconRegistry';
 import { getColorForTemplate } from '../utils/colorUtils';
+import { findMuiIcon } from '../utils/icons';
 
 const ALL_CURATED = Object.values(PICKER_CURATED_ICONS).flat();
 
@@ -42,10 +42,6 @@ const COLOR_PALETTE = [
   '#448AFF', '#76FF03', '#18FFFF', '#FF4081', '#B388FF',
   '#00B8D4', '#69F0AE', '#FFAB00', '#D500F9', '#FF6E40',
 ];
-
-function getMuiIcon(name: string): SvgIconComponent | null {
-  return ICON_REGISTRY[name] || null;
-}
 
 interface TemplateIconPickerProps {
   icon: string | null | undefined;
@@ -86,7 +82,7 @@ export const TemplateIconPicker: React.FC<TemplateIconPickerProps> = ({
   // comes from user-editable template config). The use sites of PreviewIcon
   // below also trigger the same rule and are intentionally suppressed.
   const PreviewIcon = useMemo(
-    () => (displayIcon ? getMuiIcon(displayIcon) : null),
+    () => (displayIcon ? findMuiIcon(displayIcon) : null),
     [displayIcon],
   );
 
@@ -198,7 +194,7 @@ export const TemplateIconPicker: React.FC<TemplateIconPickerProps> = ({
         }}
       >
         {filteredIcons.map((name) => {
-          const Icon = getMuiIcon(name);
+          const Icon = findMuiIcon(name);
           if (!Icon) return null;
           const isSelected = icon === name;
           return (

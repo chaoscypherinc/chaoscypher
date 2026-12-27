@@ -17,17 +17,21 @@ Manage knowledge graph edges (relationships between nodes).
 GET /api/v1/edges
 ```
 
-Returns a paginated list of edges. Supports filtering by source node, source documents, and a minimal mode for large graphs.
+Returns a paginated list of edges. Supports filtering by either node, source documents, sorting, and a minimal mode for large graphs.
 
 ### Query Parameters
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `source_node_id` | string | No | — | Filter edges originating from this node |
+| `target_node_id` | string | No | — | Filter edges pointing at this node |
 | `source_ids` | list[string] | No | — | Filter by source document IDs (repeat param for multiple) |
 | `page` | int | No | `1` | Page number (starts at 1) |
 | `page_size` | int | No | `50` | Items per page (max `1000`) |
 | `minimal` | bool | No | `false` | Return only essential fields for better performance |
+| `with_nodes` | bool | No | `false` | Give each edge a `source_node` and a `target_node` (`id`, `label`, `template_id`), so a list can name them without loading the nodes. Without it both are `null` |
+| `sort_by` | string | No | — | `label`, `source` or `target` (by that node's label). The whole list is sorted, then paged. An unknown value is a `422` |
+| `sort_order` | string | No | `asc` | `asc` or `desc`, with `sort_by` |
 
 :::tip[Minimal mode]
 
@@ -133,6 +137,14 @@ curl -X POST http://localhost/api/v1/edges \
 }
 ```
 
+### Errors
+
+| Status | When |
+|--------|------|
+| `400` | The template is not an edge template |
+| `404` | The source node, the target node or the template does not exist |
+| `422` | A required field is missing or has the wrong type |
+
 ---
 
 ## Get Edge
@@ -169,9 +181,12 @@ curl -X GET http://localhost/api/v1/edges/edge-550e8400-e29b-41d4-a716-446655440
     "role": "Senior Researcher"
   },
   "created_at": "2026-03-01T10:30:00",
-  "updated_at": "2026-03-01T10:30:00"
+  "updated_at": "2026-03-01T10:30:00",
+  "corrected_fields": ["label"]
 }
 ```
+
+`corrected_fields` names what a person [set by hand](../../user-guide/knowledge-graph.md#correcting-by-hand): `label` and property names. Only this endpoint fills it in.
 
 ### Errors
 
@@ -204,7 +219,7 @@ Partially updates an existing edge. Only provided fields are modified.
 
 :::warning[Properties are replaced, not merged]
 
-Providing `properties` replaces the entire properties object. Include all desired properties in the update, not just the changed ones.
+Providing `properties` replaces the entire properties object. Include all desired properties in the update, not just the changed ones. A property you leave out counts as one you removed by hand, and [stays removed](../../user-guide/knowledge-graph.md#correcting-by-hand) whatever the sources say.
 
 :::
 
@@ -357,6 +372,8 @@ Returned by create, get, and update endpoints.
 | `target_node_id` | string | Target node ID |
 | `label` | string | Human-readable relationship label |
 | `properties` | object | Key-value properties |
+| `source_id` | string or null | The home source: the document this edge was extracted from |
+| `person_made` | boolean or null | Made by a person, not extracted from a source |
 | `created_at` | datetime | Creation timestamp |
 | `updated_at` | datetime | Last update timestamp |
 

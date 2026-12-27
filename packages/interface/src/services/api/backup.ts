@@ -8,12 +8,18 @@ export interface BackupInfo {
   filename: string;
   size: number;
   created_at: string;
+  /** Made by the schedule, which deletes its own old backups and no others. */
+  scheduled: boolean;
 }
 
-interface RestoreResult {
+export interface RestoreResult {
   database: string;
   restored_from: string;
+  safety_copy: string | null;
 }
+
+/** A backup named with its database: filenames alone repeat across databases. */
+export type BackupRef = Pick<BackupInfo, 'database' | 'filename'>;
 
 export const backupApi = {
   create: async (): Promise<BackupInfo> => {
@@ -26,13 +32,16 @@ export const backupApi = {
     return response.data.backups;
   },
 
-  restore: async (filename: string): Promise<RestoreResult> => {
-    const response = await apiClient.post<RestoreResult>(`/backup/${filename}/restore`);
+  restore: async ({ database, filename }: BackupRef): Promise<RestoreResult> => {
+    const response = await apiClient.post<RestoreResult>(`/backup/${filename}/restore`, undefined, {
+      params: { database },
+    });
     return response.data;
   },
 
-  download: async (filename: string): Promise<void> => {
+  download: async ({ database, filename }: BackupRef): Promise<void> => {
     const response = await apiClient.get(`/backup/${filename}/download`, {
+      params: { database },
       responseType: 'blob',
     });
     const url = window.URL.createObjectURL(response.data as Blob);
@@ -45,7 +54,7 @@ export const backupApi = {
     document.body.removeChild(a);
   },
 
-  delete: async (filename: string): Promise<void> => {
-    await apiClient.delete(`/backup/${filename}`);
+  delete: async ({ database, filename }: BackupRef): Promise<void> => {
+    await apiClient.delete(`/backup/${filename}`, { params: { database } });
   },
 };

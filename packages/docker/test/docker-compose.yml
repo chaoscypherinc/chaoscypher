@@ -38,6 +38,8 @@ services:
       - ../../../.nvmrc:/app/.nvmrc:ro,z
       - ../../../uv.lock:/app/uv.lock:ro,z
       - ../../../Makefile:/app/Makefile:ro,z
+      # test_repo_tool_guards.py holds the hook versions and scopes to the lock and the scripts
+      - ../../../.pre-commit-config.yaml:/app/.pre-commit-config.yaml:ro,z
       - ../../../scripts:/app/scripts:ro,z
       # Semgrep rules — the rule self-tests assert /app/tools/semgrep/rules
       # is populated; without this mount they fail only inside Docker CI.
@@ -57,6 +59,14 @@ services:
       # (test_ci_config_guards.py pins both mounts).
       - ..:/app/packages/docker:ro,z
       - ../../../.github:/app/.github:ro,z
+      # The docs guards read the public docs and the README, and the secret-scan tests the
+      # baseline; none of them is in the image. The three folders of the docs package are
+      # mounted one by one, so that `z` does not relabel its node_modules and build.
+      - ../../../README.md:/app/README.md:ro,z
+      - ../../docs/docs:/app/packages/docs/docs:ro,z
+      - ../../docs/blog:/app/packages/docs/blog:ro,z
+      - ../../docs/src:/app/packages/docs/src:ro,z
+      - ../../../.secrets.baseline:/app/.secrets.baseline:ro,z
       # Semgrep ignore list — load-bearing, not a convenience. The Dockerfile
       # COPYs only manifests + src, so anything not mounted here simply does
       # not exist at /app. Without this file semgrep falls back to its

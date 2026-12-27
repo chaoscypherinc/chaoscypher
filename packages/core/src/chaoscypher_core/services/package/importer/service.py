@@ -48,10 +48,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import itertools
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 import numpy as np
 import structlog
@@ -62,6 +62,7 @@ from chaoscypher_core.exceptions import DataIntegrityError, ValidationError
 from chaoscypher_core.models import (
     MEMORY_SOURCE_TYPE,
     EdgeCreate,
+    ElementKind,
     NodeCreate,
     PropertyDefinition,
     TemplateCreate,
@@ -78,6 +79,7 @@ from chaoscypher_core.services.package.importer.core_types import (
     DEFAULT_NODE_TEMPLATE_NAME,
     CoreTypeMapping,
     bundle_packs,
+    bundle_vocabulary,
 )
 from chaoscypher_core.services.package.importer.models import ImportOptions, ImportStats
 from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter import (
@@ -95,6 +97,7 @@ from chaoscypher_core.services.sources.tags import (
 
 
 if TYPE_CHECKING:
+    from datetime import date
     from pathlib import Path
 
     from chaoscypher_core.ports.graph import GraphRepositoryProtocol
@@ -121,6 +124,18 @@ _DEFAULT_NODE_TEMPLATE_NAME = DEFAULT_NODE_TEMPLATE_NAME
 
 # ``sources.source_type`` of a source an imported package wrote; a memory keeps its own.
 _IMPORTED_SOURCE_TYPE = "imported"
+
+# What a document is called whose package carries no name for it.
+_UNTITLED = "Untitled document"
+
+
+def _untitled_iris(records: list[dict[str, Any]]) -> list[str]:
+    """The source records without a name, memories aside: by their IRI."""
+    return [
+        r["@id"]
+        for r in records
+        if not r.get("title") and not is_memory_source(ccx_import_mapping.source_provenance(r))
+    ]
 
 
 KEY_SIGNATURE_FORMATS = frozenset({"ed25519"})
@@ -171,7 +186,7 @@ class _ImportedEdges:
     readings: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-def _core_template_create(core_type: str) -> TemplateCreate:
+def _core_template_create(core_type: str, settings: EngineSettings) -> TemplateCreate:
     """The node template of ``core_type`` as the commit creates it: the floor's suggestion, built once.
 
     ``TemplateExtractor.generate_suggestions_from_entities`` gives the floor
@@ -191,7 +206,7 @@ def _core_template_create(core_type: str) -> TemplateCreate:
         TemplateExtractor,
     )
 
-    floor = get_domain_registry().get_domain(FLOOR_NAME)
+    floor = get_domain_registry(settings).get_domain(FLOOR_NAME)
     floor_templates = floor.get_templates().get("node_templates") if floor is not None else None
     suggestions = TemplateExtractor.generate_suggestions_from_entities(
         [{"type": core_type}], domain_templates=floor_templates
@@ -351,7 +366,9 @@ class CcxImporter:
         # exported, the product updated, the export imported): read with the
         # packs its sources were extracted with.
         source_records: list[dict[str, Any]] = list(pkg.sources())
-        mapping = CoreTypeMapping(packs=bundle_packs(source_records))
+        mapping = CoreTypeMapping(
+            bundle_vocabulary(bundle_packs(source_records), self._engine_settings())
+        )
 
         # 2. Templates first (FK: nodes/edges reference template_id).
         template_name_to_id: dict[str, str] = {}
@@ -425,6 +442,15 @@ class CcxImporter:
             node_iri_to_type,
             template_iri_to_id=template_iri_to_id,
         )
+
+        # Nodes, edges and lenses are in: say how many warnings went unnamed.
+        stats.close_repeating_warnings()
+        if stats.repeated_warnings:
+            logger.warning(
+                "ccx_import_items_not_imported_as_edges",
+                database=database_name,
+                counts=stats.repeated_warnings,
+            )
 
         # 4b. Workflows app graph (triggers). The current export shape is
         #     insufficient to rebuild a working trigger (it references a
@@ -511,9 +537,14 @@ class CcxImporter:
         for member in templates_doc.get("@graph", []):
             iri = member.get("@id")
             name = member.get("name")
-            template_type = member.get("template_type") or "node"
+            template_type: Any = member.get("template_type") or "node"
             if not iri or not name:
                 stats.warnings.append(f"Skipping template with missing @id/name: {member!r}")
+                continue
+            if template_type not in get_args(ElementKind):
+                stats.warnings.append(
+                    f"Skipping template {name!r}: type {template_type!r} is not 'node' or 'edge'"
+                )
                 continue
             if mapping is not None and mapping.skip_template(member):
                 continue
@@ -574,7 +605,9 @@ class CcxImporter:
                 try:
                     definitions.append(PropertyDefinition(**prop))
                 except Exception:  # pragma: no cover - defensive against drift
-                    logger.warning("ccx_import_skip_bad_property", property=prop)
+                    logger.warning(
+                        "ccx_import_skip_bad_property", property_keys=sorted(map(str, prop))
+                    )
         return definitions
 
     # ------------------------------------------------------------------
@@ -607,7 +640,17 @@ class CcxImporter:
         if knowledge_doc is None:
             return
 
-        for member in knowledge_doc.get("@graph", []):
+        members = knowledge_doc.get("@graph", [])
+        # The nodes a plain-triple object reference can point at: the edge pass
+        # resolves endpoints against exactly these. A reference to any other
+        # IRI cannot become an edge, so it stays on its node as a property
+        # (with a warning) instead of being dropped as a dangling edge.
+        node_iris = frozenset(
+            member["@id"]
+            for member in members
+            if member.get("@type") != _RELATIONSHIP_TYPE and isinstance(member.get("@id"), str)
+        )
+        for member in members:
             if member.get("@type") == _RELATIONSHIP_TYPE:
                 relationship_edges.append(ccx_import_mapping.relationship_to_edge(member))
                 continue
@@ -622,10 +665,12 @@ class CcxImporter:
                 template_iri_to_id=template_iri_to_id,
                 mapping=mapping,
                 node_readings=node_readings,
+                node_iris=node_iris,
+                stats=stats,
             )
             stats.nodes_imported += 1
 
-            plain_triple_edges.extend(ccx_import_mapping.plain_triples_to_edges(member))
+            plain_triple_edges.extend(ccx_import_mapping.plain_triples_to_edges(member, node_iris))
 
     def _upsert_jsonld_node(
         self,
@@ -638,6 +683,8 @@ class CcxImporter:
         template_iri_to_id: dict[str, str] | None = None,
         mapping: CoreTypeMapping | None = None,
         node_readings: dict[str, dict[str, Any]] | None = None,
+        node_iris: frozenset[str] = frozenset(),
+        stats: ImportStats | None = None,
     ) -> str:
         """Upsert one JSON-LD node member by IRI; record id + label + type maps.
 
@@ -649,8 +696,24 @@ class CcxImporter:
         ``node_readings`` gets the entity as this package wrote it
         (``node_create_snapshot``): the snapshot the source that cites it is
         recorded with, whatever the row reads once other sources share it.
+        An object reference whose ``@id`` is not in ``node_iris`` (the nodes an
+        edge can point at; none for a lens), or that carries other keys, is kept
+        as a property value and reported on ``stats``.
         """
-        ccx_iri, node_kwargs = ccx_import_mapping.jsonld_entity_to_node(member)
+        ccx_iri, node_kwargs = ccx_import_mapping.jsonld_entity_to_node(member, node_iris)
+        for term, target in ccx_import_mapping.unresolved_object_refs(member, node_iris):
+            if stats is None:
+                continue
+            reason = (
+                "with other keys beside it, which an edge would lose"
+                if target in node_iris
+                else "which no edge can reach here"
+            )
+            stats.warn_repeating(
+                "references kept as property values",
+                f'Node {ccx_iri}: "{term}" references {target}, {reason}; '
+                "kept as a property value, not imported as an edge",
+            )
         core_template = None
         if mapping is not None:
             node_kwargs = mapping.place(node_kwargs)
@@ -735,7 +798,9 @@ class CcxImporter:
         type: its description, icon and colour).
         """
         return self._named_node_template_id(
-            core_type, template_name_to_id, lambda: _core_template_create(core_type)
+            core_type,
+            template_name_to_id,
+            lambda: _core_template_create(core_type, self._engine_settings()),
         )
 
     def _named_node_template_id(
@@ -803,6 +868,7 @@ class CcxImporter:
                 node_iri_to_label,
                 node_iri_to_type,
                 template_iri_to_id=template_iri_to_id,
+                stats=stats,
             )
             stats.nodes_imported += 1
 
@@ -935,9 +1001,10 @@ class CcxImporter:
         source_node_id = node_iri_to_id.get(subject_iri) if subject_iri else None
         target_node_id = node_iri_to_id.get(object_iri) if object_iri else None
         if source_node_id is None or target_node_id is None:
-            stats.warnings.append(
+            stats.warn_repeating(
+                "dangling edges skipped",
                 f"Skipping dangling edge {ccx_iri}: unresolved endpoint "
-                f"(subject={subject_iri}, object={object_iri})"
+                f"(subject={subject_iri}, object={object_iri})",
             )
             return
 
@@ -1073,8 +1140,11 @@ class CcxImporter:
         # source_iri -> (local source id, full_text)
         source_ctx: dict[str, tuple[str, str | None]] = {}
         closures: list[tuple[str, dict[str, Any]]] = []
+        names = self._names_for_untitled(_untitled_iris(source_records), database_name)
         for src_rec in source_records:
-            local_id, full_text = self._upsert_source(pkg, src_rec, database_name, stats)
+            local_id, full_text = self._upsert_source(
+                pkg, src_rec, database_name, stats, untitled_name=names.get(src_rec["@id"])
+            )
             source_ctx[src_rec["@id"]] = (local_id, full_text)
             stats.sources_imported += 1
             stats.imported_source_ids.append(local_id)
@@ -1506,18 +1576,50 @@ class CcxImporter:
         if owned:
             self.graph.assign_source_to_templates(owned, source_id, database_name)
 
+    def _names_for_untitled(self, iris: list[str], database_name: str) -> dict[str, str]:
+        """The name of each of these documents, which the package carries none for.
+
+        A document that is here already keeps the name it has, unless an older
+        import named it by its id. The others are "Untitled document", numbered
+        when there are several, and no name that is in the database is given again.
+        """
+        assert self.sources is not None
+        names: dict[str, str] = {}
+        for iri in iris:
+            here = self.sources.get_source_by_ccx_iri(iri, database_name)
+            if here is not None and here["filename"] not in (
+                ccx_identity.local_id_from_iri(iri),
+                iri,
+            ):
+                names[iri] = here["filename"]
+        unnamed = [iri for iri in iris if iri not in names]
+        if not unnamed:
+            return names
+        used = self.sources.source_names_starting(_UNTITLED, database_name)
+        alone = len(iris) == 1
+        numbered = (f"{_UNTITLED} {n}" for n in itertools.count(2 if alone else 1))
+        wanted = itertools.chain([_UNTITLED] if alone else [], numbered)
+        free = (name for name in wanted if name not in used)
+        names.update(zip(unnamed, free, strict=False))
+        return names
+
     def _upsert_source(
         self,
         pkg: Any,
         src_rec: dict[str, Any],
         database_name: str,
         stats: ImportStats,
+        *,
+        untitled_name: str | None = None,
     ) -> tuple[str, str | None]:
         """Upsert one ``ccx:Source`` record; return ``(local id, full_text)``.
 
         ``full_text`` is read from the ``text`` asset (a content-addressed
         path) via ``pkg.asset_bytes`` when the record carries one; absent
         when the package used inline chunk content.
+
+        A record without a title (its sharer left the file names out) is named
+        ``untitled_name`` (``_names_for_untitled``).
         """
         from chaoscypher_core.utils.id import generate_hex_id, generate_id
 
@@ -1525,9 +1627,11 @@ class CcxImporter:
         ccx_iri = src_rec["@id"]
         full_text = self._read_source_text(pkg, src_rec)
         local_id = ccx_identity.local_id_from_iri(ccx_iri)
-        display_name = src_rec.get("title") or local_id or ccx_iri
         provenance = ccx_import_mapping.source_provenance(src_rec)
         is_memory = is_memory_source(provenance)
+        title = src_rec.get("title")
+        # a memory's id is its handle; any other document's says nothing to a reader
+        display_name = title or ((local_id or ccx_iri) if is_memory else untitled_name or _UNTITLED)
 
         # ``id`` is minted fresh (not the recovered local id): ``sources.id``
         # is a GLOBAL primary key, so reusing the original id collides when
@@ -1545,13 +1649,16 @@ class CcxImporter:
         # an imported one, as before.
         source_dict: dict[str, Any] = {
             "id": generate_hex_id() if is_memory else generate_id("source"),
-            "title": src_rec.get("title"),
             "filename": display_name,
             "filepath": "",
             "source_type": MEMORY_SOURCE_TYPE if is_memory else _IMPORTED_SOURCE_TYPE,
             "status": "committed",
             "full_text": full_text,
         }
+        # A file name comes back as one, so the next export marks it again. Without a
+        # title of its own the record says nothing about it: one given here stays.
+        if title and not src_rec.get(ccx_mapping.TITLE_IS_FILE_NAME_KEY):
+            source_dict["title"] = title
         if is_memory:
             source_dict.update({k: v for k, v in provenance.items() if k != "source_type"})
         extracted_by = ccx_import_mapping.extracted_by_text(src_rec.get("extractedBy"))
@@ -1801,6 +1908,7 @@ class CcxImporter:
         if chunk_updates and self.sources is not None:
             model = descriptor["model"]
             dims = int(descriptor["dimensions"])
+            # Stamps embedded_at too, so the index op does not re-embed a restored vector.
             self.sources.update_chunk_embeddings_batch(
                 {
                     chunk_id: base64.b64encode(np.array(vector, dtype=np.float32).tobytes()).decode(
@@ -1811,13 +1919,6 @@ class CcxImporter:
                 embedding_model=model,
                 embedding_dimensions=dims,
                 status="indexed",
-            )
-            # Stamp embedded_at so the index op's list_unembedded_chunks gate
-            # excludes them — otherwise it re-embeds despite the restored vector.
-            self.sources.mark_chunks_embedded(
-                chunk_ids=list(chunk_updates),
-                embedded_at=datetime.now(UTC),
-                database_name=database_name,
             )
         stats.embeddings_restored = len(node_updates) + len(chunk_updates)
 

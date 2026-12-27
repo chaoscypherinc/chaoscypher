@@ -85,6 +85,13 @@ export const ghostCancelBtnSx = {
   '&:hover': { bgcolor: 'rgba(255, 255, 255, 0.05)' },
 } as const;
 
+/** Icon button at the end of a table row: quiet in either colour mode, `hover` under the pointer. */
+export const rowActionSx = (hover: 'primary.main' | 'error.main') => ({
+  color: 'action.disabled',
+  transition: 'color 0.15s',
+  '&:hover': { color: hover },
+});
+
 // ── Ghost Alerts ──────────────────────────────────────────────────────────
 
 /** Neon red error alert. */

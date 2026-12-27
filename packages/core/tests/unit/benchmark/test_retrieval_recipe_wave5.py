@@ -32,6 +32,7 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
     name_form,
 )
 from chaoscypher_core.services.sources.engine.extraction import domain_resolver
+from chaoscypher_core.testing.recipe_watch import RecipeWatch
 
 
 if TYPE_CHECKING:
@@ -82,14 +83,16 @@ def test_each_table_of_each_registered_domain_moves_the_naming_part(
     assert pins.name_conventions_part() == before
 
 
-def test_the_recipe_takes_the_naming_part(monkeypatch: pytest.MonkeyPatch) -> None:
-    before = pins.retrieval_recipe()
+def test_the_recipe_takes_the_naming_part(
+    retrieval_watch: RecipeWatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
     original = pins.name_conventions_part
     monkeypatch.setattr(pins, "name_conventions_part", lambda: original() + " ")
-    assert pins.retrieval_recipe() != before
+    assert retrieval_watch.moved()
 
 
 def test_dropping_domain_titles_moves_the_recipe_through_the_real_lookup(
+    retrieval_watch: RecipeWatch,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The audit's case, through the one reading of a domain's tables both the handler and the hash use."""
@@ -107,11 +110,8 @@ def test_dropping_domain_titles_moves_the_recipe_through_the_real_lookup(
             masculine_titles=tuple(t for t in tables.masculine_titles if fold(t) not in drop),
         )
 
-    before = pins.retrieval_recipe()
     monkeypatch.setattr(domain_resolver, "name_tables_of_domain", without)
-    assert pins.retrieval_recipe() != before
-    monkeypatch.undo()
-    assert pins.retrieval_recipe() == before
+    assert retrieval_watch.moved()
 
 
 def test_the_sample_cast_exercises_every_naming_table() -> None:
@@ -170,11 +170,14 @@ _SEARCH = "chaoscypher_core.adapters.sqlite.repos.search"
     ids=["confidence-ignored", "scope-after-the-cut"],
 )
 def test_the_recipe_moves_with_the_wave5_rules(
-    monkeypatch: pytest.MonkeyPatch, module: str, name: str, replace: Any
+    retrieval_watch: RecipeWatch,
+    monkeypatch: pytest.MonkeyPatch,
+    module: str,
+    name: str,
+    replace: Any,
 ) -> None:
     import importlib
 
-    before = pins.retrieval_recipe()
     owner: Any = importlib.import_module(module)
     attr = name
     if "." in name:
@@ -182,8 +185,7 @@ def test_the_recipe_moves_with_the_wave5_rules(
         owner = getattr(owner, cls)
     with monkeypatch.context() as m:
         m.setattr(owner, attr, replace(getattr(owner, attr)))
-        assert pins.retrieval_recipe() != before, name
-    assert pins.retrieval_recipe() == before
+        assert retrieval_watch.moved(), name
 
 
 def _graph_db(path: Path) -> None:
@@ -259,6 +261,7 @@ def test_the_recipe_sees_the_shortfall_check_when_the_scope_is_lost(
     handlers: Any = importlib.import_module(_HANDLERS).GraphRAGToolHandlers
     with monkeypatch.context() as m:
         m.setattr(search, "_scope_clause", lambda item_type, column, ids, **kw: ("", "", {}))
-        scope_lost = pins.retrieval_recipe()
+        pins._RECIPE_MEMO.clear()
+        scope_lost = RecipeWatch(pins.retrieval_recipe)
         m.setattr(handlers, "_check_scope_filled", lambda *a, **k: None)
-        assert pins.retrieval_recipe() != scope_lost
+        assert scope_lost.moved()

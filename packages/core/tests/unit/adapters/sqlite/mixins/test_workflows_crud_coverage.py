@@ -3,22 +3,28 @@
 
 """Coverage tests for the non-bulk WorkflowsMixin methods.
 
-Exercises the connected-adapter CRUD path for workflows, steps and
-statistics (the bulk/reset helpers are already covered by
+Exercises the connected-adapter CRUD path for workflows and steps (the bulk/reset helpers are already covered by
 test_workflows_bulk.py). Uses a per-test, file-backed SqliteAdapter.
 """
 
 from __future__ import annotations
 
 from collections.abc import Generator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, select
 
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import get_engine
+from chaoscypher_core.adapters.sqlite.models import (
+    Workflow,
+    WorkflowExecution,
+    WorkflowStep,
+    WorkflowStepExecution,
+)
 from chaoscypher_core.exceptions import NotFoundError
 
 
@@ -83,6 +89,20 @@ def test_update_workflow(adapter: SqliteAdapter) -> None:
     assert updated["name"] == "renamed"
     assert updated["is_active"] is False
     assert updated["updated_at"] is not None
+
+
+def test_create_and_update_answer_what_a_get_would(adapter: SqliteAdapter) -> None:
+    """The last run is read from the recorded runs, not from the column nothing writes."""
+    stale = datetime(2020, 1, 1, tzinfo=UTC)
+    assert adapter.create_workflow(_wf_data(last_executed_at=stale)) == adapter.get_workflow("w1")
+    adapter.create_execution(
+        {"id": "e1", "workflow_id": "w1", "triggered_by": "user", "inputs": {}, "status": "pending"}
+    )
+
+    updated = adapter.update_workflow("w1", {"name": "renamed"})
+
+    assert updated["last_executed_at"] is not None
+    assert updated == adapter.get_workflow("w1")
 
 
 def test_update_workflow_missing_raises(adapter: SqliteAdapter) -> None:
@@ -216,35 +236,41 @@ def test_delete_workflow_steps_empty(adapter: SqliteAdapter) -> None:
     assert adapter.delete_workflow_steps("w1") == 0
 
 
-# ---------------------------------------------------------------------------
-# Workflow statistics CRUD
-# ---------------------------------------------------------------------------
+def test_workflow_lists_return_every_column(adapter: SqliteAdapter) -> None:
+    """Both lists left out the schemas, so the Execute dialog never knew a workflow's inputs."""
+    schema = {"type": "object", "properties": {"topic": {"type": "string"}}}
+    adapter.create_workflow(_wf_data(input_schema=schema, output_schema=schema))
+    adapter.create_workflow_step(_step_data("s1", "w1", 1))
+    adapter.session.expunge_all()
+
+    for (listed,) in (adapter.list_workflows("default"), adapter.list_workflows_by_ids(["w1"])):
+        assert listed["input_schema"] == schema
+        assert set(listed) == set(Workflow.model_fields)
+        adapter.session.expunge_all()
+    (step,) = adapter.get_workflow_steps("w1")
+    assert set(step) == set(WorkflowStep.model_fields)
 
 
-def test_create_and_get_statistics(adapter: SqliteAdapter) -> None:
-    adapter.create_workflow(_wf_data())
-    created = adapter.create_workflow_statistics({"workflow_id": "w1", "total_executions": 3})
-    assert created["total_executions"] == 3
-    fetched = adapter.get_workflow_statistics("w1")
-    assert fetched is not None
-    assert fetched["total_executions"] == 3
+def test_delete_workflow_that_has_run_takes_its_history(adapter: SqliteAdapter) -> None:
+    """The execution rows point at the workflow, so the delete failed on every used workflow."""
+    for wf in ("w1", "w2"):
+        adapter.create_workflow(_wf_data(wf))
+        adapter.create_workflow_step(_step_data(f"s-{wf}", wf, 1))
+        adapter.session.add(
+            WorkflowExecution(
+                id=f"e-{wf}", workflow_id=wf, triggered_by="manual", inputs={}, status="completed"
+            )
+        )
+        adapter.session.commit()
+        adapter.session.add(
+            WorkflowStepExecution(
+                id=f"se-{wf}", execution_id=f"e-{wf}", step_id=f"s-{wf}", inputs={}, status="ok"
+            )
+        )
+        adapter.session.commit()
 
+    assert adapter.delete_workflow("w1") is True
 
-def test_get_statistics_missing(adapter: SqliteAdapter) -> None:
-    assert adapter.get_workflow_statistics("nope") is None
-
-
-def test_update_statistics(adapter: SqliteAdapter) -> None:
-    adapter.create_workflow(_wf_data())
-    adapter.create_workflow_statistics({"workflow_id": "w1"})
-    updated = adapter.update_workflow_statistics(
-        "w1", {"total_executions": 7, "successful_executions": 5}
-    )
-    assert updated["total_executions"] == 7
-    assert updated["successful_executions"] == 5
-    assert updated["updated_at"] is not None
-
-
-def test_update_statistics_missing_raises(adapter: SqliteAdapter) -> None:
-    with pytest.raises(NotFoundError):
-        adapter.update_workflow_statistics("missing", {"total_executions": 1})
+    assert adapter.get_workflow("w1") is None
+    assert adapter.session.exec(select(WorkflowExecution.id)).all() == ["e-w2"]
+    assert adapter.session.exec(select(WorkflowStepExecution.id)).all() == ["se-w2"]

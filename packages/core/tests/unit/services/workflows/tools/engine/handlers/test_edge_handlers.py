@@ -21,6 +21,7 @@ from chaoscypher_core.services.workflows.tools.engine.handlers.edge_handlers imp
     EdgeToolHandlers,
 )
 from chaoscypher_core.utils.tool_failure import TOOL_FAILURES
+from tests.fakes.graph_edges import list_edges_over
 
 
 # ---------------------------------------------------------------------------
@@ -98,8 +99,9 @@ def make_edge(
 def graph_repo() -> MagicMock:
     """Mock graph repository with sensible defaults for edge handler tests."""
     repo = MagicMock()
-    repo.list_edges.return_value = []
+    repo.list_edges.side_effect = list_edges_over([], repo)
     repo.get_nodes_batch.return_value = []
+    repo.get_template.return_value = SimpleNamespace(template_type="edge")
     repo.create_edge.return_value = SimpleNamespace(
         id="new-edge-id",
         source_node_id="src",
@@ -266,7 +268,7 @@ class TestListEdges:
             make_edge("e1", "n1", "n2", label="knows"),
             make_edge("e2", "n2", "n3", label="works_with"),
         ]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         result = await handler.list_edges()
 
@@ -288,7 +290,7 @@ class TestListEdges:
             make_edge("e2", "n2", "n3"),
             make_edge("e3", "n4", "n5"),
         ]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         result = await handler.list_edges(node_id="n2")
 
@@ -312,7 +314,7 @@ class TestListEdges:
             make_edge("e1", "n1", "n2"),  # Both in scope
             make_edge("e2", "n2", "n3"),  # n3 out of scope
         ]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         node_n1 = make_node("n1", "Alice", source_id="src_a")
         node_n2 = make_node("n2", "Bob", source_id="src_a")
@@ -332,7 +334,9 @@ class TestListEdges:
         graph_repo: MagicMock,
     ) -> None:
         """A node homed elsewhere that a scoped source also attests is in scope (#795, D7)."""
-        graph_repo.list_edges.return_value = [make_edge("e1", "n1", "n2")]
+        graph_repo.list_edges.side_effect = list_edges_over(
+            [make_edge("e1", "n1", "n2")], graph_repo
+        )
         merged = make_node("n2", "Bob", source_id="src_b")
         merged.member_source_ids = ["src_a", "src_b"]
         graph_repo.get_nodes_batch.return_value = [
@@ -356,7 +360,7 @@ class TestListEdges:
         source_id are treated as always in scope.
         """
         edges = [make_edge("e1", "n1", "n2")]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         # n1 has no source_id (None), n2 has matching source_id
         node_n1 = make_node("n1", "Alice", source_id=None)
@@ -375,7 +379,7 @@ class TestListEdges:
         graph_repo: MagicMock,
     ) -> None:
         """An empty graph returns count 0 and an empty edges list."""
-        graph_repo.list_edges.return_value = []
+        graph_repo.list_edges.side_effect = list_edges_over([], graph_repo)
 
         result = await handler.list_edges()
 
@@ -395,7 +399,7 @@ class TestListEdges:
             make_edge("e2", "n1", "n3"),  # touches n1, but n3 out of scope
             make_edge("e3", "n4", "n5"),  # doesn't touch n1
         ]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         node_n1 = make_node("n1", "Alice", source_id="src_a")
         node_n2 = make_node("n2", "Bob", source_id="src_a")
@@ -417,7 +421,7 @@ class TestListEdges:
         """Each edge dict in the result includes all expected fields."""
         edge = make_edge("e1", "n1", "n2", label="knows", template_id="link_tpl")
         edge.properties = {"weight": 5}
-        graph_repo.list_edges.return_value = [edge]
+        graph_repo.list_edges.side_effect = list_edges_over([edge], graph_repo)
 
         result = await handler.list_edges()
 
@@ -462,7 +466,7 @@ class TestGetNodeEdges:
     ) -> None:
         """Direction 'outgoing' queries only edges where node is source."""
         outgoing = [make_edge("e1", "n1", "n2", label="knows")]
-        graph_repo.list_edges.return_value = outgoing
+        graph_repo.list_edges.side_effect = list_edges_over(outgoing, graph_repo)
 
         related_node = make_node("n2", "Bob")
         graph_repo.get_nodes_batch.return_value = [related_node]
@@ -478,6 +482,10 @@ class TestGetNodeEdges:
         # Only one call to list_edges (source_node_id=n1)
         graph_repo.list_edges.assert_called_once_with(
             source_node_id="n1",
+            target_node_id=None,
+            node_id=None,
+            edge_types=None,
+            scope_source_ids=None,
             limit=50,
         )
 
@@ -489,7 +497,7 @@ class TestGetNodeEdges:
     ) -> None:
         """Direction 'incoming' queries only edges where node is target."""
         incoming = [make_edge("e2", "n3", "n1", label="follows")]
-        graph_repo.list_edges.return_value = incoming
+        graph_repo.list_edges.side_effect = list_edges_over(incoming, graph_repo)
 
         related_node = make_node("n3", "Charlie")
         graph_repo.get_nodes_batch.return_value = [related_node]
@@ -503,7 +511,11 @@ class TestGetNodeEdges:
         assert result["edges"][0]["related_node"]["id"] == "n3"
 
         graph_repo.list_edges.assert_called_once_with(
+            source_node_id=None,
             target_node_id="n1",
+            node_id=None,
+            edge_types=None,
+            scope_source_ids=None,
             limit=50,
         )
 
@@ -517,8 +529,7 @@ class TestGetNodeEdges:
         outgoing = [make_edge("e1", "n1", "n2", label="knows")]
         incoming = [make_edge("e2", "n3", "n1", label="follows")]
 
-        # list_edges is called twice: once for outgoing, once for incoming
-        graph_repo.list_edges.side_effect = [outgoing, incoming]
+        graph_repo.list_edges.side_effect = list_edges_over([*outgoing, *incoming], graph_repo)
 
         node_n2 = make_node("n2", "Bob")
         node_n3 = make_node("n3", "Charlie")
@@ -547,8 +558,7 @@ class TestGetNodeEdges:
         """
         self_loop = make_edge("e_loop", "n1", "n1", label="self_ref")
 
-        # Same edge returned for both outgoing and incoming queries
-        graph_repo.list_edges.side_effect = [[self_loop], [self_loop]]
+        graph_repo.list_edges.side_effect = list_edges_over([self_loop], graph_repo)
 
         # For a self-loop, the "related node" is n1 itself, but the handler
         # looks up the target_node_id (n1) since is_outgoing is True for the
@@ -573,7 +583,7 @@ class TestGetNodeEdges:
             make_edge("e1", "n1", "n2", label="knows"),
             make_edge("e2", "n1", "n3", label="works_with"),
         ]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         node_n2 = make_node("n2", "Bob")
         node_n3 = make_node("n3", "Charlie")
@@ -601,7 +611,7 @@ class TestGetNodeEdges:
             make_edge("e1", "n1", "n2", label="knows", template_id="person_link"),
             make_edge("e2", "n1", "n3", label="works_with", template_id="org_link"),
         ]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         node_n2 = make_node("n2", "Bob")
         graph_repo.get_nodes_batch.return_value = [node_n2]
@@ -624,7 +634,7 @@ class TestGetNodeEdges:
     ) -> None:
         """The limit parameter caps the number of edges returned."""
         edges = [make_edge(f"e{i}", "n1", f"n{i + 10}", label="knows") for i in range(10)]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         # Create matching related nodes
         related_nodes = [make_node(f"n{i + 10}", f"Node{i}") for i in range(10)]
@@ -642,6 +652,10 @@ class TestGetNodeEdges:
         # Verify limit was forwarded to the repository call
         graph_repo.list_edges.assert_called_once_with(
             source_node_id="n1",
+            target_node_id=None,
+            node_id=None,
+            edge_types=None,
+            scope_source_ids=None,
             limit=3,
         )
 
@@ -660,13 +674,14 @@ class TestGetNodeEdges:
             make_edge("e1", "n1", "n2", label="knows"),
             make_edge("e2", "n1", "n3", label="works_with"),
         ]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         # n2 is in scope, n3 is out of scope
         node_n2 = make_node("n2", "Bob", source_id="src_a")
         node_n3 = make_node("n3", "Charlie", source_id="src_b")
-        # After source filtering, only n2 remains
-        graph_repo.get_nodes_batch.return_value = [node_n2, node_n3]
+        node_n1 = make_node("n1", "Alice", source_id="src_a")
+        graph_repo.get_node.return_value = node_n1
+        graph_repo.get_nodes_batch.return_value = [node_n1, node_n2, node_n3]
 
         result = await handler.get_node_edges(
             node_id="n1",
@@ -686,11 +701,13 @@ class TestGetNodeEdges:
     ) -> None:
         """Related nodes without source_id pass the source scope filter."""
         edges = [make_edge("e1", "n1", "n2", label="knows")]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         # n2 has no source_id — should pass scope filter
         node_n2 = make_node("n2", "Bob", source_id=None)
-        graph_repo.get_nodes_batch.return_value = [node_n2]
+        node_n1 = make_node("n1", "Alice", source_id="src_a")
+        graph_repo.get_node.return_value = node_n1
+        graph_repo.get_nodes_batch.return_value = [node_n1, node_n2]
 
         result = await handler.get_node_edges(
             node_id="n1",
@@ -714,7 +731,7 @@ class TestGetNodeEdges:
         placeholder node containing only id and '[not found]' label.
         """
         edges = [make_edge("e1", "n1", "n_missing", label="knows")]
-        graph_repo.list_edges.return_value = edges
+        graph_repo.list_edges.side_effect = list_edges_over(edges, graph_repo)
 
         # get_nodes_batch returns empty — node is missing
         graph_repo.get_nodes_batch.return_value = []
@@ -749,7 +766,7 @@ class TestGetNodeEdges:
             template_id="link_tpl",
             properties={"since": 2020},
         )
-        graph_repo.list_edges.return_value = [edge]
+        graph_repo.list_edges.side_effect = list_edges_over([edge], graph_repo)
 
         related = make_node("n2", "Bob", template_id="person")
         related.properties = {"age": 30}
@@ -777,7 +794,7 @@ class TestGetNodeEdges:
         graph_repo: MagicMock,
     ) -> None:
         """The top-level result dict includes all metadata fields."""
-        graph_repo.list_edges.return_value = []
+        graph_repo.list_edges.side_effect = list_edges_over([], graph_repo)
 
         result = await handler.get_node_edges(
             node_id="n1",
@@ -799,7 +816,7 @@ class TestGetNodeEdges:
         graph_repo: MagicMock,
     ) -> None:
         """When edge_type is not specified, edge_type_filter in result is None."""
-        graph_repo.list_edges.return_value = []
+        graph_repo.list_edges.side_effect = list_edges_over([], graph_repo)
 
         result = await handler.get_node_edges(node_id="n1", direction="outgoing")
 
@@ -813,7 +830,7 @@ class TestGetNodeEdges:
     ) -> None:
         """Incoming edges have direction 'incoming' and related node is the source."""
         edge = make_edge("e1", "n_other", "n1", label="follows")
-        graph_repo.list_edges.return_value = [edge]
+        graph_repo.list_edges.side_effect = list_edges_over([edge], graph_repo)
 
         related = make_node("n_other", "Other")
         graph_repo.get_nodes_batch.return_value = [related]
@@ -844,7 +861,7 @@ class TestGetNodeEdges:
         graph_repo: MagicMock,
     ) -> None:
         """A node with no edges returns an empty list."""
-        graph_repo.list_edges.return_value = []
+        graph_repo.list_edges.side_effect = list_edges_over([], graph_repo)
 
         result = await handler.get_node_edges(node_id="n1", direction="both")
 
@@ -868,7 +885,7 @@ class TestGetNodeEdges:
             make_edge("e4", "n5", "n1", label="knows"),
             make_edge("e5", "n6", "n1", label="follows"),
         ]
-        graph_repo.list_edges.side_effect = [outgoing, incoming]
+        graph_repo.list_edges.side_effect = list_edges_over([*outgoing, *incoming], graph_repo)
 
         nodes = [
             make_node("n2", "Bob"),

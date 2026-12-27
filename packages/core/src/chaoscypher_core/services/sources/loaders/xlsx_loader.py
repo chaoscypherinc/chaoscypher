@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from openpyxl import load_workbook
-from openpyxl.utils.exceptions import InvalidFileException
 
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.plugins import PluginMetadata
+from chaoscypher_core.services.sources.loaders.base import reads_zip_document
+from chaoscypher_core.utils.first_use import FirstUse
 
 
 if TYPE_CHECKING:
@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 
 
 logger = structlog.get_logger(__name__)
+
+load_workbook = FirstUse("openpyxl", "load_workbook")
+InvalidFileException = FirstUse("openpyxl.utils.exceptions", "InvalidFileException")
 
 
 class XLSXLoader:
@@ -63,6 +66,7 @@ class XLSXLoader:
         """
         self.settings = settings
 
+    @reads_zip_document
     def load_document(self, filepath: str) -> list[dict[str, Any]]:
         """Load an Excel workbook.
 
@@ -79,14 +83,10 @@ class XLSXLoader:
                 if its cells flatten to more than
                 ``settings.loader.xlsx_max_content_chars`` characters.
         """
-        from chaoscypher_core.services.sources.loaders.base import check_loader_file_size
-
-        check_loader_file_size(filepath, self.settings)
-
         path = Path(filepath)
         try:
             wb = load_workbook(str(path), data_only=True, read_only=True)
-        except (InvalidFileException, zipfile.BadZipFile, KeyError) as exc:
+        except (InvalidFileException.load(), zipfile.BadZipFile, KeyError) as exc:
             msg = f"File '{path.name}' is not a valid XLSX: {exc}"
             raise ValidationError(msg, field="content") from exc
 

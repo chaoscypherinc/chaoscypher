@@ -19,10 +19,12 @@ appear in both this file and ``chaoscypher_core.settings``. This is by design:
 
 import difflib
 import os
+import re
+import threading
 from collections.abc import Callable, Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import structlog
 import yaml
@@ -31,14 +33,24 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     SecretStr,
+    ValidationError,
     field_serializer,
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings
+from pydantic.fields import FieldInfo  # noqa: TC002
+from pydantic_settings import (
+    BaseSettings,
+    EnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
+from chaoscypher_core.app_config.network_access import keep_saved_answer
 from chaoscypher_core.exceptions import ConfigError as ConfigError  # re-export
+from chaoscypher_core.exceptions import ValidationError as SettingsValueError
 
 
 logger = structlog.get_logger(__name__)
@@ -58,7 +70,7 @@ class LocalAuthSettings(BaseModel):
     ``X-Auth-User`` downstream.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     credentials_path: Path = Field(
         default=Path("/data/credentials.json"),
@@ -110,9 +122,11 @@ class LocalAuthSettings(BaseModel):
 class QueueSettings(BaseModel):
     """Valkey queue backend configuration."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    queue_host: str = "valkey"
+    # Never a bare name: the network's name server would be asked for it, and whatever
+    # is called that there would get the jobs. The compose files set QUEUE_HOST.
+    queue_host: str = "127.0.0.1"
     queue_port: int = 6379
     queue_database: int = 0
     queue_password: SecretStr | None = None
@@ -141,8 +155,20 @@ class QueueSettings(BaseModel):
             "reached, providing backpressure to prevent unbounded Valkey memory growth."
         ),
     )
+    task_scan_batch_size: int = Field(
+        default=200,
+        ge=1,
+        description=(
+            "Keys per batch when the queue client sweeps every ``queue:task:*`` "
+            "hash (cancel-by-metadata, cancel-all, in-flight checks, cleanup): "
+            "used as the SCAN ``COUNT`` hint and as the number of HGETALLs sent "
+            "per pipelined round trip. A batch is held in memory with each task's "
+            "whole payload, so a larger value trades memory for round trips."
+        ),
+    )
     max_memory: str = Field(
         default="2gb",
+        pattern=r"^[0-9]+([kKmMgG][bB]?)?$",
         description=(
             "Valkey ``--maxmemory`` value (e.g. '256mb', '2gb'). Drives the "
             "valkey-startup.sh CLI flag in the all-in-one container and the "
@@ -156,6 +182,7 @@ class QueueSettings(BaseModel):
     )
     maxmemory_policy: str = Field(
         default="noeviction",
+        pattern=r"^[a-z-]+$",
         description=(
             "Valkey ``--maxmemory-policy`` value. Default is ``noeviction`` so "
             "memory pressure surfaces as loud write failures the operator can "
@@ -218,7 +245,10 @@ from chaoscypher_core.settings import (
     SearchSettings,
     SourceProcessingSettings,
     WebSettings,
+    use_database_settings,
 )
+from chaoscypher_core.utils.database_name import is_valid_database_name
+from chaoscypher_core.utils.network_access import NetworkAccess
 
 
 # Back-compat aliases for the pre-Tier-2 app-only class names. The Settings
@@ -278,7 +308,10 @@ class TimeoutSettings(BaseModel):
     llm_operation_max: int = Field(
         default=300, description="Max timeout for LLM operations (5 min)"
     )
-    http_request: int = Field(default=30, description="HTTP request timeout")
+    http_request: int = Field(
+        default=30,
+        description="Not used: http.request waits web.workflow_http_default_timeout_seconds",
+    )
 
     # Worker timeouts
     llm_worker_default: int = Field(default=3600, description="Default LLM worker timeout (1 hour)")
@@ -335,11 +368,21 @@ class TimeoutSettings(BaseModel):
         default=5.0,
         description="Max time to await the settings listener task during worker shutdown",
     )
-
-    # SQLite timeouts
-    sqlite_connection: int = Field(default=60, description="SQLite connection timeout")
-    sqlite_busy_timeout_ms: int = Field(
-        default=60000, description="SQLite busy timeout in milliseconds"
+    background_pass_shutdown: float = Field(
+        default=1.0,
+        ge=0,
+        description=(
+            "Max time a stopping worker waits for the cleanup and search-index passes that "
+            "still run. One that takes longer is left behind and ends with the process."
+        ),
+    )
+    trigger_events_shutdown: float = Field(
+        default=3.0,
+        description=(
+            "Max time a stopping worker goes on with the trigger events that still wait. "
+            "Together with settings_listener_shutdown and background_pass_shutdown it must "
+            "stay below the 10 seconds the worker gets on top of its grace time."
+        ),
     )
 
     # Subprocess timeouts (prevent a hung external tool from wedging a worker)
@@ -426,8 +469,8 @@ class PortSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    web_ui_api: int = Field(default=8080, description="Web UI API server port")
-    valkey: int = Field(default=6379, description="Valkey server port")
+    web_ui_api: int = Field(default=8080, ge=1, le=65535, description="Web UI API server port")
+    valkey: int = Field(default=6379, ge=1, le=65535, description="Valkey server port")
 
 
 class WorkerSettings(BaseModel):
@@ -455,10 +498,13 @@ class RateLimitSettings(BaseModel):
         default=60, ge=10, description="Sliding window for login rate limit (seconds)"
     )
     setup_max_requests: int = Field(
-        default=3, ge=1, description="Max setup attempts per IP per window"
+        # Room for a mistyped setup code; its 49 random bits are what protects the setup.
+        default=10,
+        ge=1,
+        description="Max wrong setup codes per IP per window",
     )
     setup_window_seconds: int = Field(
-        default=60, ge=10, description="Sliding window for setup rate limit (seconds)"
+        default=60, ge=10, description="Sliding window for wrong setup codes (seconds)"
     )
     api_key_max_requests: int = Field(
         default=10, ge=1, description="Max API key creation attempts per IP per window"
@@ -536,7 +582,7 @@ class RateLimitSettings(BaseModel):
 class CorsSettings(BaseModel):
     """CORS (Cross-Origin Resource Sharing) configuration."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     allowed_origins: list[str] = Field(
         default=[],
@@ -609,17 +655,44 @@ class TLSSettings(BaseModel):
         description="Path to the HTTPS Nginx configuration template",
     )
 
+    @field_validator("cert_dir", "nginx_active_conf", "nginx_http_conf", "nginx_https_conf")
+    @classmethod
+    def _absolute_plain_path(cls, value: str) -> str:
+        """A whole path in plain characters: it is written into nginx's and the shell's syntax."""
+        if not re.fullmatch(r"(/[A-Za-z0-9_@+=,.-]+)+/?", value) or ".." in value.split("/"):
+            msg = "must be an absolute path of letters, digits and _ @ + = , . - with no '..'"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("cert_filename", "key_filename")
+    @classmethod
+    def _plain_file_name(cls, value: str) -> str:
+        """A file name alone, so the certificate and its key stay inside ``cert_dir``."""
+        if not re.fullmatch(r"[A-Za-z0-9_@+=,.-]+", value) or value in {".", ".."}:
+            msg = "must be a file name of letters, digits and _ @ + = , . -"
+            raise ValueError(msg)
+        return value
+
 
 class SecuritySettings(BaseModel):
     """HTTP boundary security settings."""
 
     model_config = ConfigDict(extra="forbid")
 
+    network_access: NetworkAccess = Field(
+        default=NetworkAccess.UNANSWERED,
+        description=(
+            "Who may reach this installation: 'this_computer' or 'home_network'. Asked "
+            "during setup. 'unanswered' is an installation from before the question; it "
+            "keeps the rule of allow_external_access and allowed_hosts alone."
+        ),
+    )
     allowed_hosts: list[str] = Field(
         default_factory=lambda: ["localhost", "127.0.0.1", "::1"],
         description=(
             "Allowed Host header values. Always honoured. When "
-            "allow_external_access is True, this list is effectively bypassed."
+            "allow_external_access is True, this list is effectively bypassed, except "
+            "with network_access 'this_computer'."
         ),
     )
     allow_external_access: bool = Field(
@@ -635,7 +708,7 @@ class SecuritySettings(BaseModel):
 class LogsSettings(BaseModel):
     """Logging service configuration."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     known_services: list[str] = Field(
         default=["cortex", "neuron", "nginx", "valkey"],
@@ -685,15 +758,9 @@ class ChatContextSettings(BaseModel):
     min_history_budget_tokens: int = Field(
         default=1000, ge=100, description="Minimum tokens for history even in small contexts"
     )
-    content_preview_length: int = Field(
-        default=200, ge=10, description="Max characters for content previews in logs"
-    )
-    json_result_preview_length: int = Field(
-        default=500, ge=50, description="Max characters for JSON result previews in logs"
-    )
     enable_response_validation: bool = Field(
         default=True,
-        description="Run a post-response LLM call to verify answer relevance (adds ~1-3s latency after streaming)",
+        description="Check each answer against the sources its tools returned, by comparing references and text (no LLM call)",
     )
     tool_call_token_overhead: int = Field(
         default=10,
@@ -760,7 +827,7 @@ class SourceRecoverySettings(BaseModel):
     See source processing resumability tests for design context.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     worker_scan_interval_seconds: int = Field(
         default=60,
@@ -854,12 +921,21 @@ class SourceRecoverySettings(BaseModel):
             "older than orphan_task_retention_days."
         ),
     )
+    orphan_task_cleanup_timeout_seconds: int = Field(
+        default=300,  # 5 minutes
+        ge=10,
+        le=3600,
+        description=(
+            "How long a pass of the orphan task cleanup job may take before a "
+            "warning is logged. It is one statement, so it is waited for."
+        ),
+    )
     orphan_files_retention_days: int = Field(
         default=1,
         ge=1,
         description=(
             "Age in days that staged source files (staging_dir/<source_id>/...) "
-            "must reach before the periodic cleanup job removes them when "
+            "and page images (images/<source_id>/...) must reach before the periodic cleanup job removes them when "
             "no matching SourceRow.id exists. Orphan files arise when a hard "
             "kill (SIGKILL/OOM/container crash) lands between the file write "
             "and the row commit in upload_source. The retention window covers "
@@ -874,8 +950,8 @@ class SourceRecoverySettings(BaseModel):
         ge=3600,
         description=(
             "How often the neuron worker runs the orphan source-file cleanup "
-            "job. Default 24 hours. Applies to staging_dir entries with no "
-            "matching SourceRow older than orphan_files_retention_days."
+            "job. Default 24 hours. Applies to upload and page-image folders with "
+            "no matching SourceRow older than orphan_files_retention_days."
         ),
     )
     orphan_files_cleanup_timeout_seconds: int = Field(
@@ -883,10 +959,9 @@ class SourceRecoverySettings(BaseModel):
         ge=10,
         le=3600,
         description=(
-            "Per-pass timeout for the orphan source-file cleanup job. A "
-            "wedged filesystem (NFS hang, IO error storm) otherwise stalls "
-            "the periodic loop forever. A pass that exceeds this is "
-            "cancelled and the next interval's pass proceeds."
+            "How long a pass of the orphan source-file cleanup job may take. "
+            "One that exceeds this (a wedged filesystem, say) logs a warning "
+            "and ends after the source it is at; the next pass does the rest."
         ),
     )
     reconcile_timeout_seconds: int = Field(
@@ -940,7 +1015,7 @@ class QueueRecoverySettings(BaseModel):
     See queue reconciliation tests for design context.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     heartbeat_ttl_seconds: int = Field(
         default=30,
@@ -988,6 +1063,11 @@ class ShutdownSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Both are rendered into supervisord.conf: what cortex and the worker get on top of
+    # their own grace to close down after it, and how long nginx may take.
+    STOP_MARGIN_SECONDS: ClassVar[int] = 10
+    NGINX_STOP_SECONDS: ClassVar[int] = 5
+
     worker_shutdown_grace_seconds: int = Field(
         default=30,
         description="How long a worker waits for in-flight tasks after SIGTERM.",
@@ -998,13 +1078,19 @@ class ShutdownSettings(BaseModel):
         description="How long Cortex waits for in-flight HTTP requests after SIGTERM.",
         ge=1,
     )
+    valkey_shutdown_grace_seconds: int = Field(
+        default=10,
+        description="How long the queue store may take to close its files after SIGTERM.",
+        ge=1,
+    )
     docker_compose_grace_seconds: int = Field(
         default=60,
         ge=1,
         description=(
-            "Docker compose ``stop_grace_period`` — must be >= max(cortex_grace, "
-            "worker_grace) so the orchestrator never SIGKILLs a process that's "
-            "still in its grace window."
+            "Docker compose ``stop_grace_period`` — should be >= max(cortex_grace, "
+            "worker_grace) + valkey_grace + 15, the longest the all-in-one container "
+            "takes to stop, so Docker never SIGKILLs a process in its grace window. "
+            "Set CHAOSCYPHER_STOP_GRACE_PERIOD to the same value."
         ),
     )
     supervisor_startsecs_cortex: int = Field(
@@ -1018,35 +1104,58 @@ class ShutdownSettings(BaseModel):
         description="supervisor ``startsecs`` for the neuron program.",
     )
 
-    @model_validator(mode="after")
-    def _validate_compose_grace(self) -> ShutdownSettings:
-        """Compose grace period must dominate per-process graces.
-
-        Docker compose ``stop_grace_period`` is the wall-clock window
-        between SIGTERM and SIGKILL. If it is shorter than the longest
-        per-process grace (cortex or worker), the orchestrator can
-        SIGKILL a process that is still inside its own graceful-shutdown
-        window, defeating the purpose of
-        ``cortex_shutdown_grace_seconds`` and
-        ``worker_shutdown_grace_seconds``.
-
-        Raises:
-            ValueError: if ``docker_compose_grace_seconds`` is below
-                ``max(cortex_shutdown_grace_seconds, worker_shutdown_grace_seconds)``.
-        """
-        max_app_grace = max(
-            self.cortex_shutdown_grace_seconds,
-            self.worker_shutdown_grace_seconds,
+    @property
+    def longest_stop_seconds(self) -> int:
+        """Sum of the stop windows in the rendered supervisord.conf."""
+        return (
+            max(self.cortex_shutdown_grace_seconds, self.worker_shutdown_grace_seconds)
+            + self.STOP_MARGIN_SECONDS
+            + self.valkey_shutdown_grace_seconds
+            + self.NGINX_STOP_SECONDS
         )
-        if self.docker_compose_grace_seconds < max_app_grace:
-            msg = (
-                f"docker_compose_grace_seconds ({self.docker_compose_grace_seconds}) "
-                f"must be >= max(cortex_shutdown_grace_seconds, "
-                f"worker_shutdown_grace_seconds) = {max_app_grace}, otherwise "
-                "the orchestrator will SIGKILL processes mid-graceful-shutdown."
-            )
-            raise ValueError(msg)
-        return self
+
+    def fitted(self) -> ShutdownSettings:
+        """These times with cortex's and the worker's cut so that the whole stop fits.
+
+        Docker's window and valkey's time stay as they are. If nothing is left for the
+        two, they get the smallest time there is. The original is not changed.
+        """
+        room = self.docker_compose_grace_seconds - (
+            self.STOP_MARGIN_SECONDS + self.valkey_shutdown_grace_seconds + self.NGINX_STOP_SECONDS
+        )
+        room = max(room, 1)
+        return self.model_copy(
+            update={
+                "cortex_shutdown_grace_seconds": min(self.cortex_shutdown_grace_seconds, room),
+                "worker_shutdown_grace_seconds": min(self.worker_shutdown_grace_seconds, room),
+            }
+        )
+
+    def stop_window_problem(self) -> str | None:
+        """Say what is wrong when Docker's window is shorter than the whole stop.
+
+        The all-in-one container stops cortex and the worker together, then valkey,
+        then nginx. If Docker's window is over before that, the rest is SIGKILLed,
+        valkey while it writes. This is a finding, not a validation error: a
+        settings.yaml written before the check existed must not keep the server from
+        starting. See ``app_config.stop_window`` for what is done about it.
+
+        Returns:
+            The problem and its remedy, or None when the times fit.
+        """
+        if self.docker_compose_grace_seconds >= self.longest_stop_seconds:
+            return None
+        return (
+            f"shutdown.docker_compose_grace_seconds ({self.docker_compose_grace_seconds}) "
+            f"should be at least {self.longest_stop_seconds}: the longer of "
+            f"shutdown.cortex_shutdown_grace_seconds ({self.cortex_shutdown_grace_seconds}) and "
+            f"shutdown.worker_shutdown_grace_seconds ({self.worker_shutdown_grace_seconds}), "
+            f"plus {self.STOP_MARGIN_SECONDS}, plus shutdown.valkey_shutdown_grace_seconds "
+            f"({self.valkey_shutdown_grace_seconds}), plus {self.NGINX_STOP_SECONDS}. Otherwise "
+            "Docker can kill the services while they still finish their work. Raise it or lower "
+            "the others, and set CHAOSCYPHER_STOP_GRACE_PERIOD, which Docker Compose reads, to "
+            "at least the same value."
+        )
 
 
 class HealthMonitorSettings(BaseModel):
@@ -1123,6 +1232,16 @@ class IntervalsSettings(BaseModel):
         ),
         ge=30,
     )
+    search_sweep_timeout_seconds: int = Field(
+        default=1800,  # 30 minutes
+        description=(
+            "How long a pass of the search-index sweep may take. One that "
+            "exceeds this logs a warning and ends after the entry it is at; "
+            "the next pass does the rest. Default 30 minutes."
+        ),
+        ge=10,
+        le=86400,
+    )
     search_sweep_max_attempts: int = Field(
         default=5,
         description=(
@@ -1164,23 +1283,10 @@ class IntervalsSettings(BaseModel):
 
 
 class ServicesSettings(BaseModel):
-    """Internal service URLs for container-to-container communication.
-
-    These URLs are used by workers and other services to communicate with
-    each other within the Docker network. Defaults are set for Docker Compose
-    service names, but can be overridden for different deployment scenarios.
-    """
+    """How the services run. Where the queue is, is ``queue.*``."""
 
     model_config = ConfigDict(extra="forbid")
 
-    cortex_internal_url: str = Field(
-        default="http://cortex:8080",
-        description="Internal URL for Cortex API (used by workers to trigger reloads)",
-    )
-    valkey_internal_url: str = Field(
-        default="valkey://valkey:6379",
-        description="Internal URL for Valkey (queue backend)",
-    )
     uvicorn_workers: int = Field(
         default=1,
         description="Number of Uvicorn worker processes",
@@ -1290,9 +1396,61 @@ class BenchmarkSettings(BaseModel):
 # extra="forbid" validation, so an upgrade never bricks startup.
 _RETIRED_KEYS: dict[str, frozenset[str]] = {
     "llm": frozenset({"thinking_auto_detect", "chat_interactive_streaming"}),
-    "chat": frozenset({"enable_response_validation"}),
+    "chat": frozenset({"enable_response_validation", "log_message_preview_chars"}),
+    "chat_context": frozenset({"content_preview_length", "json_result_preview_length"}),
     "benchmark": frozenset({"vram_presets"}),
+    "backoff": frozenset({"sqlite_base_delay"}),
+    "batching": frozenset({"sqlite_cache_size_kb"}),
+    "chunking": frozenset({"quick_mode_max_groups"}),
+    "cli": frozenset({"download_chunk_size_bytes"}),
+    "embedding": frozenset({"default_ollama_model", "max_text_length"}),
+    "quality": frozenset({"llm_outlier_std_dev_threshold"}),
+    "retries": frozenset({"sqlite_max_attempts", "ollama_drain_max_iterations"}),
+    "services": frozenset({"cortex_internal_url", "valkey_internal_url"}),
+    "extraction": frozenset(
+        {
+            "domain_detection_sample_count",
+            "domain_detection_sample_chars",
+            # 2026-12-24: only an answer that repeats itself is stopped, so entity
+            # numbers out of range end nothing (the parser drops those lines).
+            "loop_max_out_of_bounds",
+            "loop_invalid_relationship_rate_warmup",
+            "loop_invalid_relationship_rate_threshold",
+        }
+    ),
+    "source_processing": frozenset(
+        {
+            "source_processing_chunking_strategy",
+            "entity_deduplication_similarity_threshold",
+            "dedup_type_compatibility_map",
+        }
+    ),
+    "timeouts": frozenset({"sqlite_connection", "sqlite_busy_timeout_ms"}),
 }
+
+_RETIRED_TOP_LEVEL_KEYS = frozenset({"data_dir"})
+"""``data_dir`` was never read from the file: the folder is ``paths.data_dir``."""
+
+_REPLACED_BY: dict[str, str] = {
+    "backoff.sqlite_base_delay": "database.commit_base_delay_secs",
+    "batching.sqlite_cache_size_kb": "database.cache_size_kb",
+    "chunking.quick_mode_max_groups": "analysis.quick_sample_size",
+    "retries.ollama_drain_max_iterations": "timeouts.instance_drain_max_wait",
+    "retries.sqlite_max_attempts": "database.commit_max_retries",
+    "source_processing.entity_deduplication_similarity_threshold": "the filtering mode",
+    "timeouts.sqlite_busy_timeout_ms": "database.busy_timeout_ms",
+    "timeouts.sqlite_connection": "database.connection_timeout_secs",
+}
+"""Retired keys whose value has a place today; the warning names it."""
+
+
+DERIVED_LOCAL_AUTH_FIELDS: tuple[str, ...] = (
+    "cookie_secure",
+    "session_secret_path",
+    "credentials_path",
+    "edge_auth_token_path",
+)
+"""``local_auth`` fields that follow the certificates or the data directory until someone sets them."""
 
 
 def _scrub_retired_keys(section: str, section_data: Any) -> Any:
@@ -1312,12 +1470,133 @@ def _scrub_retired_keys(section: str, section_data: Any) -> Any:
     for key in list(section_data.keys()):
         if str(key).lower() in retired:
             section_data.pop(key)
+            replacement = _REPLACED_BY.get(f"{section}.{str(key).lower()}")
             logger.warning(
                 "settings_retired_key_ignored",
                 section=section,
                 key=str(key).lower(),
+                replacement=replacement,
             )
     return section_data
+
+
+def _scrub_retired_top_level(data: dict[str, Any]) -> dict[str, Any]:
+    """``data`` without the retired top-level keys, each one found named in a warning."""
+    for key in data:
+        if str(key).lower() in _RETIRED_TOP_LEVEL_KEYS:
+            logger.warning("settings_retired_key_ignored", section=None, key=str(key).lower())
+    return {k: v for k, v in data.items() if str(k).lower() not in _RETIRED_TOP_LEVEL_KEYS}
+
+
+def without_retired_keys(data: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """``data`` without the keys an upgrade retired, and their dotted names.
+
+    For settings that are sent, not loaded: a page left open over an upgrade sends
+    the old ones back. A key that never existed stays, to be refused.
+    ``data`` itself is not changed.
+    """
+    kept = _scrub_retired_top_level(data)
+    dropped = [str(key).lower() for key in data if key not in kept]
+    for section in _RETIRED_KEYS:
+        sent = kept.get(section)
+        if isinstance(sent, dict):
+            kept[section] = _scrub_retired_keys(section, dict(sent))
+            dropped += [f"{section}.{str(key).lower()}" for key in sent if key not in kept[section]]
+    return kept, sorted(dropped)
+
+
+PRESET_BATCH_SIZES_NEVER_SENT: dict[str, int] = {
+    "vram_16gb": 2048,
+    "vram_20gb": 1536,
+    "vram_24gb": 2048,
+    "vram_32gb": 2048,
+    "vram_48gb": 4096,
+    "vram_96gb": 4096,
+    "vram_128gb": 4096,
+}
+"""``llm.ollama_num_batch`` as each preset saved it up to 0.8, when no request carried it."""
+
+
+def holds_unsent_preset_batch(llm: Any) -> bool:
+    """Whether a stored ``llm`` section has the batch size its preset saved and nobody saw work.
+
+    The number beside the name of the preset that wrote it. Any other number, or one
+    without that preset, is somebody's own.
+    """
+    if not isinstance(llm, dict):
+        return False
+    section = {str(key).lower(): value for key, value in llm.items()}
+    size = PRESET_BATCH_SIZES_NEVER_SENT.get(str(section.get("ollama_quick_preset")))
+    return size is not None and section.get("ollama_num_batch") == size
+
+
+def _drop_unsent_preset_batch(in_file: dict[str, Any], llm: dict[str, Any]) -> None:
+    """Take a preset's never-sent batch size, held by the file, out of the loaded ``llm``.
+
+    The default takes its place. A number the environment gives is somebody's choice
+    and stays.
+    """
+    section = next((v for k, v in in_file.items() if str(k).lower() == "llm"), None)
+    variable = "CHAOSCYPHER_LLM__OLLAMA_NUM_BATCH"
+    if holds_unsent_preset_batch(section) and variable not in {n.upper() for n in os.environ}:
+        saved = llm.pop("ollama_num_batch", None)
+        logger.info(
+            "preset_batch_size_read_as_default",
+            setting="llm.ollama_num_batch",
+            saved=saved,
+            used=LLMSettings.model_fields["ollama_num_batch"].default,
+            note="a VRAM preset saved this number before it had an effect; set it again to use it",
+        )
+
+
+def _is_gemini_key(setting: str, value: Any) -> bool:
+    """Whether a stored key says by itself whose it is (``sk-`` does not: many vendors use it)."""
+    return setting == "api_key" and str(value).startswith("AIza")
+
+
+def drops_shared_embedding_field(embedding_data: Any) -> bool:
+    """Whether a stored ``embedding`` section holds an old key or endpoint nobody can place."""
+    if not isinstance(embedding_data, dict):
+        return False
+    section = {str(key).lower(): value for key, value in embedding_data.items()}
+    provider = str(section.get("provider") or "local").lower()
+    return any(
+        section.get(old)
+        and f"{provider}_{old}" not in EmbeddingSettings.model_fields
+        and not _is_gemini_key(old, section[old])
+        for old in ("api_key", "api_base")
+    )
+
+
+def _assign_shared_embedding_fields(embedding_data: dict[str, Any]) -> dict[str, Any]:
+    """Give a stored ``api_key`` / ``api_base`` to the provider it was stored for.
+
+    One key and one endpoint used to serve whichever embedding provider was
+    active, so a switch sent one vendor's key to another. They belong to the
+    provider named beside them. Beside one that takes no such field (``local``, or
+    a key beside ``ollama``) a key that starts like Google's is Gemini's, and any
+    other leaves no way to tell whose it was: it is not used, and the log says so.
+    The next settings save writes the new names, and keeps a copy of a file that
+    held an unused one (``ConfigManager``).
+    """
+    provider = str(embedding_data.get("provider") or "local").lower()
+    for old in ("api_key", "api_base"):
+        value = embedding_data.pop(old, None)
+        if not value:
+            continue
+        owned = f"{provider}_{old}"
+        if owned not in EmbeddingSettings.model_fields and _is_gemini_key(old, value):
+            owned = "gemini_api_key"
+        if owned not in EmbeddingSettings.model_fields:
+            logger.warning(
+                "embedding_shared_setting_dropped",
+                setting=f"embedding.{old}",
+                provider=provider,
+                note="not used by this provider; set the provider-specific field instead",
+            )
+        elif not embedding_data.get(owned):
+            embedding_data[owned] = value
+    return embedding_data
 
 
 def _apply_queue_env_overrides(queue_data: dict[str, Any], local_auth_data: dict[str, Any]) -> None:
@@ -1410,6 +1689,88 @@ def _normalise_section_keys(model: type[BaseModel], data: dict[str, Any]) -> dic
     return out
 
 
+def parse_settings_yaml(content: bytes, path: Path) -> dict[str, Any]:
+    """The mapping a settings.yaml holds.
+
+    Raises:
+        ConfigError: It is no YAML mapping. The message gives the line, never its
+            text: that may be a key, and the message goes to the log.
+    """
+    where = ""
+    try:
+        raw = yaml.safe_load(content.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        where = f" at line {content[: exc.start].count(b'\n') + 1}: not UTF-8 text"
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}: not valid YAML" if mark else ": not valid YAML"
+    else:
+        if isinstance(raw, dict):
+            return raw
+        if raw is None:
+            return {}
+        where = f": it must be a mapping, got {type(raw).__name__}"
+    # Outside the ``except``: an error chained to this one would bring the text back.
+    msg = f"The settings file {path} cannot be read{where}."
+    raise ConfigError(msg)
+
+
+_OWN_REASONS = frozenset(
+    {
+        "CORS misconfiguration: allow_credentials=True with a wildcard "
+        'origin ("*") is invalid per the CORS spec and would prevent '
+        "the app from starting. Set explicit allowed_origins or "
+        "disable allow_credentials.",
+        "heartbeat_refresh_interval_seconds * 2 must be less than "
+        "heartbeat_ttl_seconds so at least two refreshes fit per TTL",
+        "current_database must be a valid database name "
+        "(alphanumeric, underscores and hyphens allowed, max 64 chars)",
+        "must be an absolute path of letters, digits and _ @ + = , . - with no '..'",
+        "must be a file name of letters, digits and _ @ + = , . -",
+    }
+)
+"""The reasons our own validators give that quote no value; any other is not passed on."""
+
+
+def invalid_settings(error: ValidationError) -> str:
+    """Name the settings a validation error is about, without the values it quotes."""
+    names = {
+        field.annotation.__name__: name
+        for name, field in Settings.model_fields.items()
+        if isinstance(field.annotation, type)
+    }
+    parts = []
+    for item in error.errors(include_url=False, include_context=False, include_input=False):
+        path = [str(part) for part in item["loc"]]
+        if error.title in names and error.title != "Settings":
+            path.insert(0, names[error.title])
+        reason = item["msg"]
+        if item["type"] in {"value_error", "assertion_error"}:
+            # A validator of our own may quote the value; pydantic's messages do not.
+            reason = reason.partition(", ")[2]
+            reason = reason if reason in _OWN_REASONS else "not a valid value"
+        parts.append(f"{'.'.join(path) or 'settings'}: {reason}")
+    return "; ".join(parts)
+
+
+def stored_settings(raw: dict[str, Any]) -> dict[str, Any]:
+    """The content of a settings.yaml, under the names a save of today writes.
+
+    Lower-case field names, no retired keys, and a shared embedding key with the
+    provider it was stored for: a save that changes that provider must not carry
+    the key along. Without the batch size a preset saved before it had an effect.
+    """
+    stored = _normalise_section_keys(Settings, _scrub_retired_top_level(raw))
+    for section in _RETIRED_KEYS:
+        if section in stored:
+            stored[section] = _scrub_retired_keys(section, stored[section])
+    if isinstance(stored.get("embedding"), dict):
+        stored["embedding"] = _assign_shared_embedding_fields(stored["embedding"])
+    if holds_unsent_preset_batch(stored.get("llm")):
+        del stored["llm"]["ollama_num_batch"]
+    return stored
+
+
 def _unlisted_sections(
     cls: type[BaseSettings],
     get_section: Callable[[str], dict[str, Any]],
@@ -1426,6 +1787,21 @@ def _unlisted_sections(
     return out
 
 
+class _SingleValueEnvironment(EnvSettingsSource):
+    """The environment, for the settings that are one value.
+
+    ``Settings`` has no prefix here, so a section's bare name (``WORKERS=4``, ``LLM``,
+    ``CACHE``) is some other program's variable: read as that section, it failed the
+    whole model. A section is set with ``CHAOSCYPHER_WORKERS__...`` (``load_from_yaml``).
+    """
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        """The variable of a field that is one value; nothing for a section or a map."""
+        if self.field_is_complex(field):
+            return None, field_name, False
+        return super().get_field_value(field, field_name)
+
+
 class Settings(BaseSettings):
     """Application settings with dynaconf-powered loading.
 
@@ -1436,10 +1812,14 @@ class Settings(BaseSettings):
     - Secrets management
     """
 
+    # A validation error quotes the refused input, and both the settings log and
+    # the CLI print the error: here, and in every section with a ``SecretStr``,
+    # the input may be a secret.
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
     # Core settings
     app_name: str = "Chaos Cypher"
     current_database: str = "default"
-    data_dir: Path = Field(default=Path("/data"))
 
     # Feature toggles
     dark_mode: bool = True
@@ -1453,9 +1833,13 @@ class Settings(BaseSettings):
 
     # Dev flag — when true, bypass X-Auth-User check (uvicorn-direct dev only).
     # Production deployments always terminate at nginx, which sets the header.
+    # Never taken from settings.yaml: it switches the sign-in check off.
     dev_mode: bool = Field(
         default=False,
-        description="When true, bypass X-Auth-User check (uvicorn-direct dev only).",
+        description=(
+            "When true, bypass X-Auth-User check (uvicorn-direct dev only). Set by the "
+            "environment variable DEV_MODE; ignored, with a warning, in settings.yaml."
+        ),
     )
 
     # Nested settings
@@ -1529,6 +1913,19 @@ class Settings(BaseSettings):
     # Custom settings (extensible)
     custom_settings: dict[str, Any] = Field(default_factory=dict)
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """What the caller passes, then the environment's single values."""
+        del env_settings, dotenv_settings, file_secret_settings  # not used here
+        return init_settings, _SingleValueEnvironment(settings_cls)
+
     @field_validator("current_database")
     @classmethod
     def _validate_current_database(cls, v: str) -> str:
@@ -1536,13 +1933,12 @@ class Settings(BaseSettings):
 
         ``current_database`` is writable through ``PATCH /api/v1/settings``
         and is joined as a raw path segment by every database/backup/MCP
-        path helper, so it must never carry a traversal form. Mirror
-        ``DatabaseRepository.create_database``'s unicode-aware name rule
-        exactly (alnum after stripping ``_``/``-``, ≤64 chars) — an ASCII
-        regex here could brick a legitimately created non-ASCII database
-        on the next settings load.
+        path helper, so it must never carry a traversal form. The rule is
+        ``DatabaseRepository.create_database``'s own: an ASCII regex here
+        could brick a legitimately created non-ASCII database on the next
+        settings load.
         """
-        if not v or len(v) > 64 or not v.replace("_", "").replace("-", "").isalnum():
+        if not is_valid_database_name(v):
             msg = (
                 "current_database must be a valid database name "
                 "(alphanumeric, underscores and hyphens allowed, max 64 chars)"
@@ -1564,13 +1960,32 @@ class Settings(BaseSettings):
         """
         data_root = Path(self.paths.data_dir)
         defaults = LocalAuthSettings()
-        if self.local_auth.session_secret_path == defaults.session_secret_path:
-            self.local_auth.session_secret_path = data_root / "secrets" / "session_secret"
-        if self.local_auth.credentials_path == defaults.credentials_path:
-            self.local_auth.credentials_path = data_root / "credentials.json"
-        if self.local_auth.edge_auth_token_path == defaults.edge_auth_token_path:
-            self.local_auth.edge_auth_token_path = data_root / "secrets" / "edge_auth_token"
+        for name, derived in (
+            ("session_secret_path", data_root / "secrets" / "session_secret"),
+            ("credentials_path", data_root / "credentials.json"),
+            ("edge_auth_token_path", data_root / "secrets" / "edge_auth_token"),
+        ):
+            # The derived path itself is no choice: earlier versions stored it at every save.
+            if getattr(self.local_auth, name) in (getattr(defaults, name), derived):
+                self._derive_local_auth(name, derived)
         return self
+
+    def _derive_local_auth(self, name: str, value: Any) -> None:
+        """Set a worked-out ``local_auth`` value, still counted as *not chosen*.
+
+        Assigning marks a field as set; a value that follows the certificates or
+        the data directory must keep following them, so the mark is taken back.
+        """
+        setattr(self.local_auth, name, value)
+        self.local_auth.model_fields_set.discard(name)
+
+    def derived_local_auth(self) -> dict[str, Any]:
+        """The ``local_auth`` values nobody chose: worked out at every load, never stored."""
+        return {
+            name: getattr(self.local_auth, name)
+            for name in DERIVED_LOCAL_AUTH_FIELDS
+            if name not in self.local_auth.model_fields_set
+        }
 
     @model_validator(mode="after")
     def _resolve_cookie_secure(self) -> Settings:
@@ -1596,11 +2011,52 @@ class Settings(BaseSettings):
             tls_ready = (cert_dir / self.tls.cert_filename).exists() and (
                 cert_dir / self.tls.key_filename
             ).exists()
-            self.local_auth.cookie_secure = tls_ready
+            self._derive_local_auth("cookie_secure", tls_ready)
         return self
 
+    _overridden: tuple[str, ...] = PrivateAttr(default=())
+    _preset_name_left_out: str | None = PrivateAttr(default=None)
+
+    @property
+    def overridden_by_environment(self) -> tuple[str, ...]:
+        """After a save: the settings it stored whose value in use is the environment's."""
+        return self._overridden
+
+    @property
+    def preset_name_left_out(self) -> str | None:
+        """After a save: the VRAM preset whose name it left out, or None.
+
+        Beside the batch size that preset saved before the setting had an effect, the name
+        would make the next load read somebody's own number as the preset's old one.
+        """
+        return self._preset_name_left_out
+
     @classmethod
-    def load_from_yaml(cls, yaml_path: str | Path) -> Settings:  # noqa: PLR0915
+    def load_from_yaml(cls, yaml_path: str | Path) -> Settings:
+        """Load settings from YAML and the environment.
+
+        Args:
+            yaml_path: Path to settings.yaml file
+
+        Returns:
+            Validated Settings instance
+
+        Raises:
+            ConfigError: The file cannot be read, or a value in it or in the environment
+                is not valid. The message names the line or the setting, never a value.
+        """
+        try:
+            return cls._build_from_yaml(Path(yaml_path))
+        except ValidationError as exc:
+            problem = invalid_settings(exc)
+        except SettingsValueError as exc:  # a map of secrets; its message names no value
+            problem = str(exc)
+        # Outside the ``except``, so that no log shows the values the first error quotes.
+        msg = f"Invalid setting in {yaml_path} or the environment: {problem}"
+        raise ConfigError(msg)
+
+    @classmethod
+    def _build_from_yaml(cls, yaml_path: Path) -> Settings:  # noqa: PLR0915
         """Load settings from YAML using dynaconf (replaces 150+ lines of custom parsing).
 
         Dynaconf automatically handles:
@@ -1616,8 +2072,7 @@ class Settings(BaseSettings):
             Validated Settings instance
 
         """
-        yaml_path = Path(yaml_path)
-
+        raw_yaml: dict[str, Any] = {}
         if not yaml_path.exists():
             # Debug, not warning: defaults + env overrides is a deliberately-valid
             # config path (first-run users, schema-only Docker build, tests with
@@ -1633,17 +2088,21 @@ class Settings(BaseSettings):
             # Read raw YAML so we can compare against the canonical field names on the
             # Settings model.  dynaconf uppercases everything, so it cannot surface
             # typos like 'embedding_settings' → 'embedding' to the caller.
-            raw_yaml: object = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
-            if not isinstance(raw_yaml, dict):
-                msg = (
-                    f"Settings YAML at {yaml_path} must be a mapping, got"
-                    f" {type(raw_yaml).__name__}."
+            raw_yaml = _scrub_retired_top_level(
+                parse_settings_yaml(yaml_path.read_bytes(), yaml_path)
+            )
+            if any(value and str(key).lower() == "dev_mode" for key, value in raw_yaml.items()):
+                logger.warning(
+                    "settings_dev_mode_in_file_ignored",
+                    settings_path=str(yaml_path),
+                    note="it switches the sign-in check off; for development set DEV_MODE=true",
                 )
-                raise ConfigError(msg)
             known: set[str] = set(cls.model_fields.keys())
             # Normalise to lowercase for case-insensitive comparison (users may write
             # top-level keys in UPPER_CASE as dynaconf conventionally accepts).
-            unknown: list[str] = sorted(key for key in raw_yaml if key.lower() not in known)
+            unknown: list[str] = sorted(
+                str(key) for key in raw_yaml if str(key).lower() not in known
+            )
             if unknown:
                 msg_parts: list[str] = [f"Unrecognized top-level setting(s) in {yaml_path}:"]
                 for key in unknown:
@@ -1684,7 +2143,9 @@ class Settings(BaseSettings):
             section = get_ci(key, {})
             if not isinstance(section, dict):
                 return {}
-            lowered = {str(k).lower(): v for k, v in section.items()}
+            lowered = _scrub_retired_keys(
+                key.lower(), {str(k).lower(): v for k, v in section.items()}
+            )
             field = cls.model_fields.get(key.lower())
             model = field.annotation if field is not None else None
             if isinstance(model, type) and issubclass(model, BaseModel):
@@ -1692,12 +2153,13 @@ class Settings(BaseSettings):
             return lowered
 
         # Extract nested settings (dynaconf converts keys to UPPERCASE)
-        llm_data = _scrub_retired_keys("llm", get_section("LLM"))
+        llm_data = get_section("LLM")
+        _drop_unsent_preset_batch(raw_yaml, llm_data)
         local_auth_data = get_section("LOCAL_AUTH")
         queue_data = get_section("QUEUE")
         _apply_queue_env_overrides(queue_data, local_auth_data)
         chunking_data = get_section("CHUNKING")
-        embedding_data = get_section("EMBEDDING")
+        embedding_data = _assign_shared_embedding_fields(get_section("EMBEDDING"))
         search_data = get_section("SEARCH")
         source_processing_data = get_section("SOURCE_PROCESSING")
         export_data = get_section("EXPORT")
@@ -1717,7 +2179,7 @@ class Settings(BaseSettings):
         backoff_data = get_section("BACKOFF")
         analysis_data = get_section("ANALYSIS")
         chat_context_data = get_section("CHAT_CONTEXT")
-        chat_data = _scrub_retired_keys("chat", get_section("CHAT"))
+        chat_data = get_section("CHAT")
         workers_data = get_section("WORKERS")
         cors_data = get_section("CORS")
         mcp_data = get_section("MCP")
@@ -1734,6 +2196,7 @@ class Settings(BaseSettings):
                 for host in os.environ["CHAOSCYPHER_ALLOWED_HOSTS"].split(",")
                 if host.strip()
             ]
+        keep_saved_answer(raw_yaml, security_data)
         logs_data = get_section("LOGS")
         if os.environ.get("SUPERVISOR_PASSWORD"):
             logs_data["supervisor_password"] = os.environ["SUPERVISOR_PASSWORD"]
@@ -1745,7 +2208,7 @@ class Settings(BaseSettings):
         pause_data = get_section("PAUSE")
         quality_data = get_section("QUALITY")
         cli_data = get_section("CLI")
-        benchmark_data = _scrub_retired_keys("benchmark", get_section("BENCHMARK"))
+        benchmark_data = get_section("BENCHMARK")
 
         # Create validated Settings instance
         listed: dict[str, Any] = {
@@ -1855,6 +2318,11 @@ class Settings(BaseSettings):
     # ========================================================================
 
     @property
+    def data_dir(self) -> Path:
+        """The data folder: ``paths.data_dir`` as a path."""
+        return Path(self.paths.data_dir)
+
+    @property
     def database_dir(self) -> Path:
         """Get current database directory."""
         return Path(self.paths.data_dir) / self.paths.databases_subdir / self.current_database
@@ -1881,6 +2349,27 @@ class Settings(BaseSettings):
 
 _settings: Settings | None = None
 
+settings_lock = threading.RLock()
+"""Held from loading settings until they are in the caches.
+
+``cookie_secure`` depends on files that a switch to HTTPS puts back when it fails. Without
+the lock, a load from before that could be stored after the load that follows it.
+"""
+
+
+def _load_settings() -> Settings:
+    """Load the settings file of this installation."""
+    path_defaults = PathSettings()
+    settings_path = Path(path_defaults.data_dir) / path_defaults.settings_filename
+    settings = Settings.load_from_yaml(settings_path)
+    logger.info(
+        "settings_loaded",
+        settings_path=str(settings_path),
+        database=settings.current_database,
+        llm_provider=settings.llm.chat_provider,
+    )
+    return settings
+
 
 @lru_cache
 def get_settings() -> Settings:
@@ -1894,46 +2383,52 @@ def get_settings() -> Settings:
     """
     global _settings
 
-    if _settings is None:
-        # Use centralized PathSettings for the settings file location
-        path_defaults = PathSettings()
-        settings_path = Path(path_defaults.data_dir) / path_defaults.settings_filename
-        _settings = Settings.load_from_yaml(settings_path)
-        logger.info(
-            "settings_loaded",
-            settings_path=str(settings_path),
-            database=_settings.current_database,
-            llm_provider=_settings.llm.chat_provider,
-        )
-
-    return _settings
+    with settings_lock:
+        if _settings is None:
+            _settings = _load_settings()
+            use_database_settings(_settings.database)
+        return _settings
 
 
 def set_settings(settings: Settings) -> None:
     """Set the global settings instance directly (e.g., after external reload)."""
     global _settings
-    _settings = settings
-    get_settings.cache_clear()
+    with settings_lock:
+        _settings = settings
+        # Tests set None to forget the settings.
+        use_database_settings(getattr(settings, "database", None))
+        get_settings.cache_clear()
 
 
 def reload_settings() -> Settings:
-    """Reload settings from disk (e.g., after user changes config)."""
-    global _settings
-    get_settings.cache_clear()
-    _settings = None
-    return get_settings()
+    """Reload settings from disk (e.g., after user changes config).
+
+    Raises:
+        ConfigError: The file has a mistake; the settings in use stay.
+    """
+    with settings_lock:
+        settings = _load_settings()
+        set_settings(settings)
+        if get_config_manager.cache_info().currsize:
+            get_config_manager().invalidate_cache()
+        return settings
 
 
 # ============================================================================
 # Secret Masking (for safe API responses)
 # ============================================================================
 
+# Every ``SecretStr`` field of ``Settings`` (``test_masking.py`` walks the model
+# and fails on one missing here): a field masked by its name alone is not
+# stripped from an echoed PATCH, so the placeholder would replace the secret.
 _SECRET_FIELD_PATHS: set[str] = {
     "llm.openai_api_key",
     "llm.anthropic_api_key",
     "llm.gemini_api_key",
-    "embedding.api_key",
+    "embedding.openai_api_key",
+    "embedding.gemini_api_key",
     "queue.queue_password",
+    "logs.supervisor_password",
     "lexicon.token",
     "lexicon.refresh_token",
     "local_auth.edge_auth_token",
@@ -1942,10 +2437,22 @@ _SECRET_FIELD_PATHS: set[str] = {
 # Map-valued settings whose *values* are secrets (header values may be
 # tokens): the keys stay visible, each value is masked like an API key.
 _SECRET_MAPPING_PATHS: set[str] = {
+    "llm.ollama_api_keys",
     "llm.openai_default_headers",
 }
 
 _MASKED_PLACEHOLDER = "configured"
+
+
+def is_secret_path(key: str) -> bool:
+    """True when the dotted settings ``key`` holds a secret: its value is never shown.
+
+    A key equal to or under a map of secrets counts, whichever entry it names.
+    """
+    return key in _SECRET_FIELD_PATHS or any(
+        key == path or key.startswith(f"{path}.") for path in _SECRET_MAPPING_PATHS
+    )
+
 
 _DEFAULT_SECRET_KEYS: tuple[str, ...] = (
     "api_key",
@@ -2043,7 +2550,11 @@ def mask_settings_dict(
         if (found := _resolve_parent(settings_dict, path)) is not None:
             parent, key = found
             if isinstance(parent[key], dict):
-                parent[key] = {name: mask_secret_value(v) for name, v in parent[key].items()}
+                # An empty value hides nothing and stays as it is: masked to None it
+                # would come back in the next full-object PATCH as a refused non-text value.
+                parent[key] = {
+                    name: "" if v == "" else mask_secret_value(v) for name, v in parent[key].items()
+                }
 
     # --- Pass 2: recursive keyword-based masking for custom secret_keys ---
     # Only string-like values are masked here. Integer/float/bool fields whose
@@ -2157,9 +2668,12 @@ __all__ = [
     "get_current_database_name",
     "get_settings",
     "is_masked_value",
+    "is_secret_path",
     "mask_secret_value",
     "mask_settings_dict",
     "reload_settings",
     "set_settings",
+    "stored_settings",
     "strip_masked_values",
+    "without_retired_keys",
 ]

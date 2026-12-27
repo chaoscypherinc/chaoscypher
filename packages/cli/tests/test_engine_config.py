@@ -56,14 +56,39 @@ def test_corrupt_yaml_returns_empty_peek(isolated_settings):
     [
         ({"setup_completed": True}, None),
         ({"llm": {"chat_provider": "ollama"}}, None),
+        ({"LLM": {"CHAT_PROVIDER": "ollama"}}, None),
+        ({"Setup_Completed": True}, None),
         (None, None),
         (None, "ollama"),
+        (None, ""),
         ("{not: valid: yaml", None),
         ("- setup_completed\n- llm\n", None),
     ],
-    ids=["setup-completed", "chat-provider", "nothing", "env-provider", "corrupt", "not-a-dict"],
+    ids=[
+        "setup-completed",
+        "chat-provider",
+        "chat-provider-capitals",
+        "setup-completed-capitals",
+        "nothing",
+        "env-provider",
+        "env-empty",
+        "corrupt",
+        "not-a-dict",
+    ],
 )
-def test_cli_setup_check_matches_core(isolated_settings, monkeypatch, settings_yaml, env_provider):
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "CHAOSCYPHER_LLM_PROVIDER",
+        "CHAOSCYPHER_LLM__CHAT_PROVIDER",
+        "CHAOSCYPHER_LLM__chat_provider",
+        "chaoscypher_llm__chat_provider",
+        "chaoscypher_llm_provider",
+    ],
+)
+def test_cli_setup_check_matches_core(
+    isolated_settings, monkeypatch, settings_yaml, env_provider, variable
+):
     """The CLI's cheap startup check and Core's rule give the same answer."""
     from chaoscypher_core.services.llm.configured import setup_completed
 
@@ -72,6 +97,8 @@ def test_cli_setup_check_matches_core(isolated_settings, monkeypatch, settings_y
     elif settings_yaml is not None:
         _write_settings(isolated_settings, settings_yaml)
     if env_provider is not None:
-        monkeypatch.setenv("CHAOSCYPHER_LLM_PROVIDER", env_provider)
+        monkeypatch.setenv(variable, env_provider)
 
     assert engine_config.is_setup_completed() == setup_completed(isolated_settings)
+    if env_provider and variable.startswith("CHAOSCYPHER_"):
+        assert engine_config.is_setup_completed() is True

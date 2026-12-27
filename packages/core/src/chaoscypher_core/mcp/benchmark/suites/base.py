@@ -163,6 +163,10 @@ class BenchmarkSuite(Protocol):
         """Score the whole run (missing tasks count as fails)."""
         ...
 
+    async def aclose(self) -> None:
+        """Close what the suite holds open; the next use opens it again."""
+        ...
+
 
 __all__ = [
     "BenchmarkSuite",

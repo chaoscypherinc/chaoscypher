@@ -64,7 +64,7 @@ BEARER_BLOCK_SECONDS = 60
 PRUNE_EVERY_N_FAILURES = 1000
 
 
-class BearerFailureThrottle:
+class FailureThrottle:
     """Sliding-window failure counter + block list, keyed per client address."""
 
     def __init__(

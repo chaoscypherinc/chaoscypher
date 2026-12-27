@@ -117,6 +117,22 @@ class ExtractJsonPlugin:
                             "type": "boolean",
                             "description": "Whether extraction succeeded",
                         },
+                        "truncated": {
+                            "type": "boolean",
+                            "description": (
+                                "Whether the answer returned was cut off, so data is missing. success "
+                                "can be true all the same: it only says the data fits the schema"
+                            ),
+                        },
+                        "items_dropped": {
+                            "type": ["integer", "null"],
+                            "description": (
+                                "List items of the answer that could not be read, with the one it "
+                                "was cut off in, which may be in the data in part. Items the model "
+                                "never got to are not counted. Null when the answer was cut off "
+                                "and does not show whether an item was lost"
+                            ),
+                        },
                         "attempts": {
                             "type": "integer",
                             "description": "Number of extraction attempts",
@@ -154,7 +170,7 @@ class ExtractJsonPlugin:
 
         Returns:
             Dictionary with:
-                - Extracted data matching json_schema
+                - extracted_data: Extracted data matching json_schema
                 - _metadata: Extraction metadata (success, attempts, etc.)
 
         Raises:
@@ -173,7 +189,7 @@ class ExtractJsonPlugin:
             ...     inputs={'text': 'Alice works at Acme...', 'json_schema': schema},
             ...     context=context
             ... )
-            >>> entities = result.get('entities', [])
+            >>> entities = result['extracted_data'].get('entities', [])
             >>> print(f"Extracted {len(entities)} entities")
 
         Note:
@@ -253,7 +269,8 @@ class ExtractJsonPlugin:
             attempts=result.get("_metadata", {}).get("attempts", 0),
         )
 
-        return result
+        metadata = result.pop("_metadata", {})
+        return {"extracted_data": result, "_metadata": metadata}
 
 
 __all__ = ["ExtractJsonPlugin"]

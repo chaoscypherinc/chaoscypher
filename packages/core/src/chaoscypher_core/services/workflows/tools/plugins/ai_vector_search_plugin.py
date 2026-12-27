@@ -4,7 +4,7 @@
 """Vector Search Plugin - Semantic/Hybrid Search.
 
 Performs semantic search using vector embeddings with hybrid fallback.
-Filters results by template and similarity threshold.
+Filters results by template; matches by meaning need the similarity threshold.
 
 Extracted from executors/vector_operations.py and converted to plugin architecture.
 """
@@ -17,9 +17,21 @@ from chaoscypher_core.exceptions import OperationError
 
 
 if TYPE_CHECKING:
+    from chaoscypher_core.ports.embedding import EmbeddingProviderProtocol
     from chaoscypher_core.services.workflows.tools.plugins import ToolExecutionContext
 
 logger = structlog.get_logger(__name__)
+
+_TEMPLATE_OVERFETCH = 10
+
+
+def _embedding_provider(context: ToolExecutionContext) -> EmbeddingProviderProtocol | None:
+    """What embeds the query, or None (keywords alone) when vector search is off."""
+    if context.embedding_provider is not None:
+        return context.embedding_provider
+    if context.build_embedding_provider is None or context.settings is None:
+        return None
+    return context.build_embedding_provider(context.settings)
 
 
 class SearchPlugin:
@@ -73,7 +85,7 @@ class SearchPlugin:
                     "type": "number",
                     "minimum": 0.0,
                     "maximum": 1.0,
-                    "description": "Minimum similarity score",
+                    "description": "Minimum similarity of a match by meaning (keyword matches always count)",
                     "default": 0.7,
                 },
             },
@@ -89,7 +101,7 @@ class SearchPlugin:
                 "nodes": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Matching nodes sorted by similarity",
+                    "description": "Matching nodes sorted by similarity, without their vectors",
                 },
                 "similarities": {
                     "type": "array",
@@ -113,7 +125,7 @@ class SearchPlugin:
             Dictionary with matching nodes and similarity scores
 
         Raises:
-            OperationError: If search manager not available
+            OperationError: If no search repository is available
 
         """
         query = inputs["query"]
@@ -121,31 +133,28 @@ class SearchPlugin:
         limit = inputs.get("limit", 10)
         threshold = inputs.get("threshold", 0.7)
 
-        graph_manager = context.graph_manager
-
-        # Stub plugin: search_manager and llm_service live on the bootstrap
-        # bag, not on GraphRepositoryProtocol. The real wiring will inject a
-        # search service alongside graph_manager — until then we go through
-        # the dynamic attrs and silence mypy locally.
-        search_manager = getattr(graph_manager, "search_manager", None)
-        if not search_manager:
+        search = context.search_repository
+        if search is None:
             raise OperationError(
-                "Search manager not available",
+                "Search repository not available",
                 operation="ai.vector_search",
             )
 
-        llm_service = getattr(graph_manager, "llm_service", None)
-        # Use hybrid search (semantic with keyword fallback)
-        search_results = await search_manager.hybrid_search(
+        # Nodes only, so chunks never take their slots. The template is no
+        # filter of the search: read further when one is asked for.
+        provider = _embedding_provider(context)
+        search_results = await search.hybrid_search(
             query,
-            k=limit * 2,  # Get more results for filtering
-            llm_service=llm_service,
-            settings=llm_service.settings if llm_service is not None else None,
+            k=limit * _TEMPLATE_OVERFETCH if template_id else limit,
+            embedding_provider_callback=provider.embed if provider is not None else None,
+            min_similarity=threshold,
+            item_type="node",
         )
 
-        # Fetch nodes and apply filters
+        # Fetch nodes and apply filters. Their vectors stay out of the answer: it
+        # is stored with the run, and a later step may put it into a prompt.
         node_ids = [node_id for node_id, _ in search_results]
-        nodes_list = graph_manager.get_nodes_batch(node_ids)
+        nodes_list = context.graph_manager.get_nodes_batch(node_ids, include_embedding=False)
         nodes_dict = {n.id: n for n in nodes_list}
 
         results = []
@@ -156,10 +165,6 @@ class SearchPlugin:
 
             # Filter by template if specified
             if template_id and node.template_id != template_id:
-                continue
-
-            # Filter by threshold
-            if score < threshold:
                 continue
 
             results.append({"node": node.model_dump(mode="json"), "similarity": score})

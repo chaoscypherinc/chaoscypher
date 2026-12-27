@@ -4,12 +4,11 @@
 /**
  * Table view for listing entity (node) rows with sorting and pagination.
  *
- * Owns sort state internally via the useSort hook. Renders the full table
- * including header sort controls, row selection checkboxes, template icons,
- * stat columns, and action buttons.
+ * Renders the full table including header sort controls, row selection
+ * checkboxes, template icons, stat columns, and action buttons. The rows come
+ * in the server's order: a page is cut from the whole sorted list.
  */
 
-import { useMemo } from 'react';
 import {
   Box,
   Typography,
@@ -32,57 +31,10 @@ import TemplateIcon from '../../components/TemplateIcon';
 import { InfoTooltip } from '../../components/InfoTooltip';
 import { NodeFlagChips } from '../../components/NodeFlagChips';
 import GhostPagination from '../../components/GhostPagination';
-import { useSort } from '../../hooks/useSort';
-import type { ChangeEvent } from 'react';
+import { rowActionSx } from '../../theme/ghostStyles';
+import type { NodeSort } from '../../services/api/nodes';
 import type { Node, Template } from '../../types';
-
-type NodeSortField = 'label' | 'template_id' | 'edge_count' | 'citation_count' | 'relationship_type_count' | 'properties';
-
-
-/** Sort nodes by the given field and direction. */
-function sortNodes(nodes: Node[], field: NodeSortField, direction: 'asc' | 'desc'): Node[] {
-  return [...nodes].sort((a, b) => {
-    let aVal: string | number | undefined;
-    let bVal: string | number | undefined;
-
-    switch (field) {
-      case 'label':
-        aVal = (a.label || '').toLowerCase();
-        bVal = (b.label || '').toLowerCase();
-        break;
-      case 'template_id':
-        aVal = a.template_id.toLowerCase();
-        bVal = b.template_id.toLowerCase();
-        break;
-      case 'edge_count':
-        aVal = a.edge_count ?? 0;
-        bVal = b.edge_count ?? 0;
-        break;
-      case 'citation_count':
-        aVal = a.citation_count ?? 0;
-        bVal = b.citation_count ?? 0;
-        break;
-      case 'relationship_type_count':
-        aVal = a.relationship_type_count ?? 0;
-        bVal = b.relationship_type_count ?? 0;
-        break;
-      case 'properties':
-        aVal = Object.keys(a.properties || {}).length;
-        bVal = Object.keys(b.properties || {}).length;
-        break;
-      default:
-        return 0;
-    }
-
-    if (typeof aVal === 'string' && typeof bVal === 'string') {
-      return direction === 'asc' ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
-    }
-    if (typeof aVal === 'number' && typeof bVal === 'number') {
-      return direction === 'asc' ? aVal - bVal : bVal - aVal;
-    }
-    return 0;
-  });
-}
+import { parseServerTime } from '../../utils/formatters';
 
 /** Render edge count with directional tooltip. */
 function formatEdgeCount(node: Node) {
@@ -100,11 +52,14 @@ interface NodeTableProps {
   nodes: Node[];
   templates: Template[];
   selectedNodes: Set<string>;
+  sortField: NodeSort;
+  sortDirection: 'asc' | 'desc';
+  onToggleSort: (field: NodeSort) => void;
   page: number;
   totalPages: number;
   total: number;
   pageSize: number;
-  onSelectAll: (event: ChangeEvent<HTMLInputElement>) => void;
+  onSelectAll: () => void;
   onSelectNode: (id: string) => void;
   onViewDetail: (id: string) => void;
   onEdit: (node: Node) => void;
@@ -118,6 +73,9 @@ export function NodeTable({
   nodes,
   templates,
   selectedNodes,
+  sortField,
+  sortDirection,
+  onToggleSort,
   page,
   totalPages,
   total,
@@ -130,13 +88,6 @@ export function NodeTable({
   onNavigate,
   onPageChange,
 }: NodeTableProps) {
-  const { sortField, sortDirection, toggleSort } = useSort<NodeSortField>('label');
-
-  const sortedNodes = useMemo(
-    () => sortNodes(nodes, sortField, sortDirection),
-    [nodes, sortField, sortDirection],
-  );
-
   return (
     <>
       <TableContainer component={Paper} sx={{ maxWidth: '100%', overflowX: 'auto' }}>
@@ -154,16 +105,16 @@ export function NodeTable({
                 <TableSortLabel
                   active={sortField === 'label'}
                   direction={sortField === 'label' ? sortDirection : 'asc'}
-                  onClick={() => toggleSort('label')}
+                  onClick={() => onToggleSort('label')}
                 >
                   Label
                 </TableSortLabel>
               </TableCell>
               <TableCell sx={{ display: { xs: 'none', md: 'table-cell' } }}>
                 <TableSortLabel
-                  active={sortField === 'template_id'}
-                  direction={sortField === 'template_id' ? sortDirection : 'asc'}
-                  onClick={() => toggleSort('template_id')}
+                  active={sortField === 'template'}
+                  direction={sortField === 'template' ? sortDirection : 'asc'}
+                  onClick={() => onToggleSort('template')}
                 >
                   Template
                 </TableSortLabel>
@@ -172,7 +123,7 @@ export function NodeTable({
                 <TableSortLabel
                   active={sortField === 'edge_count'}
                   direction={sortField === 'edge_count' ? sortDirection : 'asc'}
-                  onClick={() => toggleSort('edge_count')}
+                  onClick={() => onToggleSort('edge_count')}
                 >
                   Edges
                 </TableSortLabel>
@@ -181,16 +132,16 @@ export function NodeTable({
                 <TableSortLabel
                   active={sortField === 'relationship_type_count'}
                   direction={sortField === 'relationship_type_count' ? sortDirection : 'asc'}
-                  onClick={() => toggleSort('relationship_type_count')}
+                  onClick={() => onToggleSort('relationship_type_count')}
                 >
                   Rel Types
                 </TableSortLabel>
               </TableCell>
               <TableCell align="center" sx={{ display: { xs: 'none', lg: 'table-cell' } }}>
                 <TableSortLabel
-                  active={sortField === 'properties'}
-                  direction={sortField === 'properties' ? sortDirection : 'asc'}
-                  onClick={() => toggleSort('properties')}
+                  active={sortField === 'property_count'}
+                  direction={sortField === 'property_count' ? sortDirection : 'asc'}
+                  onClick={() => onToggleSort('property_count')}
                 >
                   Props
                 </TableSortLabel>
@@ -199,7 +150,7 @@ export function NodeTable({
             </TableRow>
           </TableHead>
           <TableBody>
-            {sortedNodes.map((node) => (
+            {nodes.map((node) => (
               <TableRow
                 key={node.id}
                 hover
@@ -224,8 +175,8 @@ export function NodeTable({
                     title={
                       <InfoTooltip items={[
                         { label: 'ID', value: node.id, sx: { fontFamily: 'monospace', mb: 0.5 } },
-                        { label: 'Created', value: new Date(node.created_at).toLocaleString() },
-                        { label: 'Updated', value: new Date(node.updated_at).toLocaleString() },
+                        { label: 'Created', value: parseServerTime(node.created_at).toLocaleString() },
+                        { label: 'Updated', value: parseServerTime(node.updated_at).toLocaleString() },
                         ...(node.source_id
                           ? [{ label: 'Source', value: 'Has source document', sx: { color: 'primary.main' } }]
                           : []),
@@ -283,7 +234,7 @@ export function NodeTable({
                     aria-label="View node details"
                     size="small"
                     onClick={() => onViewDetail(node.id)}
-                    sx={{ color: 'rgba(255,255,255,0.25)', '&:hover': { color: 'primary.main' }, transition: 'color 0.15s' }}
+                    sx={rowActionSx('primary.main')}
                   >
                     <VisibilityIcon />
                   </IconButton>
@@ -291,7 +242,7 @@ export function NodeTable({
                     aria-label="Edit node"
                     size="small"
                     onClick={() => onEdit(node)}
-                    sx={{ color: 'rgba(255,255,255,0.25)', '&:hover': { color: 'primary.main' }, transition: 'color 0.15s' }}
+                    sx={rowActionSx('primary.main')}
                   >
                     <EditIcon />
                   </IconButton>
@@ -299,7 +250,7 @@ export function NodeTable({
                     aria-label="Delete node"
                     size="small"
                     onClick={() => onDelete(node.id)}
-                    sx={{ color: 'rgba(255,255,255,0.25)', '&:hover': { color: 'error.main' }, transition: 'color 0.15s' }}
+                    sx={rowActionSx('error.main')}
                   >
                     <DeleteIcon />
                   </IconButton>

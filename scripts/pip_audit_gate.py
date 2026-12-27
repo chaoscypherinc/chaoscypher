@@ -71,6 +71,18 @@ ACKNOWLEDGED: dict[str, Acknowledgement] = {
     "PYSEC-2026-4406": Acknowledgement(
         package="orjson", reason="transitive via langsmith/langgraph-sdk; never imported"
     ),
+    # pillow: published 2026-12-22, no fixed release yet (13.0.0, the newest, is
+    # flagged). The crash (INT32_MIN divided by -1) is in the integer divide and
+    # modulo operators of PIL.ImageMath and nowhere else. A crafted TIFF that
+    # carries such a pixel CAN be uploaded and opened, but opening, converting,
+    # resizing or saving an image never runs ImageMath: only code that imports it
+    # does, and neither ChaosCypher nor any installed dependency imports it.
+    # test_pillow_acknowledgement_holds_nothing_uses_imagemath checks that on
+    # every run, so a later import fails the tests instead of going unseen.
+    "CVE-2026-137940": Acknowledgement(
+        package="pillow",
+        reason="only PIL.ImageMath integer divide/modulo; nothing we ship imports ImageMath",
+    ),
 }
 
 

@@ -31,6 +31,7 @@ import { createPortId } from '../../types/dataflow';
 import { CategoryColors } from '../../../../theme/colors';
 import { PortList } from './PortList';
 import { PortHandle } from './PortHandle';
+import { isFieldReference } from '../../utils/fieldReference';
 
 // Tool category icons
 const CATEGORY_ICONS: Record<string, React.ElementType> = {
@@ -156,7 +157,7 @@ const MultiPortStepNodeComponent: React.FC<NodeProps<Node<MultiPortStepNodeData>
     const connected = new Set<string>();
     if (data.configuration) {
       Object.entries(data.configuration).forEach(([key, value]) => {
-        if (typeof value === 'string' && value.includes('{{ steps.')) {
+        if (isFieldReference(value)) {
           connected.add(key);
         }
       });

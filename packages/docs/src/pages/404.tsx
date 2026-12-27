@@ -1,4 +1,4 @@
-import React from "react";
+import React, { type JSX } from "react";
 import Layout from "@theme/Layout";
 import Link from "@docusaurus/Link";
 import styles from "./404.module.css";

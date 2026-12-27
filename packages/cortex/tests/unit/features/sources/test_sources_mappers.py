@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from chaoscypher_core.app_config import Settings
 from chaoscypher_cortex.features.sources.mappers import (
     add_duration_fields,
     attach_quality_scores,
@@ -220,7 +221,7 @@ class TestBuildDomainIconMap:
             "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
             return_value=mock_registry,
         ):
-            result = build_domain_icon_map("default")
+            result = build_domain_icon_map(Settings(), "default")
 
         assert result == {
             "technical": "CodeIcon",
@@ -234,7 +235,7 @@ class TestBuildDomainIconMap:
             "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
             side_effect=RuntimeError("boom"),
         ):
-            result = build_domain_icon_map("default")
+            result = build_domain_icon_map(Settings(), "default")
         assert result == {}
 
 
@@ -249,11 +250,11 @@ class TestGetQualityConfigForDomain:
 
     def test_returns_empty_dict_when_domain_none(self) -> None:
         """Returns {} when the domain argument is None."""
-        assert get_quality_config_for_domain(None, "default") == {}
+        assert get_quality_config_for_domain(None, Settings(), "default") == {}
 
     def test_returns_config_from_domain_analyzer(self) -> None:
         """The source's stack: the floor's scores per core type, the pack's per subtype (Task 7)."""
-        result = get_quality_config_for_domain("literary", "default")
+        result = get_quality_config_for_domain("literary", Settings(), "default")
 
         assert result["entity_scores"]["Person"] == 25
         assert result["subtype_scores"]["character"] == 25
@@ -261,7 +262,7 @@ class TestGetQualityConfigForDomain:
         assert "betrothed_to" in result["relationship_scores"]
 
     def test_a_label_of_two_packs_reads_both(self) -> None:
-        result = get_quality_config_for_domain("historical+literary", "default")
+        result = get_quality_config_for_domain("historical+literary", Settings(), "default")
 
         assert {"character", "historical_figure"} <= set(result["subtype_scores"])
 
@@ -274,7 +275,7 @@ class TestGetQualityConfigForDomain:
             "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
             return_value=mock_registry,
         ):
-            result = get_quality_config_for_domain("unknown", "default")
+            result = get_quality_config_for_domain("unknown", Settings(), "default")
 
         assert result == {}
 
@@ -284,7 +285,7 @@ class TestGetQualityConfigForDomain:
             "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
             side_effect=RuntimeError("boom"),
         ):
-            result = get_quality_config_for_domain("technical", "default")
+            result = get_quality_config_for_domain("technical", Settings(), "default")
         assert result == {}
 
 
@@ -320,7 +321,7 @@ class TestAttachQualityScores:
                 return_value={"weight": 1},
             ),
         ):
-            attach_quality_scores(entities, file_info, "default")
+            attach_quality_scores(entities, file_info, Settings(), "default")
 
         assert entities[0]["quality_score"] == 73.5
         assert entities[1]["quality_score"] == 73.5
@@ -346,7 +347,7 @@ class TestAttachQualityScores:
                 return_value={},
             ),
         ):
-            attach_quality_scores(entities, file_info, "default")
+            attach_quality_scores(entities, file_info, Settings(), "default")
 
         mock_scorer.score_entity.assert_called_once_with(entities[0], chunk_mentions=1)
         assert entities[0]["quality_score"] == 10.0
@@ -368,7 +369,7 @@ class TestAttachQualityScores:
                 return_value={},
             ),
         ):
-            attach_quality_scores(entities, file_info, "default")
+            attach_quality_scores(entities, file_info, Settings(), "default")
 
         assert entities == []
         mock_scorer.score_entity.assert_not_called()

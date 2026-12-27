@@ -8,6 +8,7 @@ Used by IndexingService for RAG embedding generation.
 Main app implements this via an adapter that wraps its indexing repository.
 """
 
+from collections.abc import Mapping
 from typing import Any, Protocol
 
 
@@ -102,21 +103,24 @@ class IndexingProtocol(Protocol):
 
     def update_chunk_embeddings_batch(
         self,
-        embeddings_by_chunk: dict[str, str],
+        embeddings_by_chunk: Mapping[str, str | None],
         *,
         embedding_model: str,
         embedding_dimensions: int,
         status: str | None,
+        stamp: bool = True,
     ) -> list[str]:
         """Batch form of :meth:`update_chunk_embedding` — one UPDATE, one commit.
 
         Args:
             embeddings_by_chunk: Mapping of chunk UUID → base64-encoded
-                embedding bytes.
+                embedding bytes; None clears the vector.
             embedding_model: Model name that generated the embeddings.
             embedding_dimensions: Vector dimensions (e.g., 1024).
             status: New status for every updated chunk, or None to leave
                 each chunk's status as it is.
+            stamp: Set ``embedded_at`` in the same UPDATE. False for a
+                caller that marks its chunks itself, later.
 
         Returns:
             The subset of chunk ids that do not exist (skipped) — callers

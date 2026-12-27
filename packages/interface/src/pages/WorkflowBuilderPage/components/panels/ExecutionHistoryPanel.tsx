@@ -9,6 +9,7 @@
  */
 
 import React, { useState } from 'react';
+import { Link as RouterLink } from 'react-router';
 import {
   Box,
   Typography,
@@ -24,6 +25,7 @@ import {
   Paper,
   Divider,
   Button,
+  Link,
   Tooltip,
   Skeleton,
 } from '@mui/material';
@@ -81,10 +83,12 @@ export const ExecutionHistoryPanel: React.FC<ExecutionHistoryPanelProps> = ({
   // List query. Auto-refresh (when enabled) is driven by the hook's
   // `refetchInterval`, which polls only while an execution is running/pending.
   const executionsQuery = useWorkflowExecutions(workflowId, {
-    maxItems,
+    pageSize: maxItems,
     pollInterval: autoRefresh ? refreshInterval : 0,
   });
-  const executions = executionsQuery.data ?? [];
+  const executions = executionsQuery.data?.data ?? [];
+  const total = executionsQuery.data?.pagination.total ?? 0;
+  const hasOlder = total > executions.length;
   const isLoading = executionsQuery.isLoading;
   const error = executionsQuery.isError ? 'Failed to load execution history' : null;
   const refetchExecutions = () => {
@@ -164,7 +168,7 @@ export const ExecutionHistoryPanel: React.FC<ExecutionHistoryPanelProps> = ({
           <Typography variant="subtitle2" sx={{
             color: "text.secondary"
           }}>
-            Recent Executions ({executions.length})
+            Recent Executions ({hasOlder ? `${executions.length} of ${total}` : total})
           </Typography>
           <Tooltip title="Refresh">
             <IconButton aria-label="Refresh" size="small" onClick={refetchExecutions}>
@@ -249,6 +253,20 @@ export const ExecutionHistoryPanel: React.FC<ExecutionHistoryPanelProps> = ({
           </React.Fragment>
         ))}
       </List>
+      {hasOlder && (
+        // A new tab: the builder this opens from can hold unsaved changes.
+        <Box sx={{ p: 1.5, textAlign: 'center' }}>
+          <Link
+            component={RouterLink}
+            to={`/automations/${workflowId}/history`}
+            target="_blank"
+            rel="noopener"
+            variant="body2"
+          >
+            Show all {total} runs (opens a new tab)
+          </Link>
+        </Box>
+      )}
     </Box>
   );
 };

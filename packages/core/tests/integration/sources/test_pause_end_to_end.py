@@ -44,8 +44,8 @@ async def test_paused_source_not_redispatched(integration_adapter) -> None:
     queue.task_exists_for_source = AsyncMock(return_value=False)
 
     _seed(integration_adapter, "paused-src")
-    integration_adapter.set_source_paused(
-        source_id="paused-src",
+    integration_adapter.bulk_set_sources_paused(
+        source_ids=["paused-src"],
         database_name="default",
         is_paused=True,
         reason="integration test",
@@ -71,16 +71,16 @@ async def test_resume_clears_flag_and_recovery_dispatches(
 ) -> None:
     """Clearing is_paused in the DB lets the next recovery pass dispatch work.
 
-    Verifies the adapter roundtrip: set_source_paused(True) →
-    recovery skips → set_source_paused(False) → recovery dispatches.
+    Verifies the adapter roundtrip: pause → recovery skips → resume →
+    recovery dispatches.
     """
     queue = AsyncMock()
     queue.enqueue = AsyncMock(return_value={"task_id": "t-new"})
     queue.task_exists_for_source = AsyncMock(return_value=False)
 
     _seed(integration_adapter, "resume-src")
-    integration_adapter.set_source_paused(
-        source_id="resume-src",
+    integration_adapter.bulk_set_sources_paused(
+        source_ids=["resume-src"],
         database_name="default",
         is_paused=True,
         reason="test",
@@ -94,8 +94,8 @@ async def test_resume_clears_flag_and_recovery_dispatches(
     queue.enqueue.assert_not_awaited()
 
     # Clear pause
-    integration_adapter.set_source_paused(
-        source_id="resume-src",
+    integration_adapter.bulk_set_sources_paused(
+        source_ids=["resume-src"],
         database_name="default",
         is_paused=False,
     )

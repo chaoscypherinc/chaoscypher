@@ -141,10 +141,7 @@ async def _run(
 
 def _requeued(adapter: MagicMock) -> bool:
     """The handler put the task back on the queue for another attempt."""
-    return any(
-        len(c.args) >= 2 and isinstance(c.args[1], dict) and c.args[1].get("status") == "queued"
-        for c in adapter.update_chunk_task.call_args_list
-    )
+    return bool(adapter.requeue_chunk_task.called)
 
 
 def test_the_ladder() -> None:
@@ -177,7 +174,7 @@ async def test_a_deterministic_empty_output_is_asked_again_differently() -> None
         adapter = await _run(provider, retry_count, rung=retry_count)
         assert _requeued(adapter)
         # the requeue stores the next rung: an empty output is degenerate, so up by one
-        stored = adapter.update_chunk_task.call_args.args[1]["decode_fallback"]
+        stored = adapter.requeue_chunk_task.call_args.kwargs["updates"]["decode_fallback"]
         assert stored["step"] == retry_count + 1
         sent.append(provider.calls)
     assert sent == [[(42, 0.0)], [(43, 0.0)], [(44, FALLBACK_TEMPERATURE)]]
@@ -277,7 +274,7 @@ async def test_a_stream_error_is_retried_only_when_the_classifier_says_so(
     assert _requeued(adapter) is retried
     assert (adapter.fail_chunk_task.call_count == 1) is not retried
     if retried:
-        assert adapter.update_chunk_task.call_args.args[1]["decode_fallback"] is None
+        assert adapter.requeue_chunk_task.call_args.kwargs["updates"]["decode_fallback"] is None
         again = _FakeProvider(error)
         await _run(again, retry_count=1)
         assert again.calls == [(42, 0.0)]

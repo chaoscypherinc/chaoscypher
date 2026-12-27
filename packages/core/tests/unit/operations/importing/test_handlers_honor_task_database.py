@@ -17,11 +17,12 @@ silently mis-routing) into the active one.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.settings import EngineSettings, PathSettings
 
 
 class _NullCtx:
@@ -32,6 +33,14 @@ class _NullCtx:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         return None
+
+
+def _staged_row(data_dir: Path, database: str, source_id: str) -> dict:
+    """A source row whose file lies where uploads to ``database`` are staged."""
+    staged = data_dir / "databases" / database / "sources" / source_id / "f.txt"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("text")
+    return {"id": source_id, "filepath": str(staged)}
 
 
 def _stub_common(monkeypatch, handler_module) -> None:
@@ -80,14 +89,16 @@ async def test_index_document_honors_task_metadata_database(monkeypatch, tmp_pat
     _stub_common(monkeypatch, indexing_handler)
     _stub_settings(monkeypatch, "default")
 
-    engine_settings = EngineSettings(current_database="default")
+    engine_settings = EngineSettings(
+        current_database="default", paths=PathSettings(data_dir=str(tmp_path))
+    )
 
     worker_adapter = MagicMock()
     worker_adapter.database_name = "default"
 
     fresh_adapter = MagicMock()
     fresh_adapter.database_name = "scratch"
-    fresh_adapter.get_source.return_value = None
+    fresh_adapter.get_source.return_value = _staged_row(tmp_path, "scratch", "src_x")
 
     factory_calls: list = []
 
@@ -238,7 +249,7 @@ async def test_index_document_defaults_to_worker_database_without_metadata(
 
     worker_adapter = MagicMock()
     worker_adapter.database_name = "default"
-    worker_adapter.get_source.return_value = None
+    worker_adapter.get_source.return_value = _staged_row(tmp_path, "default", "src_y")
 
     chunking_service = MagicMock()
     payload = {
@@ -254,7 +265,9 @@ async def test_index_document_defaults_to_worker_database_without_metadata(
         source_repository=worker_adapter,
         chunking_service=chunking_service,
         metadata=None,
-        engine_settings=EngineSettings(current_database="default"),
+        engine_settings=EngineSettings(
+            current_database="default", paths=PathSettings(data_dir=str(tmp_path))
+        ),
     )
 
     assert captured["database_name"] == "default"

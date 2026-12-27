@@ -7,7 +7,6 @@ import Graph from 'graphology';
 import type { NodeAttributes, EdgeAttributes } from '../../types';
 import { SOURCE_GROUP_PREFIX, SOURCE_PROVENANCE_PREFIX } from '../../types';
 import { useSourceGroups } from '../useSourceGroups';
-import { syncUnresolvedBuckets } from '../../utils/unresolvedBucket';
 import type { SourceGroup } from '../../../../types/graph';
 
 // ---------------------------------------------------------------------------
@@ -231,53 +230,6 @@ describe('useSourceGroups', () => {
       expect(result.current.groups.has('src-b')).toBe(true);
     });
 
-    it('detects external node IDs (nodes with neighbors outside the group)', async () => {
-      const group = makeSourceGroup({ entity_node_ids: ['node-a', 'node-b'] });
-      vi.mocked(graphApi.fetchSourceGroups).mockResolvedValueOnce({ groups: [group] });
-
-      const graph = buildGraphWithMembers(['node-a', 'node-b']);
-      // Add an outside node connected to node-a
-      graph.addNode('outside', nodeAttrs({ nodeId: 'outside', label: 'outside' }));
-      graph.addEdgeWithKey('edge-out', 'node-a', 'outside', {
-        edgeId: 'edge-out',
-        label: '',
-        templateId: 't1',
-        sourceId: 'node-a',
-        targetId: 'outside',
-        properties: {},
-        createdAt: '2026-01-01',
-        updatedAt: '2026-01-01',
-      });
-
-      const { result } = renderHook(() => useSourceGroups());
-
-      await act(async () => {
-        await result.current.loadSourceGroups(graph);
-      });
-
-      const state = result.current.groups.get('src-1');
-      // node-a has a connection outside the group → should be in externalNodeIds
-      expect(state?.externalNodeIds.has('node-a')).toBe(true);
-      // node-b only connected inside the group or via provenance → not external
-      expect(state?.externalNodeIds.has('node-b')).toBe(false);
-    });
-
-    it('does not count the link to the Unresolved hub as an outside connection', async () => {
-      const group = makeSourceGroup({ entity_node_ids: ['node-a', 'node-b'] });
-      vi.mocked(graphApi.fetchSourceGroups).mockResolvedValueOnce({ groups: [group] });
-
-      const graph = buildGraphWithMembers(['node-a', 'node-b']);
-      graph.setNodeAttribute('node-a', 'content', { orphan: true });
-      syncUnresolvedBuckets(graph);
-
-      const { result } = renderHook(() => useSourceGroups());
-      await act(async () => {
-        await result.current.loadSourceGroups(graph);
-      });
-
-      expect(result.current.groups.get('src-1')?.externalNodeIds.has('node-a')).toBe(false);
-    });
-
     it('only includes member nodes that actually exist in the graph', async () => {
       const group = makeSourceGroup({
         entity_node_ids: ['node-a', 'node-missing'],
@@ -353,49 +305,45 @@ describe('useSourceGroups', () => {
       return { result, graph };
     }
 
-    it('collapses an expanded group and updates the group node label with count', async () => {
-      const { result, graph } = await renderWithOneGroup();
+    it('collapses an expanded group', async () => {
+      const { result } = await renderWithOneGroup();
 
       expect(result.current.groups.get('src-1')?.expanded).toBe(true);
 
       act(() => {
-        result.current.toggleGroup(graph, 'src-1');
+        result.current.toggleGroup('src-1');
       });
 
       expect(result.current.groups.get('src-1')?.expanded).toBe(false);
-
-      const groupNodeId = `${SOURCE_GROUP_PREFIX}src-1`;
-      const label = graph.getNodeAttribute(groupNodeId, 'label');
-      expect(label).toContain('My Source');
-      expect(label).toContain('2'); // memberNodeIds.length
     });
 
-    it('re-expands a collapsed group and restores the original title label', async () => {
+    it('re-expands a collapsed group, its root reading the same throughout', async () => {
       const { result, graph } = await renderWithOneGroup();
+      const label = () => graph.getNodeAttribute(`${SOURCE_GROUP_PREFIX}src-1`, 'label');
+      expect(label()).toBe('My Source (2)');
 
       // Collapse first
       act(() => {
-        result.current.toggleGroup(graph, 'src-1');
+        result.current.toggleGroup('src-1');
       });
+      expect(label()).toBe('My Source (2)');
 
       // Expand again
       act(() => {
-        result.current.toggleGroup(graph, 'src-1');
+        result.current.toggleGroup('src-1');
       });
 
       expect(result.current.groups.get('src-1')?.expanded).toBe(true);
 
-      const groupNodeId = `${SOURCE_GROUP_PREFIX}src-1`;
-      const label = graph.getNodeAttribute(groupNodeId, 'label');
-      expect(label).toBe('My Source');
+      expect(label()).toBe('My Source (2)');
     });
 
     it('is a no-op for unknown sourceId', async () => {
-      const { result, graph } = await renderWithOneGroup();
+      const { result } = await renderWithOneGroup();
       const beforeSize = result.current.groups.size;
 
       act(() => {
-        result.current.toggleGroup(graph, 'nonexistent-src');
+        result.current.toggleGroup('nonexistent-src');
       });
 
       expect(result.current.groups.size).toBe(beforeSize);
@@ -418,7 +366,7 @@ describe('useSourceGroups', () => {
 
       expect(() => {
         act(() => {
-          result.current.toggleGroup(graph, 'src-1');
+          result.current.toggleGroup('src-1');
         });
       }).not.toThrow();
     });
@@ -445,10 +393,10 @@ describe('useSourceGroups', () => {
     }
 
     it('collapseAll collapses all expanded groups', async () => {
-      const { result, graph } = await renderWithTwoGroups();
+      const { result } = await renderWithTwoGroups();
 
       act(() => {
-        result.current.collapseAll(graph);
+        result.current.collapseAll();
       });
 
       expect(result.current.groups.get('src-a')?.expanded).toBe(false);
@@ -459,7 +407,7 @@ describe('useSourceGroups', () => {
       const { result, graph } = await renderWithTwoGroups();
 
       act(() => {
-        result.current.collapseAll(graph);
+        result.current.collapseAll();
       });
 
       const labelA = graph.getNodeAttribute(`${SOURCE_GROUP_PREFIX}src-a`, 'label');
@@ -472,55 +420,55 @@ describe('useSourceGroups', () => {
     });
 
     it('expandAll expands all collapsed groups', async () => {
-      const { result, graph } = await renderWithTwoGroups();
+      const { result } = await renderWithTwoGroups();
 
       // Collapse first
       act(() => {
-        result.current.collapseAll(graph);
+        result.current.collapseAll();
       });
 
       // Now expand all
       act(() => {
-        result.current.expandAll(graph);
+        result.current.expandAll();
       });
 
       expect(result.current.groups.get('src-a')?.expanded).toBe(true);
       expect(result.current.groups.get('src-b')?.expanded).toBe(true);
     });
 
-    it('expandAll restores group node labels to original titles', async () => {
+    it('a root reads the same after collapseAll and expandAll', async () => {
       const { result, graph } = await renderWithTwoGroups();
 
       act(() => {
-        result.current.collapseAll(graph);
+        result.current.collapseAll();
       });
 
       act(() => {
-        result.current.expandAll(graph);
+        result.current.expandAll();
       });
 
       const labelA = graph.getNodeAttribute(`${SOURCE_GROUP_PREFIX}src-a`, 'label');
       const labelB = graph.getNodeAttribute(`${SOURCE_GROUP_PREFIX}src-b`, 'label');
 
-      expect(labelA).toBe('A');
-      expect(labelB).toBe('B');
+      expect(labelA).toBe('A (2)');
+      expect(labelB).toBe('B (2)');
     });
 
     it('collapseAll is idempotent when all groups are already collapsed', async () => {
-      const { result, graph } = await renderWithTwoGroups();
+      const { result } = await renderWithTwoGroups();
 
-      act(() => { result.current.collapseAll(graph); });
-      act(() => { result.current.collapseAll(graph); }); // second call should be no-op
+      act(() => { result.current.collapseAll(); });
+      act(() => { result.current.collapseAll(); }); // second call should be no-op
 
       expect(result.current.groups.get('src-a')?.expanded).toBe(false);
       expect(result.current.groups.get('src-b')?.expanded).toBe(false);
     });
 
     it('expandAll is idempotent when all groups are already expanded', async () => {
-      const { result, graph } = await renderWithTwoGroups();
+      const { result } = await renderWithTwoGroups();
 
-      act(() => { result.current.expandAll(graph); });
-      act(() => { result.current.expandAll(graph); }); // second call should be no-op
+      act(() => { result.current.expandAll(); });
+      act(() => { result.current.expandAll(); }); // second call should be no-op
 
       expect(result.current.groups.get('src-a')?.expanded).toBe(true);
       expect(result.current.groups.get('src-b')?.expanded).toBe(true);
@@ -558,7 +506,7 @@ describe('useSourceGroups', () => {
       });
 
       act(() => {
-        result.current.toggleGroup(graph, 'src-1');
+        result.current.toggleGroup('src-1');
       });
 
       expect(result.current.collapsedMemberIds.has('node-a')).toBe(true);
@@ -577,7 +525,7 @@ describe('useSourceGroups', () => {
       });
 
       act(() => {
-        result.current.toggleGroup(graph, 'src-1');
+        result.current.toggleGroup('src-1');
       });
 
       expect(result.current.collapsedSourceIds.has('src-1')).toBe(true);

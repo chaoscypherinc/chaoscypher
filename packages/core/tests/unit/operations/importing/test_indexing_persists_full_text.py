@@ -64,6 +64,10 @@ def prepared_source_id(sqlite_adapter: SqliteAdapter, tmp_path: Path) -> str:
     return source_id
 
 
+def _text_copies(data_dir: Path) -> list[Path]:
+    return list(data_dir.rglob("original.txt"))
+
+
 def _make_chunking_service() -> MagicMock:
     """Stubbed ChunkingService: persistence of full_text is independent of the
     chunker internals, so we only need a well-shaped ChunksResult.
@@ -164,6 +168,8 @@ async def test_run_indexing_persists_full_text_to_source_row(
         "sources.full_text must equal the raw pre-chunking loader text so the "
         f"CCX exporter can slice it with chunk offsets (got {full_text!r})"
     )
+    # The database is the only place it is kept: no copy in the data folder.
+    assert _text_copies(tmp_path) == []
 
 
 @pytest.mark.asyncio

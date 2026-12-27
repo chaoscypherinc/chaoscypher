@@ -30,16 +30,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import platformdirs
-import yaml
 
 from chaoscypher_cli.benchmark.extraction_dataset import ExtractionDataset
 from chaoscypher_cli.benchmark.queries import LabeledQuerySet, load_queries
-from chaoscypher_core.benchmark.packs import first_domain_name, manifest_packs, packs_label
+from chaoscypher_core.benchmark.packs import manifest_packs, packs_label
 from chaoscypher_core.benchmark.probes import PROBES_DEFAULT_PACKS
+from chaoscypher_core.utils.fast_yaml import load_yaml
 
 
 if TYPE_CHECKING:
     from chaoscypher_cli.benchmark.dataset import BenchmarkDataset, DatasetSource
+    from chaoscypher_cli.benchmark.probe_dataset import ProbeDataset
 
 
 _REQUIRED_FIELDS: tuple[str, ...] = ("id", "kind", "version")
@@ -134,7 +135,7 @@ def _discover_in_root(root: Path, *, source: DatasetSource) -> list[BenchmarkDat
 def _load_dataset(manifest: Path, *, source: DatasetSource) -> BenchmarkDataset:
     """Parse a single dataset manifest into a typed BenchmarkDataset."""
     pack_dir = manifest.parent
-    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    data = load_yaml(manifest.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         msg = f"{manifest}: manifest must be a YAML mapping"
         raise TypeError(msg)
@@ -217,11 +218,6 @@ class DatasetBundle:
     label: str | None = None
 
     @property
-    def domain(self) -> str:
-        """The first pack, or ``generic``: the shim for one-domain callers (until Task 3)."""
-        return first_domain_name(self.packs)
-
-    @property
     def extraction_domain(self) -> str:
         """What ``extraction_domain`` records for this corpus (:func:`~chaoscypher_core.benchmark.packs.packs_label`)."""
         return packs_label(self.packs)
@@ -255,10 +251,34 @@ def load_dataset_bundle(
     raise FileNotFoundError(msg)
 
 
+def load_probe_dataset(dataset_id: str) -> ProbeDataset | None:
+    """The probe pack of this id (a user's before Core's), or None when the id names none.
+
+    Reads that one manifest only, so a broken dataset elsewhere cannot stop a run.
+
+    Raises:
+        TypeError: When the pack's manifest is not a mapping.
+        ValueError: On a malformed manifest.
+    """
+    from chaoscypher_cli.benchmark.probe_dataset import ProbeDataset
+
+    candidates: tuple[tuple[Path, DatasetSource], ...] = (
+        (user_dataset_root(), "user"),
+        (builtin_dataset_root(), "builtin"),
+        (core_dataset_root(), "builtin"),
+    )
+    for root, source in candidates:
+        manifest = root / dataset_id / "manifest.yaml"
+        if manifest.exists():
+            dataset = _load_dataset(manifest, source=source)
+            return dataset if isinstance(dataset, ProbeDataset) else None
+    return None
+
+
 def _build_bundle(manifest: Path, *, source: DatasetSource) -> DatasetBundle:
     """Parse a manifest into a DatasetBundle (extraction + optional queries)."""
     pack_dir = manifest.parent
-    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    data = load_yaml(manifest.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         msg = f"{manifest}: manifest must be a YAML mapping"
         raise TypeError(msg)
@@ -318,6 +338,7 @@ __all__ = [
     "core_dataset_root",
     "discover_datasets",
     "load_dataset_bundle",
+    "load_probe_dataset",
     "user_benchmark_root",
     "user_dataset_root",
 ]

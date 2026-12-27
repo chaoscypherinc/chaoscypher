@@ -64,6 +64,7 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -217,6 +218,10 @@ async def _rehydrate_spec(
     (with ``cancelled_at IS NULL`` when the table has a ``cancelled_at``
     column) and re-enqueues any whose Valkey hash is missing.
 
+    Every use of the session runs in a worker thread, one at a time: thousands
+    of stranded rows are as many commits, each of which can wait for the writer
+    lock. Reading a row counts, since a commit expires every loaded row.
+
     Returns:
         ``(rehydrated, scanned)`` -- number of rows actually re-enqueued
         and total number of rows that matched the non-terminal filter.
@@ -233,12 +238,21 @@ async def _rehydrate_spec(
     if hasattr(table, "cancelled_at"):
         stmt = stmt.where(table.cancelled_at.is_(None))  # type: ignore[attr-defined]
 
-    rows = list(session.exec(stmt))
+    def read(row: Any) -> tuple[Any, Any, Any]:
+        """The row's id, status and queue task id."""
+        return tuple(getattr(row, name, None) for name in ("id", "status", "queue_task_id"))  # type: ignore[return-value]
+
+    def repoint(row: Any, new_queue_task_id: str) -> None:
+        """Give the row its new queue task and save it."""
+        spec.reset_row(row, new_queue_task_id)
+        session.maybe_commit()
+
+    rows = await asyncio.to_thread(lambda: list(session.exec(stmt)))
     rehydrated = 0
 
     for row in rows:
+        task_id, prior_status, existing_qtid = await asyncio.to_thread(read, row)
         # Fast path: if the Valkey hash is still present, skip (no duplicate).
-        existing_qtid = getattr(row, "queue_task_id", None)
         if existing_qtid is not None:
             key = f"queue:task:{existing_qtid}"
             if await queue_client.client.exists(key):
@@ -247,12 +261,12 @@ async def _rehydrate_spec(
         logger.warning(
             "queue_task_rehydrating",
             operation=spec.operation,
-            task_id=getattr(row, "id", None),
-            prior_status=getattr(row, "status", None),
+            task_id=task_id,
+            prior_status=prior_status,
             queue_task_id=existing_qtid,
         )
 
-        data, metadata = spec.build_payload(row, session)
+        data, metadata = await asyncio.to_thread(spec.build_payload, row, session)
         new_queue_task_id = await queue_client.enqueue(
             queue=queue_name,
             operation=spec.operation,
@@ -261,7 +275,6 @@ async def _rehydrate_spec(
             priority=0,
         )
 
-        spec.reset_row(row, new_queue_task_id)
         # Commit the repoint immediately, before the next row's enqueue. The
         # enqueue above already persisted a fresh Valkey task; if we deferred
         # the row mutation to a single end-of-pass commit, a crash on a later
@@ -270,7 +283,7 @@ async def _rehydrate_spec(
         # would then see this row's stale (missing) hash and re-enqueue it
         # again -> duplicate task. Per-row commit bounds the duplicate window
         # to at most the single row in flight when the crash lands.
-        session.maybe_commit()
+        await asyncio.to_thread(repoint, row, new_queue_task_id)
         rehydrated += 1
 
     return rehydrated, len(rows)

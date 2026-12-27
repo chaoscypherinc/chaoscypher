@@ -6,12 +6,13 @@
  * (`STOPPABLE_STATUSES`). `mcp_extracting` is driven by an MCP client: the
  * abort refuses it ("Source is not currently processing"), so neither the
  * Sources list menu nor the source page's header menu offers Stop / Pause
- * for it; the source page's MCP banner offers Reset / Finalize instead.
+ * for it; the source page's MCP banner offers Reset instead.
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { sourcesApi } from '../../../../services/api/sources';
 import { makeWrapper } from '../../../../test/renderWithProviders';
 import { useSourceActionMenu } from '../SourceActionMenu';
 import { SourceActionsMenu } from '../../../SourcePage/components/header/SourceActionsMenu';
@@ -29,7 +30,13 @@ function makeSource(status: string): UnifiedSource {
   };
 }
 
-function ListMenuHarness({ source }: { source: UnifiedSource }) {
+function ListMenuHarness({
+  source,
+  onRequeued = vi.fn(),
+}: {
+  source: UnifiedSource;
+  onRequeued?: (source: UnifiedSource) => void;
+}) {
   const { openMenu, menuElement } = useSourceActionMenu({
     onRowClick: vi.fn(),
     onStop: vi.fn(),
@@ -37,6 +44,7 @@ function ListMenuHarness({ source }: { source: UnifiedSource }) {
     onToggleEnabled: vi.fn(),
     onPauseSource: vi.fn(),
     onResumeSource: vi.fn(),
+    onRequeued,
   });
   return (
     <>
@@ -65,6 +73,23 @@ async function openHeaderMenu(status: string) {
   );
   await userEvent.click(screen.getByRole('button', { name: 'More actions' }));
 }
+
+describe('Re-extract from the Sources list', () => {
+  it('has the list show the new status once the source is queued', async () => {
+    const reextract = vi.spyOn(sourcesApi, 'reextractSource').mockResolvedValue({} as Source);
+    const onRequeued = vi.fn();
+    const source: UnifiedSource = { ...makeSource('committed'), stage: 'active' };
+    render(<ListMenuHarness source={source} onRequeued={onRequeued} />, { wrapper: makeWrapper() });
+
+    await userEvent.click(screen.getByRole('button', { name: 'open' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: /Re-extract/ }));
+    expect(onRequeued).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByRole('button', { name: 'Re-extract' }));
+
+    await waitFor(() => expect(onRequeued).toHaveBeenCalledWith(source));
+    expect(reextract).toHaveBeenCalledWith('doc-a');
+  });
+});
 
 describe('Stop / Pause menu items', () => {
   it.each(['pending', 'indexing', 'vision_pending', 'extracting', 'committing'])(

@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from chaoscypher_core.adapters.llm.schema.extractor import StructuredExtractor
-from chaoscypher_core.exceptions import ModelCapabilityError
+from chaoscypher_core.exceptions import InvalidSchemaError, ModelCapabilityError
 
 
 # ---------------------------------------------------------------------------
@@ -151,11 +151,12 @@ def test_extract_from_response_malformed_string_args_repaired() -> None:
     assert out == {"entities": []}
 
 
-def test_extract_from_response_falls_through_to_content() -> None:
+@pytest.mark.parametrize("arguments", ["not json at all !!!", "[1]"])
+def test_extract_from_response_falls_through_to_content(arguments: str) -> None:
     ext = _make_extractor(_FakeProvider([]))
-    # Unparseable+unrepairable string args -> fall through to content parsing.
+    # Unrepairable string args, or no object -> fall through to content parsing.
     result = {
-        "tool_calls": [{"function": {"arguments": "not json at all !!!"}}],
+        "tool_calls": [{"function": {"arguments": arguments}}],
         "content": '{"entities": [{"name": "C"}]}',
     }
     out = ext._extract_from_response(result, "ExtractStructuredData", "openai")
@@ -313,6 +314,23 @@ async def test_extract_structured_final_return_with_errors() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_schema_no_answer_can_fit_is_not_asked_for_twice() -> None:
+    provider = _FakeProvider([_tool_response({"name": "Alice"})])
+    with pytest.raises(InvalidSchemaError, match="refers to itself"):
+        await _make_extractor(provider).extract_structured(text="t", json_schema={"$ref": "#"})
+    assert len(provider.chat_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema", [{"type": "no-such-type"}, {"properties": "name"}, None])
+async def test_a_malformed_schema_costs_no_model_call(schema: Any) -> None:
+    provider = _FakeProvider([_tool_response({"name": "Alice"})])
+    with pytest.raises(InvalidSchemaError, match="is not valid"):
+        await _make_extractor(provider).extract_structured(text="t", json_schema=schema)
+    assert provider.chat_calls == []
+
+
+@pytest.mark.asyncio
 async def test_extract_structured_all_retries_exhausted_raises_runtime() -> None:
     # Every attempt raises a non-capability, non-empty error -> after retries
     # exhausted, RuntimeError is raised.
@@ -403,3 +421,168 @@ async def test_extract_structured_resolves_settings_defaults() -> None:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# ---------------------------------------------------------------------------
+# What a repair lost
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "truncated", "dropped"),
+    [
+        ('{"items": [{"name": "A"}]}', False, 0),
+        ('{"items": [{"name": "A"}, {"name": "B"', True, 1),
+        ('{"items": [{"name": "A"}, {"name" "B" oops}, {"name": "C"}, {"na', True, 2),
+    ],
+)
+async def test_the_metadata_says_what_a_repair_lost(
+    content: str, truncated: bool, dropped: int
+) -> None:
+    """A repaired truncated answer was reported as a full success."""
+    response = {"content": content, "usage": {}, "model": "m", "finish_reason": "stop"}
+    out = await _make_extractor(_FakeProvider([response]), 0).extract_structured(
+        "text", _OPEN_SCHEMA, enable_quality_check=False
+    )
+    assert out["_metadata"]["truncated"] is truncated
+    assert out["_metadata"]["items_dropped"] == dropped
+
+
+@pytest.mark.asyncio
+async def test_an_answer_the_token_limit_cut_is_reported_truncated() -> None:
+    response = {**_tool_response({"name": "A"}), "finish_reason": "length"}
+    out = await _make_extractor(_FakeProvider([response]), 0).extract_structured(
+        "text", _OPEN_SCHEMA, enable_quality_check=False
+    )
+    assert out["_metadata"]["truncated"] is True
+
+
+# ---------------------------------------------------------------------------
+# An answer that was cut off
+# ---------------------------------------------------------------------------
+
+_PEOPLE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "people": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "city": {"type": "string"}},
+                "required": ["name"],
+            },
+        }
+    },
+    "required": ["people"],
+}
+_WHOLE = '{"people": [{"name": "A", "city": "X"}, {"name": "B", "city": "Y"}]}'
+_CUT_AT_TWO = '{"people": [{"name": "A", "city": "X"}, {"name": "B", "ci'
+_CUT_AT_ONE = '{"people": [{"name": "A", "ci'
+_CUT_AND_UNFIT = '{"peo'
+
+
+def _cut_or_not(content: str) -> dict[str, Any]:
+    return {"content": content, "usage": {}, "model": "m", "finish_reason": "stop"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answers", "calls", "names", "truncated", "dropped"),
+    [
+        pytest.param([_CUT_AT_TWO, _WHOLE], 2, ["A", "B"], False, 0, id="first"),
+        pytest.param(["no", _CUT_AT_TWO, _WHOLE], 3, ["A", "B"], False, 0, id="middle"),
+        pytest.param(["no", "no", _CUT_AT_TWO], 3, ["A", "B"], True, 1, id="last"),
+        pytest.param([_CUT_AT_TWO, "no", "no"], 3, ["A", "B"], True, 1, id="then-none"),
+        pytest.param([_CUT_AT_TWO, "{}", "{}"], 3, ["A", "B"], True, 1, id="then-unfit"),
+        # A second cut answer that is no fuller ends it: more tries would be cut as well.
+        pytest.param([_CUT_AT_TWO, _CUT_AT_TWO], 2, ["A", "B"], True, 1, id="cut-again"),
+        pytest.param([_CUT_AT_TWO, _CUT_AT_ONE], 2, ["A", "B"], True, 1, id="cut-sooner"),
+        pytest.param([_CUT_AT_TWO, _CUT_AND_UNFIT], 2, ["A", "B"], True, 1, id="cut-unfit"),
+        pytest.param([_CUT_AT_ONE, _CUT_AT_TWO, _WHOLE], 3, ["A", "B"], False, 0, id="cut-later"),
+        # A whole answer wins unless the cut one held more.
+        pytest.param([_CUT_AT_TWO, '{"people": []}'], 2, ["A", "B"], True, 1, id="whole-empty"),
+        pytest.param(
+            [_CUT_AT_TWO, '{"people": [{"name": "A", "city": "X"}]}'],
+            2,
+            ["A", "B"],
+            True,
+            1,
+            id="whole-shorter",
+        ),
+        pytest.param(
+            [_CUT_AT_TWO, '{"people": [{"name": "A", "city": "X"}, {"name": "C"}]}'],
+            2,
+            ["A", "C"],
+            False,
+            0,
+            id="whole-as-full",
+        ),
+    ],
+)
+async def test_a_cut_answer_is_asked_for_again_while_tries_are_left(
+    answers: list[str], calls: int, names: list[str], truncated: bool, dropped: int
+) -> None:
+    provider = _FakeProvider([_cut_or_not(answer) for answer in answers])
+    out = await _make_extractor(provider, 2).extract_structured("text", _PEOPLE_SCHEMA)
+    assert len(provider.chat_calls) == calls
+    assert [person["name"] for person in out["people"]] == names
+    metadata = out["_metadata"]
+    assert (metadata["success"], metadata["truncated"]) == (True, truncated)
+    assert metadata["items_dropped"] == dropped
+    assert metadata["validation_errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_cut_answers_that_never_fit_the_schema_cost_two_calls() -> None:
+    provider = _FakeProvider([_cut_or_not(_CUT_AND_UNFIT)])
+    out = await _make_extractor(provider, 3).extract_structured("text", _PEOPLE_SCHEMA)
+    assert len(provider.chat_calls) == 2
+    assert (out["_metadata"]["success"], out["_metadata"]["truncated"]) == (False, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ['{"entities": [{"na', "no"])
+async def test_an_answer_sent_back_for_quality_and_returned_says_what_was_wrong(last: str) -> None:
+    sent_back = '{"entities": [{"name": "A"}]}'
+    provider = _FakeProvider([_cut_or_not(sent_back), _cut_or_not(last)])
+    out = await _make_extractor(provider, 1).extract_structured("text", _OPEN_SCHEMA)
+    assert out["entities"] == [{"name": "A"}]
+    assert out["_metadata"]["truncated"] is False
+    assert out["_metadata"]["validation_errors"] == [
+        "Entity 'A' has empty description",
+        "Entity 'A' missing 'type' field",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_cut_answer_asks_for_every_item() -> None:
+    """It asked for the most important ones only: a shorter answer that said nothing was lost."""
+    provider = _FakeProvider([_cut_or_not("{"), _cut_or_not(_CUT_AT_TWO), _cut_or_not(_WHOLE)])
+    await _make_extractor(provider, 2).extract_structured("text", _PEOPLE_SCHEMA)
+    assert len(provider.chat_calls) == 3
+    for call in provider.chat_calls[1:]:
+        asked = call["messages"][-1]["content"]
+        assert asked.count("incomplete/truncated") == 1
+        assert "every item" in asked
+        assert "MOST IMPORTANT" not in asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _cut_or_not('{"people": [{"name": "A"},'),
+        _cut_or_not('{"people": [{"name": "A"}], "ci'),
+        {**_tool_response({"people": [{"name": "A"}]}), "finish_reason": "length"},
+    ],
+)
+async def test_a_cut_that_shows_no_half_written_item_leaves_the_count_unknown(
+    response: dict[str, Any],
+) -> None:
+    out = await _make_extractor(_FakeProvider([response]), 0).extract_structured(
+        "text", _PEOPLE_SCHEMA
+    )
+    assert out["people"] == [{"name": "A"}]
+    assert out["_metadata"]["truncated"] is True
+    assert out["_metadata"]["items_dropped"] is None

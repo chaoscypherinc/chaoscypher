@@ -17,6 +17,7 @@ import contextlib
 import io
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,6 +35,7 @@ import structlog
 from chaoscypher_core.adapters.embedding.vectors import fit_provider_vector
 from chaoscypher_core.models import BatchEmbedResult, EmbedResult
 from chaoscypher_core.ports.embedding import EmbeddingHealthStatus
+from chaoscypher_core.utils.hub_kernels import disable_hub_kernels
 
 
 logger = structlog.get_logger(__name__)
@@ -112,6 +114,7 @@ class LocalEmbeddingProvider:
         self.cache_dir = cache_dir
         self._model: Any = None
         self._model_loaded: bool = False
+        self._load_lock = threading.Lock()
 
     @property
     def provider_type(self) -> str:
@@ -137,35 +140,45 @@ class LocalEmbeddingProvider:
         )
 
     def _ensure_model(self) -> Any:
-        """Load model if not already loaded (lazy initialization).
+        """The model, loaded on the first call (lazy initialization).
+
+        Each embed call runs in a thread of its own, so the first ones of a
+        cold process meet here: one loads, the others wait for it.
 
         Returns:
             Loaded SentenceTransformer model instance.
 
         """
         if not self._model_loaded:
-            from sentence_transformers import SentenceTransformer
-
-            _suppress_third_party_noise()
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            t0 = time.perf_counter()
-            # Redirect stderr to suppress tqdm "Loading weights" bar from
-            # safetensors — it passes disable=False explicitly, ignoring
-            # TQDM_DISABLE.  Real errors still raise exceptions.
-            with contextlib.redirect_stderr(io.StringIO()):
-                self._model = SentenceTransformer(
-                    self.model_name,
-                    cache_folder=str(self.cache_dir),
-                )
-            elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            self._model_loaded = True
-            logger.info(
-                "embedding_model_loaded",
-                model=self.model_name,
-                load_time_ms=elapsed_ms,
-                cache_dir=str(self.cache_dir),
-            )
+            with self._load_lock:
+                if not self._model_loaded:
+                    self._load_model()
         return self._model
+
+    def _load_model(self) -> None:
+        """Construct the SentenceTransformer (call with ``_load_lock`` held)."""
+        from sentence_transformers import SentenceTransformer
+
+        _suppress_third_party_noise()
+        disable_hub_kernels()
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        t0 = time.perf_counter()
+        # Redirect stderr to suppress tqdm "Loading weights" bar from
+        # safetensors — it passes disable=False explicitly, ignoring
+        # TQDM_DISABLE.  Real errors still raise exceptions.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self._model = SentenceTransformer(
+                self.model_name,
+                cache_folder=str(self.cache_dir),
+            )
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        self._model_loaded = True
+        logger.info(
+            "embedding_model_loaded",
+            model=self.model_name,
+            load_time_ms=elapsed_ms,
+            cache_dir=str(self.cache_dir),
+        )
 
     async def embed(self, text: str) -> EmbedResult:
         """Embed a single text string.
@@ -259,6 +272,7 @@ class LocalEmbeddingProvider:
             from sentence_transformers import SentenceTransformer
 
             _suppress_third_party_noise()
+            disable_hub_kernels()
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             t0 = time.perf_counter()
             with contextlib.redirect_stderr(io.StringIO()):

@@ -29,12 +29,17 @@ from chaoscypher_core.operations.importing.confirmation_gate import (
     proposal_from_detection,
 )
 from chaoscypher_core.services.events import event_bus
+from chaoscypher_core.services.graph.management.source import (
+    remove_chunk_vectors,
+    source_chunk_ids,
+)
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     chosen_packs_of,
     pack_columns,
 )
 from chaoscypher_core.services.sources.labels import apply_source_labels
 from chaoscypher_core.services.sources.management.re_extraction import force_re_extract
+from chaoscypher_core.utils.pagination import page_info
 from chaoscypher_cortex.features.sources.mappers import (
     attach_quality_scores,
 )
@@ -610,13 +615,13 @@ class SourceService:
         - ``committed``: atomically resets graph artifacts + source state via
           ``force_re_extract`` then queues extraction.
 
-        The ``packs`` (or ``domain`` as one element) are always forwarded as
-        the forced packs so auto-detection is bypassed.
+        The ``packs`` (or ``domain`` as one element) are forced, so detection is
+        skipped, except for the domain ``__auto__``, which asks for it.
 
         Args:
             source_id: Source file ID.
             domain: One pack to use (e.g. ``"medical"``), the single-element
-                form of ``packs``.
+                form of ``packs``; ``__auto__`` detects.
             packs: The packs to use (``[]`` the floor alone).
             analysis_depth: ``quick`` or ``full`` (default).
             content_filtering: Enable chunk content-filtering.
@@ -701,10 +706,10 @@ class SourceService:
                 {"id": t["id"], "name": t["name"], "color": t.get("color")} for t in source_tags
             ]
 
-        domain_icons = build_domain_icon_map(self.database_name)
+        domain_icons = build_domain_icon_map(self.settings, self.database_name)
         enrich_domain_icons(sources, domain_icons)
 
-        fingerprint_map = build_domain_fingerprint_map(self.database_name)
+        fingerprint_map = build_domain_fingerprint_map(self.settings, self.database_name)
         enrich_domain_changed(sources, fingerprint_map)
 
         return {"sources": sources, "total": result.get("total", 0)}
@@ -754,17 +759,18 @@ class SourceService:
 
         Built from the engine settings for this refresh alone, and closed after
         it (``owned``); no settings, or a provider that cannot be built, is the
-        refresh's logged non-fatal failure.
+        refresh's logged non-fatal failure. None with vector search off: the
+        refresh then re-indexes the stale nodes for keywords only.
         """
-        from chaoscypher_core.adapters.embedding import create_embedding_provider
+        from chaoscypher_core.adapters.embedding import embedding_provider_for
         from chaoscypher_core.services.graph.management.release import LazyEmbedder
 
-        def build() -> EmbeddingProviderProtocol:
+        def build() -> EmbeddingProviderProtocol | None:
             settings = self._engine_settings()
             if settings is None:
                 msg = "no engine settings to build an embedding provider from"
                 raise ValueError(msg)
-            return create_embedding_provider(settings)
+            return embedding_provider_for(settings)
 
         return LazyEmbedder(build=build, owned=True)
 
@@ -820,24 +826,7 @@ class SourceService:
             embedder=self._release_embedder(),
             search=self.search_repository,
         )
-        result = deletion.deleted
-
-        # Clean up rendered vision images
-        if result:
-            import shutil
-            from pathlib import Path
-
-            images_dir = (
-                Path(str(self.settings.data_dir))
-                / "databases"
-                / self.database_name
-                / "images"
-                / source_id
-            )
-            if images_dir.exists():
-                shutil.rmtree(images_dir)
-
-        return result
+        return deletion.deleted
 
     # ================================
     # Chunk Operations
@@ -861,8 +850,8 @@ class SourceService:
         """Get a single chunk by ID."""
         return self.engine_service.get_chunk(chunk_id)
 
-    def get_chunks_by_ids(self, chunk_ids: list[str]) -> list[dict[str, Any]]:
-        """Fetch multiple small chunks by ID.
+    def get_chunks_by_ids(self, source_id: str, chunk_ids: list[str]) -> list[dict[str, Any]]:
+        """Fetch multiple small chunks of one source by ID (another source's are left out).
 
         Used by ChunkSourceDataPanel (per-chunk rerun feature) to display
         the raw chunk text for an extraction task's grouped
@@ -873,6 +862,7 @@ class SourceService:
         chunks: list[dict[str, Any]] = self.storage_adapter.get_chunks_by_ids(
             chunk_ids=chunk_ids,
             database_name=self.storage_adapter.database_name,
+            source_id=source_id,
         )
         return chunks
 
@@ -965,7 +955,9 @@ class SourceService:
 
     def get_source_stats(self, source_id: str) -> dict[str, Any]:
         """Get statistics for a source."""
-        return self.engine_service.get_source_stats(source_id)
+        return self.engine_service.get_source_stats(
+            source_id, top_cited_entities_limit=self.settings.quality.top_cited_entities_limit
+        )
 
     # ================================
     # Extraction Status & Control
@@ -978,7 +970,8 @@ class SourceService:
             source_id: Source file ID.
 
         Returns:
-            Extraction progress dict with job status, chunk counts, and timing.
+            Extraction progress dict with job status, chunk counts, and the
+            chunk being read now.
 
         Raises:
             ValueError: If source not found.
@@ -1081,19 +1074,12 @@ class SourceService:
         already succeeded, so a dispatch failure is logged, not raised.
         """
         from chaoscypher_core.operations.extraction.extraction_finalizer import (
-            trigger_next_waiting_extraction,
+            dispatch_next_waiting_extraction,
         )
 
-        try:
-            await trigger_next_waiting_extraction(
-                self.storage_adapter, self.database_name, self.settings
-            )
-        except Exception as exc:
-            logger.warning(
-                "trigger_next_waiting_extraction_failed",
-                error_type=type(exc).__name__,
-                error_message=str(exc),
-            )
+        await dispatch_next_waiting_extraction(
+            self.storage_adapter, self.database_name, self.settings
+        )
 
     async def abort_processing(self, source_id: str) -> None:
         """Abort all in-progress processing for a source.
@@ -1266,7 +1252,7 @@ class SourceService:
             # paginating; keep the legacy semantics intact.
             all_entities = adapter.list_source_entities(source_id, self.database_name)
             total = len(all_entities)
-            attach_quality_scores(all_entities, source_metadata, self.database_name)
+            attach_quality_scores(all_entities, source_metadata, self.settings, self.database_name)
             reverse = sort_order != "asc"
             all_entities.sort(key=lambda e: e.get("quality_score", 0), reverse=reverse)
             start_idx = (page - 1) * effective_per_page
@@ -1283,20 +1269,11 @@ class SourceService:
             )
             page_entities = slice_result["entities"]
             total = slice_result["total"]
-            attach_quality_scores(page_entities, source_metadata, self.database_name)
-
-        total_pages = (total + effective_per_page - 1) // effective_per_page if total > 0 else 1
+            attach_quality_scores(page_entities, source_metadata, self.settings, self.database_name)
 
         return {
             "entities": page_entities,
-            "pagination": {
-                "page": page,
-                "page_size": effective_per_page,
-                "total": total,
-                "total_pages": total_pages,
-                "has_next": page < total_pages,
-                "has_prev": page > 1,
-            },
+            "pagination": page_info(total=total, page=page, page_size=effective_per_page),
         }
 
     def get_relationships(
@@ -1342,19 +1319,12 @@ class SourceService:
             per_page=effective_per_page,
         )
         page_relationships = slice_result["relationships"]
-        total = slice_result["total"]
-        total_pages = (total + effective_per_page - 1) // effective_per_page if total > 0 else 1
 
         return {
             "relationships": page_relationships,
-            "pagination": {
-                "page": page,
-                "page_size": effective_per_page,
-                "total": total,
-                "total_pages": total_pages,
-                "has_next": page < total_pages,
-                "has_prev": page > 1,
-            },
+            "pagination": page_info(
+                total=slice_result["total"], page=page, page_size=effective_per_page
+            ),
         }
 
     def get_llm_metrics(self, source_id: str) -> dict[str, Any]:
@@ -1449,7 +1419,6 @@ class SourceService:
             success=success,
         )
 
-        total_pages = (total + effective_per_page - 1) // effective_per_page if total > 0 else 1
         offset = (page - 1) * effective_per_page
 
         calls = adapter.list_llm_call_metrics(
@@ -1462,14 +1431,7 @@ class SourceService:
 
         return {
             "calls": calls,
-            "pagination": {
-                "page": page,
-                "page_size": effective_per_page,
-                "total": total,
-                "total_pages": total_pages,
-                "has_next": page < total_pages,
-                "has_prev": page > 1,
-            },
+            "pagination": page_info(total=total, page=page, page_size=effective_per_page),
         }
 
     # ================================
@@ -2122,6 +2084,14 @@ class SourceService:
         extra_metadata: dict[str, Any] = {"triggered_by": "manual_retry"}
 
         if new_status == SourceStatus.PENDING:
+            # The re-index replaces the chunks: the old ones' vectors go now, while
+            # their ids can still be read.
+            if self.search_repository is not None:
+                remove_chunk_vectors(
+                    self.search_repository,
+                    source_id,
+                    source_chunk_ids(self.storage_adapter, source_id, self._engine_settings()),
+                )
             await queue_utils.queue_import_indexing(
                 file_id=source_id,
                 file_info=file_info,
@@ -2214,14 +2184,7 @@ class SourceService:
 
         return {
             "templates": result["data"],
-            "pagination": {
-                "page": result["pagination"]["page"],
-                "page_size": result["pagination"]["page_size"],
-                "total": result["pagination"]["total"],
-                "total_pages": result["pagination"]["total_pages"],
-                "has_next": result["pagination"]["has_next"],
-                "has_prev": result["pagination"]["has_prev"],
-            },
+            "pagination": result["pagination"],
         }
 
     # ================================

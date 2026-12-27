@@ -67,6 +67,7 @@ from chaoscypher_core.services.sources.engine.extraction.domains.core_types impo
     CORE_TYPES,
     NOT_RESCUE_KEYWORDS,
     core_type_of,
+    name_key,
     split_qualified_type,
     subtype_key,
 )
@@ -114,16 +115,17 @@ TIERS: tuple[str, ...] = (
 DROPPING_TIERS = frozenset({"junk", "absorbed"})
 """Tiers that decide the record is no entity (it is dropped, or absorbed into another's property)."""
 
-_UNTYPED = frozenset({"", UNKNOWN_ENTITY_TYPE.lower()})
-"""Written types (lowercase) that state no type: the parser's placeholder for an empty column."""
-
 KeywordEntry = tuple[str, str | None, tuple[str, ...]]
 """One rescue keyword list: ``(core type, subtype key or None, keywords)``."""
 
 
-def _key(name: str) -> str:
-    """A written type name as the tables key it: lowercase, ``_`` as a space, spaces collapsed."""
-    return " ".join(name.replace("_", " ").strip().lower().split())
+def is_untyped(written: str | None) -> bool:
+    """Whether a written type states no type: nothing, or the parser's placeholder in any case.
+
+    The one reading of the placeholder: the rescue's, a merge's
+    (``EntityProcessor.merge_entities``) and the normalizer's.
+    """
+    return name_key(written or "") in ("", UNKNOWN_ENTITY_TYPE.lower())
 
 
 def _rescue_words(words: Iterable[Any]) -> tuple[str, ...]:
@@ -205,7 +207,7 @@ class TypeVocabulary:
         """The vocabulary of a ``DomainStack``: the core types, its packs' subtypes, aliases and keywords, the floor's keywords."""
         subtypes: dict[str, tuple[str, str]] = {}
         for spec in stack.subtypes():
-            subtypes.setdefault(_key(spec.name), (spec.of, spec.key))
+            subtypes.setdefault(name_key(spec.name), (spec.of, spec.key))
         aliases: dict[str, str] = {}
         pack_keywords: list[KeywordEntry] = []
         for pack in stack.packs:
@@ -247,7 +249,7 @@ class TypeVocabulary:
             for spec in specs:
                 of, key, label = getattr(spec, "of", None), getattr(spec, "key", None), spec.name
                 if isinstance(of, str) and isinstance(key, str) and isinstance(label, str):
-                    subtypes.setdefault(_key(label), (of, key))
+                    subtypes.setdefault(name_key(label), (of, key))
         return cls(
             packs=(name,) if is_pack and isinstance(name, str) else (),
             subtypes=subtypes,
@@ -320,13 +322,13 @@ class TypeVocabulary:
         Tiers 1 and 3 of the module docstring (no keyword is read).
         """
         name = (written or "").strip()
-        key = _key(name)
-        if key in _UNTYPED:
+        key = name_key(name)
+        if is_untyped(name):
             return None
         target = self.aliases.get(name)
         if target is None:
-            target = next((t for a, t in self.aliases.items() if _key(a) == key), None)
-        if target is not None and _key(target) != key:
+            target = next((t for a, t in self.aliases.items() if name_key(a) == key), None)
+        if target is not None and name_key(target) != key:
             found = self._lookup(target)
             if found is not None:
                 core, subtype = found
@@ -346,13 +348,13 @@ class TypeVocabulary:
         not offer is the written core type, ``unplaced``.
         """
         listed = {t.lower(): t for t in self.types}
-        if _key(name) in listed:
-            return Rescue("listed", listed[_key(name)])
+        if name_key(name) in listed:
+            return Rescue("listed", listed[name_key(name)])
         split = split_qualified_type(name)
         if split is None or split[0] not in self.types:
             return None
         core, slug = split
-        offered = self.subtypes.get(_key(slug))
+        offered = self.subtypes.get(name_key(slug))
         if offered is not None and offered[0] in self.types:
             return Rescue("subtyped", *offered)
         return Rescue("unplaced_subtype", core, unplaced=True)
@@ -375,7 +377,7 @@ class TypeVocabulary:
     def _lookup(self, name: str) -> tuple[str, str | None] | None:
         """The list, then the mapping table (``core_type_of``'s one precedence), then the packs' own subtypes."""
         listed = {t.lower(): t for t in self.types}
-        key = _key(name)
+        key = name_key(name)
         if key in listed:
             return listed[key], None
         try:
@@ -391,7 +393,7 @@ class TypeVocabulary:
     ) -> tuple[str, str | None] | None:
         """The first entry whose keyword the description writes, or the written name is, holds or is held in."""
         name = (written or "").strip()
-        typed = _key(name) not in _UNTYPED
+        typed = not is_untyped(name)
         text = description or ""
         for core, subtype, words in entries:
             if core not in self.types:
@@ -562,24 +564,23 @@ def set_subtype(entity: dict[str, Any], subtype: str | None) -> None:
 
 
 def committed_type(
-    record: Mapping[str, Any], packs: Iterable[str] = ()
+    record: Mapping[str, Any], vocabulary: TypeVocabulary = FLOOR_TYPE_VOCABULARY
 ) -> tuple[str, str | None] | None:
     """The core type and pack subtype a record is committed under (``entity_type``, ``entity_subtype``).
 
     The one reading the commit makes (the template suggestions, the template
     matcher and the stored node, spec 2026-10-07 § 6): a record typed with a
-    core type keeps it; any other written type is read through the floor's
-    vocabulary (the mapping table, so an old ``Character`` is
-    ``Person``/``character``), with ``packs`` (the packs the record's source
-    was extracted with, in stack order) reading their pack-qualified rows
-    first (``core_types.core_type_of``'s one precedence). The record's own
-    ``entity_subtype`` wins over the table's. None when no core type answers
-    (no template; the matcher's fallback). A written ``Core/subtype`` is read
-    by :meth:`TypeVocabulary.place` like every other: this vocabulary offers
-    no pack subtype, so one the per-chunk rescue did not already place is
-    its written core type (:func:`core_typed` flags it ``unplaced_type``).
+    core type keeps it; any other written type is read through
+    ``vocabulary`` (:meth:`TypeVocabulary.place`), by default the floor's
+    (the mapping table, so an old ``Character`` is ``Person``/``character``).
+    The record's own ``entity_subtype`` wins over the table's. None when no
+    core type answers (no template; the matcher's fallback). The floor's
+    vocabulary offers no pack subtype, so a written ``Core/subtype`` the
+    per-chunk rescue did not already place is its written core type
+    (:func:`core_typed` flags it ``unplaced_type``); a vocabulary with the
+    packs' subtypes (the ccx import's) places it.
     """
-    decision = _commit_decision(record, packs)
+    decision = vocabulary.place(str(record.get("type") or ""))
     if decision is None or decision.core is None:
         return None
     properties = record.get("properties")
@@ -590,19 +591,14 @@ def committed_type(
     return decision.core, subtype_key(subtype) if subtype else None
 
 
-def _commit_decision(record: Mapping[str, Any], packs: Iterable[str]) -> Rescue | None:
-    """:meth:`TypeVocabulary.place` of ``record``'s written type, with ``packs``' qualified rows."""
-    names = tuple(packs)
-    vocabulary = TypeVocabulary(packs=names) if names else FLOOR_TYPE_VOCABULARY
-    return vocabulary.place(str(record.get("type") or ""))
-
-
-def core_typed(record: Mapping[str, Any], packs: Iterable[str] = ()) -> dict[str, Any]:
+def core_typed(
+    record: Mapping[str, Any], vocabulary: TypeVocabulary = FLOOR_TYPE_VOCABULARY
+) -> dict[str, Any]:
     """``record`` (``type``, ``properties``) on the core vocabulary: the one placing of a stored node's type.
 
     What a node is stored under, wherever it is written (the commit, the ccx
     import of a bundle from before the core types): the written ``type`` read
-    by :func:`committed_type` (with ``packs``) becomes its core type, the
+    by :func:`committed_type` (with ``vocabulary``) becomes its core type, the
     table's subtype set under ``properties.entity_subtype`` when the record
     carries none (:func:`set_subtype`); a type no core type answers is kept
     as ``Concept`` flagged ``unplaced_type`` with the written type under
@@ -618,12 +614,12 @@ def core_typed(record: Mapping[str, Any], packs: Iterable[str] = ()) -> dict[str
     properties = dict(stored) if isinstance(stored, Mapping) else {}
     if not written:
         return dict(record) if stored is None else {**record, "properties": properties}
-    decision = _commit_decision(record, packs)
+    decision = vocabulary.place(written)
     if decision is None or decision.core is None:
         return flag_unplaced_type({**record, "properties": properties})
     if decision.unplaced:
         return flag_unplaced_type({**record, "properties": properties}, core=decision.core)
-    typed = committed_type(record, packs)
+    typed = committed_type(record, vocabulary)
     core, subtype = typed if typed is not None else (decision.core, None)
     placed: dict[str, Any] = {**record, "type": core, "properties": properties}
     set_subtype(placed, subtype)
@@ -1036,9 +1032,8 @@ def _try_absorb_as_property(
             _apply_property(connected, property_name, entity_name)
             logger.debug(
                 "type_rescue_property_absorbed",
-                entity_name=entity_name,
+                entity_index=entity_idx,
                 entity_type=entity_type,
-                target_name=connected.get("name"),
                 property_name=property_name,
                 method="relationship",
             )
@@ -1057,9 +1052,8 @@ def _try_absorb_as_property(
                 _apply_property(candidate, property_name, entity_name)
                 logger.debug(
                     "type_rescue_property_absorbed",
-                    entity_name=entity_name,
+                    entity_index=entity_idx,
                     entity_type=entity_type,
-                    target_name=candidate.get("name"),
                     property_name=property_name,
                     method="proximity",
                 )
@@ -1086,29 +1080,6 @@ def _apply_property(entity: dict[str, Any], property_name: str, value: str) -> N
         entity["properties"][property_name] = value
 
 
-def _try_remap_type(
-    entity: dict[str, Any],
-    entity_type: str,
-    normalization_rules: dict[str, list[str]],
-    valid_types: set[str],
-) -> str | None:
-    """The keyword tiers alone (:meth:`TypeVocabulary.keyword_type`) over ``normalization_rules``.
-
-    Args:
-        entity: The entity dict (its ``description`` is read).
-        entity_type: The written type.
-        normalization_rules: Target type -> keywords.
-        valid_types: The types a target must be one of.
-
-    Returns:
-        The target type, or None.
-    """
-    vocabulary = TypeVocabulary.from_config(
-        None, types=valid_types or CORE_TYPES, keywords=normalization_rules
-    )
-    return vocabulary.keyword_type(entity_type, entity.get("description"))
-
-
 __all__: list[str] = [
     "DROPPING_TIERS",
     "FLOOR_TYPE_VOCABULARY",
@@ -1123,6 +1094,7 @@ __all__: list[str] = [
     "domain_type_aliases",
     "flag_unplaced_type",
     "has_phrase",
+    "is_untyped",
     "rescue_invalid_entity_types",
     "rescue_type",
     "set_subtype",

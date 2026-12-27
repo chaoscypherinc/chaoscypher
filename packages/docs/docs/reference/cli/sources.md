@@ -77,6 +77,7 @@ chaoscypher source add document.pdf --database research
 | `--resume` | `-r` | Interactive picker for resuming pending files |
 | `--site` | | Import every page of the docs site at the one URL given, as one site. See [Import a Docs Site](#import-a-docs-site). |
 | `--yes` | | With `--site`: import without asking, once it has shown what it found. |
+| `--exclude URL` | | With `--site`: leave this page out (repeatable, the page's full address); a refresh keeps it out too. Without `--site` it is a usage error. |
 | `--tag TAG` | | Tag the document; repeat for several. Follows the [tag rule](../../user-guide/sources.md#tags); a refused tag prints the rule's message and nothing is added. With `--skip-duplicates`, a document already there (the same content) gets the tags added to its own; without it, adding the same file again creates a second document carrying only the new tags. With `--site`, every page carries them, including pages a later `source site refresh` finds; re-adding an imported site with `--tag` adds the tags to all its pages. |
 | `--summary TEXT` | | The document's one-line summary, used instead of a model-written one; with `--skip-duplicates` it replaces the summary of a document already there. Refused with `--site` (`Error: a site's pages do not share one summary`). |
 
@@ -260,6 +261,7 @@ chaoscypher source add doc1.pdf doc2.pdf doc3.pdf
 ```bash
 chaoscypher source add https://docs.example.com --site
 chaoscypher source add https://docs.example.com/guide/ --site --yes --quick
+chaoscypher source add https://docs.example.com --site --exclude https://docs.example.com/blog  # every page but this one
 ```
 
 ```
@@ -286,7 +288,7 @@ chaoscypher source site delete "Example Docs" --delete-pages  # deletes its page
 
 `source site refresh` fetches every page again: unchanged pages are left alone, changed pages are re-imported in place, new pages are added, and pages the site no longer lists are marked gone (never deleted). New and changed pages run with the choices the site was imported with; `--quick`/`--full` and `--skip-extract`/`--extract` override that one choice for this check when passed. A refresh resumes an import or check that was cut off part-way, from where it stopped. It refuses while an import or check of the site is still under way (one whose process was killed stops counting after the operations worker's timeout); so does `source site delete`.
 
-The site remembers the pages it leaves out (the ones unticked at import in the web UI, and the pages deleted from the site since, with `source delete` or elsewhere): every refresh keeps them out, and `source site show` lists them. `--exclude URL` (repeatable, each a page's full address on the site; anything else is refused) replaces that list from this refresh on; `--include-all` empties it, so every page comes back. A refresh that brings pages back names them ("Bringing back 2 pages: …"; deleted pages are imported again). A page the site gains later is still added. See [Pages left out](../../user-guide/site-import.md#pages-left-out).
+The site remembers the pages it leaves out (the ones unticked at import in the web UI or passed to `source add --site --exclude`, and the pages deleted from the site since, with `source delete` or elsewhere): every refresh keeps them out, and `source site show` lists them. `--exclude URL` (repeatable, each a page's full address on the site; anything else is refused) replaces that list from this refresh on; `--include-all` empties it, so every page comes back. A refresh that brings pages back names them ("Bringing back 2 pages: …"; deleted pages are imported again). A page the site gains later is still added. See [Pages left out](../../user-guide/site-import.md#pages-left-out).
 
 ```
 Checking Example Docs for updates.
@@ -725,7 +727,7 @@ chaoscypher source rebuild-search
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--database DATABASE` | `-d` | Database name (default: the current database) |
-| `--embed-missing` | | Embed only the chunks and nodes that have no vector yet (written while vector search was off), and nothing else. Templates created then stay without a vector. Refused while vector search is off, and after an embedding model change (run the command without it first). |
+| `--embed-missing` | | Embed only the chunks, nodes and templates that have no vector yet (written while vector search was off), and nothing else. Refused while vector search is off, and after an embedding model change (run the command without it first). |
 
 ### Sample Output
 
@@ -752,7 +754,7 @@ Search indexes rebuilt successfully.
   Chunks indexed: 3400
 ```
 
-After a period with vector search off, `--embed-missing` gives the chunks and nodes written then their vectors:
+After a period with vector search off, `--embed-missing` gives the chunks, nodes and templates written then their vectors:
 
 ```bash
 chaoscypher source rebuild-search --embed-missing
@@ -762,7 +764,10 @@ chaoscypher source rebuild-search --embed-missing
 Embedding what has no vector yet...
   Chunks embedded: 2
   Nodes embedded: 1
+  Templates embedded: 6
 ```
+
+A text longer than the embedding model may read gets no vector. The command names each one, with its length and the reason, and embeds the rest. Search finds such a text by its words, not by meaning.
 
 On failure, the command prints `Rebuild failed: <message>` and exits non-zero.
 

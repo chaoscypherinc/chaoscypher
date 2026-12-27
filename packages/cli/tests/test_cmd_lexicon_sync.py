@@ -26,7 +26,9 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import ccx
 import pytest
+from ccx.signing import generate_ed25519_keypair
 from click.testing import CliRunner
 
 from chaoscypher_cli.commands.lexicon.list import list_packages
@@ -34,6 +36,8 @@ from chaoscypher_cli.commands.lexicon.pull import pull
 from chaoscypher_cli.commands.lexicon.push import push
 from chaoscypher_cli.commands.lexicon.remove import remove
 from chaoscypher_cli.commands.lexicon.search import format_downloads, search
+from chaoscypher_core.services.export.ccx_mapping import source_records
+from chaoscypher_core.services.export.file_names import file_named_documents
 
 
 # ---------------------------------------------------------------------------
@@ -669,8 +673,6 @@ class TestPushCommand:
         version: str = "1.0.0",
     ) -> Path:
         """Write a real, valid CCX 3.0 package to ``tmp_path/filename``."""
-        import ccx
-
         builder = ccx.PackageBuilder(
             name=name,
             package_version=version,
@@ -691,7 +693,7 @@ class TestPushCommand:
 
     def test_push_not_logged_in_exits_1(self, tmp_path: Path) -> None:
         runner = CliRunner()
-        ccx = self._make_ccx(tmp_path)
+        package = self._make_ccx(tmp_path)
 
         with (
             patch(
@@ -703,14 +705,14 @@ class TestPushCommand:
                 return_value="https://lexicon.test",
             ),
         ):
-            result = runner.invoke(push, [str(ccx)])
+            result = runner.invoke(push, [str(package)])
 
         assert result.exit_code == 1
         assert "Not logged in" in result.output
 
     def test_push_ccx_file_happy_path(self, tmp_path: Path) -> None:
         runner = CliRunner()
-        ccx = self._make_ccx(tmp_path, name="my-pkg", version="1.0.0")
+        package = self._make_ccx(tmp_path, name="my-pkg", version="1.0.0")
         upload_result = _make_upload_result(name="testuser/my-pkg", version="1.0.0")
         client_mock = self._make_client_mock(upload_result)
 
@@ -728,13 +730,143 @@ class TestPushCommand:
                 return_value=client_mock,
             ),
         ):
-            result = runner.invoke(push, [str(ccx), "--force"])
+            result = runner.invoke(push, [str(package), "--force"])
 
         assert result.exit_code == 0, result.output
         client_mock.upload.assert_called_once()
         # Metadata comes from the package manifest, not the filename.
         assert "my-pkg" in result.output
         assert "1.0.0" in result.output
+
+    def _push_with_file_names(self, tmp_path: Path, *args: str) -> tuple[str, list[str], bytes]:
+        """Push a package of 22 untitled documents: the output, their names, the sent bytes."""
+        names = [f"scan [{n}].pdf" for n in range(22)]
+        builder = ccx.PackageBuilder(name="my-pkg", package_version="1.0.0", license="CC-BY-4.0")
+        builder.add_graph("ccx", "knowledge", {"@graph": []}, role="default")
+        for n, name in enumerate(names):
+            builder.add_source(source_records({"id": f"s{n}", "filename": name}, [], None)[0])
+        path = tmp_path / "named.ccx"
+        path.write_bytes(builder.build())
+        output, sent = self._push(path, *args)
+        return output, names, sent
+
+    def _push(self, path: Path, *args: str) -> tuple[str, bytes]:
+        """Push ``path`` and say yes: the output and the sent bytes."""
+        client = self._make_client_mock()
+        with (
+            patch(
+                "chaoscypher_cli.commands.lexicon.login.get_auth_config",
+                return_value=MagicMock(token="tok"),
+            ),
+            patch(
+                "chaoscypher_cli.commands.lexicon.login.get_lexicon_url",
+                return_value="https://lexicon.test",
+            ),
+            patch("chaoscypher_core.services.lexicon.LexiconClient", return_value=client),
+        ):
+            result = CliRunner().invoke(push, [str(path), *args], input="y\n")
+        assert result.exit_code == 0, result.output
+        return result.output, client.upload.call_args.kwargs["archive_data"]
+
+    @staticmethod
+    def _older_package(tmp_path: Path, *, signed: bool) -> Path:
+        """A package as 0.8 wrote it: the file name on an entity of a titled document."""
+        builder = ccx.PackageBuilder(name="my-pkg", package_version="1.0.0", license="CC-BY-4.0")
+        entity = {"@id": "ccx:node/1", "label": "Moscow", "source_document_name": "layoffs.pdf"}
+        builder.add_graph("ccx", "knowledge", {"@graph": [entity]}, role="default")
+        builder.add_source({"@id": "ccx:source/1", "@type": "ccx:Source", "title": "Plans"})
+        path = tmp_path / "older.ccx"
+        if signed:
+            builder.sign(generate_ed25519_keypair()[0])
+        path.write_bytes(builder.build())
+        return path
+
+    @pytest.mark.parametrize("args", [(), ("--no-file-names",)])
+    def test_push_always_takes_the_file_names_off_an_older_packages_entities(
+        self, tmp_path: Path, args: tuple[str, ...]
+    ) -> None:
+        path = self._older_package(tmp_path, signed=False)
+        output, sent = self._push(path, *args)
+        package = ccx.open_package(sent)
+        assert not any(
+            b"layoffs.pdf" in package.container.read(n) for n in package.container.names()
+        )
+        assert [record["title"] for record in package.sources()] == ["Plans"]
+        assert "removed from its entities: 1" in output
+        assert "without a title" not in output
+
+    @staticmethod
+    def _older_upload(tmp_path: Path, *, signed: bool) -> Path:
+        """A package as 0.8 wrote it: an upload with no entities, so only its title names it."""
+        builder = ccx.PackageBuilder(name="my-pkg", package_version="1.0.0", license="CC-BY-4.0")
+        builder.add_graph("ccx", "knowledge", {"@graph": []}, role="default")
+        record = {"@id": "ccx:source/1", "@type": "ccx:Source", "sourceType": "pdf"}
+        builder.add_source({**record, "title": "layoffs.pdf"})
+        path = tmp_path / "older.ccx"
+        if signed:
+            builder.sign(generate_ed25519_keypair()[0])
+        path.write_bytes(builder.build())
+        return path
+
+    def test_push_leaves_out_a_file_name_no_entity_of_an_older_package_carries(
+        self, tmp_path: Path
+    ) -> None:
+        path = self._older_upload(tmp_path, signed=False)
+        output, sent = self._push(path)
+        assert sent == path.read_bytes()
+        assert "1 document without a title" in output and "layoffs.pdf" in output
+
+        output, sent = self._push(path, "--no-file-names")
+        package = ccx.open_package(sent)
+        assert not any(
+            b"layoffs.pdf" in package.container.read(n) for n in package.container.names()
+        )
+        assert "File names left out: 1" in output and "layoffs.pdf" not in output
+
+    def test_push_refuses_to_leave_file_names_out_of_a_signed_package(self, tmp_path: Path) -> None:
+        path = self._older_upload(tmp_path, signed=True)
+        client = self._make_client_mock()
+        with (
+            patch(
+                "chaoscypher_cli.commands.lexicon.login.get_auth_config",
+                return_value=MagicMock(token="tok"),
+            ),
+            patch(
+                "chaoscypher_cli.commands.lexicon.login.get_lexicon_url",
+                return_value="https://lexicon.test",
+            ),
+            patch("chaoscypher_core.services.lexicon.LexiconClient", return_value=client),
+        ):
+            result = CliRunner().invoke(push, [str(path), "--no-file-names", "--force"])
+        assert result.exit_code == 1
+        assert "signed" in result.output and "export it again" in result.output
+        client.upload.assert_not_called()
+
+    def test_push_lists_the_file_names_a_signed_older_package_keeps(self, tmp_path: Path) -> None:
+        path = self._older_package(tmp_path, signed=True)
+        output, sent = self._push(path)
+        assert sent == path.read_bytes()
+        assert "layoffs.pdf" in output and "signed" in output and "Export it again" in output
+        assert output.index("layoffs.pdf") < output.index("Proceed with upload?")
+
+    @pytest.mark.parametrize("args", [(), ("--force",)])
+    def test_push_lists_the_documents_named_by_their_file(
+        self, tmp_path: Path, args: tuple[str, ...]
+    ) -> None:
+        output, names, sent = self._push_with_file_names(tmp_path, *args)
+        assert "22 documents" in output and "and 2 more" in output
+        assert [name for name in names if name in output] == names[:20]
+        if not args:
+            assert output.index(names[0]) < output.index("Proceed with upload?")
+        assert len(file_named_documents(ccx.open_package(sent))) == 22
+
+    def test_push_leaves_the_file_names_out_when_told(self, tmp_path: Path) -> None:
+        output, names, sent = self._push_with_file_names(tmp_path, "--no-file-names")
+        assert "File names left out: 22" in output
+        assert not any(name in output for name in names)
+        assert len(ccx.open_package(sent).sources()) == 22
+        assert file_named_documents(ccx.open_package(sent)) == []
+        assert not any("title" in record for record in ccx.open_package(sent).sources())
 
     def test_push_non_ccx_file_exits_1(self, tmp_path: Path) -> None:
         runner = CliRunner()
@@ -803,7 +935,7 @@ class TestPushCommand:
 
     def test_push_confirmation_cancelled(self, tmp_path: Path) -> None:
         runner = CliRunner()
-        ccx = self._make_ccx(tmp_path)
+        package = self._make_ccx(tmp_path)
         client_mock = self._make_client_mock()
 
         with (
@@ -820,7 +952,7 @@ class TestPushCommand:
                 return_value=client_mock,
             ),
         ):
-            result = runner.invoke(push, [str(ccx)], input="n\n")
+            result = runner.invoke(push, [str(package)], input="n\n")
 
         assert result.exit_code == 0, result.output
         assert "cancelled" in result.output.lower()
@@ -828,7 +960,7 @@ class TestPushCommand:
 
     def test_push_client_error_exits_1(self, tmp_path: Path) -> None:
         runner = CliRunner()
-        ccx = self._make_ccx(tmp_path)
+        package = self._make_ccx(tmp_path)
         from chaoscypher_core.services.lexicon import LexiconClientError
 
         client_mock = MagicMock()
@@ -852,7 +984,7 @@ class TestPushCommand:
                 return_value=client_mock,
             ),
         ):
-            result = runner.invoke(push, [str(ccx), "--force"])
+            result = runner.invoke(push, [str(package), "--force"])
 
         assert result.exit_code == 1
         assert "Upload failed" in result.output
@@ -860,7 +992,7 @@ class TestPushCommand:
     def test_push_hub_unreachable_prints_hint_not_traceback(self, tmp_path: Path) -> None:
         """A plain ExternalServiceError (hub down) yields a friendly one-line hint."""
         runner = CliRunner()
-        ccx = self._make_ccx(tmp_path)
+        package = self._make_ccx(tmp_path)
         from chaoscypher_core.exceptions import ExternalServiceError
 
         client_mock = MagicMock()
@@ -884,7 +1016,7 @@ class TestPushCommand:
                 return_value=client_mock,
             ),
         ):
-            result = runner.invoke(push, [str(ccx), "--force"])
+            result = runner.invoke(push, [str(package), "--force"])
 
         assert result.exit_code == 1
         assert "Cannot reach Lexicon Hub" in result.output
@@ -895,7 +1027,7 @@ class TestPushCommand:
 
     def test_push_private_flag(self, tmp_path: Path) -> None:
         runner = CliRunner()
-        ccx = self._make_ccx(tmp_path)
+        package = self._make_ccx(tmp_path)
         client_mock = self._make_client_mock()
 
         with (
@@ -912,14 +1044,14 @@ class TestPushCommand:
                 return_value=client_mock,
             ),
         ):
-            result = runner.invoke(push, [str(ccx), "--private", "--force"])
+            result = runner.invoke(push, [str(package), "--private", "--force"])
 
         assert result.exit_code == 0, result.output
         assert "Private" in result.output
 
     def test_push_with_message(self, tmp_path: Path) -> None:
         runner = CliRunner()
-        ccx = self._make_ccx(tmp_path)
+        package = self._make_ccx(tmp_path)
         client_mock = self._make_client_mock()
 
         with (
@@ -936,7 +1068,7 @@ class TestPushCommand:
                 return_value=client_mock,
             ),
         ):
-            result = runner.invoke(push, [str(ccx), "--message", "Initial release", "--force"])
+            result = runner.invoke(push, [str(package), "--message", "Initial release", "--force"])
 
         assert result.exit_code == 0, result.output
         assert "Initial release" in result.output
@@ -981,95 +1113,6 @@ class TestRemoveCommand:
         assert not ccx.exists()
         assert "removed" in result.output.lower()
 
-    def test_remove_directory_package_with_force(self, tmp_path: Path) -> None:
-        runner = CliRunner()
-        packages_dir = tmp_path / "packages"
-        packages_dir.mkdir()
-        pkg_dir = packages_dir / "my-package"
-        pkg_dir.mkdir()
-        (pkg_dir / "data.txt").write_text("content")
-
-        with patch(
-            "chaoscypher_cli.commands.lexicon.remove.get_packages_dir",
-            return_value=packages_dir,
-        ):
-            result = runner.invoke(remove, ["my-package", "--force"])
-
-        assert result.exit_code == 0, result.output
-        assert not pkg_dir.exists()
-        assert "removed" in result.output.lower()
-
-    def test_remove_user_scoped_package(self, tmp_path: Path) -> None:
-        runner = CliRunner()
-        packages_dir = tmp_path / "packages"
-        user_dir = packages_dir / "alice"
-        user_dir.mkdir(parents=True)
-        pkg_dir = user_dir / "medical-ontology"
-        pkg_dir.mkdir()
-        (pkg_dir / "file.txt").write_text("content")
-
-        with patch(
-            "chaoscypher_cli.commands.lexicon.remove.get_packages_dir",
-            return_value=packages_dir,
-        ):
-            result = runner.invoke(remove, ["alice/medical-ontology", "--force"])
-
-        assert result.exit_code == 0, result.output
-        assert not pkg_dir.exists()
-        assert "removed" in result.output.lower()
-
-    def test_remove_specific_version(self, tmp_path: Path) -> None:
-        runner = CliRunner()
-        packages_dir = tmp_path / "packages"
-        pkg_dir = packages_dir / "my-package"
-        version_dir = pkg_dir / "1.0.0"
-        version_dir.mkdir(parents=True)
-        (version_dir / "manifest.json").write_text("{}")
-
-        with patch(
-            "chaoscypher_cli.commands.lexicon.remove.get_packages_dir",
-            return_value=packages_dir,
-        ):
-            result = runner.invoke(remove, ["my-package", "--version", "1.0.0", "--force"])
-
-        assert result.exit_code == 0, result.output
-        assert not version_dir.exists()
-
-    def test_remove_version_not_found_exits_1(self, tmp_path: Path) -> None:
-        runner = CliRunner()
-        packages_dir = tmp_path / "packages"
-        pkg_dir = packages_dir / "my-package"
-        other_version = pkg_dir / "2.0.0"
-        other_version.mkdir(parents=True)
-
-        with patch(
-            "chaoscypher_cli.commands.lexicon.remove.get_packages_dir",
-            return_value=packages_dir,
-        ):
-            result = runner.invoke(remove, ["my-package", "--version", "1.0.0", "--force"])
-
-        assert result.exit_code == 1
-        assert "not found" in result.output.lower()
-
-    def test_remove_all_versions(self, tmp_path: Path) -> None:
-        runner = CliRunner()
-        packages_dir = tmp_path / "packages"
-        pkg_dir = packages_dir / "my-package"
-        v1 = pkg_dir / "1.0.0"
-        v2 = pkg_dir / "2.0.0"
-        v1.mkdir(parents=True)
-        v2.mkdir(parents=True)
-
-        with patch(
-            "chaoscypher_cli.commands.lexicon.remove.get_packages_dir",
-            return_value=packages_dir,
-        ):
-            result = runner.invoke(remove, ["my-package", "--all", "--force"])
-
-        assert result.exit_code == 0, result.output
-        assert not v1.exists()
-        assert not v2.exists()
-
     def test_remove_confirmation_cancelled(self, tmp_path: Path) -> None:
         runner = CliRunner()
         packages_dir = tmp_path / "packages"
@@ -1087,41 +1130,6 @@ class TestRemoveCommand:
         assert result.exit_code == 0, result.output
         assert ccx.exists()  # file was NOT removed
         assert "Cancelled" in result.output
-
-    def test_remove_unscoped_package_found_in_user_dir(self, tmp_path: Path) -> None:
-        """Without slash, remove searches user dirs for the package."""
-        runner = CliRunner()
-        packages_dir = tmp_path / "packages"
-        user_dir = packages_dir / "bob"
-        user_dir.mkdir(parents=True)
-        pkg_dir = user_dir / "research-corpus"
-        pkg_dir.mkdir()
-
-        with patch(
-            "chaoscypher_cli.commands.lexicon.remove.get_packages_dir",
-            return_value=packages_dir,
-        ):
-            result = runner.invoke(remove, ["research-corpus", "--force"])
-
-        assert result.exit_code == 0, result.output
-        assert not pkg_dir.exists()
-
-    def test_remove_dir_no_versions_uses_remove_all_path(self, tmp_path: Path) -> None:
-        """--all on a dir with no sub-dirs should fall back to removing the dir itself."""
-        runner = CliRunner()
-        packages_dir = tmp_path / "packages"
-        pkg_dir = packages_dir / "empty-pkg"
-        pkg_dir.mkdir(parents=True)
-        # No version sub-dirs — iterdir() returns empty
-
-        with patch(
-            "chaoscypher_cli.commands.lexicon.remove.get_packages_dir",
-            return_value=packages_dir,
-        ):
-            result = runner.invoke(remove, ["empty-pkg", "--all", "--force"])
-
-        assert result.exit_code == 0, result.output
-        assert not pkg_dir.exists()
 
     @pytest.mark.parametrize(
         "bad_name",

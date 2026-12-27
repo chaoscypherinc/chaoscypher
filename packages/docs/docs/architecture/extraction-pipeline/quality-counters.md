@@ -75,30 +75,6 @@ The string value matches the SQL column on `sources`. Keeping the enum
 in lockstep with the columns means a typo in a stage's `increment` call
 surfaces as a static type error rather than a silent miss.
 
-### Original 15 counters
-
-```python
-class QualityCounter(StrEnum):
-    LOADER_WARNINGS = "loader_warnings_count"
-    LOADER_FILES_SKIPPED = "loader_files_skipped"
-    CLEANER_LINES_REMOVED = "cleaner_lines_removed"
-    CLEANER_PARAGRAPHS_DEDUPLICATED = "cleaner_paragraphs_deduplicated"
-    CLEANER_CHARS_REMOVED = "cleaner_chars_removed"
-    CHUNKS_COALESCED = "chunks_coalesced_count"  # renamed from CHUNKS_FILTERED (Phase 7)
-    LLM_CHUNKS_TRUNCATED = "llm_chunks_truncated"
-    LLM_CHUNKS_ABORTED_BY_LOOP = "llm_chunks_aborted_by_loop"
-    PARSER_LINES_DROPPED = "parser_lines_dropped"
-    DEDUP_ENTITIES_MERGED = "dedup_entities_merged"
-    STRUCTURAL_ENTITIES_FILTERED = "structural_entities_filtered"
-    ORPHAN_ENTITIES_FILTERED = "orphan_entities_filtered"  # orphans kept, flagged (2026-10)
-    EVIDENCE_LESS_ENTITIES_DROPPED = "evidence_less_entities_dropped"
-    PLAUSIBILITY_ENTITIES_FLAGGED = "plausibility_entities_flagged"  # kept flagged (2026-10)
-    UNPLACED_TYPE_ENTITIES_FLAGGED = "unplaced_type_entities_flagged"  # kept as Concept (2026-10)
-    RELATIONSHIPS_DROPPED_INVALID = "relationships_dropped_invalid"
-    RELATIONSHIPS_DROPPED_CAPPED = "relationships_dropped_capped"
-    CITATIONS_SKIPPED_NO_CHUNK_INDEX = "citations_skipped_no_chunk_index"
-```
-
 ### Phase 2 additions (2026-05-08)
 
 A batch of counters wired across the pipeline to close previously-invisible

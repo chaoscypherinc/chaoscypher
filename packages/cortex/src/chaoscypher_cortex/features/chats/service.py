@@ -30,6 +30,10 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_core.services.chat.engine.outside_text import (
+    SCOPE_CLEARED_MESSAGE,
+    SCOPE_UPDATED_PREFIX,
+)
 from chaoscypher_core.utils.id import generate_id
 
 
@@ -40,9 +44,6 @@ if TYPE_CHECKING:
 
 
 logger = structlog.get_logger(__name__)
-
-
-_SCOPE_CLEARED_MESSAGE = "Source scope removed. All sources are now accessible."
 
 
 class ChatFeatureService:
@@ -115,9 +116,11 @@ class ChatFeatureService:
 
         if final_source_ids:
             titles = self.scope_repository.get_source_titles(final_source_ids)
-            scope_msg = f"Source scope updated. Now scoped to: {', '.join(titles)}"
+            # For the person reading the chat; the model never gets the titles
+            # from here (``carry_notes``).
+            scope_msg = f"{SCOPE_UPDATED_PREFIX}{', '.join(titles)}"
         else:
-            scope_msg = _SCOPE_CLEARED_MESSAGE
+            scope_msg = SCOPE_CLEARED_MESSAGE
 
         self.engine_chat_service.add_message(chat_id, role="system", content=scope_msg)
 
@@ -141,6 +144,6 @@ class ChatFeatureService:
         if updated is None:
             return None
 
-        self.engine_chat_service.add_message(chat_id, role="system", content=_SCOPE_CLEARED_MESSAGE)
+        self.engine_chat_service.add_message(chat_id, role="system", content=SCOPE_CLEARED_MESSAGE)
 
         return self.engine_chat_service.get_chat(chat_id)

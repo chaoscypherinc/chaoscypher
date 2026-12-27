@@ -19,6 +19,7 @@ import {
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import AutorenewIcon from '@mui/icons-material/Autorenew';
 import { useSourceRecoveryEvents } from '../../../services/api/sourceRecoveryEvents';
+import { parseServerTime } from '../../../utils/formatters';
 
 interface RecoveryEventsPanelProps {
   sourceId: string;
@@ -80,10 +81,7 @@ export function RecoveryEventsPanel({
         )}
         {!isLoading && !isError && events.length === 0 && (
           <Typography variant="body2" color="text.secondary">
-            No recovery events recorded yet. The source-recovery audit
-            trail starts collecting from the moment the table was added
-            (migration 0016) — older recoveries on this source predate
-            the table and are not visible here.
+            No recovery events recorded for this source.
           </Typography>
         )}
         {events.length > 0 && (
@@ -105,9 +103,9 @@ export function RecoveryEventsPanel({
                       <Box
                         component="time"
                         dateTime={e.attempt_at}
-                        title={new Date(e.attempt_at).toISOString()}
+                        title={parseServerTime(e.attempt_at).toISOString()}
                       >
-                        {new Date(e.attempt_at).toLocaleString()}
+                        {parseServerTime(e.attempt_at).toLocaleString()}
                       </Box>
                     </TableCell>
                     <TableCell>

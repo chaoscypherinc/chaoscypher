@@ -11,12 +11,13 @@ used by both the triggers feature and the workflows feature.
 SQLModel table definitions are in chaoscypher.adapters.sqlite.models
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
 from chaoscypher_cortex.shared.api.models import (
     PaginationMetadata,
+    PatchModel,
     TriggerResponse,
     TriggerSummaryResponse,
 )
@@ -39,8 +40,20 @@ class TriggerCreate(BaseModel):
     priority: int = 0
 
 
-class TriggerUpdate(BaseModel):
+class TriggerUpdate(PatchModel):
     """Update trigger DTO."""
+
+    not_nullable = frozenset(
+        {
+            "name",
+            "event_source",
+            "filters",
+            "workflow_id",
+            "enabled",
+            "priority",
+            "switched_off_by_update",
+        }
+    )
 
     name: str | None = None
     event_source: str | None = None
@@ -49,6 +62,8 @@ class TriggerUpdate(BaseModel):
     workflow_inputs: dict[str, Any] | None = None
     enabled: bool | None = None
     priority: int | None = None
+    # Only ever cleared here: it records what an update did (migration 0031).
+    switched_off_by_update: Literal[False] | None = None
 
 
 class PaginatedTriggersResponse(BaseModel):

@@ -13,6 +13,7 @@ import structlog
 
 from chaoscypher_core.exceptions import LLMError
 from chaoscypher_core.ports.llm import TaskType
+from chaoscypher_core.services.chat.engine.outside_text import carry_notes
 from chaoscypher_core.utils.id import generate_id
 
 
@@ -231,7 +232,10 @@ class ChatExecutor:
         # Build messages array: [system, user, assistant, user, assistant, ...]
         llm_messages = [system_message]
         llm_messages.extend(
-            {"role": msg.get("role") or "", "content": msg.get("content") or ""} for msg in messages
+            carry_notes(
+                {"role": msg.get("role") or "", "content": msg.get("content") or ""}
+                for msg in messages
+            )
         )
 
         return llm_messages

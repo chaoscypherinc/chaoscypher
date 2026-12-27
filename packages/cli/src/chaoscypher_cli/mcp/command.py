@@ -21,6 +21,8 @@ from chaoscypher_cli.utils.signals import Termination, cancelled_by_signal
 
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
+
     from chaoscypher_core.models import MCPMode
 
 
@@ -145,25 +147,32 @@ def serve_stdio(
 
     state = get_upgrade_state(db_path)
 
-    # Pre-import heavy modules BEFORE entering the anyio event loop.
-    # Python's import lock can deadlock when imports happen inside anyio's
-    # task group because anyio wraps the asyncio event loop and may hold
-    # internal locks that conflict with the import system.
-    import langchain_text_splitters  # noqa: F401
+    # Loaded before the first request: the handlers work in threads, and two of them that
+    # import our modules for the first time at once can fail each other.
     from mcp.server.stdio import stdio_server
 
-    linker = None
+    from chaoscypher_core.utils.first_use import load_own_modules
+
+    load_own_modules()
+
+    closers: list[Callable[[], Awaitable[None]]] = []
     if state.ready:
         ctx = get_context(database_name=db_name, explicit_database=explicit_database)
 
-        if mode:
-            # the --mode click.Choice above guarantees the value
-            ctx.settings.mcp.mode = cast("MCPMode", mode)
-        if profile:
-            # the --profile click.Choice above guarantees the value
-            ctx.settings.mcp.profile = profile
-        if server_extraction:
-            ctx.settings.mcp.auto_extract = True
+        from pydantic import ValidationError
+
+        try:
+            if mode:
+                # the --mode click.Choice above guarantees the value
+                ctx.settings.mcp.mode = cast("MCPMode", mode)
+            if profile:
+                # the --profile click.Choice above guarantees the value; MCPSettings
+                # re-checks the configured ``mcp.tools`` against it on assignment
+                ctx.settings.mcp.profile = profile
+            if server_extraction:
+                ctx.settings.mcp.auto_extract = True
+        except ValidationError as exc:
+            raise click.ClickException("; ".join(e["msg"] for e in exc.errors())) from exc
 
         from chaoscypher_cli.benchmark.naive_retrieval import naive_retriever_factory
         from chaoscypher_core.mcp.memory_link import MemoryLinker
@@ -178,7 +187,10 @@ def serve_stdio(
         # The links remember leaves running when its wait runs out: closed when the
         # client disconnects, so each memory's claim is given back (back to pending).
         linker = MemoryLinker(engine)
-        server = create_mcp_server(engine, naive_retriever=naive_retriever_factory, linker=linker)
+        closers.append(linker.close)
+        server = create_mcp_server(
+            engine, naive_retriever=naive_retriever_factory, linker=linker, closers=closers
+        )
         logger.info(
             "mcp_server_starting",
             database=ctx.database_name,
@@ -229,17 +241,24 @@ def serve_stdio(
         )
 
     stopped = Termination()
-    asyncio.run(_serve(server, linker, stdio_server, stopped))
+    asyncio.run(_serve(server, closers, stdio_server, stopped))
     if stopped.exit_code is not None:
         sys.exit(stopped.exit_code)
 
 
-async def _serve(server: Any, linker: Any, stdio_server: Any, stopped: Termination) -> None:
-    """Serve over stdio until the client disconnects, SIGTERM or Ctrl-C, then release the links.
+async def _serve(
+    server: Any,
+    closers: Sequence[Callable[[], Awaitable[None]]],
+    stdio_server: Any,
+    stopped: Termination,
+) -> None:
+    """Serve over stdio until the client disconnects, SIGTERM or Ctrl-C, then run ``closers``.
 
     ``stopped.signal`` says which signal ended it, if one did. Stdin is read by
     :class:`StdinLines`, so the cancellation does not wait for the client's next line.
     """
+    from chaoscypher_core.utils.closers import run_closers
+
     async with cancelled_by_signal() as stop:
         try:
             async with stdio_server(stdin=cast("Any", StdinLines())) as (read_stream, write_stream):
@@ -249,6 +268,5 @@ async def _serve(server: Any, linker: Any, stdio_server: Any, stopped: Terminati
                     server.create_initialization_options(),
                 )
         finally:
-            if linker is not None:
-                await linker.close()
+            await run_closers(closers)
     stopped.signal = stop.signal

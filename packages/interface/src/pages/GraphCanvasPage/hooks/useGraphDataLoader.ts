@@ -11,7 +11,7 @@
 import { useState, useCallback, useRef } from 'react';
 import type Graph from 'graphology';
 import { graphApi } from '../../../services/api/graph';
-import type { Template } from '../../../types';
+import type { ElementKind, Template } from '../../../types';
 import type { CanvasNode, CanvasEdge, CanvasTemplate } from '../../../types/graph';
 import { filterKnowledgeNodes } from '../../../constants/templates';
 import { populateGraphFromApi, applyDegreeSizing } from '../utils/transformers';
@@ -55,7 +55,7 @@ function toTemplate(t: CanvasTemplate): Template {
   return {
     id: t.id,
     name: t.name,
-    template_type: t.template_type as 'node' | 'edge',
+    template_type: t.template_type as ElementKind,
     description: t.description ?? undefined,
     icon: t.icon,
     color: t.color,
@@ -88,6 +88,8 @@ export function useGraphDataLoader({
   const [loading, setLoading] = useState(true);
   const [reloading, setReloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** How much of a larger graph the canvas holds; null when it holds all of it. */
+  const [cutTo, setCutTo] = useState<{ nodes: number; edges: number } | null>(null);
   const hasLoadedOnce = useRef(false);
 
   const loadGraphData = useCallback(async () => {
@@ -118,12 +120,16 @@ export function useGraphDataLoader({
       // Scale node sizes by connection count — hubs get larger, peripherals stay small
       applyDegreeSizing(graph);
 
-      // Apply initial layout
-      if (layoutType === 'mindmap' || layoutType === 'force') {
-        await applyLayout(layoutType);
-      }
+      // Every load brings nodes the current layout has not placed
+      await applyLayout(layoutType);
 
       onLoaded?.(graph);
+
+      setCutTo(
+        canvasData.truncated
+          ? { nodes: canvasData.total_nodes, edges: canvasData.total_edges }
+          : null,
+      );
 
       hasLoadedOnce.current = true;
       setLoading(false);
@@ -143,6 +149,7 @@ export function useGraphDataLoader({
     loading,
     reloading,
     error,
+    cutTo,
     setError,
     loadGraphData,
   };

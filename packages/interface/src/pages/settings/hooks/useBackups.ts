@@ -12,12 +12,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { backupApi } from '../../../services/api/backup';
-import type { BackupInfo } from '../../../services/api/backup';
-
-interface RestoreResult {
-  database: string;
-  restored_from: string;
-}
+import type { BackupInfo, BackupRef, RestoreResult } from '../../../services/api/backup';
 
 const BACKUPS_QUERY_KEY = ['settings', 'backups'] as const;
 
@@ -40,8 +35,8 @@ export function useCreateBackup() {
 
 export function useRestoreBackup() {
   const qc = useQueryClient();
-  return useMutation<RestoreResult, Error, string>({
-    mutationFn: (filename) => backupApi.restore(filename),
+  return useMutation<RestoreResult, Error, BackupRef>({
+    mutationFn: (backup) => backupApi.restore(backup),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: BACKUPS_QUERY_KEY });
     },
@@ -50,8 +45,8 @@ export function useRestoreBackup() {
 
 export function useDeleteBackup() {
   const qc = useQueryClient();
-  return useMutation<void, Error, string>({
-    mutationFn: (filename) => backupApi.delete(filename),
+  return useMutation<void, Error, BackupRef>({
+    mutationFn: (backup) => backupApi.delete(backup),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: BACKUPS_QUERY_KEY });
     },
@@ -59,7 +54,7 @@ export function useDeleteBackup() {
 }
 
 export function useDownloadBackup() {
-  return useMutation<void, Error, string>({
-    mutationFn: (filename) => backupApi.download(filename),
+  return useMutation<void, Error, BackupRef>({
+    mutationFn: (backup) => backupApi.download(backup),
   });
 }

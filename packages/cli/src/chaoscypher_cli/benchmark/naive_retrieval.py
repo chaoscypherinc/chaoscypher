@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_cli.benchmark.discovery import load_dataset_bundle
+from chaoscypher_cli.benchmark.embedder_build import CURRENT_BUILD, embedder_build, same_build
 from chaoscypher_core.benchmark.reference import (
     READY_FILE,
     ReferencePackError,
@@ -99,7 +100,7 @@ def _llama_index() -> Any:
 def _ollama_embedder(embedder: str, settings: EngineSettings) -> Any:
     """LlamaIndex's Ollama embedding adapter for the pack's embedder, on the embedding host.
 
-    The host is resolved as the product resolves it (``embedding.api_base``,
+    The host is resolved as the product resolves it (``embedding.ollama_api_base``,
     then the embedding instance, then the primary Ollama), so the naive rung
     embeds where the graphrag and hybrid rungs do. It used the primary
     (chat) Ollama until 2026-10-03, which put the embedder beside the chat
@@ -108,13 +109,27 @@ def _ollama_embedder(embedder: str, settings: EngineSettings) -> Any:
     from llama_index.embeddings.ollama import OllamaEmbedding
 
     from chaoscypher_core.adapters.embedding.factory import resolve_ollama_base_url
+    from chaoscypher_core.utils.checked_http import checked_options
+    from chaoscypher_core.utils.ollama_auth import ollama_auth
+    from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING, why_not_allowed
 
     provider, model = split_model_id(embedder)
     if provider != "ollama":
         msg = f"the naive rung embeds through Ollama; got embedder {embedder!r}"
         raise ValueError(msg)
     embedder_dimensions(embedder)  # a model of unknown native size is refused, as for the pack
-    return OllamaEmbedding(model_name=model, base_url=resolve_ollama_base_url(settings))
+    base_url = resolve_ollama_base_url(settings)
+    if reason := why_not_allowed(base_url, OLLAMA_URL_SETTING):  # the library drops the reason
+        raise ValueError(reason)
+    return OllamaEmbedding(
+        model_name=model,
+        base_url=base_url,
+        client_kwargs={**checked_options(OLLAMA_URL_SETTING), "auth": ollama_auth(settings.llm)},
+    )
+
+
+BUILD_KEY = CURRENT_BUILD
+"""READY's field for the embedder's digest; an index from before it was recorded has none."""
 
 
 def _known_dimensions(embedder: str) -> int | None:
@@ -125,16 +140,19 @@ def _known_dimensions(embedder: str) -> int | None:
         return None
 
 
-def _marker(spec: NaiveIndexSpec, corpus_sha256: str) -> dict[str, Any]:
+def _marker(
+    spec: NaiveIndexSpec, corpus_sha256: str, embedder_build: str | None = None
+) -> dict[str, Any]:
     """What READY records: a change in any of it rebuilds the index.
 
     The splitter is recorded by what it does (:func:`naive_recipe`: the
     chunks it cuts from a fixed sample) and by the llama-index version, the
     same values the naive pins' fingerprint carries. Until 2026-10-06 it was
     a hand-written ``sentence_tokenizer`` label that no splitter change
-    moved (audit wave 2).
+    moved (audit wave 2). ``embedder_build`` is recorded when it is known.
     """
     return {
+        **({BUILD_KEY: embedder_build} if embedder_build is not None else {}),
         "corpus_id": spec.corpus_id,
         "corpus_sha256": corpus_sha256,
         "embedder": spec.embedder,
@@ -147,17 +165,39 @@ def _marker(spec: NaiveIndexSpec, corpus_sha256: str) -> dict[str, Any]:
     }
 
 
-def _ready(cache_dir: Path, marker: dict[str, Any]) -> bool:
-    """Whether ``cache_dir`` holds an index built from exactly ``marker``."""
+def _recorded_marker(cache_dir: Path) -> dict[str, Any] | None:
+    """What the index in ``cache_dir`` says it was built from; None without a readable READY."""
     try:
         recorded = json.loads((cache_dir / READY_FILE).read_text(encoding="utf-8"))
     except OSError, ValueError:
+        return None
+    return recorded if isinstance(recorded, dict) else None
+
+
+def recorded_index_build(cache_dir: Path) -> str | None:
+    """The embedder build the index in ``cache_dir`` names, or None."""
+    build = (_recorded_marker(cache_dir) or {}).get(BUILD_KEY)
+    return str(build) if build else None
+
+
+def _ready(cache_dir: Path, marker: dict[str, Any]) -> bool:
+    """Whether ``cache_dir`` holds an index built from ``marker``, by :func:`same_build`'s rule."""
+    recorded = _recorded_marker(cache_dir)
+    if recorded is None:
         return False
-    return bool(recorded == marker)
+    wanted = dict(marker)
+    was, now = recorded.pop(BUILD_KEY, None), wanted.pop(BUILD_KEY, None)
+    return bool(recorded == wanted) and same_build(was, now, index=cache_dir.name)
 
 
 def _build_or_load(
-    spec: NaiveIndexSpec, embed_model: Any, texts: list[str], corpus_name: str, *, split: bool
+    spec: NaiveIndexSpec,
+    embed_model: Any,
+    texts: list[str],
+    corpus_name: str,
+    *,
+    split: bool,
+    build: str | None = None,
 ) -> Any:
     """The persisted index for ``spec``, built when READY does not match (blocking).
 
@@ -166,7 +206,7 @@ def _build_or_load(
     """
     li = _llama_index()
     joined = "\0".join(texts) if split else texts[0]
-    marker = _marker(spec, hashlib.sha256(joined.encode("utf-8")).hexdigest())
+    marker = _marker(spec, hashlib.sha256(joined.encode("utf-8")).hexdigest(), build)
     if split:
         marker["documents"] = len(texts)
     if _ready(spec.cache_dir, marker):
@@ -254,9 +294,18 @@ async def build_naive_retriever(
             )
             corpus_name = corpus_name or bundle.corpus_path.name
         texts = [corpus_text]
-    model = embed_model if embed_model is not None else _ollama_embedder(spec.embedder, settings)
+    model, build = embed_model, None
+    if model is None:
+        model = _ollama_embedder(spec.embedder, settings)
+        build = await embedder_build(spec.embedder, settings)
     index = await asyncio.to_thread(
-        _build_or_load, spec, model, texts, corpus_name, split=documents is not None
+        _build_or_load,
+        spec,
+        model,
+        texts,
+        corpus_name,
+        split=documents is not None,
+        build=build,
     )
     retriever = index.as_retriever(similarity_top_k=top_k)
     file_name = corpus_name
@@ -308,4 +357,5 @@ __all__ = [
     "NaiveRetrievalUnavailableError",
     "build_naive_retriever",
     "naive_retriever_factory",
+    "recorded_index_build",
 ]

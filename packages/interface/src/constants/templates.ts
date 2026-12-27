@@ -28,7 +28,7 @@ const SYSTEM_TEMPLATE_IDS = Object.values(SYSTEM_TEMPLATES) as string[];
  * @param templateId Template ID to check
  * @returns true if it's a system infrastructure template
  */
-export const isSystemTemplate = (templateId: string): boolean => {
+const isSystemTemplate = (templateId: string): boolean => {
   return SYSTEM_TEMPLATE_IDS.includes(templateId);
 };
 
@@ -62,4 +62,3 @@ export const filterNonSystemTemplates = <T extends { id: string }>(
 ): T[] => {
   return templates.filter((template) => !isSystemTemplate(template.id));
 };
-

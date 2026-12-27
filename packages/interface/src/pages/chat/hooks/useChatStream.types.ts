@@ -11,35 +11,45 @@
 import type { ChatError, ContextInfo, PendingToolApproval } from '../../../types';
 import type { ChatCacheWriter } from '../../../services/api/useChats';
 
-/**
- * Inputs the stream hook needs to write streamed events.
- *
- * Post-rearchitecture (2026-05-25) the streamed conversation lives in the
- * `['chat', id]` query cache, written via `cacheWriter`, NOT in passed-in
- * `setMessages`/`setChats`/`setCurrentChat` setters. The remaining setters
- * are the orchestrator's genuine stream-control `useState`.
- */
-export interface StreamCallbacks {
-  /** Immutable writers into the chat / list query cache. */
-  cacheWriter: ChatCacheWriter;
+/** Setters for the state of ONE chat's running turn (see `useChatRuns`). */
+export interface ChatRunSetters {
   setLoading: React.Dispatch<React.SetStateAction<boolean>>;
   setIsStreamingActive: React.Dispatch<React.SetStateAction<boolean>>;
   setContextInfo: React.Dispatch<React.SetStateAction<ContextInfo | null>>;
   setError: React.Dispatch<React.SetStateAction<ChatError | null>>;
   /**
-   * Queue a pending tool-approval request. The UI opens the approval
-   * dialog when a request is pending; the backend stream is blocked
-   * server-side until `POST /chats/{id}/tool_decision` resolves it.
+   * The tool-approval questions still to answer, oldest first. The UI shows
+   * the first one; the backend stream is blocked server-side until
+   * `POST /chats/{id}/tool_decision` resolves it. The next question can
+   * arrive before that request returns, so a question leaves only by its id.
    */
-  setPendingApproval: React.Dispatch<React.SetStateAction<PendingToolApproval | null>>;
+  setPendingApprovals: React.Dispatch<React.SetStateAction<PendingToolApproval[]>>;
+}
+
+/**
+ * Inputs the stream hook needs to write streamed events.
+ *
+ * Post-rearchitecture (2026-05-25) the streamed conversation lives in the
+ * `['chat', id]` query cache, written via `cacheWriter`, NOT in passed-in
+ * `setMessages`/`setChats`/`setCurrentChat` setters. The turn's own state
+ * (spinner, error, approval, ...) is written per chat.
+ */
+export interface StreamCallbacks {
+  /** Immutable writers into the chat / list query cache. */
+  cacheWriter: ChatCacheWriter;
+  /** Setters bound to the run of the given chat. Must be stable. */
+  settersFor: (chatId: string) => ChatRunSetters;
 }
 
 /**
  * Return type for the useChatStream hook.
  */
 export interface UseChatStreamReturn {
-  /** Subscribe to SSE events for a chat and process them into the cache */
+  /**
+   * Subscribe to a chat's SSE events and process them into the cache. Other
+   * chats' streams stay open; an older stream of the same chat is replaced.
+   */
   streamEvents: (chatId: string, wasNewChat: boolean) => Promise<void>;
-  /** Ref tracking the time of the last SSE event */
-  lastStreamEventTimeRef: React.MutableRefObject<number>;
+  /** Note that a chat's turn has just started, so the poller holds off. */
+  markStreamActivity: (chatId: string) => void;
 }

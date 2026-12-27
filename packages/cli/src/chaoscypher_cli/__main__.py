@@ -32,6 +32,11 @@ Organized by user intent:
 import os
 import sys
 import warnings
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _configure_console_encoding() -> None:
@@ -67,27 +72,28 @@ def _configure_console_encoding() -> None:
 _configure_console_encoding()
 
 
-# Suppress noisy third-party warnings before any chaoscypher_core /
-# langchain import runs (configure_logging in _preconfigure_logging will
-# transitively import 184 langchain/langgraph modules — one of which fires
-# a PendingDeprecationWarning at import time). The langchain filter has to
-# be applied AFTER langchain_core's __init__ runs because
-# surface_langchain_deprecation_warnings() forces a "default" action on
-# LangChain* categories; we therefore import langchain_core eagerly here
-# so we control the order.
-warnings.filterwarnings("ignore", message=".*Pydantic V1.*", category=UserWarning)
-try:
-    import langchain_core  # noqa: F401 — triggers surface_langchain_deprecation_warnings()
-    from langchain_core._api.deprecation import (
-        LangChainDeprecationWarning,
-        LangChainPendingDeprecationWarning,
-    )
+def _ignore_library_deprecations() -> None:
+    """Keep LangChain's deprecation warnings, and its note on Pydantic V1, off the terminal.
 
-    warnings.filterwarnings("ignore", category=LangChainDeprecationWarning)
-    warnings.filterwarnings("ignore", category=LangChainPendingDeprecationWarning)
-except Exception:
-    # langchain_core not installed (fresh dev env, test harness) — skip.
-    pass
+    They are for the people who write this code, not for those who run it. A filter would not
+    do: ``langchain_core`` puts a "default" filter for its own categories in front of all others
+    when it is imported, and importing it here first, to be the last to speak, loads it for
+    commands that never talk to a model. So they are dropped where a warning is shown.
+    """
+    warnings.filterwarnings("ignore", message=".*Pydantic V1.*", category=UserWarning)
+    show = warnings.showwarning
+
+    def show_the_others(
+        message: Warning | str, category: type[Warning], *args: Any, **kwargs: Any
+    ) -> None:
+        """Show it unless it is LangChain's own."""
+        if not category.__module__.startswith("langchain_core."):
+            show(message, category, *args, **kwargs)
+
+    warnings.showwarning = show_the_others
+
+
+_ignore_library_deprecations()
 
 
 def _preconfigure_logging() -> None:
@@ -110,22 +116,13 @@ def _preconfigure_logging() -> None:
         environment — both paths honour the env var, so the level the
         operator picks is the level they get.
 
-    MCP stdio transport caveat (Bug 15, May 2026):
-        The MCP server reserves stdout for JSON-RPC; structlog noise on
-        stdout breaks stricter clients. For ``chaoscypher mcp …``, route
-        to ``sys.stderr``.
-
     Best-effort: if the chaoscypher_core import fails (broken install,
     test harness), swallow and let the CLI start normally.
     """
     try:
         from chaoscypher_cli.log_setup import configure_cli_logging
 
-        configure_cli_logging(
-            # `mount` becomes an MCP stdio server after its import step, so
-            # its stdout is reserved from the first byte too.
-            stream=sys.stderr if {"mcp", "mount"} & set(sys.argv[1:]) else None,
-        )
+        configure_cli_logging()
     except Exception:
         pass
 
@@ -143,18 +140,19 @@ logger = structlog.get_logger(__name__)
 
 
 class _MainGroup(LazyGroup):
-    """The root group: a database error escaping any command ends in one plain line.
+    """The root group: a database or settings error escaping any command ends in plain words.
 
     Without this, a ``sqlite3`` or SQLAlchemy error a command did not catch
     printed a traceback whose last line is SQLAlchemy's
     ``(Background on this error at: https://sqlalche.me/...)`` link, which is
-    all a caller keeping only the last line of output (Tsukumo) ever saw. Only
-    database errors are caught; Click's own exits, aborts and usage errors and
+    all a caller keeping only the last line of output (Tsukumo) ever saw. A
+    ``settings.yaml`` that cannot be loaded ended ``health`` and others the same
+    way. Only these two are caught; Click's own exits, aborts and usage errors and
     every other exception pass through untouched.
     """
 
     def invoke(self, ctx: click.Context) -> object:
-        """Run the command; turn an escaping database error into one line and exit 1."""
+        """Run the command; turn an escaping database or settings error into words and exit 1."""
         import sqlite3
 
         from sqlalchemy.exc import DBAPIError
@@ -174,6 +172,14 @@ class _MainGroup(LazyGroup):
             # for JSON-RPC (a caller reading the combined output still gets it last).
             # click.echo applies no markup, so the message prints exactly as written.
             click.echo(f"{click.style('Error:', fg='red')} {message}", err=True)
+            ctx.exit(1)
+        except Exception as exc:
+            # A ConfigError can only come from Core once it is loaded; importing it
+            # here would slow every start by seconds.
+            core = sys.modules.get("chaoscypher_core.exceptions")
+            if core is None or not isinstance(exc, core.ConfigError):
+                raise
+            click.echo(f"{click.style('Error:', fg='red')} {exc}", err=True)
             ctx.exit(1)
 
 
@@ -220,6 +226,10 @@ LAZY_COMMANDS = {
     ),
     # Configuration
     "config": ("chaoscypher_cli.commands.config_cmd:config", "View and manage CLI configuration"),
+    "network-access": (
+        "chaoscypher_cli.commands.network_access:network_access",
+        "Show or change who can reach this installation's server",
+    ),
     "completions": (
         "chaoscypher_cli.commands.completions:completions",
         "Generate shell completion script (bash, zsh, fish)",
@@ -288,6 +298,7 @@ _FIRST_RUN_SAFE_SUBCOMMANDS = frozenset(
         "doctor",
         "diagnostics",
         "config",
+        "network-access",
         "db",
         "upgrade",
         "completions",
@@ -452,6 +463,25 @@ def _stale_cli_yaml_notice(ctx: click.Context) -> None:
     )
 
 
+def _settings_file_damage(path: Path) -> str | None:
+    """Why the settings file cannot be loaded; None when it can be, or there is none.
+
+    ``is_setup_completed`` reads a damaged file as an empty one, so a person who
+    mistyped a line was told that no configuration exists and sent to the wizard.
+    A file that is valid YAML with a wrong key or value is damage too.
+    """
+    if not path.exists():
+        return None
+    from chaoscypher_core.app_config import get_settings
+    from chaoscypher_core.exceptions import ConfigError
+
+    try:
+        get_settings()
+    except ConfigError as exc:
+        return str(exc)
+    return None
+
+
 def _first_run_gate(ctx: click.Context) -> None:
     """Auto-route a fresh `pipx install` user into the setup wizard.
 
@@ -491,8 +521,13 @@ def _first_run_gate(ctx: click.Context) -> None:
         if is_setup_completed():
             return
         settings_path = settings_yaml_path()
+        damage = _settings_file_damage(settings_path)
     except Exception:
         return
+
+    if damage is not None:
+        click.echo(f"{damage}\nCorrect it, then run the command again.", err=True)
+        ctx.exit(2)
 
     # First run signature confirmed.
     is_tty = sys.stdin.isatty() and sys.stderr.isatty()

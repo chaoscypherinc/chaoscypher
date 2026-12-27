@@ -33,6 +33,8 @@ from chaoscypher_core.services.compose.merger import (
     COMPOSITION_MANIFEST_FILENAME,
     MergerError,
     NamespaceMerger,
+    composition_is_complete,
+    finish_swap,
 )
 from chaoscypher_core.services.compose.models import (
     MergeStrategy,
@@ -495,6 +497,37 @@ class TestMerge:
         assert [p.name for p in out.iterdir() if p.name.endswith(".pre-build")] == []
 
     @pytest.mark.asyncio
+    async def test_a_copy_that_cannot_be_removed_does_not_fail_a_good_build(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The build is done: a leftover copy is a warning, and never restored over it."""
+        out = tmp_path / "out"
+        alpha = _package(tmp_path, "alpha", ("Alice",))
+        assert (await NamespaceMerger(output_dir=out).merge([alpha], clean=True)).success
+        real_rmtree = shutil.rmtree
+
+        def _stuck(path: Path, *args: Any, **kwargs: Any) -> None:
+            if "pre-build" in str(path):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(merger_module.shutil, "rmtree", _stuck)
+        beta = _package(tmp_path, "beta", ("Carol",))
+        result = await NamespaceMerger(output_dir=out).merge([beta], clean=False)
+        monkeypatch.undo()
+
+        assert result.success is True, result.errors
+        assert any("delete it by hand" in w for w in result.warnings), result.warnings
+        assert _count(out)[0] == 2
+
+        evict_engine(out / "databases" / "default" / "app.db")
+        gamma = _package(tmp_path, "gamma", ("Dave",))
+        again = await NamespaceMerger(output_dir=out).merge([gamma], clean=False)
+
+        assert again.success is True, again.errors
+        assert _count(out)[0] == 3  # Carol is still there: the old copy was not restored
+
+    @pytest.mark.asyncio
     async def test_clean_false_keeps_existing_output(self, tmp_path: Path) -> None:
         alpha = _package(tmp_path, "alpha", ("Alice",))
         keep = tmp_path / "out" / "keep.txt"
@@ -552,7 +585,7 @@ async def _write_to_read_only_database(
     The file is opened read-only (rather than chmod'ed, which root ignores), and
     the write SQLite rejects is the one a read-only composition folder produces.
     """
-    with closing(sqlite3.connect(f"file:{self.database_file}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(f"file:{self.build_file}?mode=ro", uri=True)) as conn:
         conn.execute("CREATE TABLE pack_a_rows (id INTEGER PRIMARY KEY)")
     raise AssertionError("the write to a read-only database should have failed")
 
@@ -585,19 +618,20 @@ class TestCleanupFailureAfterAFailedBuild:
         out = tmp_path / "out"
         merger = NamespaceMerger(output_dir=out)
         monkeypatch.setattr(NamespaceMerger, "_merge_package", _write_to_read_only_database)
-        _removal_denied(monkeypatch, merger.database_dir)
+        staging = out / ".default.building"
+        _removal_denied(monkeypatch, staging)
 
         result = await merger.merge([_package(tmp_path, "pack-a", ("Alice",))], clean=True)
 
         assert result.success is False
         assert result.errors[0] == (
-            f"Failed to merge pack-a: the database at {merger.database_file} is read-only "
+            f"Failed to merge pack-a: the database at {merger.build_file} is read-only "
             "while importing package pack-a"
         )
         assert result.errors[1:] == [
-            f"could not remove the half-built database at {merger.database_dir}: permission denied"
+            f"could not remove the half-built database at {staging}: permission denied"
         ]
-        evict_engine(merger.database_file)
+        evict_engine(merger.build_file)
 
     @pytest.mark.asyncio
     async def test_upsert_build_keeps_the_copy_and_says_the_next_build_restores_it(
@@ -637,11 +671,11 @@ class TestCleanupFailureAfterAFailedBuild:
             raise KeyboardInterrupt
 
         monkeypatch.setattr(NamespaceMerger, "_merge_package", _interrupted)
-        _removal_denied(monkeypatch, merger.database_dir)
+        _removal_denied(monkeypatch, out / ".default.building")
 
         with pytest.raises(KeyboardInterrupt):
             await merger.merge([_package(tmp_path, "pack-a", ("Alice",))], clean=True)
-        evict_engine(merger.database_file)
+        evict_engine(merger.build_file)
 
 
 def _real_missing_table_error(tmp_path: Path) -> Exception:
@@ -692,19 +726,20 @@ class TestWholeBuildFailure:
         assert result.success is False
         assert result.errors == [
             "Failed to merge pack-a: manifest is missing",
-            f'Merge failed: the database at {merger.database_file} has no "sources" table '
+            f'Merge failed: the database at {merger.build_file} has no "sources" table '
             "while building the composed database "
             "(it may not be set up, or was replaced while open)",
         ]
         assert not merger.database_dir.exists()
-        evict_engine(merger.database_file)
+        evict_engine(merger.build_file)
 
     @pytest.mark.asyncio
     async def test_a_cleanup_failure_on_that_path_comes_after_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         merger = NamespaceMerger(output_dir=tmp_path / "out")
-        _removal_denied(monkeypatch, merger.database_dir)
+        staging = tmp_path / "out" / ".default.building"
+        _removal_denied(monkeypatch, staging)
 
         result = await self._merge_with_a_failed_package_then_a_failed_count(
             tmp_path, monkeypatch, merger
@@ -714,9 +749,9 @@ class TestWholeBuildFailure:
         assert result.errors[0] == "Failed to merge pack-a: manifest is missing"
         assert result.errors[1].startswith("Merge failed: the database at ")
         assert result.errors[2:] == [
-            f"could not remove the half-built database at {merger.database_dir}: permission denied"
+            f"could not remove the half-built database at {staging}: permission denied"
         ]
-        evict_engine(merger.database_file)
+        evict_engine(merger.build_file)
 
 
 @pytest.mark.unit
@@ -724,26 +759,121 @@ class TestCleanupMessagesSayWhatFailed:
     """Each cleanup message names what actually failed, not a neighbouring step."""
 
     @pytest.mark.asyncio
-    async def test_a_clean_build_that_cannot_remove_the_previous_composition(
+    async def test_a_clean_build_that_cannot_take_the_place_of_the_previous_one(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Nothing was built yet: the old composition, not a half-built one, is in the way."""
+        """The previous composition is put back and stays the one that is served."""
         out = tmp_path / "out"
-        alpha = _package(tmp_path, "alpha", ("Alice",))
+        alpha = _package(tmp_path, "alpha", ("Alice", "Bob"))
         assert (await NamespaceMerger(output_dir=out).merge([alpha], clean=True)).success
         evict_engine(out / "databases" / "default" / "app.db")
-        merger = NamespaceMerger(output_dir=out)
-        _removal_denied(monkeypatch, merger.database_dir)
+        real_rename = Path.rename
 
-        result = await merger.merge([alpha], clean=True)
+        def _rename(self: Path, target: Path) -> Path:
+            if self == out / ".default.ready" / "databases" / "default":
+                raise PermissionError(errno.EACCES, "Permission denied", str(target))
+            return real_rename(self, target)
+
+        monkeypatch.setattr(Path, "rename", _rename)
+        carol = _package(tmp_path, "beta", ("Carol",))
+        result = await NamespaceMerger(output_dir=out).merge([carol], clean=True)
 
         assert result.success is False
         assert result.errors == [
-            f"could not remove the previous composition at {merger.database_dir} "
-            "before building: permission denied"
+            "the composition was built but could not be put in place "
+            f"({out / 'databases' / 'default'}: permission denied); nothing was changed"
         ]
-        assert "half-built" not in " ".join(result.errors)
-        assert (out / COMPOSITION_MANIFEST_FILENAME).exists()
+        assert composition_is_complete(out)
+        assert _count(out)[0] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_failed_clean_build_leaves_the_previous_composition(
+        self, tmp_path: Path
+    ) -> None:
+        out = tmp_path / "out"
+        alpha = _package(tmp_path, "alpha", ("Alice", "Bob"))
+        assert (await NamespaceMerger(output_dir=out).merge([alpha], clean=True)).success
+        bad = tmp_path / "bad.ccx"
+        bad.write_bytes(b"not a package")
+        broken = ResolvedPackage(
+            spec=PackageSpec.parse("bad:1.0.0"),
+            name="bad",
+            version="1.0.0",
+            path=bad,
+            archive_path=bad,
+        )
+        assert not (await NamespaceMerger(output_dir=out).merge([broken], clean=True)).success
+        assert composition_is_complete(out)
+        assert not (out / ".default.building").exists()
+        assert _count(out)[0] == 2
+
+    @pytest.mark.parametrize("moved", ["nothing", "the old one", "both", "both and the manifest"])
+    def test_a_swap_that_was_cut_off_is_finished(self, tmp_path: Path, moved: str) -> None:
+        """Whatever step it stopped at, the new composition ends up in place."""
+        steps = ["nothing", "the old one", "both", "both and the manifest"].index(moved)
+        ready = tmp_path / ".default.ready"
+        live = tmp_path / "databases" / "default"
+        old = ready / "replaced" if steps >= 1 else live
+        new = live if steps >= 2 else ready / "databases" / "default"
+        for folder, text in ((old, "old"), (new, "new")):
+            folder.mkdir(parents=True)
+            (folder / "app.db").write_text(text, encoding="utf-8")
+        manifest = tmp_path / COMPOSITION_MANIFEST_FILENAME
+        manifest.write_text("new" if steps == 3 else "old", encoding="utf-8")
+        (ready / ".compose-build").touch()
+        if steps < 3:
+            (ready / COMPOSITION_MANIFEST_FILENAME).write_text("new", encoding="utf-8")
+        assert not composition_is_complete(tmp_path)
+
+        assert finish_swap(tmp_path) is True
+
+        assert (live / "app.db").read_text(encoding="utf-8") == "new"
+        assert manifest.read_text(encoding="utf-8") == "new"
+        assert composition_is_complete(tmp_path)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", [".default.ready", ".default.building"])
+    @pytest.mark.parametrize("clean", [True, False])
+    async def test_a_folder_no_build_made_is_refused_and_kept(
+        self, tmp_path: Path, name: str, clean: bool
+    ) -> None:
+        """Someone else's folder under a build's name is neither served nor deleted."""
+        out = tmp_path / "out"
+        alpha = _package(tmp_path, "alpha", ("Alice", "Bob"))
+        assert (await NamespaceMerger(output_dir=out).merge([alpha], clean=True)).success
+        theirs = out / name / "databases" / "default" / "app.db"
+        theirs.parent.mkdir(parents=True)
+        theirs.write_bytes(b"mine")
+
+        result = await NamespaceMerger(output_dir=out).merge([alpha], clean=clean)
+
+        assert result.success is False
+        assert str(out / name) in result.errors[0]
+        assert theirs.read_bytes() == b"mine"
+        assert _count(out)[0] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_killed_builds_folder_is_cleared_by_the_next(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What a build that was killed leaves is known as a build's from its first write."""
+        out = tmp_path / "out"
+        alpha = _package(tmp_path, "alpha", ("Alice", "Bob"))
+        left = tmp_path / "left"
+
+        async def _killed(self: NamespaceMerger, engine: object, pkg: object) -> object:
+            shutil.copytree(out / ".default.building", left)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(NamespaceMerger, "_merge_package", _killed)
+            with pytest.raises(KeyboardInterrupt):
+                await NamespaceMerger(output_dir=out).merge([alpha], clean=True)
+        shutil.copytree(left, out / ".default.building")  # as a kill leaves it: no clean-up ran
+
+        assert (await NamespaceMerger(output_dir=out).merge([alpha], clean=True)).success
+        assert not (out / ".default.building").exists()
+        assert _count(out)[0] == 2
 
     async def _failed_upsert_build(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, deny: str
@@ -820,7 +950,7 @@ async def test_a_database_failure_while_indexing_warns_in_plain_words(tmp_path: 
     assert result.success is True, result.errors
     skipped = [w for w in result.warnings if w.startswith("search indexing skipped:")]
     assert skipped == [
-        f'search indexing skipped: the database at {merger.database_file} has no "sources" '
+        f'search indexing skipped: the database at {merger.build_file} has no "sources" '
         "table while indexing the composed database for search "
         "(it may not be set up, or was replaced while open)"
     ]

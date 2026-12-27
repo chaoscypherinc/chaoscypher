@@ -197,7 +197,7 @@ The most commonly tuned groups are:
 | `llm` | `LLMSettings` | Provider selection, API keys, model names, token limits |
 | `batching` | `BatchingSettings` | Embedding batch sizes, graph analysis limits |
 | `chunking` | `ChunkingSettings` | Chunk sizes, overlap, grouping for extraction |
-| `extraction` | `ExtractionSettings` | LLM retry backoff, quality thresholds, loop detection |
+| `extraction` | `ExtractionSettings` | LLM retry backoff, quality thresholds, when an answer is checked for repetition |
 | `source_processing` | `SourceProcessingSettings` | Deduplication, web scraping, analysis depth |
 | `normalizer` | `NormalizerSettings` | Content cleaning (encoding, OCR, markdown) |
 | `search` | `SearchSettings` | Vector dimensions, re-ranking, result limits |

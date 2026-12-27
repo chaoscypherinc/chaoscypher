@@ -32,10 +32,16 @@ from chaoscypher_core.services.local_auth.session import (
     decode_session,
     encode_session,
 )
+from chaoscypher_core.services.local_auth.setup_code import (
+    SETUP_CODE_ENV,
+    SetupCode,
+    announce,
+)
 
 
 __all__ = [
     "API_KEY_PREFIX",
+    "SETUP_CODE_ENV",
     "ApiKeyNotFound",
     "ApiKeyRecord",
     "CorruptCredentialsFile",
@@ -47,8 +53,10 @@ __all__ = [
     "InvalidSessionCookie",
     "LocalAuthError",
     "SessionPayload",
+    "SetupCode",
     "UserRecord",
     "UsernameMismatch",
+    "announce",
     "compute_api_key_selector",
     "decode_session",
     "encode_session",

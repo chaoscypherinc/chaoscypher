@@ -90,7 +90,7 @@ class TestRecoverOrphanedExtractionTasks:
             result = await recover_orphaned_extraction_tasks(mock_adapter, "test_db", mock_settings)
         assert result["failed"] == 1
         mock_adapter.fail_chunk_task.assert_called_once_with(
-            "t1", "Max retries exceeded during recovery", "max_retries"
+            "t1", "Max retries exceeded during recovery", "max_retries", attempt=3
         )
         mock_adapter.increment_job_completed_and_check.assert_called_once_with(
             job_id="j1", database_name="default", outcome="failed"
@@ -142,6 +142,8 @@ class TestRecoverOrphanedExtractionTasks:
             },
         ]
         mock_adapter.get_extraction_job.return_value = {"status": "running"}
+        # The requeue moved the row to its next attempt before the queue refused it.
+        mock_adapter.get_chunk_task.return_value = {"retry_count": 1}
         mock_requeue.side_effect = Exception("queue unavailable")
 
         with patch("chaoscypher_neuron.recovery.extraction.queue_client") as mock_qc:
@@ -149,8 +151,10 @@ class TestRecoverOrphanedExtractionTasks:
             result = await recover_orphaned_extraction_tasks(mock_adapter, "test_db", mock_settings)
 
         assert result["failed"] == 1
-        # Should attempt to mark task as failed
-        mock_adapter.fail_chunk_task.assert_called_once()
+        # Should mark the task failed, on the attempt its row is at now
+        mock_adapter.fail_chunk_task.assert_called_once_with(
+            "t1", "Recovery failed: queue unavailable", "recovery_error", attempt=1
+        )
         # And must advance the job-completion counter — mirroring the
         # max-retries branch — so a job whose last chunk task fails to requeue
         # still reaches its terminal check instead of hanging in "running".
@@ -316,6 +320,30 @@ class TestRecoveryDerivesGroupsAndJobOnce:
             c.kwargs["source_id"] for c in mock_adapter.get_hierarchical_groups.call_args_list
         ]
         assert sources_derived == ["src1", "src2"]
+
+    @pytest.mark.asyncio
+    async def test_a_job_its_own_failed_chunk_ended_gets_no_more_chunks(
+        self, mock_adapter, mock_settings
+    ) -> None:
+        """The memo went stale: the first task's failure can end the job."""
+        ended, late = self._tasks(2)
+        ended["retry_count"] = ended["max_retries"]
+        mock_adapter.list_orphaned_chunk_tasks.return_value = [ended, late]
+        mock_adapter.get_extraction_job.side_effect = [
+            {"status": "running", "source_id": "src1"},
+            {"status": "failed", "source_id": "src1"},
+        ]
+        requeue = AsyncMock()
+
+        with (
+            patch("chaoscypher_neuron.recovery.extraction.queue_client") as mock_qc,
+            patch("chaoscypher_neuron.recovery.extraction.requeue_extraction_task", requeue),
+        ):
+            mock_qc.client = None
+            result = await recover_orphaned_extraction_tasks(mock_adapter, "db1", mock_settings)
+
+        assert result == {"recovered": 0, "skipped": 1, "failed": 1}
+        requeue.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_mark_queued_failure_cancels_the_enqueued_task(

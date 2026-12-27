@@ -23,7 +23,7 @@ from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities impor
     _StreamLoopDetector,
     replay_harvest_output,
 )
-from chaoscypher_core.settings import ExtractionSettings
+from chaoscypher_core.settings import EngineSettings, ExtractionSettings
 
 
 RUNAWAY_PASS2 = "".join("R|0|1|knows|0.9|S1|x\n" for _ in range(500))
@@ -48,9 +48,9 @@ async def test_pass2_replay_without_known_entities_was_never_checked() -> None:
 def test_detector_starts_from_the_known_count() -> None:
     detector = _StreamLoopDetector(ExtractionSettings(), known_entity_count=3)
     assert detector.entity_count == 3
-    # An out-of-bounds index is now seen as such.
-    assert detector.check_line("R|0|7|knows|0.9|S1|x", 0) is False
-    assert detector._oob_total == 1
+    # The relationship rules look from the first line on.
+    assert detector.check_line("R|0|1|knows|0.9|S1|x", 0) is False
+    assert detector.relationship_count == 1
 
 
 @pytest.mark.asyncio
@@ -84,7 +84,7 @@ async def test_extract_relationships_hands_pass1_count_to_call_llm() -> None:
             "relationship_guidance": None,
             "relationship_examples": None,
         },
-        extraction_cfg=MagicMock(loop_max_out_of_bounds=10, loop_max_source_type_repeat=5),
+        extraction_cfg=MagicMock(loop_max_source_type_repeat=5),
         filtering_config=MagicMock(
             enable_type_constraints=False,
             enable_evidence_filter=False,
@@ -98,3 +98,38 @@ async def test_extract_relationships_hands_pass1_count_to_call_llm() -> None:
         _min_alias_len=2,
     )
     assert captured["known_entity_count"] == len(entities)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pass2", "reason"),
+    [
+        (RUNAWAY_PASS2, "repeated_pair"),
+        ("".join(f"R|0|{n}|knows|S1|x\n" for n in (7, 8, 9)), None),  # wrong numbers, no loop
+        ("R|0|1|knows|S1|x\n", None),
+    ],
+)
+async def test_a_chunk_s_metrics_name_the_rule_that_stopped_it(
+    pass2: str, reason: str | None
+) -> None:
+    """From the real stream check to the metrics a probe run records."""
+    answers = ["E|Alice|Person||1.0|S1|Alice met Bob\nE|Bob|Person||1.0|S1|Alice met Bob\n", pass2]
+
+    class _Provider:
+        async def chat(self, **_: Any) -> Any:
+            async def _stream() -> Any:
+                for line in answers.pop(0).splitlines(keepends=True):
+                    yield {"type": "content", "delta": line}
+                yield {"type": "done", "usage": {}, "finish_reason": "stop"}
+
+            return _stream()
+
+    extractor = AIEntityExtractor(settings=EngineSettings())
+    extractor._llm_provider = _Provider()  # type: ignore[assignment]
+    _entities, _relationships, _in, _out, metrics = await extractor.extract_single_chunk(
+        chunk_content="Alice met Bob in Moscow.",
+        node_templates_formatted="- Person",
+        edge_templates_formatted="- knows",
+    )
+    assert metrics["abort_reason"] == reason
+    assert metrics["aborted_by_loop"] is (reason is not None)

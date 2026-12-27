@@ -31,6 +31,7 @@ imported the ``chaoscypher.templates`` graph.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Collection
 from datetime import date
 from typing import Any
 
@@ -55,8 +56,67 @@ _GENERIC_TYPE_TERM = "ccx:Entity"
 
 
 def _is_object_ref(value: Any) -> bool:
-    """True when ``value`` is a JSON-LD object reference ``{"@id": <iri>}``."""
+    """True when ``value`` is a JSON-LD object reference: a dict with an ``@id`` IRI."""
     return isinstance(value, dict) and isinstance(value.get("@id"), str)
+
+
+# Marks a term whose whole value was consumed as edges (no property left).
+_CONSUMED = object()
+
+
+def _split_term_value(value: Any, node_iris: Collection[str] | None) -> tuple[list[dict], Any]:
+    """Split one term's value into the object refs read as edges and what stays a property.
+
+    A simple relationship is a bare predicate whose value is an object reference
+    (or a list of them, ccx-format §4). An object reference is read as an edge
+    only when it is a pure ``{"@id": <iri>}`` and ``node_iris`` is ``None``
+    (every such reference is an edge) or holds its ``@id``: the importer can
+    only store an edge between two nodes, and an edge read from a reference has
+    no place for other keys. A reference to an IRI no node in the package
+    carries, or one with extra keys, stays on the node as the value it was, so
+    nothing is lost. The literal items of a mixed list stay
+    too, in their order.
+
+    Returns:
+        ``(edge_refs, rest)``: ``rest`` is :data:`_CONSUMED` when the whole
+        value became edges, else the property value to keep.
+    """
+
+    def is_edge(item: Any) -> bool:
+        return (
+            _is_object_ref(item)
+            and len(item) == 1
+            and (node_iris is None or item["@id"] in node_iris)
+        )
+
+    if is_edge(value):
+        return [value], _CONSUMED
+    if isinstance(value, list):
+        refs = [item for item in value if is_edge(item)]
+        if refs:
+            rest = [item for item in value if not is_edge(item)]
+            return refs, rest if rest else _CONSUMED
+    return [], value
+
+
+def unresolved_object_refs(obj: dict, node_iris: Collection[str]) -> list[tuple[str, str]]:
+    """The ``(term, iri)`` of each object reference on ``obj`` that is kept as a property.
+
+    These are the references :func:`jsonld_entity_to_node` keeps as property
+    values, because their ``@id`` is not in ``node_iris`` or because they carry
+    keys an edge would lose, so the importer can say which terms it did not
+    read as edges.
+    """
+    kept: list[tuple[str, str]] = []
+    for key, value in obj.items():
+        if key in ccx_mapping.RESERVED_KEYS:
+            continue
+        _refs, rest = _split_term_value(value, node_iris)
+        if rest is _CONSUMED:
+            continue
+        items = rest if isinstance(rest, list) else [rest]
+        kept.extend((key, item["@id"]) for item in items if _is_object_ref(item))
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +143,7 @@ def extracted_by_text(value: Any) -> str | None:
     return str(value)
 
 
-def jsonld_entity_to_node(obj: dict) -> tuple[str, dict]:
+def jsonld_entity_to_node(obj: dict, node_iris: Collection[str] | None = None) -> tuple[str, dict]:
     """Map a JSON-LD node object to ``(ccx_iri, node_create_kwargs)``.
 
     Inverse of :func:`ccx_mapping.node_to_jsonld`. The returned kwargs dict is
@@ -96,14 +156,19 @@ def jsonld_entity_to_node(obj: dict) -> tuple[str, dict]:
       sentinel maps to ``None`` (``NodeCreate.entity_type``).
     * ``type_term`` — the raw ``@type`` term verbatim, so the importer can
       resolve it to a ``template_id`` via the imported template registry.
-    * ``properties`` — every remaining term that is neither reserved nor an
-      object reference (object refs are simple edges, handled by
-      :func:`plain_triples_to_edges`).
+    * ``properties`` — every remaining term that is neither reserved nor read
+      as an edge (object refs are simple edges, handled by
+      :func:`plain_triples_to_edges`). The literal items of a list that also
+      holds edge refs are kept, and with ``node_iris`` given, a reference to
+      an IRI outside it is kept as the value it was (see
+      :func:`_split_term_value`).
     * ``local_id`` — the recovered local id when ``@id`` is one we minted,
       else ``None`` (a foreign IRI kept only as a merge key).
 
     Args:
         obj: A JSON-LD node object from the ``knowledge`` default graph.
+        node_iris: The IRIs of the nodes an edge can point at. ``None`` reads
+            every object reference as an edge.
 
     Returns:
         ``(ccx_iri, kwargs)`` where ``ccx_iri`` is the object's ``@id``.
@@ -116,12 +181,11 @@ def jsonld_entity_to_node(obj: dict) -> tuple[str, dict]:
     for key, value in obj.items():
         if key in ccx_mapping.RESERVED_KEYS:
             continue
-        # Object references (single or list) are simple edges, not properties.
-        if _is_object_ref(value):
-            continue
-        if isinstance(value, list) and any(_is_object_ref(item) for item in value):
-            continue
-        properties[key] = value
+        # Object references read as edges are simple edges, not properties;
+        # whatever else the term holds stays a property.
+        _refs, rest = _split_term_value(value, node_iris)
+        if rest is not _CONSUMED:
+            properties[key] = rest
 
     template_ref = obj.get(ccx_mapping.TEMPLATE_REF_KEY)
     template_iri = template_ref.get("@id") if isinstance(template_ref, dict) else None
@@ -194,19 +258,23 @@ def _deterministic_triple_iri(subject_iri: str, predicate: str, object_iri: str)
     return ccx_identity.mint_iri("rel", digest)
 
 
-def plain_triples_to_edges(obj: dict) -> list[dict]:
+def plain_triples_to_edges(obj: dict, node_iris: Collection[str] | None = None) -> list[dict]:
     """Extract simple-edge triples from a node object.
 
     Inverse of :func:`ccx_mapping._attach_predicate`. For each non-reserved
     predicate whose value is an object reference ``{"@id": ...}`` (or a list
     containing object references), yield an edge dict. Literal-valued terms and
     reserved keys are skipped (those are node properties / structural keys).
+    With ``node_iris`` given, only a reference whose ``@id`` is in it is an
+    edge; the rest are node properties (:func:`jsonld_entity_to_node`).
 
     Each edge gets a DETERMINISTIC ``ccx_iri`` derived from
     ``(subject, predicate, object)`` so re-import is idempotent.
 
     Args:
         obj: A JSON-LD node object (the subject of the triples).
+        node_iris: The IRIs of the nodes an edge can point at. ``None`` reads
+            every object reference as an edge.
 
     Returns:
         A list of ``{ccx_iri, subject_iri, predicate, object_iri}`` dicts; one
@@ -217,11 +285,7 @@ def plain_triples_to_edges(obj: dict) -> list[dict]:
     for predicate, value in obj.items():
         if predicate in ccx_mapping.RESERVED_KEYS:
             continue
-        refs: list[dict] = []
-        if _is_object_ref(value):
-            refs = [value]
-        elif isinstance(value, list):
-            refs = [item for item in value if _is_object_ref(item)]
+        refs, _rest = _split_term_value(value, node_iris)
         for ref in refs:
             object_iri = ref["@id"]
             edges.append(

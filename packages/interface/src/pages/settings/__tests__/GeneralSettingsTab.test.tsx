@@ -74,7 +74,6 @@ function renderTab(focusSection?: 'account' | 'api-keys' | null) {
       exportOptions={{
         includeTemplates: true,
         includeKnowledge: true,
-        includeLenses: true,
         includeWorkflows: true,
         includeSources: true,
         includeEmbeddings: false,

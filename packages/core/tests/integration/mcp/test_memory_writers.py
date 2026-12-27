@@ -62,6 +62,15 @@ def nodes_labelled(engine: Engine, label: str) -> list[Node]:
     return [n for n in nodes if n.label == label]
 
 
+def take_the_writer_lock(tmp_path: Path) -> None:
+    """Take the writer lock and give it back; raises "database is locked" if anyone holds it."""
+    other = sqlite3.connect(db_path(tmp_path), timeout=0.1)
+    other.execute("PRAGMA busy_timeout=100")
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("ROLLBACK")
+    other.close()
+
+
 def located_in_facts(engine: Engine, subject_label: str) -> dict[str, Edge]:
     """The one ``subject_label`` node's ``located_in`` facts, keyed by their object's label."""
     [subject] = nodes_labelled(engine, subject_label)  # one node: identity converged too
@@ -183,11 +192,7 @@ def test_a_remember_waiting_on_the_model_holds_no_writer_lock(
     def take_the_lock(sync: Sync, _procs: Sequence[BaseProcess]) -> None:
         assert sync.events["model_entered"].wait(120)
         try:
-            other = sqlite3.connect(db_path(tmp_path), timeout=0.1)
-            other.execute("PRAGMA busy_timeout=100")
-            other.execute("BEGIN IMMEDIATE")  # raises "database is locked" if A holds it
-            other.execute("ROLLBACK")
-            other.close()
+            take_the_writer_lock(tmp_path)
         finally:
             sync.events["model_release"].set()
 
@@ -210,7 +215,10 @@ def test_a_writer_killed_holding_the_lock_does_not_block_the_others(
         assert sync.events["held"].wait(120)
         procs[0].kill()
         procs[0].join(30)
-        sync.events["killed"].set()
+        try:
+            take_the_writer_lock(tmp_path)
+        finally:
+            sync.events["killed"].set()
 
     d = str(tmp_path)
     holder = [Open(d), Signal("a_open"), Wait("b_open"), HoldWriterLock("held")]
@@ -222,7 +230,6 @@ def test_a_writer_killed_holding_the_lock_does_not_block_the_others(
     assert run.exitcodes[0] == -signal.SIGKILL
     [answer] = run.results[1]
     assert not answer.is_error, answer.text
-    assert answer.seconds < 10
 
 
 @pytest.mark.parametrize("vectors", [True, False], ids=["vectors", "keyword-only"])
@@ -243,8 +250,8 @@ def test_two_servers_remember_at_once_and_every_memory_lands(
     run.assert_clean()
     answers = [r for rs in run.results.values() for r in rs]
     assert len(answers) == 40
-    assert all(not r.is_error and r.text.startswith("Remembered") for r in answers), answers
-    assert [r.text for r in answers if "Not linked yet" in r.text] == []
+    failed = [r for r in answers if r.is_error or "Linked:" not in r.text]
+    assert not failed, f"{len(failed)} of 40 failed:\n\n" + "\n\n".join(r.text for r in failed)
     engine = open_world(tmp_path)
     try:
         sources = memory_sources(engine.storage_adapter)

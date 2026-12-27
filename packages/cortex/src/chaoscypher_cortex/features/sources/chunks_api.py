@@ -17,8 +17,10 @@ from typing import TYPE_CHECKING, Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.models import ElementKind
 from chaoscypher_cortex.features.sources.api import get_source_service
 from chaoscypher_cortex.features.sources.models import (
+    ChunkBatchResponse,
     ChunkListResponse,
     ChunkResponse,
     SourceCitationListResponse,
@@ -83,23 +85,17 @@ async def get_source_chunks(
         page_size=page_size,
         status=status,
     )
-    total: int = raw.get("total", 0)
-    total_pages = max(1, (total + page_size - 1) // page_size)
     return ChunkListResponse(
         data=[ChunkResponse(**c) for c in raw.get("chunks", [])],
-        pagination=PaginationMetadata(
-            total=total,
-            page=page,
-            page_size=page_size,
-            total_pages=total_pages,
-            has_next=page < total_pages,
-            has_prev=page > 1,
+        pagination=PaginationMetadata.for_page(
+            total=raw.get("total", 0), page=page, page_size=page_size
         ),
     )
 
 
 @router.get(
     "/{source_id}/chunks/batch",
+    response_model=ChunkBatchResponse,
     responses={
         **COMMON_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
@@ -125,7 +121,7 @@ async def get_chunks_batch(
     # list can't try to materialize an unbounded result set.
     max_ids = get_settings().pagination.max_page_size
     chunk_ids = chunk_ids[:max_ids]
-    chunks = service.get_chunks_by_ids(chunk_ids=chunk_ids)
+    chunks = service.get_chunks_by_ids(source_id=source_id, chunk_ids=chunk_ids)
     return {"chunks": chunks}
 
 
@@ -303,7 +299,7 @@ async def get_source_templates(
     source_id: str,
     service: Annotated[SourceService, Depends(get_source_service)],
     pagination: PageParams,
-    template_type: str | None = Query(None, description="Filter by type (node/edge)"),
+    template_type: ElementKind | None = Query(None, description="Filter by type (node/edge)"),
 ) -> SourceTemplatesResponse:
     """Get paginated templates for a source.
 

@@ -21,6 +21,7 @@ from typing import Any
 
 import structlog
 
+from chaoscypher_core.cache.call_site import call_site
 from chaoscypher_core.services.search.engine.index import chunk_embedding_text
 from chaoscypher_core.services.sources.engine.deduplication.embedding_generator import (
     MAX_EMBEDDING_TEXT_LENGTH,
@@ -155,7 +156,8 @@ async def reindex_graph(
     # matching the production path in sources/service.py.
     node_ids = [node.id for node in nodes]
     texts = [node_embedding_text(node) for node in nodes]
-    batch_result = await provider.batch_embed(texts)
+    with call_site("embeddings.index"):  # the chunks' indexing service sets its own
+        batch_result = await provider.batch_embed(texts)
     search = target.search_repository
     search.clear_vectors("node")
     written = search.index_embeddings_batch(

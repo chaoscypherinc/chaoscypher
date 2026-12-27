@@ -44,10 +44,11 @@ from chaoscypher_core.operations.sources.site_in_process import (
 from chaoscypher_core.operations.sources.site_runs import (
     begin_site_refresh,
     create_site_row,
+    exclusion_keys,
     find_site_by_scope,
     name_pages,
     retag_site,
-    site_run_live,
+    search_behind_line,
 )
 from chaoscypher_core.operations.sources.url_import_options import url_upload_options
 from chaoscypher_core.services.sources.tags import TagRuleError, validate_tags
@@ -66,14 +67,19 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-#: The background site runs, by site id (a reference keeps each task alive).
-_RUNS: dict[str, asyncio.Task[None]] = {}
+#: The background site runs, by site id: the engine each works on, and its task
+#: (a reference keeps the task alive).
+_RUNS: dict[str, tuple[Engine, asyncio.Task[None]]] = {}
+
+#: What a finished background run still has to say, by site id: its call was
+#: answered before it ran, so the next site tool call says it, once.
+_NOTICES: dict[str, str] = {}
 
 
-async def wait_for_site_imports() -> None:
-    """Wait for every background site run to finish (tests, and an orderly shutdown)."""
-    while _RUNS:
-        await asyncio.gather(*list(_RUNS.values()), return_exceptions=True)
+async def wait_for_site_imports(engine: Engine | None = None) -> None:
+    """Wait for the background site runs of ``engine`` (of every engine when None) to finish."""
+    while tasks := [task for on, task in _RUNS.values() if engine is None or on is engine]:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _page_size(engine: Engine) -> int:
@@ -127,6 +133,10 @@ async def _run_site(engine: Engine, site_id: str, *, refresh: bool) -> None:
             search_repository=engine.search_repository,
             engine_settings=engine.settings,
         )
+        site = engine.storage_adapter.get_site(site_id, database)
+        if site is not None and (behind := search_behind_line(result)):
+            name = _named(engine, site["url"], site["title"])
+            _NOTICES[site_id] = f"From the last check of {name}: {behind}"
         if result.get("status") != "ok":
             return
         for page in pending_site_pages(engine.storage_adapter, site_id, database):
@@ -139,11 +149,17 @@ async def _run_site(engine: Engine, site_id: str, *, refresh: bool) -> None:
 
 def _start(engine: Engine, site_id: str, *, refresh: bool) -> None:
     """Run the site in the background (one run per site at a time)."""
-    _RUNS[site_id] = asyncio.create_task(_run_site(engine, site_id, refresh=refresh))
+    task = asyncio.create_task(_run_site(engine, site_id, refresh=refresh))
+    _RUNS[site_id] = (engine, task)
 
 
 def _already_imported(
-    engine: Engine, site: SourceSiteRecord, tags: list[str] | None, replace: bool
+    engine: Engine,
+    site: SourceSiteRecord,
+    tags: list[str] | None,
+    replace: bool,
+    *,
+    excluding: bool,
 ) -> tuple[str, bool]:
     """``add_site``'s answer for a site already imported: with ``tags``, it is retagged first.
 
@@ -151,9 +167,17 @@ def _already_imported(
     under way read the site's options when it started, so the pages it still
     adds would miss the change: the retag waits until the run is over. A run
     of this server (``_RUNS``) is seen here; any other live run is refused by
-    ``retag_site`` itself, under the writer lock (``ConflictError``).
+    ``retag_site`` itself, under the writer lock (``ConflictError``). A call
+    with pages to leave out (``excluding``) is refused, tags and all: that list
+    is changed by the refresh that acts on it.
     """
     name = _named(engine, site["url"], site["title"])
+    if excluding:
+        return (
+            f"{name} is already imported, so nothing was changed; refresh_site with "
+            "exclude sets the pages it leaves out.",
+            True,
+        )
     if tags is None:
         return f"{name} is already imported; refresh_site checks it for updates.", False
     busy = f"{name} is being imported or checked; add_site with its tags again once that is done."
@@ -185,6 +209,7 @@ async def add_site(
     *,
     tags: list[str] | None = None,
     replace_tags: bool = False,
+    exclude: list[str] | None = None,
 ) -> tuple[str, bool]:
     """``add_site``: find the site's pages, answer how many, import them in the background.
 
@@ -195,6 +220,9 @@ async def add_site(
             new pages get them too); on an already-imported site they are
             added to the site's and its pages' (``retag_site``).
         replace_tags: With ``tags`` on an already-imported site, make them the whole set.
+        exclude: Pages never imported (full addresses); the site keeps them
+            out from then on. Refused for an already-imported site, whose
+            list ``refresh_site`` changes.
 
     Returns:
         ``(answer, is_error)``: the plain-text answer and whether it is a refusal.
@@ -202,7 +230,9 @@ async def add_site(
     settings = engine.settings
     try:
         wanted = validate_tags(tags) if tags is not None else None
-    except TagRuleError as exc:
+        # A typo is refused before the site is asked for anything.
+        exclusion_keys(exclude, site_url=url)
+    except (TagRuleError, ValidationError) as exc:
         return exc.message, True
     try:
         manifest = await discover_site(
@@ -220,7 +250,7 @@ async def add_site(
         engine.storage_adapter, database, manifest.url, page_size=_page_size(engine)
     )
     if existing is not None:
-        return _already_imported(engine, existing, wanted, replace_tags)
+        return _already_imported(engine, existing, wanted, replace_tags, excluding=bool(exclude))
     site = create_site_row(
         engine.storage_adapter,
         url=manifest.url,
@@ -231,13 +261,14 @@ async def add_site(
             auto_confirm=True,
             tags=wanted or (),
         ),
+        exclude=exclude,
     )
     _start(engine, site["id"], refresh=False)
     logger.info("mcp_site_import_started", site_id=site["id"], pages=len(manifest.pages))
     return (
         f"Importing {_named(engine, manifest.url, manifest.title)}: {pages_found(manifest)}. "
         "The pages are fetched first, then indexed for search one by one; refresh_site "
-        "checks the site for updates later.",
+        f"checks the site for updates later.{_left_out(engine, site['excluded_pages'], [])}",
         False,
     )
 
@@ -283,10 +314,13 @@ async def refresh_site(
     if site is None:
         return f"No imported site matches {ref!r}.", True
     name = _named(engine, site["url"], site["title"])
-    if site_run_live(site) or site["id"] in _RUNS:
-        return f"{name} is already being imported or checked.", True
+    busy = f"{name} is already being imported or checked."
+    if site["id"] in _RUNS:  # still indexing pages here, its run already over
+        return busy, True
     try:
         back = begin_site_refresh(engine.storage_adapter, site["id"], database, exclude=exclude)
+    except ConflictError:
+        return busy, True
     except ValidationError as exc:
         return exc.message, True
     _start(engine, site["id"], refresh=True)
@@ -296,7 +330,24 @@ async def refresh_site(
 
 
 async def handle_site_tool(engine: Engine, name: str, args: dict[str, Any]) -> tuple[str, bool]:
-    """Dispatch ``add_site`` / ``refresh_site`` (the server's ``call_tool`` routes here)."""
+    """Answer ``add_site`` / ``refresh_site`` (the server's ``call_tool`` routes here).
+
+    The answer ends with what earlier background runs on this engine's
+    database still have to say (:data:`_NOTICES`).
+    """
+    answer, is_error = await _answer(engine, name, args)
+    database = engine.settings.current_database
+    mine = [i for i in list(_NOTICES) if engine.storage_adapter.get_site(i, database) is not None]
+    return "\n".join([answer, *(_NOTICES.pop(site_id) for site_id in mine)]), is_error
+
+
+async def _answer(engine: Engine, name: str, args: dict[str, Any]) -> tuple[str, bool]:
+    """Dispatch a site tool call to :func:`add_site` or :func:`refresh_site`."""
+    exclude = args.get("exclude")
+    if exclude is not None and not (
+        isinstance(exclude, list) and all(isinstance(u, str) for u in exclude)
+    ):
+        return f"{name}'s exclude is a list of page addresses.", True
     if name == "add_site":
         url = str(args.get("url") or "").strip()
         if not url:
@@ -306,15 +357,11 @@ async def handle_site_tool(engine: Engine, name: str, args: dict[str, Any]) -> t
             url,
             tags=args.get("tags"),
             replace_tags=bool(args.get("replace_tags", False)),
+            exclude=exclude,
         )
     ref = str(args.get("site") or "").strip()
     if not ref:
         return "refresh_site needs the site's address or title (site).", True
-    exclude = args.get("exclude")
-    if exclude is not None and not (
-        isinstance(exclude, list) and all(isinstance(u, str) for u in exclude)
-    ):
-        return "refresh_site's exclude is a list of page addresses.", True
     return await refresh_site(engine, ref, exclude)
 
 

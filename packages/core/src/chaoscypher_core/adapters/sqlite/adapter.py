@@ -38,7 +38,7 @@ from pathlib import Path
 
 import structlog
 
-from chaoscypher_core.adapters.sqlite.engine import get_engine
+from chaoscypher_core.adapters.sqlite.engine import get_engine, is_same_database
 from chaoscypher_core.adapters.sqlite.mixins import (
     ChatsMixin,
     ExtractionSubmissionsMixin,
@@ -75,10 +75,11 @@ _current_session: ContextVar[SafeSession | None] = ContextVar("_current_session"
 
 When ``SqliteAdapter.session_scope()`` is entered, a fresh ``SafeSession``
 is installed here and ``SqliteAdapter.session`` (a property) reads it
-preferentially — but only for adapters bound to the same engine as the
-scoped session (``session.bind is self._engine``). Engines are cached
-per database path, so every adapter for the scope owner's database
-shares the scoped session, while an adapter for a DIFFERENT database
+preferentially — but only for adapters of the same database as the
+scoped session (``is_same_database``: by file, since the engine cache makes
+a new engine when the file is replaced and the worker keeps the old one).
+So every adapter for the scope owner's database shares the scoped
+session, while an adapter for a DIFFERENT database
 (the task-database rebind pattern) resolves to its own fallback session
 instead of silently querying the wrong file. Outside any scope,
 ``SqliteAdapter.session`` falls back to ``self._fallback_session`` so
@@ -183,7 +184,7 @@ class SqliteAdapter(
 
         Inside ``session_scope()`` returns the ContextVar-bound session
         unique to the current async task — but only when that session is
-        bound to THIS adapter's engine. An adapter created for a
+        bound to THIS adapter's database. An adapter created for a
         different database inside someone else's scope (the task-database
         rebind pattern in the queue handlers) must resolve to its own
         ``_fallback_session``, or every query it runs silently lands in
@@ -192,7 +193,11 @@ class SqliteAdapter(
         ``_fallback_session``.
         """
         scoped = _current_session.get()
-        if scoped is not None and self._engine is not None and scoped.bind is self._engine:
+        if (
+            scoped is not None
+            and self._engine is not None
+            and is_same_database(scoped.bind, self._engine)
+        ):
             return scoped
         return self._fallback_session
 
@@ -273,6 +278,17 @@ class SqliteAdapter(
 
         Raises:
             RuntimeError: if the adapter is not connected.
+        """
+        with self.thread_session_scope() as session:
+            yield session
+
+    @contextmanager
+    def thread_session_scope(self) -> Iterator[SafeSession]:
+        """:meth:`session_scope` for a worker thread: the thread that uses the session also closes it.
+
+        For blocking work that may outlive the task waiting for it. A scope the task
+        holds would close the session under the running statement, which stops the event
+        loop until the statement ends and rolls back half of the thread's work.
         """
         self._ensure_connected()
         if self._engine is None:  # pragma: no cover — connect() invariant

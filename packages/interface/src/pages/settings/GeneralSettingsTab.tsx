@@ -28,6 +28,7 @@ import LockIcon from '@mui/icons-material/Lock';
 import DarkModeIcon from '@mui/icons-material/DarkMode';
 import AutoFixHighIcon from '@mui/icons-material/AutoFixHigh';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
+import type { ExportOptions } from '../../services/api/data';
 import type { Settings } from '../../types';
 import { accordionSummarySx, accordionBtnSx, accentAccordionSx } from '../../theme/settings';
 import { ACCENT_COLORS } from '../../theme/accentStyles';
@@ -52,22 +53,8 @@ interface GeneralSettingsTabProps {
   fileInputRef: RefObject<HTMLInputElement | null>;
   handleExport: () => Promise<void>;
   handleImport: (event: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
-  exportOptions: {
-    includeTemplates: boolean;
-    includeKnowledge: boolean;
-    includeLenses: boolean;
-    includeWorkflows: boolean;
-    includeSources: boolean;
-    includeEmbeddings: boolean;
-  };
-  setExportOptions: (options: {
-    includeTemplates: boolean;
-    includeKnowledge: boolean;
-    includeLenses: boolean;
-    includeWorkflows: boolean;
-    includeSources: boolean;
-    includeEmbeddings: boolean;
-  }) => void;
+  exportOptions: ExportOptions;
+  setExportOptions: (options: ExportOptions) => void;
   /**
    * Deep-link target from the user dropdown (`?section=`). Opens and scrolls
    * to the matching account/API-keys accordion on mount.
@@ -171,7 +158,7 @@ export default function GeneralSettingsTab({
           setExportOptions={setExportOptions}
         />
 
-        {/* Network access — host allow-list + external-access toggle */}
+        {/* Network access: who may reach this installation, and its names */}
         <NetworkAccessAccordion settings={settings} setSettings={setSettings} />
 
         {/* LLM response + embedding caches — saved through their own endpoint */}

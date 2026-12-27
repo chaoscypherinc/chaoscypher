@@ -63,7 +63,7 @@ class TestResumeExtractionClearsStaleError:
         adapter = MagicMock()
         adapter.get_chunks_for_extraction.return_value = [chunk]
 
-        registry = get_domain_registry()
+        registry = get_domain_registry(None)
 
         existing_job = _make_existing_job(source_id, job_id)
 
@@ -98,7 +98,7 @@ class TestResumeExtractionClearsStaleError:
             call_order.append("get_chunks") or [chunk]
         )
 
-        registry = get_domain_registry()
+        registry = get_domain_registry(None)
 
         existing_job = _make_existing_job(source_id, job_id)
 
@@ -123,7 +123,7 @@ class TestResumeExtractionClearsStaleError:
         adapter = MagicMock()
         adapter.get_chunks_for_extraction.return_value = chunks
 
-        registry = get_domain_registry()
+        registry = get_domain_registry(None)
 
         existing_job = _make_existing_job(
             source_id,

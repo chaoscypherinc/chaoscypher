@@ -12,6 +12,7 @@ error chunks that tell a model error from a dropped connection.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -182,7 +183,7 @@ def test_the_provider_builds_its_request_options_from_the_same_helper() -> None:
         "chaoscypher_core.adapters.llm.providers.ollama_provider.ChatOllama",
         side_effect=fake_chat_ollama,
     ):
-        OllamaProvider(config)
+        OllamaProvider(config)._get_cached_llm()
     sent = {k: captured[-1].get(k) for k in ("num_batch", "num_thread", "num_parallel")}
     assert sent == ollama_runtime_options(config)
     assert "num_thread" not in captured[-1]
@@ -236,6 +237,7 @@ def test_both_provider_factories_copy_the_runtime_options_from_one_source() -> N
         "ollama_num_thread": 7,
         "ollama_num_parallel": 2,
         "ollama_num_ctx": 4096,
+        "ollama_api_keys": {},
     }
     assert ollama_runtime_options(config) == {
         name: config[f"ollama_{name}"] for name in OLLAMA_RUNTIME_OPTIONS
@@ -244,24 +246,65 @@ def test_both_provider_factories_copy_the_runtime_options_from_one_source() -> N
 
 
 def test_the_options_chatollama_drops_are_recorded_as_not_sent() -> None:
-    """Audit wave 5: num_batch and num_parallel were recorded as sent; ChatOllama ignores both."""
-    from langchain_ollama import ChatOllama
-
+    """Audit wave 5: num_batch and num_parallel were recorded as sent and ignored; ours sends the first."""
     from chaoscypher_core.adapters.llm.providers.ollama_provider import (
-        OLLAMA_OPTIONS_NOT_SENT,
+        ollama_options_not_sent,
         ollama_runtime_options_record,
     )
 
-    # read from ChatOllama itself: a langchain-ollama that adds the field moves this
-    assert {"num_batch", "num_parallel"} <= OLLAMA_OPTIONS_NOT_SENT
-    assert "num_batch" not in ChatOllama.model_fields
+    # read from ChatOllama itself, whose requests test_ollama_batch_size.py reads
+    assert ollama_options_not_sent() == {"num_parallel"}
     record = ollama_runtime_options_record(
-        {"ollama_num_batch": 512, "ollama_num_thread": 8, "ollama_num_parallel": None}
+        {"ollama_num_batch": 512, "ollama_num_thread": 8, "ollama_num_parallel": 2}
     )
     assert record == {
-        "num_batch": {"value": 512, "sent": False},
+        "num_batch": {"value": 512, "sent": True},
         "num_thread": {"value": 8, "sent": True},
-        "num_parallel": {"value": None, "sent": False},
+        "num_parallel": {"value": 2, "sent": False},
         # a per-call option: sent only under an override (the retry ladder's rung 2)
         "repeat_penalty": {"value": None, "sent": False},
     }
+
+
+@pytest.mark.asyncio
+async def test_one_deadline_covers_the_whole_probe() -> None:
+    """A server that answers the first request and hangs on the rest keeps what it said.
+
+    The deadline passes when the second request hangs, not after a time: a slow machine
+    may take any while to get there.
+    """
+    asked: list[str] = []
+    deadlines: list[tuple[float, asyncio.Timeout]] = []
+
+    def deadline(seconds: float) -> asyncio.Timeout:
+        deadlines.append((seconds, asyncio.timeout_at(None)))
+        return deadlines[-1][1]
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if request.url.path != "/api/version":
+            deadlines[0][1].reschedule(asyncio.get_running_loop().time())
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={"version": "0.12.3"})
+
+    with patch.object(asyncio, "timeout", deadline):
+        build = await ollama_model_build(
+            "http://h:11434", "qwen3:8b", timeout=7, transport=httpx.MockTransport(slow)
+        )
+    assert [seconds for seconds, _ in deadlines] == [7]
+    assert (build["server_version"], build["digest"]) == ("0.12.3", None)
+    assert asked == ["/api/version", "/api/tags"]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_that_needs_only_the_build_does_not_ask_for_the_parameters() -> None:
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    await ollama_model_build(
+        "http://h:11434", "m", parameters=False, transport=httpx.MockTransport(answer)
+    )
+    assert asked == ["/api/version", "/api/tags"]

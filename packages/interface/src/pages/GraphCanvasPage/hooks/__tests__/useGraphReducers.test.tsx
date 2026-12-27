@@ -155,7 +155,6 @@ interface RenderProps {
   hoveredNode?: string | null;
   hoveredNeighbors?: Set<string>;
   iconVisibleBySize?: Map<number, boolean>;
-  collapsedSourceIds?: Set<string>;
 }
 
 function renderReducers(graph: Graph<NodeAttributes, EdgeAttributes>, props: RenderProps = {}) {
@@ -181,7 +180,6 @@ function renderReducers(graph: Graph<NodeAttributes, EdgeAttributes>, props: Ren
         hoveredNode: p.hoveredNode ?? null,
         hoveredNeighborsRef,
         iconVisibleBySizeRef,
-        collapsedSourceIds: p.collapsedSourceIds,
       }),
     { initialProps: props },
   );

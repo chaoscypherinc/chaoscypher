@@ -57,10 +57,8 @@ interface SourceActionMenuProps {
   onPauseSource?: (source: UnifiedSource) => void;
   /** Callback to resume source processing (optional). */
   onResumeSource?: (source: UnifiedSource) => void;
-  /** Callback invoked after a successful retry (optional). */
-  onRetrySource?: (source: UnifiedSource) => void;
-  /** Callback invoked after a successful re-extract (optional). */
-  onReextractSource?: (source: UnifiedSource) => void;
+  /** Called once a retry or a re-extract queued the source: show its new status. */
+  onRequeued: (source: UnifiedSource) => void;
 }
 
 interface SourceActionMenuReturn {
@@ -87,8 +85,7 @@ export function useSourceActionMenu({
   onViewInGraph,
   onPauseSource,
   onResumeSource,
-  onRetrySource,
-  onReextractSource,
+  onRequeued,
 }: SourceActionMenuProps): SourceActionMenuReturn {
   const menu = useMenuState();
   const [menuSource, setMenuSource] = useState<UnifiedSource | null>(null);
@@ -111,9 +108,7 @@ export function useSourceActionMenu({
     try {
       await sourcesApi.retrySource(source.id);
       notify('Source queued for retry', 'success');
-      if (onRetrySource) {
-        onRetrySource(source);
-      }
+      onRequeued(source);
     } catch (err) {
       logger.error('Retry source failed:', err);
       notify(getApiErrorMessage(err), 'error');
@@ -127,9 +122,7 @@ export function useSourceActionMenu({
       try {
         await sourcesApi.reextractSource(source.id);
         notify('Source queued for re-extraction', 'success');
-        if (onReextractSource) {
-          onReextractSource(source);
-        }
+        onRequeued(source);
       } catch (err) {
         logger.error('Re-extract source failed:', err);
         notify(getApiErrorMessage(err), 'error');

@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from chaoscypher_core.app_config import Settings
+from chaoscypher_core.exceptions import ConfigError
 from chaoscypher_core.settings import (
     AnalysisSettings,
     BatchingSettings,
@@ -90,8 +91,5 @@ def test_union_defaults_unchanged():
 
 
 def test_unknown_nested_key_now_errors(tmp_path):
-    # Pydantic's extra=forbid error names the rejecting class (ExtractionSettings)
-    # and the offending field — not the lowercase yaml key. Match the class name,
-    # which proves the error originated in the extraction group's strict schema.
-    with pytest.raises(Exception, match="ExtractionSettings"):
+    with pytest.raises(ConfigError, match="extraction.definitely_not_a_field"):
         _load(tmp_path, {"extraction": {"definitely_not_a_field": 1}})

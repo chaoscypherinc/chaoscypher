@@ -93,11 +93,11 @@ describe('UploadWizard', () => {
 
   // ── Review states ──────────────────────────────────────────────────────
 
-  it('review: shows the proposed packs as selected chips', () => {
+  it('review: shows the proposed packs as selected chips', async () => {
     renderWizard(makeWizard({ phase: 'review', source: makeReviewSource() }));
     expect(screen.getByText(/Confirm extraction packs/i)).toBeInTheDocument();
     expect(screen.getByTestId('proposed-packs')).toHaveTextContent(/Detection proposes Legal/);
-    expect(screen.getByRole('button', { name: /legal/i })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /legal/i })).toBeInTheDocument();
     // Not the low-confidence / no_text prompts.
     expect(screen.queryByText(/no pack above the floor/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Not enough text/i)).not.toBeInTheDocument();

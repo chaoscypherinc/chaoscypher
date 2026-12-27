@@ -37,16 +37,17 @@ import structlog
 
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.models import is_memory_source
 from chaoscypher_core.ports.graph import pages_by_id
 from chaoscypher_core.ports.search import attesting_sources
+from chaoscypher_core.services.embedding_skips import SkippedText, tell_skipped
+from chaoscypher_core.services.graph.memory.node_vectors import embed_node_texts
 from chaoscypher_core.services.quality.counters import (
     mark_search_indexing_degraded,
     mark_search_indexing_indexed,
 )
 from chaoscypher_core.services.search.engine.index import index_source_chunk_vectors
-from chaoscypher_core.services.sources.engine.deduplication.embedding_generator import (
-    node_embedding_text,
-)
+from chaoscypher_core.utils.logging.privacy import private_text_if
 
 
 logger = structlog.get_logger(__name__)
@@ -62,6 +63,9 @@ async def handle_index_imported_source(
     task_id: str | None = None,
 ) -> dict[str, Any]:
     """Re-embed a source's chunks and index its node + chunk vectors.
+
+    A memory (a memory pack's source) is handled as private text: its vectors are not
+    cached and no log quotes it.
 
     Args:
         data: Task data — must contain ``source_id``.
@@ -84,7 +88,28 @@ async def handle_index_imported_source(
         raise ValidationError(msg, field="source_id")
 
     database_name = (metadata or {}).get("database_name", "default")
-    adapter = source_repository
+    source = source_repository.get_source(source_id=source_id, database_name=database_name)
+    with private_text_if(is_memory_source(source)):
+        return await _index_imported_source(
+            source_id,
+            database_name,
+            adapter=source_repository,
+            graph_repository=graph_repository,
+            indexing_service=indexing_service,
+            search_repository=search_repository,
+        )
+
+
+async def _index_imported_source(
+    source_id: str,
+    database_name: str,
+    *,
+    adapter: Any,
+    graph_repository: Any,
+    indexing_service: Any,
+    search_repository: Any | None,
+) -> dict[str, Any]:
+    """:func:`handle_index_imported_source`'s body, private when the source is a memory."""
     logger.info("index_imported_source_processing", source_id=source_id, database=database_name)
 
     # Pause guard. Enforcement is per handler — there is no dispatcher-level
@@ -132,12 +157,15 @@ async def handle_index_imported_source(
     # 1. Re-embed + index the source's nodes first, so node search survives a
     #    later chunk-embedding failure.
     nodes = _fetch_source_nodes(graph_repository, source_id)
+    skipped: list[SkippedText] = []  # what is too long to embed, told once at the end
     nodes_indexed, nodes_embedded = await _index_nodes(
         nodes,
+        skipped=skipped,
         embedding_provider=provider,
         graph_repository=graph_repository,
         search_repository=search_repository,
         expected_dim=settings.search.vector_dimensions,
+        adapter=adapter,
     )
 
     # 2. Re-embed unembedded chunks (the LLM-bound step). On failure, degrade +
@@ -152,7 +180,11 @@ async def handle_index_imported_source(
         )
         embedded_count = (
             await indexing_service.embed_chunks(
-                chunks=unembedded, source_id=source_id, database_name=database_name
+                chunks=unembedded,
+                source_id=source_id,
+                database_name=database_name,
+                chunk_status=None,  # the source arrived committed, and so did its chunks
+                skipped=skipped,
             )
             if unembedded
             else 0
@@ -172,18 +204,22 @@ async def handle_index_imported_source(
     #    pending_search_index row for the search sweep (it only drains rows
     #    that were enqueued) and let finalize run as ``degraded``.
     #    ``_index_nodes`` reports a failed node push as 0 of len(nodes).
+    #    Both pushes write through the adapter's session: without one the
+    #    search repository logs a failed write and reports nothing.
     retry_rows = (
         [{"item_id": n.id, "kind": "node", "source_id": source_id} for n in nodes]
         if nodes and nodes_indexed == 0
         else []
     )
     try:
-        chunks_indexed = index_source_chunk_vectors(
-            adapter,
-            search_repository,
-            source_id,
-            page_size=get_settings().batching.chunk_fetch_limit,
-        )
+        with adapter.transaction():
+            chunks_indexed = index_source_chunk_vectors(
+                adapter,
+                search_repository,
+                source_id,
+                page_size=get_settings().batching.chunk_fetch_limit,
+                session=adapter.session,
+            )
     except Exception:
         logger.warning(
             "index_imported_source_chunk_vectors_failed", source_id=source_id, exc_info=True
@@ -221,6 +257,7 @@ async def handle_index_imported_source(
             adapter=adapter, source_id=source_id, database_name=database_name
         )
 
+    tell_skipped(skipped, database_name=database_name)
     logger.info(
         "index_imported_source_completed",
         source_id=source_id,
@@ -236,6 +273,7 @@ async def handle_index_imported_source(
         "nodes_embedded": nodes_embedded,
         "chunks_embedded": embedded_count,
         "chunks_indexed": chunks_indexed,
+        "skipped_too_long": len(skipped),
     }
 
 
@@ -257,8 +295,9 @@ async def handle_index_imported_nodes(
     ``handle_index_imported_source``.
 
     Args:
-        data: Task data — must contain ``node_ids`` (list[str]).
-        source_repository: SqliteAdapter (unused; uniform handler signature).
+        data: Task data — must contain ``node_ids`` (list[str]); ``reembed``
+            (bool) replaces the vectors of nodes whose text changed.
+        source_repository: SqliteAdapter (the session the index is written through).
         graph_repository: GraphRepository (the imported nodes).
         indexing_service: IndexingService (exposes ``embedding_service``).
         search_repository: SearchRepository (vector index). Best-effort if None.
@@ -288,20 +327,32 @@ async def handle_index_imported_nodes(
     settings = get_settings()
     provider = getattr(indexing_service, "embedding_service", None)
     nodes = _fetch_nodes_by_ids(graph_repository, node_ids)
+    if data.get("reembed"):
+        for node in nodes:
+            node.embedding = None  # in memory only: its old vector reads as missing
+    skipped: list[SkippedText] = []  # what is too long to embed, told once at the end
     nodes_indexed, nodes_embedded = await _index_nodes(
         nodes,
+        skipped=skipped,
         embedding_provider=provider,
         graph_repository=graph_repository,
         search_repository=search_repository,
         expected_dim=settings.search.vector_dimensions,
+        adapter=source_repository,
     )
 
+    tell_skipped(skipped, database_name=database_name)
     logger.info(
         "index_imported_nodes_completed",
         nodes_indexed=nodes_indexed,
         nodes_embedded=nodes_embedded,
     )
-    return {"success": True, "nodes_indexed": nodes_indexed, "nodes_embedded": nodes_embedded}
+    return {
+        "success": True,
+        "nodes_indexed": nodes_indexed,
+        "nodes_embedded": nodes_embedded,
+        "skipped_too_long": len(skipped),
+    }
 
 
 async def index_imported_package(
@@ -362,8 +413,10 @@ async def _index_nodes(
     graph_repository: Any,
     search_repository: Any,
     expected_dim: int,
+    adapter: Any,
+    skipped: list[SkippedText],
 ) -> tuple[int, int]:
-    """Re-embed (best-effort) + vector-index imported nodes.
+    """Re-embed (best-effort) + vector-index imported nodes, written through ``adapter``'s session.
 
     Imported nodes arrive WITHOUT usable vectors (the bundle carries node labels,
     not embeddings), so generate real embeddings before indexing — else
@@ -375,12 +428,15 @@ async def _index_nodes(
     """
     if not nodes:
         return 0, 0
-    embedded = await _reembed_nodes(nodes, embedding_provider, graph_repository, expected_dim)
+    embedded = await _reembed_nodes(
+        nodes, embedding_provider, graph_repository, expected_dim, skipped
+    )
     # Best-effort vector push: node embeddings are durably persisted, so a
     # vec_search push failure must not fail the caller (FTS still works; the ANN
     # index can be rebuilt). Otherwise the source handler never reaches finalize.
     try:
-        search_repository.index_nodes_batch(nodes)
+        with adapter.transaction():
+            search_repository.index_nodes_batch(nodes, session=adapter.session)
         indexed = len(nodes)
     except Exception:
         logger.warning("index_imported_nodes_vector_push_failed", exc_info=True)
@@ -438,6 +494,7 @@ async def _reembed_nodes(
     embedding_provider: Any,
     graph_repository: Any,
     expected_dim: int,
+    skipped: list[SkippedText] | None = None,
 ) -> int:
     """Generate real embeddings for imported nodes and persist them.
 
@@ -446,6 +503,8 @@ async def _reembed_nodes(
     ``index_nodes_batch`` pushes it. Best-effort: FTS keyword entity search works
     regardless. Idempotent — nodes that already carry a right-dimension vector
     are skipped, so a retry is cheap. Writes are batched into one transaction.
+    A node whose text is too long for the model goes into ``skipped``, without a
+    vector, and the others are embedded.
 
     Returns the number of nodes (re)embedded.
     """
@@ -454,23 +513,24 @@ async def _reembed_nodes(
     pending = [n for n in nodes if not (n.embedding and len(n.embedding) == expected_dim)]
     if not pending:
         return 0
-    texts = [node_embedding_text(n) for n in pending]
     try:
-        result = await embedding_provider.batch_embed(texts)
+        vectors = await embed_node_texts(
+            graph_repository, pending, embedding_provider, skipped=skipped
+        )
     except Exception:
         logger.warning("index_imported_node_embed_failed", exc_info=True)
         return 0
 
-    if len(result.embeddings) != len(pending):
+    if len(vectors) != len(pending):
         # A well-behaved provider returns one vector per text; a short list means
         # the tail nodes silently stay vectorless (FTS-only). Surface it.
         logger.warning(
             "index_imported_node_embed_count_mismatch",
             requested=len(pending),
-            returned=len(result.embeddings),
+            returned=len(vectors),
         )
     updates: dict[str, list[float]] = {}
-    for node, vector in zip(pending, result.embeddings, strict=False):
+    for node, vector in zip(pending, vectors, strict=False):
         if not vector or len(vector) != expected_dim:
             continue  # a failed/empty vector or dim mismatch would only schedule_reindex
         node.embedding = vector  # in-memory, so the node index_nodes_batch sees is fresh

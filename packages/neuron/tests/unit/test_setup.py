@@ -407,7 +407,7 @@ def _patch_ops_handler_deps():
         )
         patches["queue_client"] = stack.enter_context(patch("chaoscypher_core.queue.queue_client"))
         # Patch remaining deps that are imported inside the function
-        stack.enter_context(patch("chaoscypher_core.adapters.embedding.create_embedding_provider"))
+        stack.enter_context(patch("chaoscypher_core.repo_factories.get_embedding_service"))
         stack.enter_context(patch("chaoscypher_core.services.search.engine.index.IndexingService"))
         stack.enter_context(patch("chaoscypher_core.services.sources.SourceProcessingService"))
         stack.enter_context(

@@ -4,9 +4,9 @@
 """Template embedding regeneration handler (LLM queue).
 
 Registers a handler on the LLM queue that regenerates vector embeddings
-for all graph templates.  Triggered manually via
-``POST /api/v1/templates/embeddings`` (the only enqueue site) — typically
-after importing templates or changing the embedding model.
+for graph templates: all of them via ``POST /api/v1/templates/embeddings``
+(typically after importing templates or changing the embedding model), or the
+ones a save gave a new name or description (``queue_template_embeddings``).
 """
 
 import asyncio
@@ -14,14 +14,13 @@ from typing import TYPE_CHECKING, Any
 
 from chaoscypher_core.constants import QUEUE_LLM
 from chaoscypher_core.queue import queue_client
+from chaoscypher_core.services.graph.management.embedding import embed_template
 from chaoscypher_core.utils.logging.app_config import get_logger
 
 
 if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite.repos import GraphRepository, SearchRepository
     from chaoscypher_core.app_config import Settings
-    from chaoscypher_core.ports.transactional import TransactionalAdapterProtocol
-    from chaoscypher_core.settings import EngineSettings
 
 logger = get_logger(__name__)
 
@@ -33,9 +32,6 @@ def register_template_embedding_handler(
     search_repository: SearchRepository,
     settings: Settings,
     current_database: str,
-    engine_settings: EngineSettings | None = None,
-    *,
-    storage_adapter: TransactionalAdapterProtocol,
 ) -> None:
     """Register the template embedding regeneration handler.
 
@@ -44,9 +40,6 @@ def register_template_embedding_handler(
         search_repository: Search repository for indexing.
         settings: Application settings.
         current_database: Current database name.
-        engine_settings: Cached EngineSettings from worker startup (optional).
-        storage_adapter: Transaction owner — groups each template's
-            graph-row update and search-index upsert into one commit.
 
     """
     batch_size = settings.batching.template_embedding_batch_size
@@ -56,10 +49,11 @@ def register_template_embedding_handler(
         metadata: dict[str, Any] | None = None,
         task_id: str | None = None,
     ) -> dict[str, Any]:
-        """Regenerate embeddings for all templates.
+        """Regenerate embeddings for all templates, or the ones the task names.
 
         Args:
-            data: Task data containing database_name.
+            data: Task data containing database_name and, for some templates
+                only, template_ids.
             metadata: Task metadata (unused).
             task_id: Task ID from queue.
 
@@ -67,7 +61,8 @@ def register_template_embedding_handler(
             Result dictionary with count and status.
 
         """
-        from chaoscypher_core.adapters.embedding import create_embedding_provider
+        from chaoscypher_core.exceptions import VectorSearchOff
+        from chaoscypher_core.repo_factories import get_embedding_service
         from chaoscypher_core.services.graph.management.embedding import TemplateEmbeddingService
         from chaoscypher_neuron.handlers import validate_database_name
 
@@ -80,6 +75,8 @@ def register_template_embedding_handler(
             # behind, and re-enabling the source would then mix embedding
             # models within one search space.
             templates = graph_repository.list_templates(include_disabled_sources=True)
+            if (wanted := data.get("template_ids")) is not None:
+                templates = [t for t in templates if t.id in wanted]
 
             if not templates:
                 return {
@@ -88,15 +85,12 @@ def register_template_embedding_handler(
                     "message": "No templates found",
                 }
 
-            # Use cached engine_settings from worker context, fallback to converting
-            _engine_settings = engine_settings
-            if _engine_settings is None:
-                from chaoscypher_core.app_config.engine_factory import (
-                    build_engine_settings,
-                )
-
-                _engine_settings = build_engine_settings(settings)
-            embedding_provider = create_embedding_provider(_engine_settings)
+            embedding_provider = get_embedding_service()
+            if embedding_provider is None:
+                # Answered, not raised: a retry would find the switch off again.
+                message = VectorSearchOff("Embedding the templates").message
+                logger.info("regenerate_template_embeddings_vector_search_off")
+                return {"success": False, "count": 0, "message": message}
             template_service = TemplateEmbeddingService(embedding_provider)
 
             updated = 0
@@ -112,30 +106,13 @@ def register_template_embedding_handler(
                     )
                     await asyncio.sleep(0)
                 try:
-                    embedding = await template_service.generate_embedding(
-                        template.name, template.description
-                    )
-                    if not embedding:
+                    if not await embed_template(
+                        template,
+                        template_service,
+                        graph=graph_repository,
+                        search=search_repository,
+                    ):
                         continue
-                    # One transaction per template: the graph-row update and
-                    # the search-index upsert commit or roll back TOGETHER.
-                    # Sharing the session also makes an index failure
-                    # propagate — sessionless index_template downgrades it
-                    # to a warning, leaving a permanent graph/search
-                    # mismatch on the first failure (templates have no
-                    # pending-search-index reconciliation path to repair it).
-                    with storage_adapter.transaction():
-                        graph_repository.update_template(
-                            template.id,
-                            {
-                                "embedding": embedding,
-                                "embedding_model": template_service.get_embedding_model(),
-                                "embedding_dimensions": len(embedding),
-                            },
-                        )
-                        search_repository.index_template(
-                            template.id, embedding, session=graph_repository.session
-                        )
                     updated += 1
                     logger.debug(
                         "template_embedding_generated",

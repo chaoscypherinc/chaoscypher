@@ -599,6 +599,31 @@ def test_cited_sentences_reads_a_reference_or_says_why_it_cannot() -> None:
     assert far.reason == "it cites S9, outside its chunk's 3 sentences"
 
 
+def test_a_long_reference_is_cut_in_the_reason() -> None:
+    from chaoscypher_core.services.sources.engine.extraction.utils.evidence_validator import (
+        CitedSentences,
+        EvidenceFailure,
+    )
+
+    unreadable = CitedSentences.of("see " + "x" * 5000, _CITED)
+    assert unreadable.failure is EvidenceFailure.UNREADABLE_SENT_REF
+    assert unreadable.reason == f"its sentence reference 'see {'x' * 56}…' names no sentence"
+    far = CitedSentences.of(",".join(["S9"] * 500), _CITED)
+    assert far.reason is not None and far.reason.startswith("it cites S9,S9,")
+    assert len(far.reason) < 120
+
+
+def test_a_number_too_long_to_read_is_unreadable_even_best_effort() -> None:
+    """``int()`` refuses 4,300 digits: the repair raised instead of finding no sentence."""
+    from chaoscypher_core.services.sources.engine.extraction.utils.evidence_validator import (
+        CitedSentences,
+        EvidenceFailure,
+    )
+
+    read = CitedSentences.of("S" + "9" * 5000, _CITED, repair=True)
+    assert read.failure is EvidenceFailure.UNREADABLE_SENT_REF
+
+
 @pytest.mark.parametrize("sent_ref", [None, "", "S1 to S2", "S9", "S2"])
 def test_the_entity_and_relationship_verdicts_read_the_reference_through_it(
     sent_ref: str | None,
@@ -629,6 +654,28 @@ def test_the_entity_and_relationship_verdicts_read_the_reference_through_it(
             EvidenceFailure.UNREADABLE_SENT_REF,
             EvidenceFailure.SENT_REF_OUT_OF_RANGE,
         }
+
+
+@pytest.mark.parametrize("sent_ref", ["S2 - S3", "S2,3", "S3-S2", "S2;S3", "S2-3"])
+def test_every_reference_the_parser_keeps_reads_alike_for_entity_and_relationship(
+    sent_ref: str,
+) -> None:
+    from chaoscypher_core.services.sources.engine.extraction.utils.evidence_validator import (
+        CitedSentences,
+    )
+    from chaoscypher_core.services.sources.engine.extraction.utils.line_parser import (
+        parse_extraction_output,
+    )
+
+    entities, relationships, _ = parse_extraction_output(
+        f"E|Anna Pávlovna|Character||0.9|{sent_ref}|a hostess\n"
+        f"E|Pierre|Character||0.9|{sent_ref}|a guest\n"
+        f"R|0|1|knows|0.9|{sent_ref}|they talk\n"
+    )
+    entity = CitedSentences.of(entities[0]["sent_ref"], _CITED)
+    relationship = CitedSentences.of(relationships[0]["sent_ref"], _CITED, repair=True)
+    assert entity.failure is None
+    assert entity.sentences == relationship.sentences == (_CITED[1], _CITED[2])
 
 
 def test_cited_sentences_hold_the_one_sentence_before_the_first_cited() -> None:

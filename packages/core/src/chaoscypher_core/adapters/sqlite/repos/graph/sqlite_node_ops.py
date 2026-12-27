@@ -7,14 +7,15 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import String, cast, or_
 from sqlalchemy.orm import load_only
 from sqlmodel import col, delete, select
 
-from chaoscypher_core.adapters.sqlite.models import GraphEdge, GraphNode
+from chaoscypher_core.adapters.sqlite.models import GraphEdge, GraphNode, SourceRow
+from chaoscypher_core.adapters.sqlite.repos.graph.listing_order import node_order
 from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_membership_ops import (
     MembershipOperationsMixin,
 )
@@ -25,6 +26,7 @@ from chaoscypher_core.adapters.sqlite.repos.source_visibility import (
     split_member_ids,
     visible,
 )
+from chaoscypher_core.adapters.sqlite.text_match import contains_text
 from chaoscypher_core.adapters.sqlite.utils import (
     entity_to_dict,
     id_batches,
@@ -32,7 +34,11 @@ from chaoscypher_core.adapters.sqlite.utils import (
     page_by_id,
 )
 from chaoscypher_core.models import Node, NodeCreate, NodePosition, NodeUpdate
+from chaoscypher_core.services.sources.engine.deduplication.name_identity import fold
 
+
+if TYPE_CHECKING:
+    from chaoscypher_core.ports.graph import NodeSort
 
 logger = structlog.get_logger(__name__)
 
@@ -98,9 +104,17 @@ class NodeOperationsMixin(MembershipOperationsMixin):
     # ========================================================================
 
     def create_node(
-        self, node_create: NodeCreate, custom_id: str | None = None, *, person_made: bool = False
+        self,
+        node_create: NodeCreate,
+        custom_id: str | None = None,
+        *,
+        person_made: bool = False,
+        by_person: bool = False,
     ) -> Node:
-        """Create a new node in the graph; ``person_made`` marks a person's (migration 0025)."""
+        """Create a new node in the graph; ``person_made`` marks a person's (migration 0025).
+
+        ``by_person`` records what it says as the person's edits (:meth:`_typed_in`).
+        """
         node_id = custom_id or self._generate_id("node")
         graph_name = self._get_graph_name_for_template(node_create.template_id)
 
@@ -119,6 +133,8 @@ class NodeOperationsMixin(MembershipOperationsMixin):
             source_id=node_create.source_id,
             person_made=person_made,
         )
+        if by_person:
+            self._typed_in(db_node)
 
         self.session.add(db_node)
         self.attest_nodes([db_node])
@@ -208,6 +224,7 @@ class NodeOperationsMixin(MembershipOperationsMixin):
             if resolved_source_id is not None:
                 db_node.source_id = resolved_source_id
                 self.attest_nodes([db_node])
+            self._lay_person_edits(db_node)  # after the reading was recorded: it is no source's
             # With no writer named, no membership is touched: the row's home may be
             # another source (another package citing the same IRI, or a merged
             # node), whose own reading this content is not (#795 follow-up M5). The
@@ -266,6 +283,7 @@ class NodeOperationsMixin(MembershipOperationsMixin):
         ORIGINAL export-machine source id — stale, pointing at no local source —
         so syncing it to the local source id makes imported nodes consistent
         with extracted ones for any consumer that reads the property.
+        ``source_document_name`` follows: a package does not carry it on a node.
 
         Each membership's snapshot is what ``source_id`` wrote for the node:
         ``readings[node_id]`` (for the importer, the package's own entity,
@@ -286,13 +304,21 @@ class NodeOperationsMixin(MembershipOperationsMixin):
         )
         changed = 0
         now = datetime.now(UTC)
+        origin = {"source_document_id": source_id}
+        filename = self.session.exec(
+            select(SourceRow.filename).where(
+                SourceRow.id == source_id, SourceRow.database_name == database_name
+            )
+        ).first()
+        if filename:
+            origin["source_document_name"] = filename
         linked = self.session.exec(statement).all()
         memberships = []
         for node in linked:
             if node.source_id is None:
                 node.source_id = source_id
                 props = dict(node.properties) if node.properties else {}
-                props["source_document_id"] = source_id
+                props.update(origin)
                 node.properties = props
                 node.updated_at = now
                 self.session.add(node)
@@ -307,7 +333,7 @@ class NodeOperationsMixin(MembershipOperationsMixin):
                 snapshot = dict(reading)
                 snapshot["properties"] = {
                     **dict(snapshot.get("properties") or {}),
-                    "source_document_id": source_id,
+                    **origin,
                 }
             memberships.append((node.id, source_id, snapshot))
         self.record_node_sources(memberships)
@@ -353,25 +379,33 @@ class NodeOperationsMixin(MembershipOperationsMixin):
         The read and the write are one locked unit (``write_locked``): a node
         another process deletes (merges away) meanwhile is either gone before
         the read, and skipped, or deleted after the write; never between, where
-        the UPDATE would match no row.
+        the UPDATE would match no row. When none of the nodes is there any more,
+        nothing is written and no lock is waited for.
         """
         if not embeddings:
             return 0
-        statement = select(GraphNode).where(
-            col(GraphNode.id).in_(list(embeddings)),
-            GraphNode.database_name == self.database_name,
-        )
+        batches = list(id_batches(list(embeddings)))
+
+        def here(what: Any, batch: list[str] | None) -> Any:
+            return select(what).where(
+                col(GraphNode.id).in_(batch or []),
+                GraphNode.database_name == self.database_name,
+            )
+
+        if not any(self.session.exec(here(GraphNode.id, b).limit(1)).first() for b in batches):
+            return 0
         changed = 0
         now = datetime.now(UTC)
         with self.write_locked():
-            for node in self.session.exec(statement).all():
-                vector = embeddings.get(node.id)
-                if vector is None:
-                    continue
-                node.embedding = vector
-                node.updated_at = now
-                self.session.add(node)
-                changed += 1
+            for batch in batches:
+                for node in self.session.exec(here(GraphNode, batch)).all():
+                    vector = embeddings.get(node.id)
+                    if vector is None:
+                        continue
+                    node.embedding = vector
+                    node.updated_at = now
+                    self.session.add(node)
+                    changed += 1
         return changed
 
     def get_node(self, node_id: str, *, include_embedding: bool = True) -> Node | None:
@@ -412,6 +446,35 @@ class NodeOperationsMixin(MembershipOperationsMixin):
         db_node, members = row
         return self._db_node_to_model(db_node, include_embedding=include_embedding, members=members)
 
+    @staticmethod
+    def _listed_nodes(
+        statement: Any,
+        *,
+        template_id: str | None,
+        source_ids: list[str] | None,
+        search: str | None,
+        exclude_template_ids: Sequence[str],
+        include_disabled_sources: bool,
+    ) -> Any:
+        """``statement`` narrowed to the nodes a listing with these filters holds.
+
+        Both ``list_nodes`` and ``count_nodes`` read it, so a page and its
+        total can not disagree on a filter.
+        """
+        if template_id is not None:
+            statement = statement.where(GraphNode.template_id == template_id)
+        if source_ids is not None:
+            statement = statement.where(attested_by(GraphNode, source_ids))
+        if search:
+            statement = statement.where(contains_text(GraphNode.label, search))
+        if exclude_template_ids:
+            statement = statement.where(col(GraphNode.template_id).not_in(exclude_template_ids))
+        # The shared predicate: a node of no source, or attested by a source
+        # not switched off.
+        if not include_disabled_sources:
+            statement = statement.where(_NODE_VISIBLE)
+        return statement
+
     def list_nodes(
         self,
         template_id: str | None = None,
@@ -422,12 +485,22 @@ class NodeOperationsMixin(MembershipOperationsMixin):
         minimal: bool = False,
         include_embedding: bool = True,
         after_id: str | None = None,
+        search: str | None = None,
+        *,
+        exclude_template_ids: Sequence[str] = (),
+        sort_by: NodeSort | None = None,
+        descending: bool = False,
     ) -> list[Node]:
         """List all nodes, optionally filtered by template, source, and enabled status.
 
         Args:
             template_id: Optional template ID filter
             source_ids: Optional list of source document IDs to filter by
+            search: Optional words the label must contain, in any case
+            exclude_template_ids: Templates whose nodes are left out
+            sort_by: What the list is ordered by (:mod:`.listing_order`); id
+                order without it. Not with ``after_id``.
+            descending: Sort the other way round
             skip: Number of results to skip
             limit: Maximum number of results
             include_disabled_sources: If False (default), excludes nodes from disabled sources
@@ -489,16 +562,14 @@ class NodeOperationsMixin(MembershipOperationsMixin):
                 full_columns.append(GraphNode.embedding)
             statement = statement.options(load_only(*full_columns))
 
-        if template_id is not None:
-            statement = statement.where(GraphNode.template_id == template_id)
-
-        if source_ids is not None:
-            statement = statement.where(attested_by(GraphNode, source_ids))
-
-        # Filter by source enabled status (the shared predicate: a node of no
-        # source, or attested by a source not switched off)
-        if not include_disabled_sources:
-            statement = statement.where(_NODE_VISIBLE)
+        statement = self._listed_nodes(
+            statement,
+            template_id=template_id,
+            source_ids=source_ids,
+            search=search,
+            exclude_template_ids=exclude_template_ids,
+            include_disabled_sources=include_disabled_sources,
+        )
 
         statement = page_by_id(
             statement,
@@ -508,6 +579,7 @@ class NodeOperationsMixin(MembershipOperationsMixin):
             limit=limit,
             after_id=after_id,
             narrowed=template_id is not None or source_ids is not None,
+            first_by=node_order(sort_by, descending=descending),
         )
         rows = self.session.execute(statement.add_columns(_NODE_MEMBERS)).all()
 
@@ -542,13 +614,30 @@ class NodeOperationsMixin(MembershipOperationsMixin):
                 out[str(node_id)] = [key for key, hit in zip(keys, on, strict=True) if hit]
         return out
 
+    def node_ids_named(self, name: str) -> list[str]:
+        """The ids of the visible nodes whose label is ``name``, case and accents folded, oldest first.
+
+        Every label is read: SQLite cannot fold one the way the name rule does ("OBrien",
+        "O'Brien"), and a match in the keyword index does not say it is the only one.
+        """
+        wanted = fold(name)
+        if not wanted:
+            return []
+        statement = (
+            select(GraphNode.id, GraphNode.label)
+            .where(GraphNode.database_name == self.database_name, _NODE_VISIBLE)
+            .order_by(col(GraphNode.created_at), col(GraphNode.id))
+        )
+        rows = self.session.exec(statement).all()
+        return [node_id for node_id, label in rows if fold(label or "") == wanted]
+
     def list_nodes_minimal(
         self,
         limit: int = 10000,
         include_disabled_sources: bool = False,
         source_ids: list[str] | None = None,
         attested_only: bool = False,
-        template_id: str | None = None,
+        template_ids: list[str] | None = None,
     ) -> list[SimpleNamespace]:
         """List nodes with minimal fields for analytics (fast).
 
@@ -565,7 +654,7 @@ class NodeOperationsMixin(MembershipOperationsMixin):
                 the WHERE runs BEFORE ``limit`` — a Python post-filter on an
                 already-limited slice silently drops in-scope rows once the
                 graph exceeds the cap.
-            template_id: When set, restricts to nodes of this template (in SQL,
+            template_ids: When set, restricts to nodes of these templates (in SQL,
                 before ``limit``, like ``source_ids``).
             attested_only: With ``source_ids``, only what a listed source attests
                 (a person-made or source-less node is out): a source scope
@@ -595,8 +684,8 @@ class NodeOperationsMixin(MembershipOperationsMixin):
                 in_source_scope(GraphNode, source_ids, attested_only=attested_only)
             )
 
-        if template_id is not None:
-            statement = statement.where(GraphNode.template_id == template_id)
+        if template_ids is not None:
+            statement = statement.where(col(GraphNode.template_id).in_(template_ids))
 
         # Ordered by id like list_nodes: a LIMIT with no ORDER BY hands the query
         # planner the choice of which rows to keep (audit wave 4).
@@ -661,8 +750,15 @@ class NodeOperationsMixin(MembershipOperationsMixin):
         db_nodes = self.session.exec(statement).all()
         return [self._db_node_to_model(n) for n in db_nodes]
 
-    def update_node(self, node_id: str, node_update: NodeUpdate) -> Node | None:
-        """Update an existing node."""
+    def update_node(
+        self,
+        node_id: str,
+        node_update: NodeUpdate,
+        *,
+        by_person: bool = False,
+        sources_say: tuple[str, dict[str, Any]] | None = None,
+    ) -> Node | None:
+        """Update an existing node; a person's earlier edits win over any write but a person's."""
         statement = select(GraphNode).where(
             GraphNode.id == node_id,
             GraphNode.database_name == self.database_name,
@@ -673,11 +769,14 @@ class NodeOperationsMixin(MembershipOperationsMixin):
             return None
 
         # Update fields
+        before = (db_node.label, dict(db_node.properties or {}))
         if node_update.label is not None:
             db_node.label = node_update.label
 
         if node_update.properties is not None:
             db_node.properties = node_update.properties
+
+        self._settle_person_edits(db_node, before, by_person=by_person, sources_say=sources_say)
 
         if node_update.position is not None:
             db_node.position_x = node_update.position.x

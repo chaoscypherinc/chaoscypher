@@ -10,6 +10,9 @@ and fully deterministic without requiring the full build service.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,7 +24,7 @@ from chaoscypher_core.services.graph.snapshot.models import (
     SourceBreakdown,
     TemplateEntry,
 )
-from chaoscypher_core.services.graph.snapshot.renderer import SnapshotRenderer
+from chaoscypher_core.services.graph.snapshot.renderer import SnapshotRenderer, _load_fonts
 
 
 # ---------------------------------------------------------------------------
@@ -160,3 +163,46 @@ def test_render_single_body_layout(tmp_path: Path) -> None:
     with Image.open(out) as img:
         assert img.size == (1080, 1080)
         assert img.format == "PNG"
+
+
+# ---------------------------------------------------------------------------
+# The same picture in every process, with a title one can read
+# ---------------------------------------------------------------------------
+
+_RENDER_IN_A_PROCESS = """
+import sys
+from pathlib import Path
+
+from chaoscypher_core.services.graph.snapshot.models import GraphBreakdown
+from chaoscypher_core.services.graph.snapshot.renderer import SnapshotRenderer
+
+SnapshotRenderer().render_png(
+    GraphBreakdown.model_validate_json(Path(sys.argv[1]).read_text()), Path(sys.argv[2])
+)
+"""
+
+
+def test_two_processes_draw_the_same_picture(tmp_path: Path) -> None:
+    """The stars' seed was ``hash()`` of a text, which Python salts anew in every process."""
+    breakdown = tmp_path / "breakdown.json"
+    breakdown.write_text(_make_single_source_breakdown().model_dump_json())
+    pictures = []
+    for salt in ("1", "2"):
+        out = tmp_path / f"{salt}.png"
+        subprocess.run(  # noqa: S603 - this interpreter, on the code above
+            [sys.executable, "-c", _RENDER_IN_A_PROCESS, str(breakdown), str(out)],
+            check=True,
+            env={**os.environ, "PYTHONHASHSEED": salt},
+        )
+        pictures.append(out.read_bytes())
+    assert pictures[0] == pictures[1]
+
+
+def test_the_title_is_drawn_at_its_size() -> None:
+    """Without the font files Pillow's own font stands in, at the sizes the layout is made for."""
+    title_font, mono_font = _load_fonts()
+
+    left, top, right, bottom = title_font.getbbox("Test Graph")
+    assert bottom - top > 25
+    assert 150 < right - left < 1080 - 140  # inside the margins
+    assert mono_font.getbbox("ENTITIES")[3] < bottom

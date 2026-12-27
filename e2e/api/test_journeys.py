@@ -10,6 +10,7 @@ simulating actual user scenarios.
 import time
 
 import httpx
+import pytest
 
 
 def _poll_source_status(
@@ -50,6 +51,7 @@ def _poll_task(client: httpx.Client, task_id: str, timeout: int = 60) -> dict:
     raise TimeoutError(msg)
 
 
+@pytest.mark.requires_llm
 class TestSourceUploadSearchJourney:
     """Journey: Upload document -> wait indexed -> search for content -> delete."""
 

@@ -41,8 +41,6 @@ class QueuedFile:
     enable_normalization: bool | None = None
     skip_duplicates: bool = False
     is_url: bool = False
-    content: str | None = None
-    enable_vision: bool | None = None
     # Bypass the domain-confirmation gate. Default ``True`` preserves the
     # fire-and-forget behaviour for the index-only pipeline (no gate) and lets
     # the full pipeline extract immediately unless a caller opts into the gate.
@@ -97,8 +95,7 @@ class DocumentProcessor:
             pipeline_callback: Async function that processes a file. Called
                 with keyword arguments: ``file_path``, ``file_id``,
                 ``progress_callback``, ``domain``, ``enable_normalization``,
-                ``skip_duplicates``, ``auto_confirm``, ``content`` and
-                ``enable_vision`` (see ``_worker_loop``).
+                ``skip_duplicates`` and ``auto_confirm`` (see ``_worker_loop``).
             completed_history_limit: Max completed files retained in memory;
                 the oldest are evicted on every append. Callers pass
                 settings.mcp.completed_history_limit.
@@ -122,8 +119,6 @@ class DocumentProcessor:
         skip_duplicates: bool = False,
         wait: bool = False,
         wait_timeout: float = 300,
-        content: str | None = None,
-        enable_vision: bool | None = None,
         auto_confirm: bool = True,
         tags: Sequence[str] | None = None,
         replace_tags: bool = False,
@@ -142,8 +137,6 @@ class DocumentProcessor:
             skip_duplicates: Check content hash to skip identical uploads.
             wait: If True, block until processing completes.
             wait_timeout: Maximum seconds to wait (only used when wait=True).
-            content: Pre-processed text content. Skips loader pipeline when provided.
-            enable_vision: Enable vision processing. None=auto, True=force, False=skip.
             tags: Tags added to the document (``None`` leaves them alone).
             replace_tags: Make ``tags`` the document's whole set.
             summary: The document's summary (``""`` clears it; ``None`` keeps it).
@@ -154,9 +147,6 @@ class DocumentProcessor:
 
         """
         is_url = file_path.startswith(("http://", "https://")) if file_path else False
-        # Not conditional on ``content``: nothing downstream consumes it, so
-        # ``file_path`` is always the thing that gets read (see the guard in
-        # ``_handle_add_document``).
         if not is_url and file_path:
             file_exists = await asyncio.to_thread(Path(file_path).exists)
             if not file_exists:
@@ -173,8 +163,6 @@ class DocumentProcessor:
             enable_normalization=enable_normalization,
             skip_duplicates=skip_duplicates,
             is_url=is_url,
-            content=content,
-            enable_vision=enable_vision,
             auto_confirm=auto_confirm,
             tags=tags,
             replace_tags=replace_tags,
@@ -256,6 +244,11 @@ class DocumentProcessor:
         self._running = False
         if self._worker_task and not self._worker_task.done():
             self._worker_task.cancel()
+
+    async def wait_idle(self) -> None:
+        """Wait until every queued document is processed (at once when none is)."""
+        while self._worker_task is not None and not self._worker_task.done():
+            await asyncio.wait({self._worker_task})
 
     def has_pending(self, file_id: str) -> bool:
         """Check if a file_id is pending completion.

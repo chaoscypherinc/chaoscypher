@@ -4,6 +4,7 @@
 import { Alert, Button, Box, Typography } from '@mui/material';
 import PauseCircleIcon from '@mui/icons-material/PauseCircle';
 import type { SystemPauseStatus } from '../hooks/useSystemPauseStatus';
+import { parseServerTime } from '../utils/formatters';
 
 interface Props {
   status: SystemPauseStatus;
@@ -21,7 +22,7 @@ export function SystemPauseBanner({ status, onResume }: Props) {
   }
 
   const pausedAtDisplay = status.paused_at
-    ? new Date(status.paused_at).toLocaleString()
+    ? parseServerTime(status.paused_at).toLocaleString()
     : null;
 
   const isAutoPaused = status.reason?.startsWith('Auto-paused:') ?? false;

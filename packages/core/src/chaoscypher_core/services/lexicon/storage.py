@@ -1,34 +1,37 @@
 # Copyright (C) 2024-2026 Chaos Cypher, Inc.
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Lexicon Credential Storage - Storage abstractions for lexicon credentials.
+"""Lexicon Credential Storage - where the sign-in to a hub is kept.
 
-Provides a protocol and implementations for storing lexicon authentication
-credentials. Different implementations support different use cases:
-
-- FileLexiconStorage: File-based storage for CLI (persistent)
-- DictLexiconStorage: In-memory storage for Cortex/testing
+- SettingsLexiconStorage: the ``lexicon`` section of settings.yaml, beside the
+  other keys. The one place for the CLI, the web app and the worker.
+- DictLexiconStorage: in memory, for tests and for library users who keep the
+  token themselves.
 
 Example:
-    from chaoscypher_core.services.lexicon.storage import FileLexiconStorage
+    from chaoscypher_core.services.lexicon.storage import SettingsLexiconStorage
 
-    storage = FileLexiconStorage()
-    creds = storage.load_credentials()
+    creds = SettingsLexiconStorage().load_credentials()
     if creds and creds.is_authenticated:
         print(f"Logged in as {creds.username}")
 """
 
 from __future__ import annotations
 
-import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
 
+from chaoscypher_core.exceptions import ConfigError, ConflictError
 from chaoscypher_core.services.lexicon.models import LexiconAuthConfig
-from chaoscypher_core.utils.secure_write import atomic_secret_write
+from chaoscypher_core.settings import PathSettings, hub_address, same_hub
+
+
+if TYPE_CHECKING:
+    from chaoscypher_core.settings import LexiconSettings
 
 
 logger = structlog.get_logger(__name__)
@@ -44,7 +47,7 @@ class LexiconCredentialStorage(Protocol):
     """
 
     def load_credentials(self) -> LexiconAuthConfig | None:
-        """Load stored credentials.
+        """Load the credentials for the hub that ``get_lexicon_url`` names.
 
         Returns:
             LexiconAuthConfig if credentials exist, None otherwise.
@@ -57,6 +60,14 @@ class LexiconCredentialStorage(Protocol):
         Args:
             lexicon_url: Lexicon URL these credentials are for.
             auth: Authentication configuration to save.
+        """
+        ...
+
+    def expire_credentials(self, token: str) -> None:
+        """Mark the stored token as expired, if it still is ``token``.
+
+        Args:
+            token: The token the hub refused.
         """
         ...
 
@@ -73,150 +84,138 @@ class LexiconCredentialStorage(Protocol):
         ...
 
 
-class FileLexiconStorage:
-    """File-based credential storage.
+def _settings_path() -> Path:
+    """The settings file of this installation."""
+    paths = PathSettings()
+    return Path(paths.data_dir) / paths.settings_filename
 
-    Stores lexicon login state in ``auth.json`` (``PathSettings.auth_file``)
-    inside the user's config directory. Uses restrictive file permissions
-    (0600) for security.
 
-    Used by CLI for persistent authentication. There is no read-fallback to
-    the pre-unification ``credentials.json`` (clean break — no compat shims).
+_last_read: tuple[Any, LexiconSettings] | None = None
 
-    Attributes:
-        config_dir: Directory for config files.
-        auth_file: Path to the ``auth.json`` login-state file.
+
+def stored_lexicon_settings() -> LexiconSettings:
+    """The ``lexicon`` settings as they are in the file now.
+
+    Not from the settings a process loaded at its start: another process may have
+    signed in or out since. A file that cannot be read leaves the loaded ones.
+
+    The file and the environment are read again only when one of them changed. Reading
+    checks every address in the file, which can wait for a name server: call it from a
+    thread, not on an event loop.
+    """
+    global _last_read
+    from chaoscypher_core.app_config import Settings, get_settings
+
+    path = _settings_path()
+    try:
+        info = path.stat()
+        file = (info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    except OSError:
+        file = None
+    state = (path, file, dict(os.environ))
+    last_read = _last_read
+    if last_read is not None and last_read[0] == state:
+        return last_read[1]
+    try:
+        lexicon = Settings.load_from_yaml(path).lexicon
+    except ConfigError as exc:
+        logger.warning("lexicon_settings_not_read", error=str(exc))
+        return get_settings().lexicon
+    _last_read = (state, lexicon)
+    return lexicon
+
+
+class SettingsLexiconStorage:
+    """The hub sign-in in settings.yaml, for the CLI, the web app and the worker.
+
+    The token is given out only for the hub it came from: a hand-edited file or a
+    ``LEXICON_URL`` that names another hub makes it as good as absent.
 
     Example:
-        storage = FileLexiconStorage()
+        storage = SettingsLexiconStorage()
         storage.save_credentials(
-            "https://lexicon.chaoscypher.io",
-            LexiconAuthConfig(token="...", username="john")
+            "https://lexicon.example.com",
+            LexiconAuthConfig(token="...", username="john"),
         )
     """
 
-    def __init__(self, config_dir: Path | None = None) -> None:
-        """Initialize file credential storage.
-
-        Args:
-            config_dir: Config directory path. Defaults to ~/.config/chaoscypher
-        """
-        self.config_dir = config_dir or Path.home() / ".config" / "chaoscypher"
-        self.auth_file = self.config_dir / "auth.json"
-
-    def _ensure_config_dir(self) -> None:
-        """Ensure config directory exists with owner-only permissions.
-
-        The mode is (re-)applied on every call, not only on first
-        creation — a pre-existing directory with loose permissions would
-        otherwise keep them forever.
-        """
-        created = not self.config_dir.exists()
-        self.config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if os.name == "posix":
-            self.config_dir.chmod(0o700)
-        if created:
-            logger.debug("config_dir_created", path=str(self.config_dir))
-
     def load_credentials(self) -> LexiconAuthConfig | None:
-        """Load credentials from ``auth.json``.
-
-        Returns:
-            LexiconAuthConfig if the file exists and is valid, None otherwise.
-        """
-        if not self.auth_file.exists():
+        """The stored credentials, if they are for the hub in the settings."""
+        lexicon = stored_lexicon_settings()
+        if not lexicon.token_is_for_this_hub:
             return None
-
-        try:
-            data = json.loads(self.auth_file.read_text(encoding="utf-8"))
-            return LexiconAuthConfig(
-                token=data.get("token"),
-                refresh_token=data.get("refresh_token"),
-                expires_at=data.get("expires_at"),
-                username=data.get("username"),
-            )
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(
-                "credentials_load_failed",
-                path=str(self.auth_file),
-                error=str(e),
-            )
-            return None
+        return LexiconAuthConfig(
+            token=lexicon.token,
+            refresh_token=lexicon.refresh_token,
+            expires_at=lexicon.expires_at,
+            username=lexicon.username,
+            signed_in_hub=lexicon.signed_in_hub,
+        )
 
     def save_credentials(self, lexicon_url: str, auth: LexiconAuthConfig) -> None:
-        """Save credentials to ``auth.json``.
+        """Save credentials, and make their hub the one in the settings.
+
+        The refresh value is left out: nothing uses it, so it is not kept on the disk.
 
         Args:
             lexicon_url: Lexicon URL these credentials are for.
             auth: Authentication configuration to save.
         """
-        self._ensure_config_dir()
+        from chaoscypher_core.app_config import get_config_manager
 
-        data = {
-            "lexicon_url": lexicon_url,
-            "token": auth.token.get_secret_value() if auth.token else None,
-            "refresh_token": (
-                auth.refresh_token.get_secret_value() if auth.refresh_token else None
-            ),
-            "expires_at": auth.expires_at,
-            "username": auth.username,
+        values: dict[str, Any] = {
+            **auth.model_dump(),
+            "refresh_token": None,
+            "signed_in_hub": hub_address(lexicon_url),
         }
+        if not same_hub(stored_lexicon_settings().url, lexicon_url):
+            values["url"] = lexicon_url
+        get_config_manager().save_hub_sign_in(values)
 
-        # Atomic 0600 write — the old write_text + post-hoc chmod left the
-        # OAuth token umask-readable between the two calls.
-        atomic_secret_write(self.auth_file, json.dumps(data, indent=2), prefix=".lexicon_auth_")
+    def expire_credentials(self, token: str) -> None:
+        """Mark the token in the file as expired, if it still is ``token``.
 
-        logger.info(
-            "credentials_saved",
-            path=str(self.auth_file),
-            username=auth.username,
-        )
+        A token from an environment variable is left alone: the mark would outlive it.
+        """
+        from chaoscypher_core.app_config import get_config_manager
+
+        try:
+            get_config_manager().save_hub_sign_in(
+                {"expires_at": datetime.now(UTC).isoformat()}, only_for_token=token
+            )
+        except ConflictError as exc:  # The person still gets the hub's refusal.
+            logger.warning("lexicon_refused_token_not_marked", error=str(exc))
 
     def clear_credentials(self) -> None:
-        """Clear credentials by deleting ``auth.json``."""
-        if self.auth_file.exists():
-            self.auth_file.unlink()
-            logger.info("credentials_cleared", path=str(self.auth_file))
+        """Take the sign-in out of the settings. The hub's address stays."""
+        from chaoscypher_core.app_config import get_config_manager
+
+        get_config_manager().save_hub_sign_in(
+            {
+                "token": None,
+                "refresh_token": None,
+                "username": None,
+                "expires_at": None,
+                "signed_in_hub": None,
+            }
+        )
 
     def get_lexicon_url(self) -> str:
-        """Get lexicon URL from stored credentials or settings default.
-
-        Returns:
-            Lexicon URL from ``auth.json``, falling back to
-            ``settings.lexicon.url`` when no auth file exists or the file
-            does not pin a URL.
-        """
-        from chaoscypher_core.app_config import get_settings
-
-        default = get_settings().lexicon.url
-        if self.auth_file.exists():
-            try:
-                data = json.loads(self.auth_file.read_text(encoding="utf-8"))
-                url: str = data.get("lexicon_url", default)
-                return url
-            except json.JSONDecodeError, OSError:
-                pass
-        return default
+        """The hub address in the settings."""
+        return stored_lexicon_settings().url
 
 
 class DictLexiconStorage:
     """Dictionary-based credential storage.
 
-    Stores credentials in memory using a dictionary. Useful for:
-    - Cortex (credentials from settings.yaml)
-    - Testing (mock storage)
-
-    Can be initialized with existing data from settings.
+    Stores credentials in memory using a dictionary, for tests and for library
+    users who keep the token themselves. Nothing survives the object.
 
     Attributes:
         _data: Internal storage dictionary.
 
     Example:
-        # Initialize from settings
-        storage = DictLexiconStorage(settings.lexicon.model_dump())
-
-        # Or empty for testing
-        storage = DictLexiconStorage()
+        storage = DictLexiconStorage({"url": "https://lexicon.example.com", "token": "..."})
     """
 
     def __init__(
@@ -228,7 +227,7 @@ class DictLexiconStorage:
         """Initialize dict credential storage.
 
         Args:
-            initial_data: Initial credential data (e.g., from settings).
+            initial_data: Initial credential data.
             on_save: Optional callback called when credentials are saved.
                      Signature: on_save(lexicon_url: str, auth: LexiconAuthConfig)
         """
@@ -276,6 +275,12 @@ class DictLexiconStorage:
             username=auth.username,
         )
 
+    def expire_credentials(self, token: str) -> None:
+        """Mark the token as expired, if it still is ``token``."""
+        creds = self.load_credentials()
+        if creds and creds.token and creds.token.get_secret_value() == token:
+            self._data["expires_at"] = datetime.now(UTC).isoformat()
+
     def clear_credentials(self) -> None:
         """Clear credentials from dictionary."""
         self._data.pop("token", None)
@@ -298,6 +303,7 @@ class DictLexiconStorage:
 
 __all__ = [
     "DictLexiconStorage",
-    "FileLexiconStorage",
     "LexiconCredentialStorage",
+    "SettingsLexiconStorage",
+    "stored_lexicon_settings",
 ]

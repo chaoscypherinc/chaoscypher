@@ -11,6 +11,8 @@ The `graph` command group manages knowledge graph entities: nodes, links (edges)
 chaoscypher graph --help
 ```
 
+The examples name templates by ID. Where a command takes a template with `--template` or `--type`, its exact name works too. An ID wins over a name, a name that several templates share is refused with their IDs, and an unknown or empty one is an error. A template of a disabled source is found by its ID only.
+
 ---
 
 ## Nodes
@@ -25,7 +27,7 @@ chaoscypher graph node list [OPTIONS]
 
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
-| `--template` | `-t` | | Filter by template ID |
+| `--template` | `-t` | | Filter by template: its ID or exact name |
 | `--format` | `-f` | `table` | Output format (`table`, `json`, `yaml`) |
 | `--page` | `-p` | `1` | Page number |
 | `--limit` | `-l` | `50` | Items per page |
@@ -38,7 +40,7 @@ chaoscypher graph node list [OPTIONS]
 chaoscypher graph node list
 
 # Filter by template
-chaoscypher graph node list --template Person
+chaoscypher graph node list --template system_template_person
 
 # JSON output for scripting
 chaoscypher graph node list --format json
@@ -46,6 +48,8 @@ chaoscypher graph node list --format json
 # Paginate through results
 chaoscypher graph node list --page 2 --limit 100
 ```
+
+The JSON and YAML output leaves out each node's embedding vector.
 
 **Sample output:**
 
@@ -70,29 +74,31 @@ chaoscypher graph node create [OPTIONS]
 
 | Option | Short | Required | Default | Description |
 |--------|-------|----------|---------|-------------|
-| `--template` | `-t` | Yes | | Template ID to use for the node |
+| `--template` | `-t` | Yes | | Template for the node: its ID or exact name |
 | `--label` | `-l` | Yes | | Label/name of the node |
 | `--property` | `-p` | No | | Property in `key=value` format (repeatable) |
 | `--json-props` | `-j` | No | | Properties as a JSON string |
 | `--database` | `-d` | No | current database | Database name |
 | `--interactive` | `-i` | No | | Use interactive wizard |
 
+`chaoscypher graph template list --type node` shows the templates.
+
 **Examples:**
 
 ```bash
 # Create with required flags
-chaoscypher graph node create -t Person -l "John Doe"
+chaoscypher graph node create -t system_template_person -l "John Doe"
 
 # Create with properties
-chaoscypher graph node create -t Person -l "Jane Smith" \
+chaoscypher graph node create -t system_template_person -l "Jane Smith" \
   -p role=CEO -p department=Executive
 
 # Create with JSON properties
-chaoscypher graph node create -t Event -l "Quarterly Meeting" \
+chaoscypher graph node create -t system_template_event -l "Quarterly Meeting" \
   -j '{"date": "2026-01-15", "location": "Room 401"}'
 
 # Combine -p and -j (values are merged)
-chaoscypher graph node create -t Person -l "Bob" \
+chaoscypher graph node create -t system_template_person -l "Bob" \
   -p role=Engineer -j '{"team": "Platform"}'
 
 # Interactive wizard (prompts for template, label, and each property)
@@ -105,7 +111,7 @@ chaoscypher graph node create --interactive
 Creating node...
 ✓ Node created successfully!
   ID: nd_a1b2c3d4e5f6
-  Template: Person
+  Template: system_template_person
   Label: Jane Smith
   Properties:
     • role: CEO
@@ -245,6 +251,7 @@ chaoscypher graph link list [OPTIONS]
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
 | `--source` | `-s` | | Filter by source node ID |
+| `--target` | `-t` | | Filter by target node ID |
 | `--format` | `-f` | `table` | Output format (`table`, `json`, `yaml`) |
 | `--page` | `-p` | `1` | Page number |
 | `--limit` | `-l` | `50` | Items per page |
@@ -294,31 +301,36 @@ chaoscypher graph link create SOURCE_NODE TARGET_NODE [OPTIONS]
 
 | Option | Short | Required | Default | Description |
 |--------|-------|----------|---------|-------------|
-| `--type` | `-t` | Yes | | Relationship type/template (e.g., `works_for`, `owns`) |
-| `--label` | `-l` | No | | Optional display label (defaults to the type value) |
+| `--type` | `-t` | Yes | | ID or exact name of the edge template (e.g. `system_edge_works_at`) |
+| `--label` | `-l` | No | | Display label (defaults to the template's name) |
+| `--property` | `-p` | No | | Property in `key=value` format (repeatable) |
+| `--json-props` | `-j` | No | | Properties as a JSON object |
 | `--bidirectional` | `-b` | No | `false` | Create link in both directions |
 | `--database` | `-d` | No | current database | Database name |
+
+`chaoscypher graph template list --type edge` shows the templates. To use a relationship of your own, create its template first ([Create a Template](#create-a-template)).
 
 **Examples:**
 
 ```bash
 # Create a directed link
-chaoscypher graph link create nd_person1 nd_company1 --type "works_for"
+chaoscypher graph link create nd_person1 nd_company1 --type system_edge_works_at
 
 # Create with a custom label
 chaoscypher graph link create nd_node1 nd_node2 \
-  -t "influences" -l "strongly influences"
+  -t system_edge_influences -l "strongly influences"
 
 # Create bidirectional links (creates two edges)
 chaoscypher graph link create nd_node1 nd_node2 \
-  -t "related_to" --bidirectional
+  -t system_edge_related_to --bidirectional
 ```
 
 **Sample output:**
 
 ```
 Creating link: nd_person1 → nd_company1
-  Type: works_for
+  Type: system_edge_works_at
+  Label: works_at
 ✓ Link created successfully!
   ID: eg_abc123def456
 ```
@@ -352,7 +364,6 @@ Source Node          nd_a1b2c3d4e5f6
 Target Node          nd_f6e5d4c3b2a1
 Relationship Type    works_for
 Template             WorksAt
-Weight               1.0
 Created              2026-01-15 10:30:00
 
 Properties:
@@ -402,7 +413,7 @@ Links can be deleted by ID or by specifying the source and target node pair.
 |--------|-------|---------|-------------|
 | `--source` | `-s` | | Source node ID (used with `--target`) |
 | `--target` | `-t` | | Target node ID (used with `--source`) |
-| `--type` | | | Link type to filter by (used with `--source`/`--target`) |
+| `--type` | | | Delete only links of this edge template: its ID or exact name. With `LINK_ID`, a link of another type is an error |
 | `--force` | `-f` | `false` | Skip confirmation prompt |
 | `--database` | `-d` | current database | Database name |
 
@@ -416,7 +427,7 @@ chaoscypher graph link delete eg_abc123def456
 chaoscypher graph link delete --source nd_person1 --target nd_company1
 
 # Delete a specific type between two nodes
-chaoscypher graph link delete -s nd_node1 -t nd_node2 --type "works_for"
+chaoscypher graph link delete -s nd_node1 -t nd_node2 --type system_edge_works_at
 
 # Force delete without confirmation
 chaoscypher graph link delete eg_abc123def456 --force
@@ -727,7 +738,7 @@ You can pass either the workflow ID or its name.
 **Examples:**
 
 ```bash
-chaoscypher graph workflow get entity-extraction
+chaoscypher graph workflow get "My workflow"
 chaoscypher graph workflow get wf_abc123 --format json
 ```
 
@@ -752,6 +763,7 @@ chaoscypher graph package export [OPTIONS]
 | `--workflows/--no-workflows` | | `--workflows` | Include workflow trigger rows only (no workflow definitions or steps); the importer skips them |
 | `--sources/--no-sources` | | `--sources` | Include sources, chunks and citations (`sources.jsonl` + full text) so answers stay traceable after import or mount |
 | `--embeddings/--no-embeddings` | | `--no-embeddings` | Include embedding vectors (only useful when the importing database uses the same embedding model) |
+| `--file-names/--no-file-names` | | `--file-names` | A document without a title is named by its file name in the package, so people you share it with see that name. The command lists these documents; `--no-file-names` leaves the names out |
 | `--lens-id <id>` | | — | Export only a specific lens by ID |
 | `--title` | `-t` | — | Display title for the export (stored in the package manifest) |
 | `--database` | `-d` | current database | Database name |
@@ -849,14 +861,14 @@ Mode: Replace (fresh templates, fully self-contained)
 │ Templates skipped       │     0 │
 │ Nodes imported          │    47 │
 │ Edges imported          │    83 │
-│ Workflows imported      │     2 │
-│ Workflow edges imported │     6 │
+│ Workflows imported      │     0 │
+│ Workflow edges imported │     0 │
 │ Sources imported        │     3 │
 │ Chunks imported         │    41 │
 │ Citations imported      │   130 │
 └─────────────────────────┴───────┘
 ✓ Checksums verified
-✓ Imported 148 items
+✓ Imported 314 items
 ✓ Indexed 3 sources and 47 nodes for search
 ```
 

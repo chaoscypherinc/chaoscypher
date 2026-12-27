@@ -21,6 +21,7 @@ Usage::
 
 from __future__ import annotations
 
+import importlib
 import sys
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
@@ -149,6 +150,17 @@ def _build_stub_ctx() -> WorkerContext:
     return ctx
 
 
+_CORE_QUEUE_MODULES = (
+    "chaoscypher_core.operations.bulk.bulk_service",
+    "chaoscypher_core.operations.export_operations_service",
+    "chaoscypher_core.operations.importing.import_service",
+    "chaoscypher_core.operations.importing.vision_operations_service",
+    "chaoscypher_core.operations.workflow_operations_service",
+    "chaoscypher_core.operations.extraction.chunk_extraction_service",
+    "chaoscypher_core.llm_queue.queue_service",
+)
+
+
 @pytest.fixture
 def worker_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[WorkerHarness]:
     """Yield a fresh WorkerHarness with the module-level queue_client patched.
@@ -174,6 +186,17 @@ def worker_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[WorkerHarness]:
     # inside functions, so patching the attribute on the module object is the
     # correct target for those sites.
     import chaoscypher_core.queue as core_queue_module
+
+    # Import what is patched below while the real client is in place: a module first
+    # imported later binds the recorder, and monkeypatch then "restores" the recorder
+    # after the cleanup at the end of this fixture.
+    for _mod_name in (
+        *_CORE_QUEUE_MODULES,
+        "chaoscypher_neuron.handlers.chat_completion",
+        "chaoscypher_neuron.handlers.template_embedding",
+        "chaoscypher_neuron.handlers.quality_scores",
+    ):
+        importlib.import_module(_mod_name)
 
     real_queue_client = core_queue_module.queue_client
     monkeypatch.setattr(core_queue_module, "queue_client", queue)
@@ -235,19 +258,8 @@ def worker_harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[WorkerHarness]:
     # they instantiate and call register_handlers() on the real service classes.
     # The patch at chaoscypher_core.queue.queue_client covers deferred-import
     # sites; these explicit patches cover the already-bound module attributes.
-    _core_queue_modules = [
-        "chaoscypher_core.operations.bulk.bulk_service",
-        "chaoscypher_core.operations.export_operations_service",
-        "chaoscypher_core.operations.importing.import_service",
-        "chaoscypher_core.operations.importing.vision_operations_service",
-        "chaoscypher_core.operations.workflow_operations_service",
-        "chaoscypher_core.operations.extraction.chunk_extraction_service",
-        "chaoscypher_core.llm_queue.queue_service",
-    ]
-    for _mod_name in _core_queue_modules:
+    for _mod_name in _CORE_QUEUE_MODULES:
         try:
-            import importlib
-
             _mod = importlib.import_module(_mod_name)
             monkeypatch.setattr(_mod, "queue_client", queue, raising=False)
         except ImportError, AttributeError:

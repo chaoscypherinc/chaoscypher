@@ -17,11 +17,13 @@ import structlog
 
 from chaoscypher_cli.benchmark.dataset import DatasetSource, RawOutput
 from chaoscypher_cli.benchmark.determinism import pin_llm_determinism
+from chaoscypher_cli.benchmark.embedder_build import INDEX_BUILD, UNRECORDED, no_builds
 from chaoscypher_cli.benchmark.judge_prompts import (
     CORRECTNESS_PROMPT,
     FAITHFULNESS_PROMPT,
     REFUSAL_PROMPT,
 )
+from chaoscypher_cli.benchmark.naive_retrieval import recorded_index_build
 from chaoscypher_cli.benchmark.scorers.chat import GraphRAGChatScorer
 from chaoscypher_core.benchmark.chat_prompt import format_retrieved_context
 from chaoscypher_core.benchmark.chat_run import (
@@ -51,9 +53,9 @@ from chaoscypher_core.benchmark.retrieval import (
     validate_retrieval_mode,
 )
 from chaoscypher_core.cache.call_site import call_site
-from chaoscypher_core.cache.export import file_sha256
 from chaoscypher_core.graphrag_profiles import profile_for
 from chaoscypher_core.settings import GraphRAGSettings
+from chaoscypher_core.utils.file_hash import file_sha256
 from chaoscypher_core.utils.stream_errors import retry_budget
 
 
@@ -373,12 +375,14 @@ class GraphRAGChatDataset:
             self.thinking_honoured = thinking_honoured(verdict_t, requested=self.thinking)
         pins: RetrievalPins | None = None
         run_settings: dict[str, Any] | None = None
+        builds = no_builds()
         try:
             # Pinned: no re-index (the vectors are not read), the copy is
             # opened only for its settings, which key the pins.
             embedder = None if self.pins_dir is not None else self.embedder
             async with self.graph_provider.indexed_graph(embedder=embedder) as graph:
                 ctx = graph.ctx
+                builds = dict(graph.builds)
                 # The decoding the row records is the decoding the chat runs with
                 # (a stub context in the tests carries no llm settings to pin).
                 if hasattr(getattr(ctx, "settings", None), "llm"):
@@ -394,6 +398,10 @@ class GraphRAGChatDataset:
                 if self.retrieval == "naive" and pins is None:
                     assert self.naive_retriever is not None  # __post_init__
                     naive = await self.naive_retriever(self.naive_index_spec(), ctx.settings)
+                    # this rung searches its own index, not the graph's
+                    builds[INDEX_BUILD] = (
+                        recorded_index_build(self.naive_index_spec().cache_dir) or UNRECORDED
+                    )
                 for q in self.queries.queries:
                     entry: dict[str, Any] = {"query_id": q.id, "band": q.band}
                     try:
@@ -464,6 +472,7 @@ class GraphRAGChatDataset:
                     "judge_model": self.judge.model if self.judge else None,
                     "judge_prompts_sha256": judge_prompts_sha256() if self.judge else None,
                     "retrieval": self.retrieval,
+                    **builds,
                     "retrieval_pins": pins.provenance() if pins is not None else None,
                     "run_settings": run_settings,
                     "queries_file": self.queries_file,
@@ -494,6 +503,7 @@ class GraphRAGChatDataset:
                     "judge_model": self.judge.model if self.judge else None,
                     "judge_prompts_sha256": judge_prompts_sha256() if self.judge else None,
                     "retrieval": self.retrieval,
+                    **builds,
                     "run_settings": run_settings,
                     "queries_file": self.queries_file,
                     "queries_sha256": self.queries_sha256,
@@ -598,6 +608,10 @@ class GraphRAGChatDataset:
             correctness=_parse_int_1_5(c_resp),
             refusal_correct=None,
         )
+
+
+JUDGE_CALLS_PER_QUESTION = 2
+"""What :meth:`GraphRAGChatDataset._judge_query` asks: faithfulness, then correctness or refusal."""
 
 
 def judge_prompts_sha256() -> str:
@@ -753,6 +767,7 @@ def _parse_yes_no(resp: Any) -> bool | None:
 
 
 __all__ = [
+    "JUDGE_CALLS_PER_QUESTION",
     "GraphRAGChatDataset",
     "JudgeVerdict",
     "dataset_queries_path",

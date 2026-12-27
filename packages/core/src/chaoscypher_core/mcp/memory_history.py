@@ -5,15 +5,17 @@
 Spec 2026-12-15 § 12.2. A fact is an edge out of the subject that a memory states, or an
 edge into it whose label is symmetric or has an inverse in the stating memories' packs,
 written from the subject's side (§ 12.6); it is listed with its validity window and
-sentence (``fact_line``) and the handles of every memory that states it, so forgetting a
-fact is forgetting those memories with ``forget`` (the one delete path: a fact goes when
-the last source stating it goes). Facts only a document or a pack states are left out:
+sentence (``fact_line``) and the handles of every read memory that states it, so forgetting
+a fact is forgetting those memories with ``forget`` (the one delete path: a fact goes when
+the last source stating it goes). With a scope, a memory of another scope is neither named
+nor hinted at, though it can keep the fact from going. Facts only a document or a pack states are left out:
 they are no one's memory and ``forget`` cannot remove them. A disabled memory is not
 read, as recall does not read it: its facts, sentences and handles are not shown.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -28,7 +30,7 @@ from chaoscypher_core.mcp.memory import (
     text_answer,
 )
 from chaoscypher_core.mcp.memory_relink import not_linked_line
-from chaoscypher_core.mcp.memory_seed import memory_rows, nodes_by_label
+from chaoscypher_core.mcp.memory_seed import memory_rows, nodes_by_label, readable_rows
 from chaoscypher_core.mcp.provenance import GraphProvenance, seen_valid_to, source_kind
 from chaoscypher_core.ports.graph import pages_by_id
 from chaoscypher_core.services.sources.engine.deduplication.name_identity import fold
@@ -81,6 +83,7 @@ class _Fact:
     obj: str
     handles: tuple[str, ...]
     elsewhere: tuple[str, ...]  # "document", "pack", SWITCHED_OFF: who else states it
+    since: date | None  # from when it holds, as the read memories date it
     closed: date | None  # when it was replaced, as the read memories show it (seen_valid_to)
 
     @property
@@ -132,15 +135,20 @@ class _Orientations:
     database's registry, one stack per pack set; labels in their canonical form.
     """
 
-    def __init__(self, engine: Engine, rows: Sequence[Mapping[str, Any]]) -> None:
-        """Read ``rows``' packs (every memory row) under the engine's settings and database."""
+    def __init__(self, engine: Engine) -> None:
+        """Read packs under the engine's settings and database."""
         self._settings = engine.settings
         self._database = engine.database_name
-        self._rows = {r["id"]: r for r in rows}
+        self._storage = engine.storage_adapter
+        self._rows: dict[str, Mapping[str, Any]] = {}
         self._by_packs: dict[tuple[str, ...], RelationshipOrientation] = {}
 
     def of(self, memories: Sequence[str]) -> RelationshipOrientation:
         """The rule of the packs the ``memories`` extract with, together."""
+        unread = [m for m in memories if m not in self._rows]
+        if unread:
+            read = self._storage.get_source_pack_rows(unread, self._database)
+            self._rows.update({r["id"]: r for r in read})
         packs = sources_packs(self._rows.get(m) for m in memories)
         if packs not in self._by_packs:
             stack = packs_stack(packs, self._settings, database_name=self._database)
@@ -172,16 +180,21 @@ class _Sources:
     """The memories ``facts`` reads and the kind of every other source stating a fact."""
 
     def __init__(self, engine: Engine, scopes: frozenset[str] | None) -> None:
-        """Every memory (handles stay unique over all of them), the enabled ones, the scopes'."""
+        """Every memory (handles stay unique over all of them) and the scopes', switched off or on."""
         rows = memory_rows(engine)
-        self.rows = rows
         self.order = {r["id"]: n for n, r in enumerate(rows)}
-        enabled = {r["id"] for r in rows if r.get("enabled") is not False}
-        scoped = {r["id"] for r in memory_rows(engine, scopes)} if scopes is not None else enabled
-        self.enabled = enabled
+        self._sorted_ids = sorted(self.order)
+        enabled = {r["id"] for r in readable_rows(rows)}
+        scoped = {r["id"] for r in rows if scopes is None or r.get("memory_scope") in scopes}
         self.in_scope = scoped & enabled
+        self.switched_off = scoped - enabled
         self._engine = engine
         self._kinds: dict[str, str | None] = {}
+
+    def handle(self, memory_id: str) -> str:
+        """``memory_handle`` over every memory: only an id's sorted neighbours can share its longest prefix."""
+        at = bisect_left(self._sorted_ids, memory_id)
+        return memory_handle(memory_id, self._sorted_ids[max(0, at - 1) : at + 2])
 
     def kind(self, source_id: str) -> str | None:
         """``document`` or ``pack`` for a source that is no memory; None for a missing one."""
@@ -206,24 +219,27 @@ def _facts(
     label: str | None,
     sources: _Sources,
     rules: _Orientations,
+    prov: GraphProvenance,
 ) -> list[_Fact]:
-    """The node's facts an enabled memory of the scope states, each with every enabled memory's handle.
+    """The node's facts an enabled memory of the scope states, each with those memories' handles.
 
     The edges out of the node, and the edges into it whose label reads from the node's side
     (:func:`_seen_from`, by the packs of the memories stating the edge). One fact stored both
     ways (a symmetric label stated in each direction) is listed once, with both edges' handles.
+    A fact's dates are ``prov``'s, the ones its line prints: an unread memory's never decide.
     ``label`` is canonical (:func:`canonical_edge_label`) and compared with the labels as read.
     """
     # (label as read, the other node, window) -> its edges, its memories, who else states it
     found: dict[tuple[Any, ...], tuple[tuple[Edge, ...], set[str], set[str]]] = {}
 
     def add(edge: Edge, seen_as: str, other: str, members: list[str]) -> None:
-        key = (seen_as, other, edge.valid_from, seen_valid_to(edge, sources.in_scope))
+        since = prov.for_edge(edge.id).valid_from
+        key = (seen_as, other, since, seen_valid_to(edge, sources.in_scope))
         edges, stating, elsewhere = found.get(key, ((), set(), set()))
         others = {k for m in members if m not in sources.order and (k := sources.kind(m))}
-        if any(m in sources.order and m not in sources.enabled for m in members):
+        if not sources.switched_off.isdisjoint(members):
             others.add(SWITCHED_OFF)  # its handle stays hidden, as recall hides the memory
-        memories = {m for m in members if m in sources.enabled}
+        memories = sources.in_scope.intersection(members)
         found[key] = ((*edges, edge), stating | memories, elsewhere | others)
 
     def stated(edge: Edge) -> list[str] | None:
@@ -244,13 +260,14 @@ def _facts(
     graph = engine.graph_repository
     names: dict[str, str] = {}
     facts: list[_Fact] = []
-    for (seen_as, other, _, closed), (edges, stating, elsewhere) in found.items():
+    for (seen_as, other, since, closed), (edges, stating, elsewhere) in found.items():
         if other not in names:
             obj = graph.get_node(other, include_embedding=False)
             names[other] = obj.label if obj else other
         memories = sorted(stating, key=sources.order.__getitem__)
-        handles = tuple(memory_handle(m, sources.order) for m in memories)
-        facts.append(_Fact(edges, seen_as, names[other], handles, tuple(sorted(elsewhere)), closed))
+        handles = tuple(sources.handle(m) for m in memories)
+        also = tuple(sorted(elsewhere))
+        facts.append(_Fact(edges, seen_as, names[other], handles, also, since, closed))
     return facts
 
 
@@ -263,7 +280,7 @@ def _rank(fact: _Fact) -> tuple[Any, ...]:
     Ties fall to the folded object, then the first handle: never the edge's random id.
     """
     closed = fact.closed is not None
-    when = (fact.closed if closed else fact.edge.valid_from) or date.min
+    when = (fact.closed if closed else fact.since) or date.min
     return (closed, -when.toordinal(), fold(fact.obj), fact.handles)
 
 
@@ -310,14 +327,14 @@ def facts_answer(
     """
     sources = _Sources(engine, scopes)
     wanted = canonical_edge_label(label) if label is not None else None
-    rules = _Orientations(engine, sources.rows)
+    rules = _Orientations(engine)
     nodes = nodes_by_label(engine, about)
-    found = [(n, f) for n in nodes if (f := _facts(engine, n, wanted, sources, rules))]
+    prov = GraphProvenance(engine, only=sources.in_scope)
+    found = [(n, f) for n in nodes if (f := _facts(engine, n, wanted, sources, rules, prov))]
     waiting = not_linked_line(view for view, _ in link_views(engine, scopes=scopes).values())
     foot = [waiting] if waiting is not None else []
     if not found:
         return FactsAnswer([nothing_about(about)], [], foot)
-    prov = GraphProvenance(engine, only=sources.in_scope)
     head: list[str] = []
     body: list[str] = []
     for node, facts in found:

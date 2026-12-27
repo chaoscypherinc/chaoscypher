@@ -2,234 +2,178 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * Generic CRUD Page Hook
- * Provides common state and logic for pages with CRUD operations
+ * What the Entities, Relationships and Templates pages share: the list a page
+ * at a time, the rows ticked on it, the bulk delete, and the create/edit dialog.
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState } from 'react';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useBulkOperation } from './useBulkOperation';
 import { useSelection } from './useSelection';
 import { useNotification } from '../contexts/useNotification';
 import { logger } from '../utils/logger';
+import type { LoadQuery } from '../utils/loadState';
 
-interface UseCRUDPageOptions<T> {
-  /** Name of entity for API calls (e.g., 'nodes', 'edges', 'templates') */
-  entityName: string;
-  /** Display name for user messages (e.g., 'Item', 'Link', 'Template') */
-  entityDisplayName: string;
-  /** Function to load data */
-  loadDataFn: () => Promise<T[]>;
+/** Rows on a page of these lists. */
+export const LIST_PAGE_SIZE = 50;
+
+interface ListPage<T> {
+  items: T[];
+  /** How many there are in all, past this page. */
+  total: number;
 }
 
-interface BulkDeleteConfirm {
-  /** Whether the bulk delete confirmation dialog is open */
-  open: boolean;
-  /** The confirmation message to display */
-  message: string;
+interface UseCRUDPageOptions<T> {
+  /** The resource in API paths, and the start of its query keys ('nodes'). */
+  entityName: string;
+  /** What one and several are called in messages ('entity', 'entities'). */
+  singular: string;
+  plural: string;
+  /** Load one page, or the whole list when `rowsToShow` is given. */
+  load: (page: number) => Promise<ListPage<T>>;
+  /** What the server orders the whole list by, for a `load` that asks for an order. */
+  sort?: { sortField: string; sortDirection: string };
+  /** For a list the server gives whole: which of it to show. The hook pages it. */
+  rowsToShow?: (items: T[]) => T[];
+  /** Whether a row can be ticked (default: every row). */
+  canSelect?: (item: T) => boolean;
 }
 
 interface UseCRUDPageReturn<T> {
-  /** Loaded data */
+  /** The rows on screen */
   data: T[];
-  /** Loading state */
-  loading: boolean;
-  /** Error message if any */
-  error: string | null;
-  /** Selected item IDs */
+  /** The list's load, for `combineLoads` */
+  query: LoadQuery;
+  /** Everything the last load brought: this page, or the whole list with `rowsToShow` */
+  loaded: T[];
+  total: number;
+  page: number;
+  totalPages: number;
+  setPage: (page: number) => void;
+  /** The ticked rows, all of them on screen */
   selectedIds: Set<string>;
-  /** Dialog open state */
-  dialogOpen: boolean;
-  /** Currently editing entity (null for create) */
-  editingEntity: T | null;
-  /** Reload data from source */
-  loadData: () => Promise<void>;
-  /** Handle select all checkbox */
-  handleSelectAll: (event: React.ChangeEvent<HTMLInputElement>) => void;
-  /** Handle individual item selection */
+  handleSelectAll: () => void;
   handleSelectItem: (itemId: string) => void;
-  /** Handle bulk delete operation - opens confirmation dialog */
-  handleBulkDelete: () => void;
-  /** Confirm the pending bulk delete */
-  confirmBulkDelete: () => Promise<void>;
-  /** Cancel the pending bulk delete */
-  cancelBulkDelete: () => void;
-  /** Bulk delete confirmation state */
-  bulkDeleteConfirm: BulkDeleteConfirm;
-  /** Handle create (opens dialog) */
+  /** Load the list again, and every cached view of the resource */
+  reload: () => Promise<void>;
+  dialogOpen: boolean;
+  /** The row being edited, as the dialog opened with it (null for create) */
+  editingEntity: T | null;
   handleCreate: () => void;
-  /** Handle edit (opens dialog with entity) */
   handleEdit: (entity: T) => void;
-  /** Close dialog */
   handleCloseDialog: () => void;
-  /** Set dialog open state */
-  setDialogOpen: (open: boolean) => void;
-  /** Replace selected IDs */
-  setSelectedIds: (ids: Set<string>) => void;
-  /** Bulk operation progress dialog component */
-  ProgressDialog: React.ComponentType;
+  /** Ask before deleting the ticked rows */
+  handleBulkDelete: () => void;
+  confirmBulkDelete: () => Promise<void>;
+  cancelBulkDelete: () => void;
+  bulkDeleteConfirm: { open: boolean; message: string };
+  progressDialog: React.ReactElement;
 }
 
-/**
- * Hook for managing CRUD page state and operations
- *
- * @example
- * const {
- *   data: nodes,
- *   loading,
- *   handleCreate,
- *   handleEdit,
- *   ProgressDialog,
- *   // ... other values
- * } = useCRUDPage({
- *   entityName: 'nodes',
- *   entityDisplayName: 'Item',
- *   loadDataFn: async () => {
- *     const response = await nodeApi.list();
- *     return response;
- *   }
- * });
- */
 export function useCRUDPage<T extends { id: string }>({
   entityName,
-  entityDisplayName,
-  loadDataFn,
+  singular,
+  plural,
+  load,
+  sort,
+  rowsToShow,
+  canSelect = () => true,
 }: UseCRUDPageOptions<T>): UseCRUDPageReturn<T> {
-  const [data, setData] = useState<T[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const selection = useSelection<string>();
+  const queryClient = useQueryClient();
+  const { execute: executeBulkOperation, progressDialog } = useBulkOperation();
+  const { notify } = useNotification();
+  const [page, setPage] = useState(1);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingEntity, setEditingEntity] = useState<T | null>(null);
-  const [bulkDeleteConfirm, setBulkDeleteConfirm] = useState<BulkDeleteConfirm>({ open: false, message: '' });
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
-  // Use the bulk operation hook
-  const { execute: executeBulkOperation, ProgressDialog } = useBulkOperation();
-  const { notify } = useNotification();
+  // Another order is another list: it starts at its first page.
+  const order = sort ? `${sort.sortField} ${sort.sortDirection}` : '';
+  const [pagedOrder, setPagedOrder] = useState(order);
+  if (order !== pagedOrder) {
+    setPagedOrder(order);
+    setPage(1);
+  }
 
-  // Load data function - stable reference unless displayName changes
-  const loadData = useCallback(async () => {
+  const query = useQuery<ListPage<T>>({
+    queryKey: [entityName, 'page', order, rowsToShow ? 'all' : page],
+    queryFn: () => load(page),
+    // The rows stay on screen while the next page or order loads.
+    placeholderData: keepPreviousData,
+    // The page is where a person edits and deletes: always look again on arrival.
+    staleTime: 0,
+  });
+
+  const loaded = query.data?.items ?? [];
+  const rows = rowsToShow ? rowsToShow(loaded) : loaded;
+  const total = rowsToShow ? rows.length : (query.data?.total ?? 0);
+  const totalPages = Math.max(1, Math.ceil(total / LIST_PAGE_SIZE));
+  // The last page was emptied (or a filter shortened the list): step back.
+  if (query.data && page > totalPages) setPage(totalPages);
+  const data = rowsToShow ? rows.slice((page - 1) * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE) : rows;
+
+  const selection = useSelection(data.filter(canSelect).map((item) => item.id));
+  const count = (n: number) => `${n} ${n === 1 ? singular : plural}`;
+
+  const reload = () => queryClient.invalidateQueries({ queryKey: [entityName] });
+
+  const confirmBulkDelete = async () => {
+    setConfirmOpen(false);
+    const operations = [...selection.selected].map((id) => ({
+      operation: 'delete' as const,
+      data: { id },
+    }));
+    if (operations.length === 0) return;
     try {
-      setLoading(true);
-      setError(null);
-      const result = await loadDataFn();
-      setData(result);
-    } catch (err) {
-      logger.error(`Failed to load ${entityDisplayName}s:`, err);
-      setError(`Failed to load ${entityDisplayName}s`);
-    } finally {
-      setLoading(false);
-    }
-  }, [loadDataFn, entityDisplayName]);
-
-  // Load data on mount and when dependencies change
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
-
-  // Handle select all
-  const handleSelectAll = useCallback(
-    (_event: React.ChangeEvent<HTMLInputElement>) => {
-      selection.toggleAll(data.map((item) => item.id));
-    },
-    [data, selection]
-  );
-
-  // Handle select individual item
-  const handleSelectItem = useCallback((itemId: string) => {
-    selection.toggle(itemId);
-  }, [selection]);
-
-  // Handle bulk delete - opens confirmation dialog
-  const handleBulkDelete = useCallback(() => {
-    if (selection.selectedCount === 0) return;
-
-    const message = `Are you sure you want to delete ${selection.selectedCount} ${entityDisplayName.toLowerCase()}${
-      selection.selectedCount !== 1 ? 's' : ''
-    }?`;
-    setBulkDeleteConfirm({ open: true, message });
-  }, [selection.selectedCount, entityDisplayName]);
-
-  // Confirm the pending bulk delete
-  const confirmBulkDelete = useCallback(async () => {
-    setBulkDeleteConfirm({ open: false, message: '' });
-
-    try {
-      const operations = Array.from(selection.selected).map((id) => ({
-        operation: 'delete' as const,
-        data: { id },
-      }));
-
       const result = await executeBulkOperation(entityName, operations);
-
       notify(
-        `Deleted ${result.success} ${entityDisplayName.toLowerCase()}${result.success !== 1 ? 's' : ''}${result.failed > 0 ? `, ${result.failed} failed` : ''}`,
-        result.failed > 0 ? 'warning' : 'success'
+        `Deleted ${count(result.success)}${result.failed > 0 ? `, ${result.failed} failed` : ''}`,
+        result.failed > 0 ? 'warning' : 'success',
       );
-
-      // Clear selection and reload
       selection.clear();
-      await loadData();
     } catch (err) {
-      logger.error(`Failed to delete ${entityDisplayName}s:`, err);
-      notify(`Failed to delete some ${entityDisplayName}s`, 'error');
+      logger.error(`Failed to delete ${plural}:`, err);
+      notify(`Failed to delete some ${plural}`, 'error');
     }
-  }, [selection, entityName, entityDisplayName, loadData, executeBulkOperation, notify]);
-
-  // Cancel the pending bulk delete
-  const cancelBulkDelete = useCallback(() => {
-    setBulkDeleteConfirm({ open: false, message: '' });
-  }, []);
-
-  // Handle create
-  const handleCreate = useCallback(() => {
-    setEditingEntity(null);
-    setDialogOpen(true);
-  }, []);
-
-  // Handle edit
-  const handleEdit = useCallback((entity: T) => {
-    setEditingEntity(entity);
-    setDialogOpen(true);
-  }, []);
-
-  // Handle close dialog
-  const handleCloseDialog = useCallback(() => {
-    setDialogOpen(false);
-    setEditingEntity(null);
-  }, []);
-
-  // Expose setter that accepts a Set for consumers with custom select-all logic
-  const setSelectedIds = useCallback(
-    (ids: Set<string>) => {
-      // Clear and replace: toggleAll would toggle, so we directly set via clear + toggleAll
-      // For direct replacement, we need to clear first then select the new set
-      selection.clear();
-      if (ids.size > 0) {
-        selection.toggleAll(Array.from(ids));
-      }
-    },
-    [selection]
-  );
+    // After a failure too: an earlier batch may have gone through.
+    await reload();
+  };
 
   return {
     data,
-    loading,
-    error,
+    query,
+    loaded,
+    total,
+    page,
+    totalPages,
+    setPage,
     selectedIds: selection.selected,
+    handleSelectAll: selection.toggleAll,
+    handleSelectItem: selection.toggle,
+    reload,
     dialogOpen,
     editingEntity,
-    loadData,
-    handleSelectAll,
-    handleSelectItem,
-    handleBulkDelete,
+    handleCreate: () => {
+      setEditingEntity(null);
+      setDialogOpen(true);
+    },
+    handleEdit: (entity) => {
+      setEditingEntity(entity);
+      setDialogOpen(true);
+    },
+    handleCloseDialog: () => {
+      setDialogOpen(false);
+      setEditingEntity(null);
+    },
+    handleBulkDelete: () => {
+      if (selection.selectedCount > 0) setConfirmOpen(true);
+    },
     confirmBulkDelete,
-    cancelBulkDelete,
-    bulkDeleteConfirm,
-    handleCreate,
-    handleEdit,
-    handleCloseDialog,
-    setDialogOpen,
-    setSelectedIds,
-    ProgressDialog,
+    cancelBulkDelete: () => setConfirmOpen(false),
+    bulkDeleteConfirm: {
+      open: confirmOpen && selection.selectedCount > 0,
+      message: `Are you sure you want to delete ${count(selection.selectedCount)}?`,
+    },
+    progressDialog,
   };
 }

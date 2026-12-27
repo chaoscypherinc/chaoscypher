@@ -54,6 +54,32 @@ describe('useSearchHighlight', () => {
     );
     expect(result.current.hiddenNodeIds).toEqual(new Set(['real', 'orphan']));
   });
+
+  it('hides a node that arrives after the filter was set, and shows one that joins its template', () => {
+    const graph = makeGraph();
+    const templateFilters = ['place'];
+    const { result } = renderHook(() => useSearchHighlight({ graph, templateFilters }));
+
+    act(() => {
+      graph.addNode('late', attrs('late', 'Latecomer'));
+    });
+    expect(result.current.hiddenNodeIds).toEqual(new Set(['real', 'orphan', 'late']));
+
+    act(() => graph.setNodeAttribute('real', 'templateId', 'place'));
+    expect(result.current.hiddenNodeIds).toEqual(new Set(['orphan', 'late']));
+  });
+
+  it('highlights a match that arrives after the search', () => {
+    const graph = makeGraph();
+    const { result } = renderHook(() => useSearchHighlight({ graph, templateFilters: [] }));
+    act(() => result.current.handleSearch('lone'));
+
+    act(() => {
+      graph.addNode('late', attrs('late', 'Lone Latecomer'));
+    });
+    expect(result.current.highlightedNodeIds).toEqual(new Set(['orphan', 'late']));
+  });
+
   it('lists the matches a search selects from, real nodes only, in graph order', () => {
     const graph = makeGraph();
     expect(searchMatches(graph, 'unresolved')).toEqual(['real']);

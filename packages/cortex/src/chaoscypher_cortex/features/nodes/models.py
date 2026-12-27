@@ -9,7 +9,7 @@ Pydantic DTOs for node operations.
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from chaoscypher_core.models import NodePosition
 from chaoscypher_cortex.shared.api.models import PaginationMetadata
@@ -29,9 +29,17 @@ class NodeResponse(BaseModel):
     properties: dict[str, Any] | None = None
     position: NodePosition | None = None
     embedding: list[float] | None = None
-    source_id: str | None = None
+    source_id: str | None = Field(
+        default=None,
+        description="The home source: one of the sources that name this node; null for a node of none.",
+    )
+    person_made: bool | None = Field(
+        default=None, description="Made by a person, not extracted from a source."
+    )
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    corrected_fields: list[str] | None = None
+    """What a person set by hand: "label" and property names. Get Node only, else null."""
 
     # Stats fields (populated for list views)
     edge_count: int | None = None
@@ -58,7 +66,7 @@ class ConnectionsResponse(BaseModel):
     """Response for node connections endpoint."""
 
     data: list[ConnectedNodeResponse]
-    pagination: dict[str, Any]
+    pagination: PaginationMetadata
 
 
 class PaginatedNodesResponse(BaseModel):
@@ -117,4 +125,4 @@ class CitationListResponse(BaseModel):
     """Paginated citations response."""
 
     data: list[CitationResponse]
-    pagination: dict[str, Any]
+    pagination: PaginationMetadata

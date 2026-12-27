@@ -47,8 +47,8 @@ interface UseCanvasInteractionsReturn {
   handleNodesChange: (changes: NodeChange[]) => void;
   handleEdgesChange: (changes: EdgeChange[]) => void;
 
-  // Node update
-  handleNodeUpdate: (nodeId: string, data: Partial<WorkflowStepNodeData>) => void;
+  /** Merge `data` into a node. Returns the nodes with it, ahead of the next render. */
+  handleNodeUpdate: (nodeId: string, data: Partial<WorkflowStepNodeData>) => Node[];
 
   // Drag and drop
   isDragOver: boolean;
@@ -192,18 +192,19 @@ export function useCanvasInteractions(
 
   const handleNodeUpdate = useCallback(
     (nodeId: string, data: Partial<WorkflowStepNodeData>) => {
-      pushUndoState();
-      setNodes((nds) =>
+      const withUpdate = (nds: Node[]) =>
         nds.map((node) => {
           if (node.id === nodeId) {
             return { ...node, data: { ...node.data, ...data } };
           }
           return node;
-        }),
-      );
+        });
+      pushUndoState();
+      setNodes(withUpdate);
       markDirty();
+      return withUpdate(nodes);
     },
-    [setNodes, pushUndoState, markDirty],
+    [nodes, setNodes, pushUndoState, markDirty],
   );
 
   // =========================================================================
@@ -247,8 +248,6 @@ export function useCanvasInteractions(
             data: {
               label: 'Start',
               workflowInputs: [],
-              eventSource: 'manual',
-              eventFields: [],
               outputPorts: [],
             },
           };

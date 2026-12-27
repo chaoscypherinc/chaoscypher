@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
 
-from chaoscypher_cli.commands.benchmark.run import run
+from chaoscypher_cli.commands.benchmark.run import _print_estimate, run
 
 
 if TYPE_CHECKING:
@@ -349,12 +350,11 @@ def test_run_writes_json_and_markdown(tmp_path: Path):
 
 
 def test_run_reports_bad_dataset_without_traceback(tmp_path: Path):
-    """A dataset the bundle loader rejects (malformed manifest, or a kind that
-    is not a primary dataset such as `probes`) is a clean abort, not a raw
-    ValueError traceback (2026-09-24 llm audit).
+    """A dataset the bundle loader rejects (a malformed manifest) is a clean abort,
+    not a raw ValueError traceback (2026-09-24 llm audit).
     """
     builtin_ds, user_ds, builtin_cfg, user_cfg = _patch_roots(tmp_path)
-    _write_config(builtin_cfg, "extraction", ["probes"], with_commercial=False)
+    _write_config(builtin_cfg, "extraction", ["broken"], with_commercial=False)
 
     with (
         patch(
@@ -808,6 +808,121 @@ def test_reuse_graph_flag_reaches_run_full_benchmark(
 
     assert result.exit_code == 0, result.output
     assert captured == [expected]
+
+
+def test_the_shipped_probes_config_runs(tmp_path: Path):
+    """The docs give `benchmark run probes`; it aborted with "no dataset bundle with id 'probes'"."""
+    with patch("chaoscypher_cli.commands.benchmark.run.run_benchmark", return_value=[]) as mock_run:
+        result = CliRunner().invoke(run, ["probes", "--local-only", "--out", str(tmp_path / "out")])
+
+    assert result.exit_code == 0, result.output
+    (dataset,) = mock_run.call_args.kwargs["datasets"]
+    assert (dataset.id, dataset.kind) == ("probes", "probes")
+    assert dataset.probes
+
+
+@pytest.mark.parametrize("with_chat", [False, True], ids=["embedders", "chats"])
+@pytest.mark.parametrize("pack", ["core", "user"])
+def test_a_config_with_embedders_or_chats_refuses_a_probe_pack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pack: str, with_chat: bool
+):
+    """Probes have no corpus to embed or to ask about."""
+    from chaoscypher_cli.benchmark.config import load_config
+
+    monkeypatch.setenv("CHAOSCYPHER_DATA_DIR", str(tmp_path / "data"))
+    builtin_ds, user_ds, builtin_cfg, user_cfg = _patch_roots(tmp_path)
+    if pack == "user":
+        (user_ds / "probes").mkdir(parents=True)
+        (user_ds / "probes" / "manifest.yaml").write_text(
+            "id: probes\nkind: probes\nversion: '1'\n", encoding="utf-8"
+        )
+    write = _write_full_config_with_chat if with_chat else _write_full_config_no_chats
+    write(builtin_cfg, "full", ["probes"])
+
+    with (
+        patch("chaoscypher_cli.benchmark.discovery.user_dataset_root", return_value=user_ds),
+        patch(
+            "chaoscypher_cli.commands.benchmark.run.load_config",
+            side_effect=lambda name: load_config(
+                name, builtin_root=builtin_cfg, user_root=user_cfg
+            ),
+        ),
+        patch("chaoscypher_cli.commands.benchmark.run.run_benchmark") as extraction_run,
+        patch("chaoscypher_cli.benchmark.orchestrator.run_full_benchmark") as full_run,
+    ):
+        result = CliRunner().invoke(run, ["full", "--out", str(tmp_path / "out")])
+
+    assert isinstance(result.exception, SystemExit) and result.exit_code == 1, result.output
+    reason = "only kind='extraction'" if pack == "user" else "no dataset bundle with id 'probes'"
+    assert reason in " ".join(result.output.split())
+    extraction_run.assert_not_called()
+    full_run.assert_not_called()
+
+
+def test_estimate_names_the_probes(tmp_path: Path):
+    result = CliRunner().invoke(run, ["probes", "--estimate", "--out", str(tmp_path / "out")])
+
+    assert result.exit_code == 0, result.output
+    assert "Datasets: 1" in result.output
+    assert re.search(r"probes: \d+ extractors x \d+ probes", result.output)
+
+
+def test_estimate_counts_every_dataset_in_every_stage(capsys: pytest.CaptureFixture[str]):
+    """Stage 2 announced one dataset's entity embeds however many the config names."""
+    model = object()
+    cfg = SimpleNamespace(
+        extractors=[model] * 2,
+        embedders=[model] * 3,
+        chats=[model],
+        judge=None,
+        retrieval_pins=None,
+    )
+    asked = SimpleNamespace(
+        queries=[SimpleNamespace(band="single_hop"), SimpleNamespace(band="out_of_scope")]
+    )
+    bundles = [SimpleNamespace(queries=asked)] * 4
+    _print_estimate(cfg, bundles, [])
+
+    printed = capsys.readouterr().out
+    assert "Stage 1 (extraction): 8 extraction runs" in printed
+    assert "6 (extractor, embedder) pairs x (~600 entity embeds + 4 query embeds)" in printed
+    assert "over 4 datasets = 48 chat completions + 0 judge calls" in printed
+
+    cfg.judge, cfg.retrieval_pins = model, "pins"
+    _print_estimate(cfg, bundles, [])
+    printed = capsys.readouterr().out
+    assert "48 chat completions + 96 judge calls" in printed  # two questions per answer
+    assert "Stage 2" not in printed  # a pinned run embeds nothing
+
+
+def test_local_only_drops_commercial_models_before_the_estimate_and_the_run():
+    """The estimate counted the models --local-only was about to drop."""
+    from chaoscypher_cli.benchmark.config import BenchmarkConfig
+    from chaoscypher_cli.benchmark.models import ModelConfig
+    from chaoscypher_cli.commands.benchmark.run import _local_models_only
+
+    local = ModelConfig(provider="ollama", model="a", label="A")
+    cloud = ModelConfig(provider="openai", model="b", label="B")
+    cfg = BenchmarkConfig(
+        name="full",
+        description="",
+        seed=42,
+        temperature=0.0,
+        dataset_ids=["demo"],
+        extractors=[local, cloud],
+        embedders=[local],
+        chats=[cloud],
+        judge=cloud,
+        config_name="full",
+        source="builtin",
+    )
+    kept = _local_models_only(cfg)
+    assert (kept.extractors, kept.embedders, kept.chats, kept.judge) == (
+        [local],
+        [local],
+        None,
+        None,
+    )
 
 
 def test_run_refuses_graph_flags_on_an_extractors_only_config(tmp_path: Path):

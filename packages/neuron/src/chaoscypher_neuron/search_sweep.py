@@ -21,18 +21,15 @@ Two responsibilities:
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import structlog
 from sqlalchemy import text
-from sqlalchemy.orm import load_only
 from sqlmodel import select
 
 from chaoscypher_core.adapters.sqlite.models import (
-    DocumentChunk,
     GraphNode,
     PendingSearchIndex,
 )
@@ -42,6 +39,8 @@ from chaoscypher_core.services.quality.counters import (
     mark_search_indexing_failed,
     mark_search_indexing_indexed,
 )
+from chaoscypher_core.services.search.engine.index import index_source_chunk_vectors
+from chaoscypher_neuron.background_pass import run_background_pass
 
 
 if TYPE_CHECKING:
@@ -74,69 +73,6 @@ def _graph_node_to_pydantic(db_node: GraphNode) -> Node:
         created_at=db_node.created_at,
         updated_at=db_node.updated_at,
     )
-
-
-def _reindex_chunks_for_source(
-    source_id: str,
-    adapter: SqliteAdapter,
-    search_repo: SearchRepository,
-) -> None:
-    """Re-index all chunks belonging to source_id into vec_search_chunks.
-
-    Mirrors CommitService._index_chunks_to_vector_search but operates
-    directly on the adapter session.
-
-    Args:
-        source_id: The source ID whose chunks need re-indexing.
-        adapter: Active SqliteAdapter.
-        search_repo: SearchRepository to write vec rows into.
-
-    Raises:
-        Exception: Propagated so the caller records last_error.
-    """
-    session = adapter.session
-    if session is None:  # pragma: no cover - caller passes a connected adapter
-        msg = "SqliteAdapter must be connected before sweeping search indexes"
-        raise RuntimeError(msg)
-    # Only id/embedding/content are read below; defer the rest (notably the
-    # ~5 KB base64 embedding's sibling columns and chunk_metadata JSON) so we
-    # don't transfer columns this reindex never touches.
-    stmt = (
-        select(DocumentChunk)
-        .where(DocumentChunk.source_id == source_id)
-        .options(
-            # SQLModel class attrs are typed as their Python types (str/bytes),
-            # not Mapped[] descriptors, so load_only() trips mypy arg-type — the
-            # known false positive documented in pyproject's [tool.mypy] SQLModel
-            # override block.
-            load_only(
-                DocumentChunk.id,  # type: ignore[arg-type]
-                DocumentChunk.embedding,  # type: ignore[arg-type]
-                DocumentChunk.content,  # type: ignore[arg-type]
-            )
-        )
-    )
-    chunks = list(session.exec(stmt))
-    if not chunks:
-        return
-    embeddings_to_index: list[tuple[str, list[float]]] = []
-    text_lookup: dict[str, str] = {}
-    for chunk in chunks:
-        if not chunk.embedding:
-            continue
-        embedding_bytes = base64.b64decode(chunk.embedding)
-        embedding_array = np.frombuffer(embedding_bytes, dtype=np.float32)
-        chunk_id = f"chunk:{chunk.id}"
-        embeddings_to_index.append((chunk_id, embedding_array.tolist()))
-        if chunk.content:
-            text_lookup[chunk_id] = chunk.content
-    if embeddings_to_index:
-        search_repo.index_embeddings_batch(
-            embeddings_to_index,
-            item_type="chunk",
-            text_lookup=text_lookup,
-            session=session,
-        )
 
 
 def _source_has_remaining_pending(session: Any, source_id: str) -> bool:
@@ -193,11 +129,12 @@ def sweep_search_indexes(  # noqa: PLR0915 - sweeper orchestrates many index typ
     search_repo: SearchRepository,
     *,
     max_attempts: int,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict[str, int]:
     """Run a single sweep cycle.
 
     Performs both orphan cleanup and pending-index drain.  Designed to be
-    called directly in tests and via asyncio.to_thread from the worker loop.
+    called directly in tests and in a thread from the worker loop.
 
     Args:
         adapter: Connected SqliteAdapter.
@@ -208,6 +145,8 @@ def sweep_search_indexes(  # noqa: PLR0915 - sweeper orchestrates many index typ
             must be passed by the caller from
             ``settings.intervals.search_sweep_max_attempts``. Removed module
             default to prevent silent settings shadow.
+        should_stop: Asked before each pending entry; True ends the pass there
+            and leaves the other entries for the next one.
 
     Returns:
         Dict with observability counters: ``fts_orphans``, ``vec_orphans``,
@@ -254,6 +193,9 @@ def sweep_search_indexes(  # noqa: PLR0915 - sweeper orchestrates many index typ
     pending = list(session.exec(stmt))
 
     for entry in pending:
+        if should_stop():
+            logger.info("search_sweep_stopped_early", pending=len(pending))
+            break
         # Snapshot fields before mutation so we can transition the
         # owning source after the queue row is mutated/deleted.
         entry_source_id = entry.source_id
@@ -271,7 +213,13 @@ def sweep_search_indexes(  # noqa: PLR0915 - sweeper orchestrates many index typ
                 search_repo.index_node(node, session=session)
             elif entry.kind == "chunk":
                 # item_id for chunk kind == file_id == source_id on DocumentChunk.
-                _reindex_chunks_for_source(entry.item_id, adapter, search_repo)
+                index_source_chunk_vectors(
+                    adapter,
+                    search_repo,
+                    entry.item_id,
+                    page_size=get_settings().batching.chunk_fetch_limit,
+                    session=session,
+                )
             else:
                 logger.warning(
                     "search_sweep_unknown_kind",
@@ -343,6 +291,7 @@ async def _search_sweep_loop(
     interval_seconds: int,
     *,
     max_attempts: int,
+    pass_timeout_seconds: float,
 ) -> None:
     """Periodic search-index sweep loop.
 
@@ -356,6 +305,8 @@ async def _search_sweep_loop(
         max_attempts: Forwarded to ``sweep_search_indexes``; once an entry
             crosses this many failures, the sweep marks the owning source
             as terminally ``failed`` and removes the queue row.
+        pass_timeout_seconds: How long a pass may take before it is asked to
+            stop after the entry it is at (:func:`run_background_pass`).
     """
     while True:
         try:
@@ -363,18 +314,17 @@ async def _search_sweep_loop(
         except asyncio.CancelledError:
             return
         try:
-            # Per-pass session scope: sweep_search_indexes touches
-            # adapter.session inside the worker thread, which inherits this
-            # scope via asyncio.to_thread's context copy — so the sweep never
-            # shares the singleton _fallback_session with concurrent loops or
-            # queue handlers (the 2026-05-20 silent-data-loss race).
-            async with adapter.session_scope():
-                await asyncio.to_thread(
-                    sweep_search_indexes,
-                    adapter,
-                    search_repo,
-                    max_attempts=max_attempts,
-                )
+            # A session of its own per pass, so the sweep never shares the
+            # singleton _fallback_session with concurrent loops or queue
+            # handlers (the 2026-05-20 silent-data-loss race).
+            await run_background_pass(
+                adapter,
+                lambda should_stop: sweep_search_indexes(
+                    adapter, search_repo, max_attempts=max_attempts, should_stop=should_stop
+                ),
+                name="search_sweep",
+                timeout_seconds=pass_timeout_seconds,
+            )
         except asyncio.CancelledError:
             return
         except Exception:

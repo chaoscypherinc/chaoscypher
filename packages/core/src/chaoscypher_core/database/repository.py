@@ -13,12 +13,12 @@ import structlog
 
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.models import DatabaseInfo
+from chaoscypher_core.utils.database_name import MAX_DATABASE_NAME_LENGTH, is_valid_database_name
 
 
 logger = structlog.get_logger(__name__)
 
 _RESERVED_DB_NAMES = frozenset({".", "..", "con", "prn", "aux", "nul"})
-_MAX_DB_NAME_LENGTH = 64
 
 
 class DatabaseRepository:
@@ -92,11 +92,11 @@ class DatabaseRepository:
                 Cortex error boundary).
         """
         # Validate name
-        if not name or not name.replace("_", "").replace("-", "").isalnum():
-            msg = "Database name must be alphanumeric (underscores and hyphens allowed)"
+        if len(name) > MAX_DATABASE_NAME_LENGTH:
+            msg = f"Database name must be {MAX_DATABASE_NAME_LENGTH} characters or fewer"
             raise ValidationError(msg, field="name")
-        if len(name) > _MAX_DB_NAME_LENGTH:
-            msg = f"Database name must be {_MAX_DB_NAME_LENGTH} characters or fewer"
+        if not is_valid_database_name(name):
+            msg = "Database name must be alphanumeric (underscores and hyphens allowed)"
             raise ValidationError(msg, field="name")
         if name.lower() in _RESERVED_DB_NAMES:
             msg = f"Database name '{name}' is reserved"
@@ -121,8 +121,8 @@ class DatabaseRepository:
 
         return DatabaseInfo.from_path(name, db_path, self.path_settings.app_db_filename)
 
-    def delete_database(self, name: str, allow_default: bool = False) -> bool:
-        """Delete a database (with safety checks).
+    def check_deletable(self, name: str, allow_default: bool = False) -> str:
+        """Refuse a delete that must not happen; give the folder it would remove.
 
         Raises:
             ValidationError: If deleting the default database without
@@ -149,6 +149,16 @@ class DatabaseRepository:
         if not os.path.exists(db_path):
             msg = f"Database '{name}' does not exist"
             raise ValidationError(msg, field="name")
+
+        return db_path
+
+    def delete_database(self, name: str, allow_default: bool = False) -> bool:
+        """Delete a database (with safety checks).
+
+        Raises:
+            ValidationError: As ``check_deletable``.
+        """
+        db_path = self.check_deletable(name, allow_default)
 
         # Delete the entire directory, its cached engines evicted first.
         from chaoscypher_core.database.engine import remove_database_dir

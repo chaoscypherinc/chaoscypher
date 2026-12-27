@@ -9,13 +9,17 @@ and similarity search.
 Extracted from tool_executor.py for SRP compliance.
 """
 
+import asyncio
+from collections import deque
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.ports.search import attesting_sources, item_in_source_scope
+from chaoscypher_core.ports.search import item_in_source_scope
 from chaoscypher_core.services.graph.engine.analytics import GraphAnalyticsService
 from chaoscypher_core.services.workflows.tools.engine.handlers.decorators import tool_handler
+from chaoscypher_core.services.workflows.tools.engine.handlers.source_scope import scope_error
 from chaoscypher_core.settings import BatchingSettings
 
 
@@ -25,6 +29,12 @@ if TYPE_CHECKING:
     from chaoscypher_core.settings import EngineSettings
 
 logger = structlog.get_logger(__name__)
+
+
+def _template_matches(template_id: str, name: str, wanted: list[str]) -> bool:
+    """Whether a template is one of ``wanted``: ids or names, any case, a part is enough."""
+    keys = [key for key in (template_id.lower(), name.lower()) if key]
+    return any(w in key or key in w for w in map(str.lower, wanted) for key in keys)
 
 
 class AnalyticsToolHandlers:
@@ -62,58 +72,97 @@ class AnalyticsToolHandlers:
         self._node_limit = node_limit
         self._edge_limit = edge_limit
 
-    def _load_nodes(self, limit: int | None = None) -> list[Any]:
-        """Load nodes using minimal method if available.
+    async def _on_own_session[T](self, work: Callable[[GraphRepositoryProtocol], T]) -> T:
+        """Run ``work`` on a thread, over a repository with a session of its own.
+
+        Loading and analysing the whole graph takes seconds on a large one: on
+        the event loop, every other request waits for it.
+        """
+
+        def run() -> T:
+            """The thread's side: its session opens and closes here."""
+            with self.graph.own_session() as graph:
+                return work(graph)
+
+        return await asyncio.to_thread(run)
+
+    def _load_graph(
+        self,
+        graph: GraphRepositoryProtocol,
+        *,
+        source_ids: list[str] | None = None,
+        template_ids: list[str] | None = None,
+    ) -> tuple[list[Any], list[Any]]:
+        """The nodes of a scope, up to the node limit, and the edges between them.
+
+        The scope is read in SQL, before the limits: dropping rows from a full
+        listing afterwards loses the scope's own rows past the limit.
 
         Args:
-            limit: Max nodes to load. Defaults to self._node_limit.
+            graph: The repository to read from.
+            source_ids: Only nodes these sources attest, or no source does.
+            template_ids: Only nodes of these templates, by id or name
+                (:func:`_template_matches`).
 
         Returns:
-            List of node objects.
-
+            ``(nodes, edges)``; minimal rows when the repository has them.
         """
-        n = limit if limit is not None else self._node_limit
-        if hasattr(self.graph, "list_nodes_minimal"):
-            return list(self.graph.list_nodes_minimal(limit=n))
-        return list(self.graph.list_nodes(limit=n))
+        source_ids = source_ids or None
+        templates: list[str] | None = None
+        if template_ids:
+            templates = [
+                t.id
+                for t in graph.list_templates(template_type="node", include_disabled_sources=True)
+                if _template_matches(t.id, t.name, template_ids)
+            ]
+            if not templates:
+                return [], []
 
-    def _load_edges(self, limit: int | None = None) -> list[Any]:
-        """Load edges using minimal method if available.
+        nodes: list[Any]
+        edges: list[Any]
+        if hasattr(graph, "list_nodes_minimal") and hasattr(graph, "list_edges_minimal"):
+            nodes = graph.list_nodes_minimal(
+                limit=self._node_limit, source_ids=source_ids, template_ids=templates
+            )
+            edges = graph.list_edges_minimal(
+                limit=self._edge_limit, source_ids=source_ids, node_template_ids=templates
+            )
+        else:
+            nodes = graph.list_nodes(limit=self._node_limit, minimal=True)
+            edges = graph.list_edges(limit=self._edge_limit, minimal=True)
 
-        Args:
-            limit: Max edges to load. Defaults to self._edge_limit.
-
-        Returns:
-            List of edge objects.
-
-        """
-        n = limit if limit is not None else self._edge_limit
-        if hasattr(self.graph, "list_edges_minimal"):
-            return list(self.graph.list_edges_minimal(limit=n))
-        return list(self.graph.list_edges(limit=n))
+        # Again here, for a repository that does not take the scope
+        if source_ids:
+            scope = frozenset(source_ids)
+            nodes = [n for n in nodes if item_in_source_scope(n, scope)]
+        if templates is not None:
+            nodes = [n for n in nodes if n.template_id in templates]
+        node_ids = {n.id for n in nodes}
+        edges = [e for e in edges if e.source_node_id in node_ids and e.target_node_id in node_ids]
+        return nodes, edges
 
     def _incident_edges(
-        self, node_id: str, edge_types: list[str] | None
+        self, node_id: str, edge_types: list[str] | None, source_ids: list[str] | None = None
     ) -> tuple[list[Any], list[Any]]:
         """Fetch a node's outgoing and incoming edges via indexed lookups.
 
         Args:
             node_id: Node whose incident edges to fetch.
             edge_types: Optional edge labels/template IDs to keep.
+            source_ids: Optional source scope both ends of an edge must be in.
 
         Returns:
-            ``(outgoing, incoming)`` edge lists, each filtered by ``edge_types``.
+            ``(outgoing, incoming)`` edge lists.
 
         """
-        outgoing = self.graph.list_edges(
-            source_node_id=node_id, limit=self._edge_limit, minimal=True
-        )
-        incoming = self.graph.list_edges(
-            target_node_id=node_id, limit=self._edge_limit, minimal=True
-        )
-        if edge_types:
-            outgoing = [e for e in outgoing if e.label in edge_types or e.template_id in edge_types]
-            incoming = [e for e in incoming if e.label in edge_types or e.template_id in edge_types]
+        filters: dict[str, Any] = {
+            "edge_types": edge_types or None,
+            "scope_source_ids": source_ids or None,
+            "limit": self._edge_limit,
+            "minimal": True,
+        }
+        outgoing = self.graph.list_edges(source_node_id=node_id, **filters)
+        incoming = self.graph.list_edges(target_node_id=node_id, **filters)
         return list(outgoing), list(incoming)
 
     @tool_handler("graph_analysis_failed")
@@ -134,48 +183,18 @@ class AnalyticsToolHandlers:
             Dict with graph statistics, communities, and top nodes by PageRank.
 
         """
-        # Use optimized minimal methods if available (much faster for large graphs)
-        # These load only essential fields, excluding large embedding/properties data
-        # Limit of 1.5M fits in 4GB: ~730MB nodes + ~2.7GB edges = ~3.4GB total
-        nodes = self._load_nodes()
-        total_loaded = len(nodes)
+        return await self._on_own_session(
+            lambda graph: self._structure_of(graph, template_ids, source_ids)
+        )
 
-        # Filter nodes by template_ids if provided
-        if template_ids:
-            # Build template name lookup so human-readable names match UUID-based IDs
-            template_name_map = self._build_template_name_map(nodes)
-            nodes = [n for n in nodes if self._matches_template(n, template_ids, template_name_map)]
-            logger.info(
-                "graph_analysis_template_filter",
-                total_loaded=total_loaded,
-                after_template_filter=len(nodes),
-                template_ids=template_ids,
-            )
-
-        # Filter nodes by source scope
-        if source_ids:
-            pre_filter = len(nodes)
-            pre_filter_sample = [attesting_sources(n) for n in nodes[:5]]
-            scope = frozenset(source_ids)
-            nodes = [n for n in nodes if item_in_source_scope(n, scope)]
-            logger.info(
-                "graph_analysis_source_filter",
-                before_source_filter=pre_filter,
-                after_source_filter=len(nodes),
-                source_ids=source_ids,
-                sample_node_source_ids=pre_filter_sample
-                if pre_filter > 0 and len(nodes) == 0
-                else [],
-            )
-
-        edges = self._load_edges()
-
-        # Filter edges to only those between filtered nodes
-        if template_ids or source_ids:
-            node_ids = {n.id for n in nodes}
-            edges = [
-                e for e in edges if e.source_node_id in node_ids and e.target_node_id in node_ids
-            ]
+    def _structure_of(
+        self,
+        graph: GraphRepositoryProtocol,
+        template_ids: list[str] | None,
+        source_ids: list[str] | None,
+    ) -> dict[str, Any]:
+        """What ``analyze_graph_structure`` answers, read from ``graph``."""
+        nodes, edges = self._load_graph(graph, source_ids=source_ids, template_ids=template_ids)
 
         # Basic statistics
         node_count = len(nodes)
@@ -217,7 +236,7 @@ class AnalyticsToolHandlers:
             "statistics": {
                 "node_count": node_count,
                 "edge_count": edge_count,
-                "average_degree": sum(degrees.values()) / len(degrees) if degrees else 0,
+                "average_degree": sum(degrees.values()) / node_count if node_count else 0,
                 "isolated_nodes": len(isolated),
                 "num_communities": communities["num_communities"],
                 "average_clustering": clustering["average_clustering"],
@@ -232,67 +251,6 @@ class AnalyticsToolHandlers:
             result["template_filter"] = template_ids
 
         return result
-
-    def _build_template_name_map(self, nodes: list[Any]) -> dict[str, str]:
-        """Build a mapping of template_id to template name for name-based matching.
-
-        Args:
-            nodes: List of node objects to extract unique template IDs from.
-
-        Returns:
-            Dict mapping template_id to lowercase template name.
-
-        """
-        template_name_map: dict[str, str] = {}
-        unique_template_ids = {getattr(n, "template_id", "") for n in nodes}
-        for tid in unique_template_ids:
-            if not tid:
-                continue
-            try:
-                template = self.graph.get_template(tid)
-                if template:
-                    name = template.name
-                    if name:
-                        template_name_map[tid] = name.lower()
-            except Exception:
-                logger.debug("template_lookup_failed", template_id=tid)
-        return template_name_map
-
-    def _matches_template(
-        self,
-        node: Any,
-        template_ids: list[str],
-        template_name_map: dict[str, str] | None = None,
-    ) -> bool:
-        """Check if node matches any of the template IDs or template names.
-
-        Performs case-insensitive partial matching against both template ID
-        and resolved template name to handle UUID-based template IDs.
-
-        Args:
-            node: Node object with template_id attribute.
-            template_ids: List of template IDs or names to match against.
-            template_name_map: Optional mapping of template_id to template name.
-
-        Returns:
-            True if node matches any of the template IDs.
-
-        """
-        node_template = getattr(node, "template_id", "") or ""
-        node_template_lower = node_template.lower()
-        node_template_name = template_name_map.get(node_template, "") if template_name_map else ""
-
-        for tid in template_ids:
-            tid_lower = tid.lower()
-            # Match against template ID
-            if tid_lower in node_template_lower or node_template_lower in tid_lower:
-                return True
-            # Match against resolved template name
-            if node_template_name and (
-                tid_lower in node_template_name or node_template_name in tid_lower
-            ):
-                return True
-        return False
 
     @tool_handler("find_shortest_path_failed")
     async def find_shortest_path(
@@ -312,21 +270,13 @@ class AnalyticsToolHandlers:
             Dict with shortest path results.
 
         """
-        nodes = self._load_nodes()
 
-        if source_ids:
-            scope = frozenset(source_ids)
-            nodes = [n for n in nodes if item_in_source_scope(n, scope)]
+        def work(graph: GraphRepositoryProtocol) -> dict[str, Any]:
+            """Load the scope and search it."""
+            nodes, edges = self._load_graph(graph, source_ids=source_ids)
+            return self.analytics.find_shortest_path(nodes, edges, source_id, target_id)
 
-        edges = self._load_edges()
-
-        if source_ids:
-            node_ids = {n.id for n in nodes}
-            edges = [
-                e for e in edges if e.source_node_id in node_ids and e.target_node_id in node_ids
-            ]
-
-        return self.analytics.find_shortest_path(nodes, edges, source_id, target_id)
+        return await self._on_own_session(work)
 
     @tool_handler("find_similar_nodes_failed")
     async def find_similar_nodes(
@@ -352,17 +302,20 @@ class AnalyticsToolHandlers:
             return {"success": False, "error": f"Node not found: {node_id}"}
 
         # Check scope on the source node itself
-        if source_ids and not item_in_source_scope(node, frozenset(source_ids)):
-            return {
-                "success": False,
-                "error": f"Node '{node.label}' is not accessible in the current source scope",
-            }
+        denied = scope_error(node, source_ids)
+        if denied:
+            return {"success": False, "error": denied}
 
         # Use vector search if node has embedding
         if node.embedding:
+            # Nodes only, inside the scope: an unfiltered search also returns
+            # document chunks, which take the result slots and then vanish at
+            # hydration (20 near chunks and limit=3 answered nothing).
             results_list = self.search.vector_search(
                 query_embedding=node.embedding,
                 k=limit + 1,  # +1 to exclude self
+                item_type="node",
+                source_ids=source_ids,
             )
 
             # Remove the source node from results
@@ -397,7 +350,7 @@ class AnalyticsToolHandlers:
                     self.graph.list_nodes_minimal(
                         limit=limit + 1,
                         source_ids=source_ids or None,
-                        template_id=node.template_id,
+                        template_ids=[node.template_id],
                     )
                 )
             else:
@@ -458,81 +411,47 @@ class AnalyticsToolHandlers:
         if not start_node:
             return {"success": False, "error": f"Start node not found: {start_node_id}"}
 
-        # BFS traversal
+        denied = scope_error(start_node, source_ids)
+        if denied:
+            return {"success": False, "error": denied}
+
+        # Breadth first, up to `limit` nodes. A scoped walk only follows edges
+        # between nodes of the scope: past a node outside it, the path would
+        # name that node.
         visited: set[str] = {start_node_id}
-        results: list[dict] = []
-        current_level: list[tuple[str, list[dict[str, str]], int]] = [
-            (start_node_id, [], 0)
-        ]  # (node_id, path, depth)
+        results: list[dict[str, Any]] = []
+        queue: deque[tuple[str, list[dict[str, str]]]] = deque([(start_node_id, [])])
 
-        while current_level and len(results) < limit:
-            next_level = []
+        while queue and len(results) < limit:
+            current_id, path = queue.popleft()
+            if len(path) >= max_depth:
+                continue
 
-            for current_id, path, depth in current_level:
-                if depth >= max_depth:
+            # Indexed per-node lookups: cost scales with the frontier, not
+            # with the whole edge table.
+            outgoing, incoming = self._incident_edges(current_id, edge_types, source_ids)
+            steps = [(e.target_node_id, e.label, "outgoing") for e in outgoing]
+            steps += [(e.source_node_id, e.label, "incoming") for e in incoming]
+            for reached_id, label, direction in steps:
+                if len(results) >= limit:
+                    break
+                if reached_id in visited:
                     continue
-
-                # Indexed per-node lookups: cost scales with the frontier, not
-                # with the whole edge table.
-                outgoing, incoming = self._incident_edges(current_id, edge_types)
-
-                # Check outgoing edges
-                for edge in outgoing:
-                    target_id = edge.target_node_id
-                    if target_id not in visited:
-                        visited.add(target_id)
-                        new_path = [
-                            *path,
-                            {
-                                "from": current_id,
-                                "edge": edge.label,
-                                "to": target_id,
-                                "direction": "outgoing",
-                            },
-                        ]
-                        results.append(
-                            {
-                                "node_id": target_id,
-                                "path": new_path,
-                                "depth": depth + 1,
-                            }
-                        )
-                        if len(results) < limit:
-                            next_level.append((target_id, new_path, depth + 1))
-
-                # Check incoming edges
-                for edge in incoming:
-                    source_id = edge.source_node_id
-                    if source_id not in visited:
-                        visited.add(source_id)
-                        new_path = [
-                            *path,
-                            {
-                                "from": current_id,
-                                "edge": edge.label,
-                                "to": source_id,
-                                "direction": "incoming",
-                            },
-                        ]
-                        results.append(
-                            {
-                                "node_id": source_id,
-                                "path": new_path,
-                                "depth": depth + 1,
-                            }
-                        )
-                        if len(results) < limit:
-                            next_level.append((source_id, new_path, depth + 1))
-
-            current_level = next_level
+                visited.add(reached_id)
+                step = {
+                    "from": current_id,
+                    "edge": label,
+                    "to": reached_id,
+                    "direction": direction,
+                }
+                reached_path = [*path, step]
+                results.append(
+                    {"node_id": reached_id, "path": reached_path, "depth": len(reached_path)}
+                )
+                queue.append((reached_id, reached_path))
 
         # Hydrate nodes
-        result_node_ids = [r["node_id"] for r in results]
-        nodes = self.graph.get_nodes_batch(result_node_ids, include_embedding=False)
-        # Filter by source scope
-        if source_ids:
-            scope = frozenset(source_ids)
-            nodes = [n for n in nodes if item_in_source_scope(n, scope)]
+        nodes = self.graph.get_nodes_batch([r["node_id"] for r in results], include_embedding=False)
         nodes_dict = {n.id: n for n in nodes}
 
         # Build final results

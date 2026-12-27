@@ -46,7 +46,7 @@ QUEUE_PASSWORD="${QUEUE_PASSWORD:-unused-by-down}" \
 
 ## CLI install (`pip install chaoscypher-cli`)
 
-The CLI stores its files in platform-standard (XDG / platformdirs) locations — not `~/.chaoscypher/`. Engine config (`settings.yaml`, including API keys) lives in the data dir; auth/login state (`auth.json`) lives in the config dir.
+The CLI stores its files in platform-standard (XDG / platformdirs) locations — not `~/.chaoscypher/`. Engine config (`settings.yaml`, including API keys and the Lexicon login) lives in the data dir; the config dir holds only files of earlier versions.
 
 ```bash
 pip uninstall chaoscypher-cli
@@ -56,7 +56,7 @@ rm -rf ~/.local/share/chaoscypher/                   # Linux
 rm -rf "$HOME/Library/Application Support/chaoscypher/"  # macOS
 # Windows: rmdir /s "%LOCALAPPDATA%\chaoscypher"
 
-# Config dir (auth.json login state)
+# Config dir (files of earlier versions, such as auth.json)
 rm -rf ~/.config/chaoscypher/                        # Linux
 rm -rf "$HOME/Library/Application Support/chaoscypher/"  # macOS (same as data)
 # Windows: rmdir /s "%LOCALAPPDATA%\chaoscypher"   (same directory as the data dir — already covered above)

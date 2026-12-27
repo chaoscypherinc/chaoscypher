@@ -242,15 +242,3 @@ class TestApplyTypeAliases:
         assert entities[1]["properties"]["entity_subtype"] == "character"
         # An alias to a core type with no table row for the written name: no subtype (no free text).
         assert "properties" not in entities[2]
-
-    def test_custom_subtype_property_name(self) -> None:
-        """Caller can choose which property key holds the subtype."""
-        entities = [{"name": "Napoleon", "type": "Historical Figure"}]
-        apply_type_aliases(
-            entities,
-            {"Historical Figure": "Character"},
-            subtype_property="original_type",
-        )
-
-        assert entities[0]["properties"]["original_type"] == "character"
-        assert "entity_subtype" not in entities[0]["properties"]

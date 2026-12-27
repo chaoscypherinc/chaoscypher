@@ -16,7 +16,7 @@
     "ollama_extraction_model": "gemma4:31b",
     "ollama_vision_model": "qwen3-vl:30b",
     "ollama_num_ctx": 49152,
-    "ollama_num_batch": 4096,
+    "ollama_num_batch": 512,
     "ollama_num_parallel": 2
   },
 

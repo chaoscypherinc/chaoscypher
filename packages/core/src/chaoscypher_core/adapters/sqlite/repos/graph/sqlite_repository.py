@@ -15,9 +15,12 @@ Composed from focused mixins:
 
 from __future__ import annotations
 
+import sys
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from sqlalchemy import select as sa_select
 from sqlmodel import col, delete, func, select
 
 from chaoscypher_core.adapters.sqlite.models import (
@@ -30,19 +33,24 @@ from chaoscypher_core.adapters.sqlite.models import (
 from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_edge_ops import EdgeOperationsMixin
 from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_node_ops import NodeOperationsMixin
 from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_template_ops import TemplateOperationsMixin
+from chaoscypher_core.adapters.sqlite.repos.search import drop_node_rows, drop_template_rows
 from chaoscypher_core.adapters.sqlite.repos.source_visibility import attested_by, visible
-from chaoscypher_core.adapters.sqlite.utils import entity_to_dict
 from chaoscypher_core.utils import generate_id
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
     from contextlib import AbstractContextManager
 
     from chaoscypher_core.adapters.sqlite.safe_session import SafeSession
+    from chaoscypher_core.ports.graph import GraphExportRecords
     from chaoscypher_core.services.workflows.triggers.engine.executor import TriggerExecutor
 
 
 logger = structlog.get_logger(__name__)
+
+# Rows an export holds twice (as fetched and as records) at any time.
+_EXPORT_BATCH_ROWS = 1000
 
 
 class GraphRepository(
@@ -107,11 +115,12 @@ class GraphRepository(
         # Lazy import avoids a hard circular dependency: the adapter module
         # imports from this repos package via the mixins barrel.
         from chaoscypher_core.adapters.sqlite.adapter import _current_session
+        from chaoscypher_core.adapters.sqlite.engine import is_same_database
 
         scoped = _current_session.get()
-        if scoped is not None and scoped.bind is self._fallback_session.bind:
+        if scoped is not None and is_same_database(scoped.bind, self._fallback_session.bind):
             # Adopt the scoped session only when it targets the same
-            # engine as this repo's own session — a repo built for a
+            # database as this repo's own session — a repo built for a
             # different database (task-database rebind) must not read
             # or write through the scope owner's engine.
             return scoped
@@ -121,6 +130,28 @@ class GraphRepository(
     def session(self, value: SafeSession) -> None:
         """Backward-compatible setter; assigns to the fallback session."""
         self._fallback_session = value
+
+    @contextmanager
+    def own_session(self) -> Iterator[GraphRepository]:
+        """This repository on a new session, for a worker thread (``asyncio.to_thread``).
+
+        A session is one thread's: the caller's own, and the per-task session a
+        thread inherits with its context, stay untouched. Enter it in the thread.
+
+        Yields:
+            A repository of the same database; its session closes on exit.
+        """
+        from chaoscypher_core.adapters.sqlite.adapter import _current_session
+        from chaoscypher_core.adapters.sqlite.safe_session import SafeSession
+        from chaoscypher_core.repo_factories import get_graph_repository
+
+        session = SafeSession(self._fallback_session.bind)
+        token = _current_session.set(session)
+        try:
+            yield get_graph_repository(session, self.database_name)
+        finally:
+            _current_session.reset(token)
+            session.close()
 
     def write_locked(self) -> AbstractContextManager[None]:
         """A unit of work holding SQLite's writer lock from its first read (``BEGIN IMMEDIATE``).
@@ -148,20 +179,16 @@ class GraphRepository(
     # Count Operations
     # ========================================================================
 
-    def _exclude_disabled_node_sources(self, statement: Any, include_disabled_sources: bool) -> Any:
-        """Restrict a node count statement to nodes a listing may return.
-
-        The predicate ``list_nodes`` reads (:func:`.source_visibility.visible`), so
-        a count and its paired list agree: nodes with no source (legacy/manual)
-        stay counted, nodes no enabled source attests drop out. No-op when
-        including disabled.
-        """
-        if include_disabled_sources:
-            return statement
-        return statement.where(visible(GraphNode))
-
-    def count_nodes(self, include_disabled_sources: bool = True) -> int:
-        """Count total nodes.
+    def count_nodes(
+        self,
+        include_disabled_sources: bool = True,
+        *,
+        template_id: str | None = None,
+        source_ids: list[str] | None = None,
+        search: str | None = None,
+        exclude_template_ids: Sequence[str] = (),
+    ) -> int:
+        """Count the nodes ``list_nodes`` would return for the same filters.
 
         Args:
             include_disabled_sources: When True (default), counts every node —
@@ -169,32 +196,22 @@ class GraphRepository(
                 False, excludes nodes from disabled sources so the count matches
                 ``list_nodes`` (which filters them by default), keeping listing
                 pagination totals consistent with the rows shown.
+            template_id: Restrict to nodes of this template.
+            source_ids: Restrict to nodes these source documents attest (a
+                merged node counts once).
+            search: Restrict to nodes whose label contains these words.
+            exclude_template_ids: Leave out the nodes of these templates.
 
         """
-        statement = select(func.count(GraphNode.id)).where(
-            GraphNode.database_name == self.database_name
+        statement = self._listed_nodes(
+            select(func.count(GraphNode.id)).where(GraphNode.database_name == self.database_name),
+            template_id=template_id,
+            source_ids=source_ids,
+            search=search,
+            exclude_template_ids=exclude_template_ids,
+            include_disabled_sources=include_disabled_sources,
         )
-        statement = self._exclude_disabled_node_sources(statement, include_disabled_sources)
-        return self.session.exec(statement).one()
-
-    def count_nodes_by_source(
-        self, source_ids: list[str], include_disabled_sources: bool = True
-    ) -> int:
-        """Count the nodes the given source documents attest (a merged node once).
-
-        Args:
-            source_ids: Source document IDs to count nodes for.
-            include_disabled_sources: When False, also drops nodes whose source
-                is disabled (mirrors ``list_nodes``), so a paginated total never
-                exceeds the rows rendered.
-
-        """
-        statement = select(func.count(GraphNode.id)).where(
-            GraphNode.database_name == self.database_name,
-            attested_by(GraphNode, source_ids),
-        )
-        statement = self._exclude_disabled_node_sources(statement, include_disabled_sources)
-        return self.session.exec(statement).one()
+        return int(self.session.exec(statement).one())
 
     def count_edges_per_node(self, node_ids: list[str]) -> dict[str, int]:
         """Return ``{node_id: total_incident_edges}`` for the given nodes.
@@ -280,7 +297,8 @@ class GraphRepository(
         else:
             statement = statement.where(col(GraphNode.template_id).in_(template_ids))
 
-        statement = self._exclude_disabled_node_sources(statement, include_disabled_sources)
+        if not include_disabled_sources:
+            statement = statement.where(visible(GraphNode))
         return self.session.exec(statement).one()
 
     def count_templates_by_system(self, is_system: bool) -> int:
@@ -360,6 +378,7 @@ class GraphRepository(
         self.session.exec(
             delete(GraphTemplate).where(GraphTemplate.database_name == self.database_name)
         )
+        self.drop_held_person_edits()  # none comes back with a later commit
         self.session.maybe_commit()
 
         logger.info(
@@ -408,44 +427,66 @@ class GraphRepository(
         self,
         *,
         source_ids: list[str] | None = None,
-        max_items: int = 100000,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Export graph nodes + edges as dicts carrying ``ccx_iri``.
+        include_embeddings: bool = False,
+    ) -> GraphExportRecords:
+        """Every graph node + edge in scope as dicts carrying ``ccx_iri``, from one moment.
 
         The Pydantic ``Node`` / ``Edge`` domain models returned by the
         public engine methods (``list_nodes`` / ``export_graph``) do NOT
         carry the persisted ``ccx_iri`` stable-identity column. The CCX 3.0
-        exporter keys identity on that IRI, so it reads through this method,
-        which projects the ORM rows straight to dicts (via ``entity_to_dict``)
-        and therefore preserves ``ccx_iri`` (and every other column).
+        exporter keys identity on that IRI, so it reads through this method.
+
+        Nodes and edges are read in one transaction, so an edge committed in
+        between never arrives without its nodes. Only the columns an export
+        uses are read, a batch at a time: a whole graph of ORM rows is several
+        times the size of the records themselves.
 
         Args:
             source_ids: When given, restrict nodes/edges to those a source in
                 the set attests (source-scoped à-la-carte export).
-                Edges are kept only when BOTH endpoints survive the node
-                filter, so the knowledge graph stays internally consistent.
-            max_items: Safety cap on rows fetched per entity type.
+            include_embeddings: Carry each node's vector as ``embedding``.
+                ``embedding_dimensions`` says how long it is either way.
 
         Returns:
-            ``{"nodes": [node dicts], "edges": [edge dicts]}`` where each dict
-            includes ``ccx_iri`` (possibly ``None`` for not-yet-exported rows).
+            The node and edge dicts, each with ``ccx_iri`` (possibly ``None``
+            for not-yet-exported rows). Edges are kept only when BOTH
+            endpoints are among the nodes, so the knowledge graph stays
+            internally consistent; ``edges_dropped`` counts the others.
         """
-        node_stmt = select(GraphNode).where(GraphNode.database_name == self.database_name)
+        node_columns: list[Any] = [
+            GraphNode.id,
+            GraphNode.ccx_iri,
+            GraphNode.label,
+            GraphNode.template_id,
+            GraphNode.entity_type,
+            GraphNode.properties,
+            GraphNode.created_at,
+            func.json_array_length(GraphNode.embedding).label("embedding_dimensions"),
+        ]
+        if include_embeddings:
+            node_columns.append(GraphNode.embedding)
+        edge_columns: list[Any] = [
+            GraphEdge.id,
+            GraphEdge.ccx_iri,
+            GraphEdge.label,
+            GraphEdge.template_id,
+            GraphEdge.source_node_id,
+            GraphEdge.target_node_id,
+            GraphEdge.properties,
+            GraphEdge.created_at,
+        ]
+        node_stmt = sa_select(*node_columns).where(
+            col(GraphNode.database_name) == self.database_name
+        )
+        edge_stmt = sa_select(*edge_columns).where(
+            col(GraphEdge.database_name) == self.database_name
+        )
         if source_ids is not None:
             node_stmt = node_stmt.where(attested_by(GraphNode, source_ids))
-        node_stmt = node_stmt.order_by(GraphNode.id).limit(max_items)
-        node_rows = self.session.exec(node_stmt).all()
-        nodes = [entity_to_dict(row) for row in node_rows]
-
-        edge_stmt = select(GraphEdge).where(GraphEdge.database_name == self.database_name)
-        if source_ids is not None:
             # Prune edges at the SQL level to those touching an in-scope node,
-            # instead of fetching up to max_items edges for the whole database
-            # and discarding most in Python. Uses a subquery (not a
-            # materialized id list) so it neither hits SQLite's bound-variable
-            # limit nor risks returning zero edges when the first max_items
-            # edges of the DB all belong to other sources. Both-endpoints
-            # consistency is still enforced against the fetched node set below.
+            # instead of fetching the whole database's edges and discarding
+            # most in Python. Uses a subquery (not a materialized id list) so
+            # it does not hit SQLite's bound-variable limit.
             in_scope_node_ids = (
                 select(GraphNode.id)
                 .where(GraphNode.database_name == self.database_name)
@@ -455,24 +496,51 @@ class GraphRepository(
                 col(GraphEdge.source_node_id).in_(in_scope_node_ids)
                 | col(GraphEdge.target_node_id).in_(in_scope_node_ids)
             )
-        edge_stmt = edge_stmt.order_by(GraphEdge.id).limit(max_items)
-        edge_rows = self.session.exec(edge_stmt).all()
-        edges = [entity_to_dict(row) for row in edge_rows]
 
-        if source_ids is not None:
-            node_id_set = {node["id"] for node in nodes if node is not None}
-            edges = [
-                edge
-                for edge in edges
-                if edge is not None
-                and edge.get("source_node_id") in node_id_set
-                and edge.get("target_node_id") in node_id_set
-            ]
+        edges: list[dict[str, Any]] = []
+        edges_dropped = 0
+        self.session.flush()
+        with self._one_moment():
+            nodes = list(self._export_rows(node_stmt.order_by(col(GraphNode.id))))
+            node_ids = {node["id"] for node in nodes}
+            for edge in self._export_rows(edge_stmt.order_by(col(GraphEdge.id))):
+                if edge["source_node_id"] in node_ids and edge["target_node_id"] in node_ids:
+                    edges.append(edge)
+                else:
+                    edges_dropped += 1
+        return {"nodes": nodes, "edges": edges, "edges_dropped": edges_dropped}
 
-        return {
-            "nodes": [node for node in nodes if node is not None],
-            "edges": [edge for edge in edges if edge is not None],
-        }
+    @contextmanager
+    def _one_moment(self) -> Iterator[None]:
+        """Read everything inside from one snapshot, whatever is committed meanwhile.
+
+        The SQLite driver opens a transaction for writes only, so two reads in a
+        row otherwise see two states. Inside an open transaction there is one already.
+        """
+        connection = self.session.connection()
+        driver_connection = connection.connection.driver_connection
+        if driver_connection is None or driver_connection.in_transaction:
+            yield
+            return
+        connection.exec_driver_sql("BEGIN")
+        try:
+            yield
+        finally:
+            connection.exec_driver_sql("COMMIT")
+
+    def _export_rows(self, stmt: Any) -> Iterator[dict[str, Any]]:
+        """A statement's rows as JSON-ready dicts, fetched a batch at a time."""
+        rows = self.session.connection().execute(
+            stmt.execution_options(yield_per=_EXPORT_BATCH_ROWS)
+        )
+        for row in rows.mappings():
+            record = dict(row)
+            # Every edge repeats its template's and its nodes' ids: keep each once.
+            for key in ("id", "template_id", "source_node_id", "target_node_id"):
+                if record.get(key) is not None:
+                    record[key] = sys.intern(record[key])
+            record["created_at"] = record["created_at"].isoformat()
+            yield record
 
     # ========================================================================
     # Graph cleanup operations (PR2a Task 12).
@@ -530,11 +598,12 @@ class GraphRepository(
         return list(self.session.exec(stmt).all())
 
     def delete_nodes_batch(self, *, node_ids: list[str]) -> int:
-        """Delete GraphNode rows by ID list."""
+        """Delete GraphNode rows by ID list, their search rows with them."""
         if not node_ids:
             return 0
         stmt = delete(GraphNode).where(col(GraphNode.id).in_(node_ids))
         result = self.session.exec(stmt)
+        drop_node_rows(self.session.connection(), node_ids)
         self.session.maybe_commit()
         return int(result.rowcount or 0)
 
@@ -558,11 +627,12 @@ class GraphRepository(
         return list(self.session.exec(stmt).all())
 
     def delete_templates_batch(self, *, template_ids: list[str]) -> int:
-        """Delete GraphTemplate rows by ID list."""
+        """Delete GraphTemplate rows by ID list, their search rows with them."""
         if not template_ids:
             return 0
         stmt = delete(GraphTemplate).where(col(GraphTemplate.id).in_(template_ids))
         result = self.session.exec(stmt)
+        drop_template_rows(self.session.connection(), template_ids)
         self.session.maybe_commit()
         return int(result.rowcount or 0)
 

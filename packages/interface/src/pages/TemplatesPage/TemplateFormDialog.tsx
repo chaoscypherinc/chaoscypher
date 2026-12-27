@@ -28,12 +28,13 @@ import {
 import PropertyEditor from '../../components/PropertyEditor';
 import type { PropertyDefinition } from '../../components/PropertyEditor';
 import { TemplateIconPicker } from '../../components/TemplateIconPicker';
-import type { Template } from '../../types';
+import { isJsonList, useJsonDraft } from '../../hooks/useJsonDraft';
+import type { ElementKind, Template } from '../../types';
 
 export interface TemplateFormData {
   name: string;
   description: string;
-  template_type: 'node' | 'edge';
+  template_type: ElementKind;
   properties: PropertyDefinition[];
   icon: string | null;
   color: string | null;
@@ -58,11 +59,25 @@ export function TemplateFormDialog({
   onClose,
 }: TemplateFormDialogProps) {
   const [dialogTab, setDialogTab] = useState(0);
+  const json = useJsonDraft<PropertyDefinition[]>({
+    value: formData.properties,
+    onChange: (properties) => onFormChange({ ...formData, properties }),
+    check: isJsonList,
+  });
+
+  const handleClose = () => {
+    json.discard();
+    onClose();
+  };
+  const handleSave = () => {
+    json.leave();
+    onSave();
+  };
 
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       maxWidth="md"
       fullWidth
     >
@@ -87,7 +102,7 @@ export function TemplateFormDialog({
               value={formData.template_type}
               label="Template Type"
               onChange={(e) =>
-                onFormChange({ ...formData, template_type: e.target.value as 'node' | 'edge' })
+                onFormChange({ ...formData, template_type: e.target.value as ElementKind })
               }
             >
               <MenuItem value="node">Node</MenuItem>
@@ -115,7 +130,7 @@ export function TemplateFormDialog({
           />
 
           <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 2, mt: 2 }}>
-            <Tabs value={dialogTab} onChange={(_, newValue) => setDialogTab(newValue)}>
+            <Tabs value={dialogTab} onChange={(_, newValue) => { json.leave(); setDialogTab(newValue); }}>
               <Tab label="Property Editor" />
               <Tab label="Raw JSON" />
             </Tabs>
@@ -138,17 +153,10 @@ export function TemplateFormDialog({
               <TextField
                 multiline
                 rows={12}
-                value={JSON.stringify(formData.properties, null, 2)}
-                onChange={(e) => {
-                  try {
-                    const properties = JSON.parse(e.target.value);
-                    if (Array.isArray(properties)) {
-                      onFormChange({ ...formData, properties });
-                    }
-                  } catch (_error) {
-                    // Invalid JSON, don't update
-                  }
-                }}
+                value={json.text}
+                onChange={(e) => json.setText(e.target.value)}
+                error={json.error !== null}
+                helperText={json.error}
                 fullWidth
                 placeholder='[]'
                 sx={{ fontFamily: 'monospace' }}
@@ -158,8 +166,8 @@ export function TemplateFormDialog({
         </Box>
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose}>Cancel</Button>
-        <Button onClick={onSave} variant="outlined">
+        <Button onClick={handleClose}>Cancel</Button>
+        <Button onClick={handleSave} variant="outlined" disabled={json.error !== null}>
           Save
         </Button>
       </DialogActions>

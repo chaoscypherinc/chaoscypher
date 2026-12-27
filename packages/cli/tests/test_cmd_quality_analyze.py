@@ -26,6 +26,7 @@ Covers:
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -34,6 +35,7 @@ from click.testing import CliRunner
 
 from chaoscypher_cli.commands.quality.analyze import analyze
 from chaoscypher_cli.commands.quality.recalculate import recalculate
+from chaoscypher_core.settings import EngineSettings
 
 
 # ---------------------------------------------------------------------------
@@ -808,8 +810,8 @@ class TestRecalculateErrorHandling:
         assert "Successfully processed: 1" in result.output
         assert "Errors: 1" in result.output
 
-    def test_no_entities_no_relationships_skipped(self) -> None:
-        """Empty extraction results are silently skipped."""
+    def test_an_extraction_that_found_nothing_is_scored(self) -> None:
+        """Its zeros are cached: skipped, ``--outdated-only`` listed it for good."""
         runner = CliRunner()
         mock_ctx = MagicMock()
         mock_ctx.database_name = "default"
@@ -821,7 +823,8 @@ class TestRecalculateErrorHandling:
             result = runner.invoke(recalculate, [])
 
         assert result.exit_code == 0, result.output
-        assert "Successfully processed: 0" in result.output
+        assert "Successfully processed: 1" in result.output
+        mock_ctx.storage_adapter.update_file.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -884,20 +887,23 @@ class TestBuildEntityChunkMentions:
         assert result == {0: 1}
 
 
+_CTX: Any = SimpleNamespace(settings=EngineSettings(), database_name="testdb")
+
+
 class TestGetQualityConfig:
     """Direct tests for get_quality_config."""
 
     def test_no_domain_returns_empty_dict(self) -> None:
         from chaoscypher_cli.commands.quality.utils import get_quality_config
 
-        result = get_quality_config(None, "testdb")
+        result = get_quality_config(None, _CTX)
         assert result == {}
 
     def test_domain_found_returns_config(self) -> None:
         """The source's stack: the floor's core-type scores, the pack's subtype scores."""
         from chaoscypher_cli.commands.quality.utils import get_quality_config
 
-        result = get_quality_config("literary", "default")
+        result = get_quality_config("literary", _CTX)
 
         assert result["entity_scores"]["Person"] == 25
         assert "character" in result["subtype_scores"]
@@ -912,7 +918,7 @@ class TestGetQualityConfig:
             "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
             return_value=mock_registry,
         ):
-            result = get_quality_config("unknown_domain", "testdb")
+            result = get_quality_config("unknown_domain", _CTX)
 
         assert result == {}
 
@@ -923,7 +929,7 @@ class TestGetQualityConfig:
             "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
             side_effect=RuntimeError("registry unavailable"),
         ):
-            result = get_quality_config("technical", "testdb")
+            result = get_quality_config("technical", _CTX)
 
         assert result == {}
 
@@ -939,6 +945,6 @@ class TestGetQualityConfig:
             "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
             return_value=mock_registry,
         ):
-            result = get_quality_config("technical", "testdb")
+            result = get_quality_config("technical", _CTX)
 
         assert result == {}

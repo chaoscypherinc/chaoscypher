@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import base64
 import struct
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
-import pytest  # noqa: F401 — kept for pytest collection
+import pytest
 from sqlalchemy import text
 from sqlmodel import SQLModel
 
@@ -29,8 +32,14 @@ from chaoscypher_core.adapters.sqlite.models import (
     GraphNode,
     GraphTemplate,
     PendingSearchIndex,
+    SourceRow,
 )
+from chaoscypher_core.adapters.sqlite.repos import GraphRepository
 from chaoscypher_core.adapters.sqlite.repos.search import SearchRepository
+from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.operations.importing.imported_source_handler import (
+    handle_index_imported_source,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -540,3 +549,68 @@ def test_sweep_flips_source_to_failed_when_retries_exhausted(tmp_path: Path) -> 
         assert stats["pending_exhausted"] >= 1
     finally:
         adapter.disconnect()
+
+
+async def _imported_source_whose_push_fails(
+    adapter: SqliteAdapter, search_repo: SearchRepository, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """Run the imported source's index task over one node and one chunk while the vector index refuses writes."""
+    _seed_source(adapter, "src-1", status="pending")
+    adapter.session.get(SourceRow, "src-1").status = "committed"  # as an import lands
+    _make_node(adapter, "n1")
+    adapter.session.get(GraphNode, "n1").source_id = "src-1"
+    adapter.session.get(GraphNode, "n1").embedding = [0.1, 0.2, 0.3, 0.4]
+    chunk = _make_chunk(adapter, "c1", "src-1")
+    chunk.embedded_at = datetime.now(UTC)
+    adapter.session.commit()
+
+    def refuse(*_: Any, **__: Any) -> None:
+        raise RuntimeError("the vector index refuses writes")
+
+    with monkeypatch.context() as m:
+        m.setattr(get_settings().search, "vector_dimensions", 4)
+        m.setattr(SearchRepository, "_upsert_vectors_bulk", refuse)
+        return await handle_index_imported_source(
+            data={"source_id": "src-1"},
+            source_repository=adapter,
+            graph_repository=GraphRepository(adapter.session, "default"),
+            indexing_service=SimpleNamespace(embedding_service=None),
+            search_repository=search_repo,
+            metadata={"database_name": "default"},
+        )
+
+
+def _vectors(search_repo: SearchRepository) -> tuple[list[str], list[str]]:
+    """The node and the chunk ids the vector index holds."""
+    query = [0.1, 0.2, 0.3, 0.4]
+    nodes, chunks = (search_repo.vector_search(query, 5, kind) for kind in ("node", "chunk"))
+    return [i for i, _ in nodes], [i for i, _ in chunks]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_push_of_an_imported_source_is_retried_by_the_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real search repository logs a failed push made outside a session: it read as indexed."""
+    from chaoscypher_neuron.search_sweep import sweep_search_indexes
+
+    adapter, search_repo = _make_db(tmp_path)
+    result = await _imported_source_whose_push_fails(adapter, search_repo, monkeypatch)
+
+    assert (result["nodes_indexed"], result["chunks_indexed"]) == (0, 0)
+    assert adapter.get_source("src-1", "default")["vector_indexing_status"] == "degraded"
+    assert _vectors(search_repo) == ([], [])
+
+    sweep_search_indexes(adapter, search_repo, max_attempts=3)
+    assert _vectors(search_repo) == (["n1"], ["chunk:c1"])
+    assert adapter.get_source("src-1", "default")["vector_indexing_status"] == "indexed"
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_restores_what_a_failed_push_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, search_repo = _make_db(tmp_path)
+    await _imported_source_whose_push_fails(adapter, search_repo, monkeypatch)
+    search_repo.rebuild_all_indices()
+    assert _vectors(search_repo) == (["n1"], ["chunk:c1"])

@@ -5,34 +5,23 @@ import { useCallback, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { NavigateFunction } from 'react-router';
 import { sourcesApi } from '../../../services/api/sources';
+import {
+  invalidateSource,
+  invalidateSourceLists,
+  sourceDetailQueryKey,
+} from '../../../services/api/useSources';
 import { chatApi } from '../../../services/api/chat';
 import { apiClient } from '../../../services/api/client';
 import type { Source, SourceStats } from '../../../types';
+import type { components } from '../../../types/generated/api';
 import {
   isSourceCommitted,
   isSourceProcessing,
 } from '../../../types';
 import { getApiErrorMessage } from '../../../utils/errors';
 
-export interface ExtractionProgress {
-  total_chunks: number;
-  completed_chunks: number;
-  failed_chunks: number;
-  progress_percent: number;
-  started_at?: string;
-  timing?: {
-    estimated_remaining_seconds: number | null;
-    elapsed_seconds: number | null;
-    avg_chunk_time_seconds: number | null;
-    sample_count: number | null;
-  };
-  current_chunk?: {
-    chunk_index: number;
-    retry_count: number;
-    max_retries: number;
-    elapsed_seconds: number | null;
-  } | null;
-}
+/** GET /sources/{id}/extraction. */
+export type ExtractionProgress = components['schemas']['ExtractionStatusResponse'];
 
 interface UseSourceDetailReturn {
   source: Source | null;
@@ -48,7 +37,6 @@ interface UseSourceDetailReturn {
   toggleEnabled: () => Promise<void>;
   abortProcessing: () => Promise<void>;
   resetToIndexed: () => Promise<void>;
-  finalizePartial: () => Promise<void>;
   chatWithSource: () => Promise<void>;
   retrySource: () => Promise<void>;
   reExtract: (force: boolean) => Promise<void>;
@@ -75,22 +63,14 @@ interface UseSourceDetailReturn {
 // 3s cadence the old `usePolling` loop used.
 const PROCESSING_POLL_MS = 3000;
 
-// Module-local query keys. Not exported — exporting trips knip. These slot
-// under the `['source', id, …]` convention so source-scoped mutations
-// (e.g. useChunkRerun) cascade to them on invalidation.
-function sourceDetailQueryKey(id: string) {
-  return ['source', id] as const;
-}
+// Module-local query keys (the detail key itself is shared from useSources).
+// These slot under the `['source', id, …]` convention so source-scoped
+// mutations (e.g. useChunkRerun) cascade to them on invalidation.
 function sourceStatsQueryKey(id: string) {
   return ['source', id, 'stats'] as const;
 }
 function sourceExtractionProgressQueryKey(id: string) {
   return ['source', id, 'extraction-progress'] as const;
-}
-
-interface ExtractionProgressResponse {
-  has_extraction_job?: boolean;
-  [key: string]: unknown;
 }
 
 /**
@@ -140,15 +120,13 @@ export function useSourceDetail(
       ? sourceExtractionProgressQueryKey(id)
       : ['source', 'none', 'extraction-progress'],
     queryFn: async () => {
-      const response = await apiClient.get<ExtractionProgressResponse>(
+      const response = await apiClient.get<ExtractionProgress>(
         `/sources/${id}/extraction`,
       );
       const progressData = response.data;
       // Only surface progress once the backend reports a live extraction job;
       // otherwise keep the banner's progress block hidden (matches old logic).
-      return progressData.has_extraction_job
-        ? (progressData as unknown as ExtractionProgress)
-        : null;
+      return progressData.has_extraction_job ? progressData : null;
     },
     enabled: !!id && isExtracting,
     refetchInterval: isExtracting ? PROCESSING_POLL_MS : false,
@@ -166,15 +144,17 @@ export function useSourceDetail(
 
   const refetch = useCallback(async () => {
     if (!id) return;
-    await qc.invalidateQueries({ queryKey: sourceDetailQueryKey(id) });
+    await invalidateSource(qc, id);
   }, [id, qc]);
 
   // setSource — kept for interface compatibility. Writes straight into the
-  // query cache so any optimistic caller stays in sync with the query.
+  // query cache so any optimistic caller stays in sync with the query, and
+  // refreshes the lists the source is in.
   const setSource = useCallback(
     (s: Source) => {
       if (!id) return;
       qc.setQueryData(sourceDetailQueryKey(id), s);
+      void invalidateSourceLists(qc);
     },
     [id, qc],
   );
@@ -185,11 +165,12 @@ export function useSourceDetail(
     if (!id) return;
     try {
       await sourcesApi.delete(id);
+      void invalidateSourceLists(qc);
       navigate('/sources');
     } catch (err) {
       setActionError('Delete failed: ' + getApiErrorMessage(err));
     }
-  }, [id, navigate]);
+  }, [id, navigate, qc]);
 
   const toggleEnabled = useCallback(async () => {
     if (!source || !id) return;
@@ -221,16 +202,6 @@ export function useSourceDetail(
       await refetch();
     } catch (err) {
       setActionError('Failed to reset: ' + getApiErrorMessage(err));
-    }
-  }, [source, id, refetch]);
-
-  const finalizePartial = useCallback(async () => {
-    if (!source || !id) return;
-    try {
-      await apiClient.post(`/sources/${id}/extraction`, { force: true });
-      await refetch();
-    } catch (err) {
-      setActionError('Failed to finalize: ' + getApiErrorMessage(err));
     }
   }, [source, id, refetch]);
 
@@ -312,7 +283,6 @@ export function useSourceDetail(
     toggleEnabled,
     abortProcessing,
     resetToIndexed,
-    finalizePartial,
     chatWithSource,
     retrySource,
     reExtract,

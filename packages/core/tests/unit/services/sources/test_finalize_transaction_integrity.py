@@ -247,3 +247,61 @@ async def test_failing_fail_handler_does_not_mask_the_original_exception() -> No
         )
 
     adapter.fail_extraction.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled_here", [True, False])
+async def test_a_failed_finalize_of_a_settled_job_leaves_the_source_alone(
+    settled_here: bool,
+) -> None:
+    """The job was cancelled meanwhile: its source and its slot were settled with it."""
+    from chaoscypher_core.operations.extraction import extraction_finalizer
+
+    adapter = _make_tracking_adapter([])
+    adapter.get_completed_chunk_results.side_effect = RuntimeError("llm boom")
+    adapter.fail_extraction_job.return_value = settled_here
+    trigger = AsyncMock()
+
+    with (
+        patch.object(extraction_finalizer, "trigger_next_waiting_extraction", trigger),
+        pytest.raises(RuntimeError, match="llm boom"),
+    ):
+        await extraction_finalizer.finalize_extraction_handler(
+            graph_repository=MagicMock(),
+            llm_service=AsyncMock(),
+            source_repository=adapter,
+            chunk_extraction_service=MagicMock(),
+            data={"source_id": "src-1", "job_id": "job-1", "database_name": "default"},
+        )
+
+    assert adapter.fail_extraction.call_count == settled_here
+    assert trigger.await_count == settled_here
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled_here", [True, False])
+async def test_a_finalize_out_of_retries_on_a_settled_job_leaves_the_source_alone(
+    settled_here: bool,
+) -> None:
+    """The same for the finalize that was cut off for the last time."""
+    from chaoscypher_core.operations.extraction import extraction_finalizer
+
+    adapter = MagicMock()
+    adapter.fail_extraction_job.return_value = settled_here
+    settings = MagicMock()
+    settings.retries.extraction_finalize_max = 3
+    trigger = AsyncMock()
+
+    with patch.object(extraction_finalizer, "trigger_next_waiting_extraction", trigger):
+        result = await extraction_finalizer._handle_finalize_cancellation(
+            adapter=adapter,
+            data={"finalize_retry_count": 3},
+            job_id="job-1",
+            source_id="src-1",
+            database_name="default",
+            settings=settings,
+        )
+
+    assert result["max_retries_exceeded"] is True
+    assert adapter.fail_extraction.call_count == settled_here
+    assert trigger.await_count == settled_here

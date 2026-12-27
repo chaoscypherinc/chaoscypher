@@ -134,6 +134,7 @@ curl http://localhost/api/v1/upgrade/pending
   "last_backup": "/data/backups/pre-upgrade-2026-05-01.db",
   "last_applied": ["a1b2c3d4e5f6"],
   "data_changing": false,
+  "put_back": false,
   "first_build": false
 }
 ```
@@ -159,6 +160,7 @@ A migration that waits for confirmation because of what is in your data lists ea
   "last_backup": null,
   "last_applied": [],
   "data_changing": false,
+  "put_back": false,
   "first_build": false
 }
 ```
@@ -172,6 +174,7 @@ A migration that waits for confirmation because of what is in your data lists ea
 | `last_backup` | string \| null | Path to the pre-upgrade backup, or `null` if none exists |
 | `last_applied` | string[] | Revision IDs the startup self-healing runner silently auto-applied (empty if none). This is the only API surface that reports what the auto-migrator just did. |
 | `data_changing` | bool | `true` if a silently auto-applied migration changed data (not just schema). Paired with a non-empty `last_applied`, this is what the UI uses to surface a dismissible notice with a rollback option. |
+| `put_back` | bool | `true` when a person restored a backup from before the pending migrations (an upgrade rollback, or an old backup). The app stays blocked until the older version runs or the person applies the upgrade. |
 | `first_build` | bool | `true` when the database has no schema yet: applying builds it to the latest revision, with no backup and nothing to confirm |
 
 ---

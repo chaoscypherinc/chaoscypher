@@ -15,8 +15,7 @@ the shared edge-auth token marker, and answers 401 (the shared
 
 MCP mode: resolved from ``settings.mcp.mode`` (server-wide) via
 ``scope["state"]["effective_mcp_mode"]`` so downstream tool handlers can
-consult it. Per-key MCP ceilings were removed when the auth.db API key
-store was deleted — there is no per-key override anymore.
+consult it. There is no per-key override.
 """
 
 from __future__ import annotations
@@ -40,8 +39,7 @@ class MCPTransportApp:
     Handles POST (JSON-RPC requests), GET (SSE streaming),
     and DELETE (session termination) for MCP Streamable HTTP.
 
-    Also resolves the effective MCP mode for the request:
-      effective = min(server_mode, key_mode)  where write > read.
+    Also puts the server's MCP mode on the request for the tool handlers.
     """
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -75,39 +73,13 @@ class MCPTransportApp:
             return
 
         scope.setdefault("state", {})
-        server_mode = settings.mcp.mode
-        scope["state"]["effective_mcp_mode"] = _compute_effective_mcp_mode(
-            server_mode, key_mode=None
-        )
+        scope["state"]["effective_mcp_mode"] = settings.mcp.mode
 
         from chaoscypher_cortex.features.mcp.service import get_mcp_manager
 
         mcp_manager = get_mcp_manager()
 
         await mcp_manager.handle_request(scope, receive, send)
-
-
-def _compute_effective_mcp_mode(
-    server_mode: str,
-    key_mode: str | None,
-) -> str:
-    """Return the min of server_mode and key_mode, treating write > read.
-
-    Args:
-        server_mode: The static server-level MCP mode (``"read"`` or
-            ``"write"``).
-        key_mode: Per-key ceiling (``"read"``, ``"write"``, or ``None``).
-
-    Returns:
-        The effective mode. If ``key_mode`` is ``None`` the server
-        setting applies; otherwise the narrower of the two wins.
-
-    """
-    if key_mode is None:
-        return server_mode
-    if "read" in (server_mode, key_mode):
-        return "read"
-    return "write"
 
 
 import functools

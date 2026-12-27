@@ -838,6 +838,14 @@ class KnownEntities:
         return self._header + "\n" + "\n".join(lines) if lines else ""
 
 
+def full_size_block(limit: int) -> str:
+    """The longest KNOWN ENTITIES block ``limit`` entries can render to, for a prompt's budget."""
+    if limit <= 0:
+        return ""
+    header = max(KNOWN_ENTITIES_HEADER, KNOWN_GRAPH_HEADER, key=len)
+    return "\n".join([header, *["x" * KNOWN_LINE_LIMIT] * limit])
+
+
 def known_entities_from_rows(
     rows: Iterable[Mapping[str, Any]], *, known: KnownEntities
 ) -> KnownEntities:
@@ -865,6 +873,7 @@ __all__ = [
     "GuardStats",
     "KnownEntities",
     "KnownEntry",
+    "full_size_block",
     "known_entities_from_rows",
     "multi_word_name",
     "offered_alias",

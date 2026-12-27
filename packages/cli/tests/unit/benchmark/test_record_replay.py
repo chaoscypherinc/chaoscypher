@@ -178,7 +178,8 @@ async def test_a_replay_serves_the_recorded_run_with_no_model_call_and_no_digest
             build_resolver=chat_build_resolver(recorder),
         )
         first = await recorded.chat(question)
-        assert recorder.calls == 1 and lookups == ["gemma4:31b"]
+        # before the call, and again before its answer was stored
+        assert recorder.calls == 1 and lookups == ["gemma4:31b"] * 2
         build = model_build_id("ollama", "gemma4:31b", digest="abc123", server_version="0.12.1")
 
         lookups.clear()
@@ -190,7 +191,7 @@ async def test_a_replay_serves_the_recorded_run_with_no_model_call_and_no_digest
                 candidate_engine_settings(LLMSettings(), settings),
                 build_resolver=chat_build_resolver(inner),
             )
-            assert await replay.chat(question) == first
+            assert await replay.chat(question) == {**first, "cached": True}
             with pytest.raises(ValidationError, match="replay miss"):
                 await replay.chat([{"role": "user", "content": "A question never recorded"}])
         assert inner.calls == 0 and lookups == []
@@ -231,3 +232,18 @@ def test_replay_builds_come_from_the_packs_manifests() -> None:
         replay_builds([pack("v1", None)])
     with pytest.raises(ValidationError, match="different builds"):
         replay_builds([pack("v2", "ollama:gemma4:31b:old"), pack("v3", "ollama:gemma4:31b:abc")])
+
+
+def test_replay_num_batches_come_from_the_packs_manifests() -> None:
+    from types import SimpleNamespace
+
+    from chaoscypher_cli.benchmark.orchestrator import replay_num_batches
+
+    def pack(name: str, size: str | None) -> Any:
+        return SimpleNamespace(name=name, extractor="ollama/gemma4:31b", llm_store_num_batch=size)
+
+    ref = ("ollama", "gemma4:31b")
+    assert replay_num_batches([pack("old", None), pack("older", None)]) == {ref: None}
+    assert replay_num_batches([pack("new", "512")]) == {ref: 512}
+    with pytest.raises(ValidationError, match=r"different batch sizes .*none vs 512"):
+        replay_num_batches([pack("old", None), pack("new", "512")])

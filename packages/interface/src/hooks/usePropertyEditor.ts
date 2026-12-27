@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { useCallback, useState } from 'react';
+import { isJsonObject, useJsonDraft, type JsonDraft } from './useJsonDraft';
 
 export interface UsePropertyEditorReturn {
   /** Current properties bag. */
@@ -20,9 +21,9 @@ export interface UsePropertyEditorReturn {
   handleAddProperty: () => void;
   /** Immutably remove `properties[key]`. */
   handleRemoveProperty: (key: string) => void;
-  /** Parse a JSON string and replace the entire properties bag. Invalid JSON is ignored. */
-  handleJsonChange: (jsonString: string) => void;
-  /** Replace the entire properties bag (e.g. when switching edit targets). */
+  /** The bag as text. While `json.error` is set the text is not the bag: do not save. */
+  json: JsonDraft;
+  /** Replace the entire properties bag (e.g. when switching edit targets), and drop any JSON being typed. */
   setProperties: (props: Record<string, unknown>) => void;
 }
 
@@ -36,36 +37,42 @@ export interface UsePropertyEditorReturn {
 export function usePropertyEditor(
   initialProperties: Record<string, unknown> = {},
 ): UsePropertyEditorReturn {
-  const [properties, setProperties] = useState<Record<string, unknown>>(initialProperties);
+  const [properties, setBag] = useState<Record<string, unknown>>(initialProperties);
   const [newPropertyKey, setNewPropertyKey] = useState('');
-  const [activeTab, setActiveTab] = useState(0);
+  const [activeTab, showTab] = useState(0);
+  const json = useJsonDraft<Record<string, unknown>>({
+    value: properties,
+    onChange: setBag,
+    check: isJsonObject,
+  });
 
   const handlePropertyChange = useCallback((key: string, value: unknown) => {
-    setProperties((prev) => ({ ...prev, [key]: value }));
+    setBag((prev) => ({ ...prev, [key]: value }));
   }, []);
 
   const handleAddProperty = useCallback(() => {
     if (!newPropertyKey.trim()) return;
-    setProperties((prev) => ({ ...prev, [newPropertyKey]: '' }));
+    setBag((prev) => ({ ...prev, [newPropertyKey]: '' }));
     setNewPropertyKey('');
   }, [newPropertyKey]);
 
   const handleRemoveProperty = useCallback((key: string) => {
-    setProperties((prev) => {
+    setBag((prev) => {
       const next = { ...prev };
       delete next[key];
       return next;
     });
   }, []);
 
-  const handleJsonChange = useCallback((jsonString: string) => {
-    try {
-      const parsed = JSON.parse(jsonString);
-      setProperties(parsed);
-    } catch {
-      // Invalid JSON — do not update
-    }
-  }, []);
+  const setActiveTab = (tab: number) => {
+    json.leave();
+    showTab(tab);
+  };
+
+  const setProperties = (props: Record<string, unknown>) => {
+    json.discard();
+    setBag(props);
+  };
 
   return {
     properties,
@@ -76,7 +83,7 @@ export function usePropertyEditor(
     handlePropertyChange,
     handleAddProperty,
     handleRemoveProperty,
-    handleJsonChange,
+    json,
     setProperties,
   };
 }

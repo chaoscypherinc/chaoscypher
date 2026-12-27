@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
@@ -50,7 +51,7 @@ async def apply_upgrades(
     runner didn't already do so.
     """
     try:
-        return service.apply()
+        return await asyncio.to_thread(service.apply)
     except Exception as exc:
         raise operation_error("apply_migrations", exc) from exc
 
@@ -60,10 +61,13 @@ async def rollback_upgrade(
     _: CurrentUsername,
     service: Annotated[UpgradeService, Depends(get_upgrade_service)],
 ) -> RollbackResponse:
-    """Restore the DB from the pre-upgrade backup.
+    """Restore the DB from the pre-upgrade backup, and leave it blocked.
+
+    This version would only apply the same upgrade again, so the app waits for the
+    older version, or for ``/upgrade/apply``.
 
     Core UpgradeService raises ValidationError (no backup recorded) and
     NotFoundError (backup file missing); the global domain handler maps
     them to 400/404 — same statuses as the previous builtin catches.
     """
-    return service.rollback()
+    return await asyncio.to_thread(service.rollback)

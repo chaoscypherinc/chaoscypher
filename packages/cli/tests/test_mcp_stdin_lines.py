@@ -19,6 +19,7 @@ import time
 import pytest
 
 from chaoscypher_cli.mcp.stdin_lines import QUEUE_LINES, StdinLines
+from chaoscypher_core.testing.waiting import WAIT_SECONDS
 
 
 async def _lines(data: bytes) -> list[str]:
@@ -62,7 +63,7 @@ async def test_waiting_for_a_line_is_cancelled_at_once() -> None:
         await asyncio.sleep(0.05)
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(waiting, timeout=2)
+            await asyncio.wait_for(waiting, timeout=WAIT_SECONDS)
         os.close(write_fd)  # the reader thread sees the end of input and stops
 
 
@@ -97,7 +98,7 @@ def test_a_reader_whose_loop_has_closed_ends_quietly() -> None:
                 target=StdinLines(stream).read_into, args=(loop, asyncio.Queue())
             )
             reader.start()
-            reader.join(timeout=5)
+            reader.join(timeout=WAIT_SECONDS)
         assert not reader.is_alive()
     finally:
         threading.excepthook = hook

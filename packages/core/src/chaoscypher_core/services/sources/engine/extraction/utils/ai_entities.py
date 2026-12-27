@@ -21,6 +21,7 @@ Helper logic is split into focused modules:
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -42,9 +43,11 @@ if TYPE_CHECKING:
     from chaoscypher_core.settings import EngineSettings
 
 from chaoscypher_core.services.quality.counters import (
+    CounterTally,
     QualityCounter,
     increment_quality_counter,
 )
+from chaoscypher_core.services.quality.finalization import record_counts
 from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
     DEFAULT_NAME_CONVENTIONS,
     EXCLUDED_NAME_KEY,
@@ -56,6 +59,7 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import packs_label
 from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
     PROMPT_KWARG_NAMES,
+    plan_filtering_config,
 )
 from chaoscypher_core.services.sources.engine.extraction.utils.entity_cleaner import (
     apply_properties_to_entities,
@@ -65,6 +69,8 @@ from chaoscypher_core.services.sources.engine.extraction.utils.entity_cleaner im
 )
 from chaoscypher_core.services.sources.engine.extraction.utils.line_parser import (
     parse_extraction_output,
+    relationship_evidence,
+    split_fields,
 )
 from chaoscypher_core.services.sources.engine.extraction.utils.offered_types import (
     OfferedType,
@@ -89,6 +95,15 @@ from chaoscypher_core.services.sources.engine.extraction.utils.quality_analyzer 
 from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
     EMPTY_RELATION_VOCABULARY,
     RelationVocabulary,
+)
+from chaoscypher_core.services.sources.engine.extraction.utils.repetition import (
+    LIST_REPEATS,
+    LIST_SHARE,
+    PropertyRun,
+    RelationshipRepeatGuard,
+    RepeatWindow,
+    folded,
+    relationship_text,
 )
 from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter import (
     merge_evidence,
@@ -120,8 +135,7 @@ class CallLLMResult:
       ``error`` / ``unknown``). Surfaces token-budget truncation that
       used to be invisible.
     - ``aborted_by_loop``: True when ``_StreamLoopDetector`` cut the
-      stream short on a degenerate pattern (out-of-bounds indices,
-      repeating types, entity-count cap exceeded). Lets the chunk
+      stream short because the answer repeated itself. Lets the chunk
       handler bump per-source counters even though the extraction
       "succeeded" structurally.
 
@@ -133,6 +147,7 @@ class CallLLMResult:
             estimated).
         finish_reason: Normalized provider finish reason.
         aborted_by_loop: True when the loop detector aborted the stream.
+        abort_reason: The detector's rule that aborted it (its log reason), or None.
     """
 
     content: str
@@ -140,22 +155,27 @@ class CallLLMResult:
     output_tokens: int
     finish_reason: str
     aborted_by_loop: bool
+    abort_reason: str | None = None
 
 
 class _StreamLoopDetector:
-    """Detects degenerate patterns in streamed extraction output.
+    """Stops a streamed extraction answer that repeats itself, and no other.
 
-    Tracks entity/relationship/property line counts and streaks,
-    aborting when thresholds are exceeded to save GPU time.
+    A limit alone never ends an answer. Reaching one (so many entities, so many
+    lines for one pair, so many values under one key, so many relationship
+    lines) is the moment to look for repetition; the look goes on at every line
+    after it. The rules and their signs are in ``repetition``. An answer that
+    does not repeat runs to its end or to the model's output-token limit.
+    Relationship lines with an entity number that does not exist stop nothing:
+    ``validate_relationships`` drops them.
 
     Args:
-        extraction_cfg: Extraction settings with loop detection thresholds.
-        max_entity_count_override: Domain-specific entity count override.
+        extraction_cfg: Extraction settings with the limits (``loop_*``).
+        max_entity_count_override: The limit on entity lines the plan resolved.
         known_entity_count: Entities the stream can reference that it does
             not write itself: pass 2 streams ``R|`` lines over pass 1's
-            entities, and every relationship check (count cap, bounds, same
-            pair, repeating source type, invalid rate) is gated on
-            ``entity_count > 0`` — a fresh detector with 0 skipped all of
+            entities, and the relationship checks are gated on
+            ``entity_count > 0`` - a fresh detector with 0 skipped all of
             them for the whole relationship pass (section-audit 2026-10-12).
     """
 
@@ -165,224 +185,142 @@ class _StreamLoopDetector:
         max_entity_count_override: int | None = None,
         known_entity_count: int = 0,
     ) -> None:
-        """Initialise detector state and bind loop-detection thresholds."""
+        """Start before the first line, with the limits bound."""
         self.entity_count = known_entity_count
-        self.relationship_count = 0
-        self.aborted = False
-
-        self._oob_streak = 0
-        self._oob_total = 0
-        self._last_source_type: tuple[str, str] | None = None
-        self._source_type_streak = 0
-        self._last_prop_key: tuple[str, str] | None = None
-        self._prop_key_streak = 0
-        self._source_target_pair_counts: dict[tuple[int, int], int] = {}
-
-        self._max_oob = extraction_cfg.loop_max_out_of_bounds
-        self._max_source_type_repeat = extraction_cfg.loop_max_source_type_repeat
-        self._max_prop_repeat = extraction_cfg.loop_max_property_repeat
+        # The rule that stopped the answer (its log reason), or None.
+        self.abort_reason: str | None = None
         self._max_entity_count = max_entity_count_override or extraction_cfg.loop_max_entity_count
         self._max_relationship_count = int(
             self._max_entity_count * extraction_cfg.loop_max_relationship_multiplier
         )
-        self._max_same_pair = extraction_cfg.loop_max_same_pair
-        # Invalid-rate detector — catches the failure mode where the
-        # model emits a high fraction of out-of-bounds relationship
-        # lines but interleaves them with valid ones, so the
-        # consecutive-streak detector never trips. Real-world example:
-        # 336 invalid out of 352 total at extraction time, no streak
-        # ever reached 3 in a row.
-        self._invalid_rate_warmup = extraction_cfg.loop_invalid_relationship_rate_warmup
-        self._invalid_rate_threshold = extraction_cfg.loop_invalid_relationship_rate_threshold
+        self.relationship_count = 0
+        self._entities = RepeatWindow(
+            self._max_entity_count, repeats=LIST_REPEATS, share=LIST_SHARE
+        )
+        self._property_run = PropertyRun(extraction_cfg.loop_max_property_repeat)
+        self._repeat_guard = RelationshipRepeatGuard.from_settings(extraction_cfg)
+        self._relationships = RepeatWindow(
+            self._max_relationship_count, repeats=LIST_REPEATS, share=LIST_SHARE
+        )
+
+    @property
+    def aborted(self) -> bool:
+        """Whether a rule has stopped the answer."""
+        return self.abort_reason is not None
 
     def check_line(self, line: str, content_length: int) -> bool:
-        """Check a completed output line for loop patterns.
+        """Take a completed output line; whether the answer repeats itself by now.
 
-        Updates internal counters and sets ``self.aborted`` if a
-        degenerate pattern is detected.
+        A line behind a bullet (``- E|...``) is not looked at, though the parser
+        reads it: replayed over the 2026-12-23/24 runs, looking at them stopped
+        seven answers of one model that had completed and passed.
+
+        What a stop logs is numbers only: every field of a line, a relation type and
+        an entity's index included, is whatever the model wrote while it read the document.
 
         Args:
-            line: A stripped, non-empty output line (e.g. ``"E|0|Person|..."``).
+            line: A stripped, non-empty output line (e.g. ``"E|Anna|Person|..."``).
             content_length: Current total content length for logging context.
 
         Returns:
-            True if the stream should be aborted, False otherwise.
+            True if the stream should be stopped, False otherwise.
 
         """
         if line.startswith("E|"):
-            return self._check_entity_line(content_length)
+            return self._check_entity_line(line, content_length)
         if line.startswith("P|"):
             return self._check_property_line(line, content_length)
         if line.startswith("R|") and self.entity_count > 0:
             return self._check_relationship_line(line, content_length)
         return False
 
-    def _check_entity_line(self, content_length: int) -> bool:
-        """Check entity line for count cap violation.
+    def _stop(
+        self,
+        reason: str,
+        content_length: int,
+        *,
+        repeat_count: int | None = None,
+        entity_index: str | None = None,
+        src: int | None = None,
+        tgt: int | None = None,
+        relation_length: int | None = None,
+    ) -> bool:
+        """Record and log the rule that stops the answer; the numbers a rule has none of are None."""
+        self.abort_reason = reason
+        logger.warning(
+            "stream_loop_detected_aborting",
+            reason=reason,
+            entity_count=self.entity_count,
+            relationship_count=self.relationship_count,
+            content_length=content_length,
+            repeat_count=repeat_count,
+            entity_index=entity_index,
+            src=src,
+            tgt=tgt,
+            relation_length=relation_length,
+        )
+        return True
 
-        Args:
-            content_length: Current total content length for logging.
+    def _check_entity_line(self, line: str, content_length: int) -> bool:
+        """From the entity limit on: enough of the latest entities were written before.
 
-        Returns:
-            True if the entity count cap is exceeded.
-
+        Name, type, sentence and description together: two people may share a name.
         """
         self.entity_count += 1
-        self._oob_streak = 0
-        self._last_source_type = None
-        self._source_type_streak = 0
-        self._last_prop_key = None
-        self._prop_key_streak = 0
-
-        if self.entity_count >= self._max_entity_count:
-            logger.warning(
-                "stream_loop_detected_aborting",
-                reason="entity_count_exceeded",
-                entity_count=self.entity_count,
-                max_entity_count=self._max_entity_count,
-                content_length=content_length,
+        self._property_run.reset()
+        fields = split_fields(line[2:], 5)
+        self._entities.add(folded(*fields[:2], *fields[4:]))
+        if self.entity_count >= self._max_entity_count and self._entities.repeating:
+            return self._stop(
+                "repeated_entities", content_length, repeat_count=self._entities.repeats
             )
-            self.aborted = True
-            return True
         return False
 
     def _check_property_line(self, line: str, content_length: int) -> bool:
-        """Check property line for repeating key pattern.
-
-        Args:
-            line: The property output line.
-            content_length: Current total content length for logging.
-
-        Returns:
-            True if repeating property key threshold is exceeded.
-
-        """
+        """From the limit of lines in a row for one key on: the values come back."""
         parts = line.split("|", 3)
-        if len(parts) >= 3:
-            pk = (parts[1], parts[2])
-            if pk == self._last_prop_key:
-                self._prop_key_streak += 1
-                if self._prop_key_streak >= self._max_prop_repeat:
-                    logger.warning(
-                        "stream_loop_detected_aborting",
-                        reason="repeating_property_key",
-                        pattern=f"P|{pk[0]}|{pk[1]}",
-                        streak=self._prop_key_streak,
-                        content_length=content_length,
-                    )
-                    self.aborted = True
-                    return True
-            else:
-                self._last_prop_key = pk
-                self._prop_key_streak = 1
+        if len(parts) < 3:
+            return False
+        self._property_run.add(parts[1], parts[2], parts[3] if len(parts) > 3 else "")
+        if self._property_run.repeating:
+            index = parts[1]
+            return self._stop(
+                "repeated_property_value",
+                content_length,
+                entity_index=index if index.isdecimal() else None,
+            )
         return False
 
-    def _check_relationship_line(self, line: str, content_length: int) -> bool:  # noqa: PLR0911
-        """Check relationship line for count caps, OOB indices, and repeats.
-
-        Args:
-            line: The relationship output line.
-            content_length: Current total content length for logging.
-
-        Returns:
-            True if any relationship loop pattern is detected.
-
-        """
+    def _check_relationship_line(self, line: str, content_length: int) -> bool:
+        """The rules for one pair and one source, then the one for the whole list."""
         self.relationship_count += 1
-
-        if self.relationship_count >= self._max_relationship_count:
-            logger.warning(
-                "stream_loop_detected_aborting",
-                reason="relationship_count_exceeded",
-                relationship_count=self.relationship_count,
-                max_relationship_count=self._max_relationship_count,
-                content_length=content_length,
-            )
-            self.aborted = True
-            return True
-
         parts = line.split("|")
-        if len(parts) < 4:
-            return False
-
-        try:
-            src = int(parts[1])
-            tgt = int(parts[2])
-            rel_type = parts[3]
-        except (ValueError, IndexError):  # fmt: skip
-            return False
-
-        # Same source-target pair cap (catches alternating types)
-        pair = (src, tgt)
-        self._source_target_pair_counts[pair] = self._source_target_pair_counts.get(pair, 0) + 1
-        if self._source_target_pair_counts[pair] >= self._max_same_pair:
-            logger.warning(
-                "stream_loop_detected_aborting",
-                reason="same_pair_exceeded",
-                src=src,
-                tgt=tgt,
-                pair_count=self._source_target_pair_counts[pair],
-                content_length=content_length,
+        indices: tuple[int, int] | None = None
+        if len(parts) >= 4:
+            with contextlib.suppress(ValueError):
+                indices = int(parts[1]), int(parts[2])
+        if indices is None:
+            self._relationships.add(folded(line))
+        else:
+            source, target = indices
+            said = relationship_evidence(line)
+            self._relationships.add(relationship_text(source, parts[3], target, said))
+            reason = self._repeat_guard.check(source, parts[3], target, self.entity_count, said)
+            if reason is not None:
+                return self._stop(
+                    reason,
+                    content_length,
+                    src=source,
+                    tgt=target,
+                    relation_length=len(parts[3]),
+                )
+        if (
+            self.relationship_count >= self._max_relationship_count
+            and self._relationships.repeating
+        ):
+            return self._stop(
+                "repeated_list", content_length, repeat_count=self._relationships.repeats
             )
-            self.aborted = True
-            return True
-
-        # Out-of-bounds index detection — both consecutive-streak and
-        # overall-rate checks. The streak catches a runaway block of
-        # invalid lines; the rate catches the case where invalid
-        # lines are interleaved with valid ones (the model "knows
-        # the format" but is hallucinating indices) so the streak
-        # never reaches the threshold.
-        if src >= self.entity_count or tgt >= self.entity_count:
-            self._oob_streak += 1
-            self._oob_total += 1
-            if self._oob_streak >= self._max_oob:
-                logger.warning(
-                    "stream_loop_detected_aborting",
-                    reason="out_of_bounds_indices",
-                    src=src,
-                    tgt=tgt,
-                    entity_count=self.entity_count,
-                    content_length=content_length,
-                )
-                self.aborted = True
-                return True
-            if (
-                self.relationship_count >= self._invalid_rate_warmup
-                and (self._oob_total / self.relationship_count) >= self._invalid_rate_threshold
-            ):
-                logger.warning(
-                    "stream_loop_detected_aborting",
-                    reason="high_invalid_index_rate",
-                    invalid_count=self._oob_total,
-                    total_relationships_seen=self.relationship_count,
-                    invalid_rate=round(self._oob_total / self.relationship_count, 3),
-                    threshold=self._invalid_rate_threshold,
-                    entity_count=self.entity_count,
-                    content_length=content_length,
-                )
-                self.aborted = True
-                return True
-        else:
-            self._oob_streak = 0
-
-        # Same (source, type) repeating
-        st = (str(src), rel_type)
-        if st == self._last_source_type:
-            self._source_type_streak += 1
-            if self._source_type_streak >= self._max_source_type_repeat:
-                logger.warning(
-                    "stream_loop_detected_aborting",
-                    reason="repeating_source_type",
-                    pattern=f"{st[0]}|*|{st[1]}",
-                    content_length=content_length,
-                )
-                self.aborted = True
-                return True
-        else:
-            self._last_source_type = st
-            self._source_type_streak = 1
-
         return False
 
 
@@ -531,6 +469,22 @@ async def replay_harvest_output(
         ``"unknown"`` for an aborted one (an aborted stream never sees the
         provider's done chunk), and the abort flag.
     """
+    result = await replay_harvest_stream(
+        text, extraction_cfg, max_entity_count_override, known_entity_count
+    )
+    return result.content, result.finish_reason, result.aborted_by_loop
+
+
+async def replay_harvest_stream(
+    text: str,
+    extraction_cfg: Any,
+    max_entity_count_override: int | None = None,
+    known_entity_count: int = 0,
+) -> CallLLMResult:
+    """:func:`replay_harvest_output` with the rule that stopped the answer (``abort_reason``).
+
+    The token counts are 0: no provider reported any.
+    """
 
     async def _chunks() -> Any:
         """Yield each line as a content delta, then a done chunk."""
@@ -546,7 +500,7 @@ async def replay_harvest_output(
     content, _in, _out, finish_reason, aborted = await _consume_extraction_stream(
         _chunks(), detector
     )
-    return content, finish_reason, aborted
+    return CallLLMResult(content, 0, 0, finish_reason, aborted, detector.abort_reason)
 
 
 def combine_finish_reasons(pass1: str, pass2: str) -> str:
@@ -609,7 +563,7 @@ class HarvestLimits:
 
     Attributes:
         filtering_config: Resolved ``FilteringConfig``.
-        max_entity_count: Entity-count cap for the stream loop detector.
+        max_entity_count: Entities in one answer before the stream guard looks for repeated entities.
         min_alias_length: Minimum alias length for the line parser.
         relation_vocabulary: The domain's relation vocabulary the pass-2
             evidence filter reads (the empty one for a domain without any).
@@ -704,20 +658,10 @@ def _resolve_chunk_filtering_config(
     if filtering_config is not None:
         return filtering_config
 
-    from chaoscypher_core.services.sources.engine.extraction.utils.filtering_config import (
-        resolve_filtering_config,
-    )
-
-    _filtering_mode = filtering_mode or getattr(
+    mode = filtering_mode or getattr(
         extraction_cfg, "extraction_filtering_mode", SOURCE_ROW_FILTERING_MODE
     )
-    config = resolve_filtering_config(
-        mode=str(_filtering_mode),
-        domain_overrides=dict(domain_limits) if domain_limits else None,
-    )
-    if evidence_validation_mode:
-        config.evidence_validation_mode = evidence_validation_mode
-    return config
+    return plan_filtering_config(str(mode), domain_limits, evidence_validation_mode)
 
 
 def _resolve_slider_field(
@@ -752,7 +696,7 @@ def _resolve_loop_max_entity_count(
     domain_limits: dict[str, Any],
     extraction_cfg: Any,
 ) -> int:
-    """Resolve the per-chunk entity-count cap for the streaming loop detector.
+    """Resolve how many entities one answer may have before it is checked for entities written again.
 
     :func:`_resolve_slider_field` for ``loop_max_entity_count``. The plan
     has already moved a domain's cap with the slider the user chose: as
@@ -946,7 +890,7 @@ def named_values(values: Mapping[str, Any], names: Iterable[str]) -> dict[str, A
 
     The parameters carry the plan's key names, so a caller passes them on by
     name rather than mapping each one by hand; a name that is not a
-    parameter raises ``KeyError``.
+    parameter raises ``OperationError``.
     """
     return {name: values[name] for name in names}
 
@@ -1043,8 +987,8 @@ def render_plan_prompts(
         ``(entity_prompt, relationship_prompt)``.
 
     Raises:
-        KeyError: A prompt input is missing from ``chunk_kwargs``.
-        RuntimeError: A prompt input is rendered by neither pass.
+        OperationError: A prompt input is missing from ``chunk_kwargs``, or is
+            rendered by neither pass.
     """
     return (
         render_entity_pass(
@@ -1156,6 +1100,7 @@ async def _filter_entities(
         Tuple of (filtered_entities, evidence_stats_dict).
     """
     from chaoscypher_core.services.sources.engine.extraction.utils.evidence_validator import (
+        _increment_counter,
         filter_entities_by_evidence,
     )
 
@@ -1190,11 +1135,11 @@ async def _filter_entities(
             min_word_length=filtering_config.min_significant_word_length,
         )
         evidence_stats["known_guard"] = asdict(guard_stats)
-        await _count_flagged(
+        await _increment_counter(
             adapter, source_id, database_name,
             QualityCounter.ALIASES_CROSSED_KNOWN_DROPPED, guard_stats.aliases_crossed,
         )  # fmt: skip
-        await _count_flagged(
+        await _increment_counter(
             adapter, source_id, database_name,
             QualityCounter.REFERENTS_UNEVIDENCED_DEMOTED,
             guard_stats.names_demoted + guard_stats.names_flagged,
@@ -1205,7 +1150,7 @@ async def _filter_entities(
         entities, _excl_mapping = filter_excluded_entities(
             entities, entity_exclusions, filtering_log=filtering_log, conventions=name_conventions
         )
-        await _count_flagged(
+        await _increment_counter(
             adapter, source_id, database_name,
             QualityCounter.EXCLUDED_ENTITIES_KEPT,
             sum(pipeline_flag(e.get("properties"), EXCLUDED_NAME_KEY) for e in entities),
@@ -1228,7 +1173,7 @@ async def _filter_entities(
     evidence_stats["type_rescue"] = rescue_stats
     # The flagged entities themselves: no core type (``unknown_type``) or an
     # unoffered ``Core/subtype`` (``unplaced_subtype``), as the neighbours count.
-    await _count_flagged(
+    await _increment_counter(
         adapter, source_id, database_name,
         QualityCounter.UNPLACED_TYPE_ENTITIES_FLAGGED,
         sum(pipeline_flag(e.get("properties"), UNPLACED_TYPE_KEY) for e in entities),
@@ -1257,31 +1202,13 @@ async def _filter_entities(
             filtering_log=filtering_log,
             conventions=name_conventions,
         )
-        await _count_flagged(
+        await _increment_counter(
             adapter, source_id, database_name,
             QualityCounter.PLAUSIBILITY_ENTITIES_FLAGGED,
             sum(pipeline_flag(e.get("properties"), LOW_PLAUSIBILITY_KEY) for e in entities),
         )  # fmt: skip
 
     return entities, evidence_stats
-
-
-async def _count_flagged(
-    adapter: Any | None,
-    source_id: str | None,
-    database_name: str | None,
-    counter: QualityCounter,
-    n: int,
-) -> None:
-    """Add ``n`` flagged entities to the source row's ``counter`` (best effort; no row, no count)."""
-    if n and adapter is not None and source_id is not None:
-        await increment_quality_counter(
-            adapter=adapter,
-            source_id=source_id,
-            database_name=database_name or "default",
-            counter=counter,
-            n=n,
-        )
 
 
 def _record_extraction_metrics(
@@ -1360,6 +1287,7 @@ def _build_extraction_metrics(
     relationship_examples: str | None,
     finish_reason: str = "unknown",
     aborted_by_loop: bool = False,
+    abort_reason: str | None = None,
     parser_lines_dropped: int = 0,
     parser_lines_parsed: int = 0,
 ) -> dict[str, Any]:
@@ -1401,7 +1329,6 @@ def _build_extraction_metrics(
         logger.warning(
             "chunk_has_entities_but_no_relationships",
             entity_count=len(entities),
-            entity_names=[e.get("name") for e in entities[:5]],
         )
 
     logger.info(
@@ -1429,6 +1356,7 @@ def _build_extraction_metrics(
         # persist per-chunk-task fields without re-deriving them.
         "finish_reason": finish_reason,
         "aborted_by_loop": aborted_by_loop,
+        "abort_reason": abort_reason,
         # Workstream 2 (2026-05-08) observability — count of LLM-output
         # lines that the line-parser couldn't deserialize across both
         # passes. Surfaces as the ``parser_lines_dropped`` quality counter
@@ -1541,8 +1469,8 @@ class AIEntityExtractor:
         """Call LLM with streaming and real-time loop detection.
 
         Streams the response token-by-token. As complete lines arrive, checks
-        for degenerate patterns (out-of-bounds indices, repeating relationship
-        types). Aborts the stream early if a loop is detected, saving GPU time.
+        whether the answer repeats itself, and stops the stream when it does,
+        saving GPU time. An answer that does not repeat is never stopped.
 
         Args:
             prompt: The user prompt
@@ -1585,7 +1513,6 @@ class AIEntityExtractor:
             "llm_extraction_request",
             system_prompt_length=len(_active_system_prompt),
             user_prompt_length=len(prompt),
-            prompt=prompt,
         )
 
         response = await provider.chat(
@@ -1628,7 +1555,7 @@ class AIEntityExtractor:
             finish_reason=finish_reason,
         )
 
-        logger.debug("llm_extraction_response", response=content)
+        logger.debug("llm_extraction_response", response_length=len(content))
 
         return CallLLMResult(
             content=content,
@@ -1636,6 +1563,7 @@ class AIEntityExtractor:
             output_tokens=output_tokens,
             finish_reason=finish_reason,
             aborted_by_loop=aborted,
+            abort_reason=detector.abort_reason,
         )
 
     def _serialize_entities_for_prompt(self, entities: list[dict[str, Any]]) -> str:
@@ -1856,7 +1784,6 @@ class AIEntityExtractor:
         stats = parser_stats if parser_stats is not None else {"dropped_lines": 0}
         entities, _pass1_relationships, properties = parse_extraction_output(
             pass1_content,
-            max_out_of_bounds=extraction_cfg.loop_max_out_of_bounds,
             max_source_type_repeat=extraction_cfg.loop_max_source_type_repeat,
             skip_loop_detection=True,
             minimum_alias_length=limits.min_alias_length,
@@ -1965,7 +1892,6 @@ class AIEntityExtractor:
         filtering_config = limits.filtering_config
         _pass2_entities, raw_relationships, _pass2_properties = parse_extraction_output(
             pass2_content,
-            max_out_of_bounds=extraction_cfg.loop_max_out_of_bounds,
             max_source_type_repeat=extraction_cfg.loop_max_source_type_repeat,
             skip_loop_detection=True,
             minimum_alias_length=limits.min_alias_length,
@@ -2163,9 +2089,10 @@ class AIEntityExtractor:
                 LLM stream chunk. Forwarded to both pass-1 and pass-2 ``call_llm``
                 invocations so ``last_activity_at`` keeps moving while a
                 long-streaming model is still emitting tokens.
-            adapter: Storage adapter forwarded to the evidence validator for
-                quality counter increments. When None, evidence drops are
-                still logged but no counter is bumped.
+            adapter: Where the quality counters go: a ``CounterTally`` the caller
+                writes to the source once it keeps the output (never the storage
+                adapter where the call may be retried). When None, drops are still
+                logged but nothing is counted.
             source_id: Source row identifier forwarded to the evidence
                 validator for quality counter increments.
             database_name: Database name forwarded to the evidence validator
@@ -2196,7 +2123,7 @@ class AIEntityExtractor:
         numbered_text = prompts.numbered_text
 
         # Resolve filtering and domain limit overrides: the per-chunk
-        # entity-count cap and alias length come from the FilteringConfig
+        # entity limit and alias length come from the FilteringConfig
         # (slider-driven) with the plan's domain limits (already moved with
         # the slider) on top, extraction-settings defaults last.
         extraction_cfg = self.settings.extraction
@@ -2307,6 +2234,7 @@ class AIEntityExtractor:
         # "aborted_by_loop" is a logical OR.
         combined_finish_reason = combine_finish_reasons(pass1_finish_reason, pass2_finish_reason)
         combined_aborted_by_loop = pass1_aborted or pass2_aborted
+        abort_reason = pass1_result.abort_reason or pass2_result.get("abort_reason")
 
         _record_extraction_metrics(
             metrics_collector=metrics_collector,
@@ -2349,6 +2277,7 @@ class AIEntityExtractor:
             relationship_examples=relationship_examples,
             finish_reason=combined_finish_reason,
             aborted_by_loop=combined_aborted_by_loop,
+            abort_reason=abort_reason,
             parser_lines_dropped=parser_stats["dropped_lines"],
             parser_lines_parsed=parser_stats.get("parsed_lines", 0),
         )
@@ -2492,6 +2421,7 @@ class AIEntityExtractor:
             "invalid_count": invalid_count,
             "finish_reason": pass2_finish_reason,
             "aborted_by_loop": pass2_aborted,
+            "abort_reason": pass2_result.abort_reason,
         }
 
     async def extract_from_chunks(
@@ -2552,39 +2482,19 @@ class AIEntityExtractor:
         # from the floor plus the detected packs: templates, guidance, examples,
         # limits, preset selector and the type-rescue / plausibility inputs. No
         # source row here, so the preset cascade is the stack's mode, then settings.
-        from chaoscypher_core.services.sources.engine.extraction.domains import (
-            get_domain_registry,
+        from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
+            stored_stack,
         )
-        from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
         from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
             build_extraction_plan,
         )
 
-        registry = get_domain_registry(
-            self.settings, database_name=file_info.get("database_name", "default")
+        stack = stored_stack(
+            packs, self.settings, database_name=file_info.get("database_name", "default")
         )
-        stack = DomainStack.from_stored(registry, packs)
         plan = build_extraction_plan(stack, self.settings)
         chunk_kwargs, shown_types = _with_offered_types(plan.chunk_kwargs, offered_types)
         chunk_kwargs = with_instructions(chunk_kwargs, instructions)
-
-        # Phase 6 (2026-05-08): get per-domain system-prompt override.
-        # When set, temporarily replaces self._system_prompt for all chunk calls
-        # in this extraction session. Restored to the settings default after the
-        # loop (no thread-safety concern — extractor instances are not shared).
-        domain_system_prompt_override: str | None = (
-            domain.get_system_prompt_override()
-            if hasattr(domain, "get_system_prompt_override")
-            else None
-        )
-        original_system_prompt = getattr(self, "_system_prompt", self.SYSTEM_PROMPT)
-        if domain_system_prompt_override is not None:
-            self._system_prompt = domain_system_prompt_override
-            logger.info(
-                "domain_system_prompt_override_applied",
-                domain=getattr(domain, "name", "generic"),
-                system_prompt_length=len(domain_system_prompt_override),
-            )
 
         all_entities: list[dict[str, Any]] = []
         all_relationships: list[dict[str, Any]] = []
@@ -2601,6 +2511,7 @@ class AIEntityExtractor:
         chunk_failures = 0
 
         for chunk_idx, chunk in enumerate(chunks):
+            tally = CounterTally()  # a group that fails partway counts nothing
             try:
                 logger.info(
                     "extracting_from_chunk",
@@ -2618,7 +2529,7 @@ class AIEntityExtractor:
                 ) = await self.extract_single_chunk(
                     chunk_content=chunk,
                     **chunk_kwargs,
-                    adapter=adapter,
+                    adapter=tally,
                     source_id=source_id,
                     database_name=database_name,
                     known=known,
@@ -2646,6 +2557,14 @@ class AIEntityExtractor:
                     rel["chunk_index"] = chunk_idx
                     all_relationships.append(rel)
 
+                if adapter is not None and source_id is not None:
+                    await record_counts(
+                        tally.counts,
+                        adapter=adapter,
+                        source_id=source_id,
+                        database_name=database_name or "default",
+                    )
+
                 logger.info(
                     "chunk_extraction_complete",
                     chunk_number=chunk_idx + 1,
@@ -2664,9 +2583,6 @@ class AIEntityExtractor:
                         database_name=database_name or "default",
                         counter=QualityCounter.STANDALONE_CHUNK_FAILURES,
                     )
-
-        # Phase 6: restore original system prompt after domain-overridden extraction.
-        self._system_prompt = original_system_prompt
 
         # Merge within-task duplicate relationships (same chunk = same context)
         before_merge = len(all_relationships)

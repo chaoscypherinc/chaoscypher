@@ -11,7 +11,8 @@ Drubetskáyas, two vicomtes), aliases landing on the wrong node (the
 hostess carrying "Anna Mikháylovna"), and kinship edges the LLM inferred
 rather than read. This pass plans merges, alias moves and edge flags from
 the names, the aliases, the edges and the justifications the edges carry,
-applies the strong ones, and reports the rest for a reader to judge.
+applies the strong ones, and writes each remaining doubt on its edge (the
+``resolution_flag`` property, which only the edge's own page shows).
 """
 
 from chaoscypher_core.services.graph.resolution.apply import (

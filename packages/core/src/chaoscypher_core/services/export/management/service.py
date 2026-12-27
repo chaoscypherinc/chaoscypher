@@ -43,7 +43,7 @@ from chaoscypher_core.services.export.engine.stats import (
 if TYPE_CHECKING:
     from ccx import PackageBuilder
 
-    from chaoscypher_core.ports.graph import GraphRepositoryProtocol
+    from chaoscypher_core.ports.graph import GraphExportRecords, GraphRepositoryProtocol
     from chaoscypher_core.settings import EngineSettings
 
 
@@ -58,10 +58,6 @@ _WORKFLOW_TEMPLATE_IDS = frozenset({"system_workflow", "system_workflow_step"})
 # Page size for paginated source reads.
 _SOURCE_PAGE_SIZE = 500
 
-# Stable manifest path for the optional graph-preview asset. A fixed path
-# (rather than a content-addressed one) keeps the preview discoverable by
-# neutral readers and matches the v2.0 ``graph_preview.png`` location.
-_PREVIEW_ASSET_PATH = "assets/graph_preview.png"
 _PREVIEW_MEDIA_TYPE = "image/png"
 
 
@@ -89,6 +85,12 @@ class CcxExporter:
         self.sources = sources_repository
         self.settings = settings
         self.workflow_db = workflow_db
+        # Non-fatal problems met by the most recent :meth:`export` call — data
+        # the caller asked for that the package could not carry. Reset at the
+        # start of every export; callers surface it beside the package bytes.
+        self.warnings: list[str] = []
+        # The file names the most recent :meth:`export` put in the package as titles.
+        self.file_named: list[str] = []
 
     # ------------------------------------------------------------------
     # Public API
@@ -107,6 +109,7 @@ class CcxExporter:
         title: str | None = None,
         source_ids: list[str] | None = None,
         preview_png: bytes | None = None,
+        include_file_names: bool = True,
     ) -> bytes:
         """Build and return the CCX 3.0 package bytes.
 
@@ -130,13 +133,19 @@ class CcxExporter:
                 no preview asset is emitted — the caller (the export
                 operation handler / CLI) renders the snapshot and supplies
                 the bytes, so a caller without a renderer simply omits it.
+            include_file_names: Title an untitled document by its file name
+                (:attr:`file_named` lists them); off, it has no title.
 
         Returns:
-            The validated ``.ccx`` package bytes.
+            The validated ``.ccx`` package bytes. Non-fatal omissions (for
+            example workflow triggers that could not be read) are recorded in
+            :attr:`warnings` rather than failing the export.
 
         Raises:
             OperationError: When assembly or self-validation fails.
         """
+        self.warnings = []
+        self.file_named = []
         try:
             from ccx import PackageBuilder
 
@@ -154,9 +163,16 @@ class CcxExporter:
                 generator=f"chaoscypher@{self._app_version()}",
             )
 
-            knowledge_nodes, knowledge_edges = self._read_knowledge(
-                include_knowledge, lens_id, source_ids
+            # The whole graph is read once: the knowledge, the lenses and the
+            # workflow definitions are parts of it.
+            records = self._read_graph(
+                source_ids,
+                wanted=include_knowledge
+                or include_lenses
+                or (include_workflows and self.workflow_db is not None),
+                include_embeddings=include_embeddings,
             )
+            knowledge_nodes, knowledge_edges = self._knowledge_of(records, include_knowledge)
 
             # Every template the exported knowledge references must travel
             # with it — including the system (domain-seeded) node templates
@@ -213,7 +229,7 @@ class CcxExporter:
                 source_records = self._collect_source_records(
                     source_ids, nodes_iri, self._edge_references(nodes_iri, knowledge_edges)
                 )
-                self._add_sources(builder, source_records)
+                self._add_sources(builder, source_records, include_file_names)
                 # Fold the in-scope sources' tags into the package-level manifest
                 # tags (the hub's search facet) on top of the configured defaults.
                 builder.tags = self._merge_manifest_tags(builder.tags, source_records)
@@ -225,7 +241,7 @@ class CcxExporter:
             workflow_nodes: list[dict[str, Any]] = []
             if include_workflows and self.workflow_db is not None:
                 triggers = self._read_triggers()
-                workflow_nodes = self._workflow_nodes(source_ids)
+                workflow_nodes = self._workflow_nodes(records)
                 builder.add_graph(
                     "chaoscypher",
                     "workflows",
@@ -234,7 +250,7 @@ class CcxExporter:
 
             lens_nodes: list[dict[str, Any]] = []
             if include_lenses:
-                lens_nodes = self._lens_nodes(lens_id, source_ids)
+                lens_nodes = self._lens_nodes(lens_id, records)
                 lens_graph = self._lenses_graph(lens_nodes, templates_by_id)
                 if lens_graph["@graph"]:
                     builder.add_graph("chaoscypher", "lenses", lens_graph)
@@ -258,7 +274,7 @@ class CcxExporter:
                 builder.add_asset(
                     preview_png,
                     _PREVIEW_MEDIA_TYPE,
-                    path=_PREVIEW_ASSET_PATH,
+                    path=ccx_mapping.PREVIEW_ASSET_PATH,
                 )
 
             data: bytes = builder.build()
@@ -279,6 +295,7 @@ class CcxExporter:
             edge_count=len(knowledge_edges),
             template_count=len(templates),
             size_bytes=len(data),
+            warning_count=len(self.warnings),
         )
         return data
 
@@ -300,34 +317,45 @@ class CcxExporter:
             return "workflow"
         return "knowledge"
 
-    def _read_knowledge(
-        self,
-        include_knowledge: bool,
-        lens_id: str | None,
-        source_ids: list[str] | None,
+    def _read_graph(
+        self, source_ids: list[str] | None, *, wanted: bool, include_embeddings: bool
+    ) -> GraphExportRecords:
+        """Read the graph records in scope (dicts carrying ``ccx_iri``); none when not wanted."""
+        if not wanted:
+            return {"nodes": [], "edges": [], "edges_dropped": 0}
+        return self.graph.export_graph_records(
+            source_ids=source_ids, include_embeddings=include_embeddings
+        )
+
+    def _knowledge_of(
+        self, records: GraphExportRecords, include_knowledge: bool
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Read knowledge nodes + edges (dicts carrying ``ccx_iri``).
+        """The knowledge nodes + edges among ``records``.
 
         System lens / workflow nodes are filtered out so the portable
         knowledge graph stays neutral. Edges are kept only when both
-        endpoints are knowledge nodes in the same batch. ``build_knowledge_graph``
-        independently skips any remaining dangling edges.
+        endpoints are knowledge nodes in the same batch; a relation left out
+        because the package has only one of its ends is counted in a warning.
         """
         if not include_knowledge:
             return [], []
 
-        records = self.graph.export_graph_records(source_ids=source_ids)
-        knowledge_nodes = [
-            node for node in records["nodes"] if self._node_category(node) == "knowledge"
-        ]
-        knowledge_node_ids = {node["id"] for node in knowledge_nodes}
-        knowledge_edges = [
-            edge
-            for edge in records["edges"]
-            if edge.get("source_node_id") in knowledge_node_ids
-            and edge.get("target_node_id") in knowledge_node_ids
-        ]
-        return knowledge_nodes, knowledge_edges
+        nodes = [node for node in records["nodes"] if self._node_category(node) == "knowledge"]
+        node_ids = {node["id"] for node in nodes}
+        edges: list[dict[str, Any]] = []
+        dropped = records["edges_dropped"]
+        for edge in records["edges"]:
+            ends = (edge["source_node_id"] in node_ids, edge["target_node_id"] in node_ids)
+            if all(ends):
+                edges.append(edge)
+            elif any(ends):
+                dropped += 1
+        if dropped:
+            self.warnings.append(
+                f"Relations left out of this package: {dropped:,}. "
+                "Only one of the two entities each connects is in it."
+            )
+        return nodes, edges
 
     def _templates(
         self,
@@ -579,7 +607,12 @@ class CcxExporter:
             names.update(record["source"].get("tags") or [])
         return sorted(names) or None
 
-    def _add_sources(self, builder: PackageBuilder, source_records: list[dict[str, Any]]) -> None:
+    def _add_sources(
+        self,
+        builder: PackageBuilder,
+        source_records: list[dict[str, Any]],
+        file_names: bool = True,
+    ) -> None:
         """Map sources + chunks into ``sources.jsonl`` records on the builder.
 
         For a source with ``full_text``, the first record (the ``ccx:Source``)
@@ -596,7 +629,11 @@ class CcxExporter:
             source = record["source"]
             chunks = record["chunks"]
 
-            records = ccx_mapping.source_records(source, chunks, chunking_config)
+            records = ccx_mapping.source_records(
+                source, chunks, chunking_config, file_names=file_names
+            )
+            if records[0].get(ccx_mapping.TITLE_IS_FILE_NAME_KEY):
+                self.file_named.append(str(records[0]["title"]))
             src_rec = records[0]
             full_text = source.get("full_text")
             if full_text and src_rec.get("text") == ccx_mapping.TEXT_ASSET_PENDING:
@@ -740,32 +777,38 @@ class CcxExporter:
     # ------------------------------------------------------------------
 
     def _read_triggers(self) -> list[dict[str, Any]]:
-        """Read event triggers for the current database (best-effort).
+        """Read event triggers for the current database.
 
         Shared by the ``chaoscypher.workflows`` named graph and the cached
-        ``WorkflowStats`` so triggers are read once. Returns an empty list when
-        the trigger store is unavailable (logged, not fatal).
+        ``WorkflowStats`` so triggers are read once. A trigger-store failure
+        is not fatal to the export, but it is not silent either: it returns an
+        empty list AND records a warning in :attr:`warnings`, so the caller can
+        tell "triggers could not be read" apart from "there are no triggers".
         """
         try:
             return list(self.workflow_db.list_triggers(self.settings.current_database))
-        except Exception:
-            logger.warning("ccx_export_triggers_unavailable", exc_info=True)
+        except Exception as exc:
+            logger.warning(
+                "ccx_export_triggers_unavailable",
+                error_type=type(exc).__name__,
+                exc_info=True,
+            )
+            self.warnings.append(
+                "Workflows were requested but workflow triggers could not be read "
+                f"({type(exc).__name__}); this package carries no triggers. See the server log."
+            )
             return []
 
-    def _workflow_nodes(self, source_ids: list[str] | None) -> list[dict[str, Any]]:
-        """Read workflow (definition + step) nodes for the current scope.
+    def _workflow_nodes(self, records: GraphExportRecords) -> list[dict[str, Any]]:
+        """The workflow (definition + step) nodes among the graph records.
 
         These feed ``WorkflowStats`` (the named graph itself currently carries
         only triggers — see :meth:`_workflows_graph`).
         """
-        records = self.graph.export_graph_records(source_ids=source_ids)
         return [node for node in records["nodes"] if self._node_category(node) == "workflow"]
 
-    def _lens_nodes(
-        self, lens_id: str | None, source_ids: list[str] | None
-    ) -> list[dict[str, Any]]:
-        """Read lens nodes for the current scope (optionally a single lens)."""
-        records = self.graph.export_graph_records(source_ids=source_ids)
+    def _lens_nodes(self, lens_id: str | None, records: GraphExportRecords) -> list[dict[str, Any]]:
+        """The lens nodes among the graph records (optionally a single lens)."""
         lens_nodes = [node for node in records["nodes"] if self._node_category(node) == "lens"]
         if lens_id is not None:
             lens_nodes = [node for node in lens_nodes if node["id"] == lens_id]
@@ -880,6 +923,10 @@ class CcxExporter:
             members.append(
                 {"@type": "chaoscypher:WorkflowStats", **workflow_stats.model_dump(mode="json")}
             )
+
+        if self.warnings:
+            # Whoever opens the package later learns what it does not hold.
+            members.append({"@type": "chaoscypher:ExportWarnings", "messages": list(self.warnings)})
 
         return ccx_mapping.app_named_graph(members)
 

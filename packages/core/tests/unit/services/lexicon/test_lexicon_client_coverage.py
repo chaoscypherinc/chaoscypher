@@ -3,7 +3,7 @@
 
 """Behavioral coverage tests for ``services/lexicon/client.py``.
 
-Covers AuthConfig persistence round-trips, URL normalization, header
+Covers AuthConfig, URL normalization, header
 construction, the ``_request`` retry/error matrix, the device-authorization
 flow, and the package search/download/upload helpers.
 
@@ -27,11 +27,13 @@ from chaoscypher_core.exceptions import ExternalServiceError
 from chaoscypher_core.services.lexicon.client import (
     AuthConfig,
     DeviceCodeResponse,
+    LexiconAnswerError,
     LexiconClient,
     LexiconClientError,
     PackageInfo,
     UploadResult,
 )
+from chaoscypher_core.testing.checked_answers import CHECKED_TRANSPORT, answering
 
 
 # ---------------------------------------------------------------------------
@@ -102,59 +104,6 @@ def install_fake_client(client: LexiconClient) -> AsyncMock:
 
 @pytest.mark.unit
 class TestAuthConfig:
-    def test_save_load_clear_round_trip(self, tmp_path) -> None:
-        auth_file = tmp_path / "nested" / "auth.json"
-        cfg = AuthConfig(
-            token="jwt-123",
-            refresh_token="refresh-456",
-            expires_at="2030-01-01T00:00:00Z",
-            username="alice",
-        )
-
-        # save creates parent dirs and writes JSON
-        cfg.save(auth_file)
-        assert auth_file.exists()
-        on_disk = json.loads(auth_file.read_text())
-        assert on_disk["token"] == "jwt-123"
-        assert on_disk["username"] == "alice"
-
-        # load reconstitutes every field
-        loaded = AuthConfig.load(auth_file)
-        assert loaded.token == "jwt-123"
-        assert loaded.refresh_token == "refresh-456"
-        assert loaded.expires_at == "2030-01-01T00:00:00Z"
-        assert loaded.username == "alice"
-
-        # clear removes the file and resets in-memory fields
-        cfg.clear(auth_file)
-        assert not auth_file.exists()
-        assert cfg.token is None
-        assert cfg.refresh_token is None
-        assert cfg.expires_at is None
-        assert cfg.username is None
-
-    def test_load_missing_file_returns_empty(self, tmp_path) -> None:
-        missing = tmp_path / "does-not-exist.json"
-        cfg = AuthConfig.load(missing)
-        assert cfg.token is None
-        assert cfg.username is None
-        assert cfg.is_authenticated is False
-
-    def test_load_corrupt_json_returns_empty(self, tmp_path) -> None:
-        bad = tmp_path / "auth.json"
-        bad.write_text("{ this is not valid json ")
-        # The except (JSONDecodeError, OSError) tuple guard swallows the error.
-        cfg = AuthConfig.load(bad)
-        assert cfg.token is None
-        assert cfg.is_authenticated is False
-
-    def test_clear_when_file_absent_still_resets_fields(self, tmp_path) -> None:
-        missing = tmp_path / "auth.json"
-        cfg = AuthConfig(token="x", username="bob")
-        cfg.clear(missing)  # must not raise even though file is absent
-        assert cfg.token is None
-        assert cfg.username is None
-
     def test_is_authenticated_true_and_false(self) -> None:
         assert AuthConfig(token="abc").is_authenticated is True
         assert AuthConfig().is_authenticated is False
@@ -181,17 +130,18 @@ class TestUrlNormalizationAndHeaders:
         assert client.base_url == "https://lexicon.example.com/api/v1"
 
     def test_headers_without_token_has_no_authorization(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig())
+        client = LexiconClient(base_url="https://x", auth=AuthConfig())
         headers = client._get_headers()
         assert "Authorization" not in headers
         assert headers["Content-Type"] == "application/json"
         assert headers["Accept"] == "application/json"
         assert headers["User-Agent"] == "chaoscypher/1.0"
 
-    def test_headers_with_token_adds_bearer(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig(token="tok-9"))
-        headers = client._get_headers()
-        assert headers["Authorization"] == "Bearer tok-9"
+    @pytest.mark.asyncio
+    async def test_headers_with_token_adds_bearer(self) -> None:
+        client = LexiconClient(base_url="https://x", auth=AuthConfig(token="tok-9"))
+        headers, kept_back = await client._bearer()
+        assert (headers, kept_back) == ({"Authorization": "Bearer tok-9"}, None)
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +153,7 @@ class TestUrlNormalizationAndHeaders:
 class TestRequest:
     @pytest.mark.asyncio
     async def test_happy_path_returns_json(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(json_data={"hello": "world"})
 
@@ -211,11 +161,11 @@ class TestRequest:
         assert result == {"hello": "world"}
         # URL is base_url + endpoint
         called_url = fake.request.call_args.args[1]
-        assert called_url == "http://x/api/v1/ping"
+        assert called_url == "https://x/api/v1/ping"
 
     @pytest.mark.asyncio
     async def test_http_400_raises_lexicon_client_error_with_message(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             status_code=400,
@@ -232,7 +182,7 @@ class TestRequest:
 
     @pytest.mark.asyncio
     async def test_http_error_falls_back_to_reason_phrase_when_json_fails(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             status_code=500,
@@ -247,7 +197,7 @@ class TestRequest:
 
     @pytest.mark.asyncio
     async def test_204_returns_empty_dict(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(status_code=204, content=b"")
 
@@ -256,7 +206,7 @@ class TestRequest:
 
     @pytest.mark.asyncio
     async def test_empty_body_raises_lexicon_client_error(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(status_code=200, content=b"")
 
@@ -266,7 +216,7 @@ class TestRequest:
 
     @pytest.mark.asyncio
     async def test_invalid_json_raises_lexicon_client_error(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             status_code=200,
@@ -281,7 +231,7 @@ class TestRequest:
 
     @pytest.mark.asyncio
     async def test_connect_error_wrapped_as_external_service_503(self) -> None:
-        client = LexiconClient(base_url="http://x", max_retries=4)
+        client = LexiconClient(base_url="https://x", max_retries=4)
         fake = install_fake_client(client)
         fake.request.side_effect = httpx.ConnectError("refused")
 
@@ -295,7 +245,7 @@ class TestRequest:
     @pytest.mark.asyncio
     async def test_retry_then_success(self, monkeypatch) -> None:
         client = LexiconClient(
-            base_url="http://x",
+            base_url="https://x",
             max_retries=4,
             retry_backoff=(0.01, 0.01, 0.01, 0.01),
         )
@@ -322,7 +272,7 @@ class TestRequest:
     @pytest.mark.asyncio
     async def test_retry_exhausted_raises_external_service_error(self, monkeypatch) -> None:
         client = LexiconClient(
-            base_url="http://x",
+            base_url="https://x",
             max_retries=2,
             retry_backoff=(0.01, 0.01),
         )
@@ -342,7 +292,7 @@ class TestRequest:
     @pytest.mark.asyncio
     async def test_get_general_client_lazily_created_when_no_context(self) -> None:
         # No __aenter__ used → _client is None; make_request must lazily build one.
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         assert client._client is None
         # Patch the AsyncClient class so no real socket is created.
         built = AsyncMock(name="lazy-client")
@@ -373,7 +323,7 @@ class TestContextManager:
         fake = AsyncMock(name="ctx-client")
         monkeypatch.setattr(mod.httpx, "AsyncClient", MagicMock(return_value=fake))
 
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         async with client as entered:
             assert entered is client
             assert client._client is fake
@@ -391,7 +341,7 @@ class TestContextManager:
 class TestLogin:
     @pytest.mark.asyncio
     async def test_login_populates_auth(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             json_data={
@@ -408,7 +358,7 @@ class TestLogin:
         assert client.auth.token == "jwt-login"
 
     def test_logout_clears_auth(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig(token="t"))
+        client = LexiconClient(base_url="https://x", auth=AuthConfig(token="t"))
         client.logout()
         assert client.auth.is_authenticated is False
 
@@ -422,7 +372,7 @@ class TestLogin:
 class TestDeviceFlow:
     @pytest.mark.asyncio
     async def test_request_device_code(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             json_data={
@@ -444,7 +394,7 @@ class TestDeviceFlow:
 
     @pytest.mark.asyncio
     async def test_poll_pending_then_slow_down_then_success(self, monkeypatch) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
 
         pending = make_response(
@@ -486,7 +436,7 @@ class TestDeviceFlow:
 
     @pytest.mark.asyncio
     async def test_poll_expired_token_raises_410(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             status_code=400,
@@ -499,7 +449,7 @@ class TestDeviceFlow:
 
     @pytest.mark.asyncio
     async def test_poll_access_denied_raises_403(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             status_code=400,
@@ -512,7 +462,7 @@ class TestDeviceFlow:
 
     @pytest.mark.asyncio
     async def test_poll_timeout_raises_408(self, monkeypatch) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         # Drive time forward past max_time immediately.
         times = iter([1000.0, 1000.0 + 99999.0])
         monkeypatch.setattr("time.time", lambda: next(times))
@@ -523,7 +473,7 @@ class TestDeviceFlow:
 
     @pytest.mark.asyncio
     async def test_poll_unknown_error_reraises(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             status_code=400,
@@ -545,7 +495,7 @@ class TestDeviceFlow:
 class TestSearch:
     @pytest.mark.asyncio
     async def test_search_builds_params_and_parses_packages(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             json_data={
@@ -597,7 +547,7 @@ class TestSearch:
 
     @pytest.mark.asyncio
     async def test_search_defaults_total_to_hit_count_and_omits_optional_params(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             json_data={"data": {"hits": [{"id": "a", "name": "x", "ownerUsername": "o"}]}}
@@ -612,7 +562,7 @@ class TestSearch:
 
     @pytest.mark.asyncio
     async def test_get_package_info_exact_match(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             json_data={
@@ -632,7 +582,7 @@ class TestSearch:
 
     @pytest.mark.asyncio
     async def test_get_package_info_not_found_raises_404(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(json_data={"data": {"hits": [], "total": 0}})
 
@@ -643,7 +593,7 @@ class TestSearch:
     @pytest.mark.asyncio
     async def test_get_package_info_bare_name_matches_unique_owner(self) -> None:
         """Empty owner (bare package reference) matches by name alone."""
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             json_data={
@@ -664,7 +614,7 @@ class TestSearch:
     @pytest.mark.asyncio
     async def test_get_package_info_bare_name_ambiguous_raises(self) -> None:
         """Two owners publishing the same name must not resolve silently."""
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = install_fake_client(client)
         fake.request.return_value = make_response(
             json_data={
@@ -693,7 +643,7 @@ class TestSearch:
 class TestDownload:
     @pytest.mark.asyncio
     async def test_download_success_returns_bytes(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig(token="tok"))
+        client = LexiconClient(base_url="https://x", auth=AuthConfig(token="tok"))
         fake = AsyncMock(name="download-client")
         client._download_client = fake
         fake.get.return_value = make_response(status_code=200, content=b"CCXARCHIVE")
@@ -702,7 +652,7 @@ class TestDownload:
         assert data == b"CCXARCHIVE"
         # URL is base_url/packages/owner/repo/version
         called_url = fake.get.call_args.args[0]
-        assert called_url == "http://x/api/v1/packages/alice/medical/1.0.0"
+        assert called_url == "https://x/api/v1/packages/alice/medical/1.0.0"
         # Auth header attached when authenticated
         sent_headers = fake.get.call_args.kwargs["headers"]
         assert sent_headers["Authorization"] == "Bearer tok"
@@ -710,18 +660,18 @@ class TestDownload:
     @pytest.mark.asyncio
     async def test_download_url_encodes_path_segments(self) -> None:
         """Hostile owner/repo/version values must not rewrite the URL path."""
-        client = LexiconClient(base_url="http://x", auth=AuthConfig())
+        client = LexiconClient(base_url="https://x", auth=AuthConfig())
         fake = AsyncMock(name="download-client")
         client._download_client = fake
         fake.get.return_value = make_response(status_code=200, content=b"CCXARCHIVE")
 
         await client.download("a/../b", "repo?x=1", "../../etc")
         called_url = fake.get.call_args.args[0]
-        assert called_url == ("http://x/api/v1/packages/a%2F..%2Fb/repo%3Fx%3D1/..%2F..%2Fetc")
+        assert called_url == ("https://x/api/v1/packages/a%2F..%2Fb/repo%3Fx%3D1/..%2F..%2Fetc")
 
     @pytest.mark.asyncio
     async def test_download_unauthenticated_omits_auth_header(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig())
+        client = LexiconClient(base_url="https://x", auth=AuthConfig())
         fake = AsyncMock(name="download-client")
         client._download_client = fake
         fake.get.return_value = make_response(status_code=200, content=b"DATA")
@@ -732,7 +682,7 @@ class TestDownload:
 
     @pytest.mark.asyncio
     async def test_download_404_raises(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = AsyncMock(name="download-client")
         client._download_client = fake
         fake.get.return_value = make_response(status_code=404, content=b"")
@@ -743,7 +693,7 @@ class TestDownload:
 
     @pytest.mark.asyncio
     async def test_download_429_raises_rate_limit(self) -> None:
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         fake = AsyncMock(name="download-client")
         client._download_client = fake
         fake.get.return_value = make_response(status_code=429, content=b"")
@@ -761,7 +711,7 @@ class TestDownload:
 
         Drives the real ``_get_download_client`` (only the transport is
         swapped), so flipping ``follow_redirects`` or dropping the
-        ``raise_for_status`` that rejects the unfollowed 3xx is caught —
+        check that rejects the unfollowed 3xx is caught —
         the SSRF guard against cloud-metadata / localhost content landing
         on disk as a "package".
         """
@@ -775,16 +725,11 @@ class TestDownload:
                 )
             return httpx.Response(200, content=b"CLOUD-METADATA")
 
-        real_async_client = httpx.AsyncClient
-
-        def client_with_mock_transport(**kwargs: Any) -> httpx.AsyncClient:
-            return real_async_client(transport=httpx.MockTransport(handler), **kwargs)
-
-        monkeypatch.setattr(httpx, "AsyncClient", client_with_mock_transport)
-        async with LexiconClient(base_url="http://x", auth=AuthConfig()) as client:
-            with pytest.raises(httpx.HTTPStatusError):
+        monkeypatch.setattr(CHECKED_TRANSPORT, answering(handler))
+        async with LexiconClient(base_url="https://x", auth=AuthConfig()) as client:
+            with pytest.raises(LexiconAnswerError, match="redirect"):
                 await client.download("alice", "medical", "1.0.0")
-        assert requested == ["http://x/api/v1/packages/alice/medical/1.0.0"]
+        assert requested == ["https://x/api/v1/packages/alice/medical/1.0.0"]
 
 
 # ---------------------------------------------------------------------------
@@ -796,14 +741,14 @@ class TestDownload:
 class TestUpload:
     @pytest.mark.asyncio
     async def test_upload_requires_auth(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig())
+        client = LexiconClient(base_url="https://x", auth=AuthConfig())
         with pytest.raises(LexiconClientError) as exc_info:
             await client.upload(b"data")
         assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
     async def test_upload_success_returns_job_envelope(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig(token="tok"))
+        client = LexiconClient(base_url="https://x", auth=AuthConfig(token="tok"))
         fake = AsyncMock(name="upload-client")
         client._upload_client = fake
         # CCX 3.0: the hub returns 202 with the standard ``{"data": {...}}``
@@ -841,7 +786,7 @@ class TestUpload:
         client falls back to the top level so an older/bare response is read
         resiliently rather than yielding an empty UploadResult.
         """
-        client = LexiconClient(base_url="http://x", auth=AuthConfig(token="tok"))
+        client = LexiconClient(base_url="https://x", auth=AuthConfig(token="tok"))
         fake = AsyncMock(name="upload-client")
         client._upload_client = fake
         fake.post.return_value = make_response(
@@ -857,7 +802,7 @@ class TestUpload:
 
     @pytest.mark.asyncio
     async def test_upload_error_response_raises(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig(token="tok"))
+        client = LexiconClient(base_url="https://x", auth=AuthConfig(token="tok"))
         fake = AsyncMock(name="upload-client")
         client._upload_client = fake
         fake.post.return_value = make_response(
@@ -872,7 +817,7 @@ class TestUpload:
 
     @pytest.mark.asyncio
     async def test_upload_error_response_unparseable_json(self) -> None:
-        client = LexiconClient(base_url="http://x", auth=AuthConfig(token="tok"))
+        client = LexiconClient(base_url="https://x", auth=AuthConfig(token="tok"))
         fake = AsyncMock(name="upload-client")
         client._upload_client = fake
         fake.post.return_value = make_response(
@@ -911,7 +856,7 @@ class TestAexitClosesAllCachedClients:
 
         monkeypatch.setattr(mod.httpx, "AsyncClient", MagicMock(side_effect=_make_fake))
 
-        client = LexiconClient(base_url="http://x")
+        client = LexiconClient(base_url="https://x")
         async with client:
             client._get_download_client()
             client._get_upload_client()
@@ -1004,7 +949,7 @@ class TestServicePollTerminalErrors:
 
         service = LexiconService(storage=MagicMock())
         request = LexiconPollRequest(
-            lexicon_url="http://hub.test", device_code="dev-code", client_id="cli"
+            lexicon_url="https://hub.test", device_code="dev-code", client_id="cli"
         )
         return service, request
 

@@ -51,10 +51,10 @@ services:
       - "127.0.0.1:8889:80"
     volumes:
       - e2e-snap-data:/data
-      - ./settings.yaml:/etc/chaoscypher/e2e-settings.yaml:ro
+      - ./settings.yaml:/etc/chaoscypher/e2e-settings.yaml:ro,z
       # Sidecar mount of the pre-built snapshot — the entrypoint
       # below copies it into ``/data`` before supervisord starts.
-      - ../../../e2e/fixtures/snapshots:/etc/chaoscypher/e2e-snapshot:ro
+      - ../../../e2e/fixtures/snapshots:/etc/chaoscypher/e2e-snapshot:ro,z
     environment:
       - CHAOSCYPHER_DATA_DIR=/data
       - LOG_LEVEL=WARNING
@@ -63,6 +63,7 @@ services:
       - NGINX_LOGLEVEL=warn
       - NGINX_ACCESS_LOG=off
       - CHAOSCYPHER_ALLOWED_HOSTS=app,app.test,localhost,127.0.0.1,::1
+      - CHAOSCYPHER_PUBLISHED_ON=127.0.0.1
     mem_limit: 8g
     cpus: 2
     entrypoint:

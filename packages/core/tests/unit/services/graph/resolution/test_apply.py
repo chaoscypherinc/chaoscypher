@@ -457,6 +457,64 @@ def test_two_unevidenced_copies_stay_flagged(repo: GraphRepository) -> None:
     assert props["justifications"] == ["A.", "B."]
 
 
+# -- a flag follows its edge through the merges of its own plan ----------------------------------
+
+
+def _flags(repo: GraphRepository) -> dict[str, object]:
+    """Each edge's flag by its justification: a moved edge has a new id."""
+    _, edges = load_graph(repo)
+    return {e["properties"]["justification"]: e["properties"].get(FLAG_KEY) for e in edges}
+
+
+def test_a_flag_follows_an_edge_both_of_whose_ends_are_merged_away(repo: GraphRepository) -> None:
+    _duplicate_pair(repo, {"justification": "Theirs."}, {"justification": "Hers."})
+    _node(repo, "prince", "Prince Vasíli", aliases=[])
+    _node(repo, "vasili", "Vasíli", aliases=[])
+    _edge(repo, "moved", "mlle", "vasili", "sibling_of", justification="Hélène is his.")
+    plan = ResolutionPlan(
+        merges=[
+            Merge(keep="anna", drop="mlle", why="t"),
+            Merge(keep="prince", drop="vasili", why="t"),
+        ],
+        flags=[EdgeFlag(edge="moved", why="names Hélène")],
+    )
+    report = apply_resolution(repo, plan)
+    assert repo.get_edge("moved") is None
+    assert _flags(repo) == {"Theirs.": None, "Hélène is his.": "names Hélène"}
+    assert report.flagged == 1
+
+
+@pytest.mark.parametrize(
+    ("kept", "dropped", "flagged", "expected"),
+    [
+        # the kept edge reads as it did: a doubt about the other copy's sentence is not its own
+        ({"justification": "K."}, {"justification": "D."}, "dropped", None),
+        ({"justification": "K."}, {"justification": "D."}, "kept", "why"),
+        ({"justification": "Same."}, {"justification": "Same."}, "dropped", "why"),
+        # the evidenced copy's sentence leads the folded edge, and brings its doubt
+        ({"justification": "K.", "unevidenced": True}, {"justification": "D."}, "dropped", "why"),
+        ({"justification": "K.", "unevidenced": True}, {"justification": "D."}, "kept", None),
+    ],
+)
+def test_a_folded_edge_carries_the_flag_of_the_sentence_that_leads_it(
+    repo: GraphRepository,
+    kept: dict[str, object],
+    dropped: dict[str, object],
+    flagged: str,
+    expected: str | None,
+) -> None:
+    _duplicate_pair(repo, kept, dropped)
+    said = str((kept if flagged == "kept" else dropped)["justification"])
+    plan = ResolutionPlan(
+        merges=[Merge(keep="anna", drop="mlle", why="t")],
+        flags=[EdgeFlag(edge=flagged, why="why", said=said)],
+    )
+    report = apply_resolution(repo, plan)
+    (flag,) = _flags(repo).values()
+    assert flag == expected
+    assert report.flagged == (expected is not None)
+
+
 # -- #795: a merge carries the dropped node's sources and citations (spec 2026-10-17 D2/D4) ----
 
 
@@ -676,10 +734,10 @@ def test_a_paged_whole_graph_read_returns_every_node_and_edge_once(
 def test_a_merge_moves_every_edge_of_a_node_with_more_than_a_page(
     repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``_edges_of`` pages a node's edges both ways by cursor; none is left on the dropped node."""
-    from chaoscypher_core.services.graph.resolution import apply as apply_mod
+    """``edges_of`` pages a node's edges both ways by cursor; none is left on the dropped node."""
+    from chaoscypher_core.services.graph.memory import supersession
 
     _seed(repo)
-    monkeypatch.setattr(apply_mod, "PAGE", 1)
-    edges = apply_mod._edges_of(repo, "mlle")
+    monkeypatch.setattr(supersession, "EDGE_PAGE", 1)
+    edges = supersession.edges_of(repo, "mlle")
     assert sorted(e.id for e in edges) == ["e1", "e2", "e4"]

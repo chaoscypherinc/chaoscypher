@@ -65,26 +65,26 @@ class TriggerSyncService:
         """
         synced_count = 0
         with self.adapter.transaction():
-            for event_source in ("node.created", "node.updated"):
-                triggers = self.trigger_service.list_triggers(event_source=event_source)
-                if not triggers:
+            # The event the shipped trigger listens for (database/seed.py)
+            triggers = self.trigger_service.list_triggers(event_source="node.create")
+            workflows_by_id = {
+                w["id"]: w
+                for w in self.workflow_service.list_workflows_by_ids(
+                    [t["workflow_id"] for t in triggers]
+                )
+            }
+            for trigger in triggers:
+                workflow = workflows_by_id.get(trigger["workflow_id"])
+                if not (workflow and workflow.get("is_system")):
                     continue
-                workflow_ids = [t["workflow_id"] for t in triggers]
-                workflows_by_id = {
-                    w["id"]: w for w in self.workflow_service.list_workflows_by_ids(workflow_ids)
-                }
-                for trigger in triggers:
-                    workflow = workflows_by_id.get(trigger["workflow_id"])
-                    if not (workflow and workflow.get("is_system")):
-                        continue
-                    self.trigger_service.update_trigger(trigger["id"], {"enabled": enabled})
-                    logger.info(
-                        "system_trigger_updated",
-                        trigger_name=trigger["name"],
-                        trigger_id=trigger["id"],
-                        enabled=enabled,
-                    )
-                    synced_count += 1
+                self.trigger_service.update_trigger(trigger["id"], {"enabled": enabled})
+                logger.info(
+                    "system_trigger_updated",
+                    trigger_name=trigger["name"],
+                    trigger_id=trigger["id"],
+                    enabled=enabled,
+                )
+                synced_count += 1
 
         if synced_count > 0:
             logger.info(

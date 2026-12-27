@@ -20,17 +20,19 @@ const DEFAULT_DOMAIN_ICON = 'Article';
 /**
  * Get a MUI icon component by name.
  *
- * Always resolves to the Outlined variant (e.g. `Person` → `PersonOutlined`)
- * so template icons render with a lighter, stroked look across the app. Names
- * that already end in `Outlined` are passed through unchanged. Falls back to
- * `ArticleOutlined` if the name is null, undefined, or not in the registry.
+ * Always resolves to the Outlined variant so template icons render with a
+ * lighter, stroked look across the app; `Person` and `PersonOutlined` name the
+ * same icon. Falls back to `Article` if the name is null, undefined, or not in
+ * the registry.
  *
  * Note: the graph canvas uses a separate SVG-path-based sprite renderer in
- * `GraphCanvasPage/utils/iconSprites.ts` and is unaffected by this resolver.
+ * `utils/iconSprites.ts` and is unaffected by this resolver.
  */
 export function getMuiIcon(name: string | null | undefined): SvgIconComponent {
-  const toOutlined = (n: string) => (n.endsWith('Outlined') ? n : `${n}Outlined`);
-  const fallback = ICON_REGISTRY[toOutlined(DEFAULT_DOMAIN_ICON)];
-  if (!name) return fallback;
-  return ICON_REGISTRY[toOutlined(name)] || fallback;
+  return (name && findMuiIcon(name)) || ICON_REGISTRY[DEFAULT_DOMAIN_ICON];
+}
+
+/** The registry's icon for `name`, or null when it has none. */
+export function findMuiIcon(name: string): SvgIconComponent | null {
+  return ICON_REGISTRY[name.replace(/Outlined$/, '')] ?? null;
 }

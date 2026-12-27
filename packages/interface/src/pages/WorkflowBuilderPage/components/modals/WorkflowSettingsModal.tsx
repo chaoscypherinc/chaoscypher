@@ -34,7 +34,7 @@ import {
 import CodeIcon from '@mui/icons-material/Code';
 import type { WorkflowMetadata } from '../../types';
 import { SchemaFieldBuilder } from '../forms/SchemaFieldBuilder';
-import { fieldsToJsonSchema, jsonSchemaToFields } from '../forms/schemaFieldTypes';
+import { fieldsToJsonSchema, jsonSchemaToFields, type SchemaField } from '../forms/schemaFieldTypes';
 import {
   ghostInputSx,
   ghostDialogPaperSx,
@@ -63,19 +63,6 @@ const WORKFLOW_CATEGORIES = [
   'other',
 ];
 
-/**
- * SchemaField type for the visual builder
- */
-interface SchemaField {
-  id: string;
-  name: string;
-  type: 'string' | 'number' | 'boolean' | 'object' | 'array' | 'any';
-  description: string;
-  required: boolean;
-  defaultValue?: string;
-  enumValues?: string[];
-}
-
 export const WorkflowSettingsModal: React.FC<WorkflowSettingsModalProps> = ({
   open,
   onClose,
@@ -92,6 +79,9 @@ export const WorkflowSettingsModal: React.FC<WorkflowSettingsModalProps> = ({
   const [tagInput, setTagInput] = useState('');
   const [inputFields, setInputFields] = useState<SchemaField[]>([]);
   const [outputFields, setOutputFields] = useState<SchemaField[]>([]);
+  // The schemas the fields were read from, for the parts the fields do not show.
+  const [inputBase, setInputBase] = useState<Record<string, unknown>>({});
+  const [outputBase, setOutputBase] = useState<Record<string, unknown>>({});
   const [showJsonEditor, setShowJsonEditor] = useState(false);
   const [inputSchemaJson, setInputSchemaJson] = useState('{}');
   const [outputSchemaJson, setOutputSchemaJson] = useState('{}');
@@ -110,8 +100,10 @@ export const WorkflowSettingsModal: React.FC<WorkflowSettingsModalProps> = ({
       setExposeAsAiTool(workflow.expose_as_ai_tool ?? false);
       setTags(workflow.tags || []);
       // Parse schemas into visual fields
-      setInputFields(jsonSchemaToFields(workflow.input_schema as Record<string, unknown> || null));
-      setOutputFields(jsonSchemaToFields(workflow.output_schema as Record<string, unknown> || null));
+      setInputBase(workflow.input_schema || {});
+      setOutputBase(workflow.output_schema || {});
+      setInputFields(jsonSchemaToFields(workflow.input_schema || null));
+      setOutputFields(jsonSchemaToFields(workflow.output_schema || null));
       // Also keep JSON versions for fallback editor
       setInputSchemaJson(JSON.stringify(workflow.input_schema || {}, null, 2));
       setOutputSchemaJson(JSON.stringify(workflow.output_schema || {}, null, 2));
@@ -123,6 +115,8 @@ export const WorkflowSettingsModal: React.FC<WorkflowSettingsModalProps> = ({
       setIsActive(true);
       setExposeAsAiTool(false);
       setTags([]);
+      setInputBase({});
+      setOutputBase({});
       setInputFields([]);
       setOutputFields([]);
       setInputSchemaJson('{}');
@@ -150,8 +144,12 @@ export const WorkflowSettingsModal: React.FC<WorkflowSettingsModalProps> = ({
     if (showJsonEditor) {
       // Switching FROM JSON to visual - parse JSON into fields
       try {
-        setInputFields(jsonSchemaToFields(JSON.parse(inputSchemaJson)));
-        setOutputFields(jsonSchemaToFields(JSON.parse(outputSchemaJson)));
+        const input = JSON.parse(inputSchemaJson);
+        const output = JSON.parse(outputSchemaJson);
+        setInputBase(input);
+        setOutputBase(output);
+        setInputFields(jsonSchemaToFields(input));
+        setOutputFields(jsonSchemaToFields(output));
         setSchemaError(null);
       } catch {
         setSchemaError('Invalid JSON - cannot switch to visual editor');
@@ -159,8 +157,8 @@ export const WorkflowSettingsModal: React.FC<WorkflowSettingsModalProps> = ({
       }
     } else {
       // Switching FROM visual to JSON - convert fields to JSON
-      setInputSchemaJson(JSON.stringify(fieldsToJsonSchema(inputFields), null, 2));
-      setOutputSchemaJson(JSON.stringify(fieldsToJsonSchema(outputFields), null, 2));
+      setInputSchemaJson(JSON.stringify(fieldsToJsonSchema(inputFields, inputBase), null, 2));
+      setOutputSchemaJson(JSON.stringify(fieldsToJsonSchema(outputFields, outputBase), null, 2));
     }
     setShowJsonEditor(!showJsonEditor);
   };
@@ -189,19 +187,23 @@ export const WorkflowSettingsModal: React.FC<WorkflowSettingsModalProps> = ({
       }
     } else {
       // Using visual builder - convert fields to JSON Schema
-      inputSchemaObj = fieldsToJsonSchema(inputFields);
-      outputSchemaObj = fieldsToJsonSchema(outputFields);
+      inputSchemaObj = fieldsToJsonSchema(inputFields, inputBase);
+      outputSchemaObj = fieldsToJsonSchema(outputFields, outputBase);
     }
 
     onSave({
       name: name.trim(),
-      description: description.trim() || undefined,
+      // Empty values are sent: left out, an update keeps what was there.
+      description: description.trim(),
       category,
       is_active: isActive,
       expose_as_ai_tool: exposeAsAiTool,
-      tags: tags.length > 0 ? tags : undefined,
+      tags,
       input_schema: inputSchemaObj,
-      output_schema: outputSchemaObj,
+      // A workflow without an output schema keeps having none.
+      ...((workflow?.output_schema || Object.keys(outputSchemaObj).length > 0) && {
+        output_schema: outputSchemaObj,
+      }),
     });
 
     onClose();

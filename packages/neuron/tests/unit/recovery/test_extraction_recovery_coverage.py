@@ -284,6 +284,7 @@ class TestRecoverOrphanedMissingId:
 def _make_store_backed_client():
     """Build a QueueClient whose enqueue path and scan path share one in-memory store."""
     from chaoscypher_core.queue.client import QueueClient
+    from chaoscypher_core.testing.queue_fakes import serve_pipeline_hgetall
 
     store: dict = {}
 
@@ -330,6 +331,7 @@ def _make_store_backed_client():
 
     valkey.hgetall = AsyncMock(side_effect=_hgetall)
 
+    serve_pipeline_hgetall(valkey)
     client.client = valkey
     return client
 

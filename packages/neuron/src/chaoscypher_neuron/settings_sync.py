@@ -186,7 +186,7 @@ async def listen_for_settings_changes(ctx: WorkerContext) -> None:
                     if not data.startswith("v1:"):
                         logger.warning(
                             "settings_pubsub_unknown_version",
-                            body=data[:50],
+                            body_length=len(data),
                         )
                         continue
 
@@ -297,9 +297,15 @@ async def reload_llm_provider(ctx: WorkerContext) -> bool:
     from chaoscypher_core.app_config.engine_factory import build_engine_settings
     from chaoscypher_core.llm_queue import LLMProvider
     from chaoscypher_core.llm_queue.queue_service import LLMQueueService
+    from chaoscypher_core.repo_factories.embedding_factory import (
+        embedding_service_state,
+        refresh_embedding_service,
+        restore_embedding_service,
+    )
 
     from .setup.llm_handlers import setup_llm_handlers
     from .setup.ops_handlers import setup_operations_handlers
+    from .task_databases import install_task_databases
 
     try:
         await asyncio.wait_for(_reload_lock.acquire(), timeout=30.0)
@@ -321,6 +327,7 @@ async def reload_llm_provider(ctx: WorkerContext) -> bool:
         prev_llm_provider = ctx.get("llm_provider")
         prev_llm_service = ctx.get("llm_service")
         prev_engine_settings = ctx.get("engine_settings")
+        prev_embedder = embedding_service_state()
 
         try:
             # Force reload settings from disk via ConfigManager
@@ -353,7 +360,9 @@ async def reload_llm_provider(ctx: WorkerContext) -> bool:
                     "config": config_manager,
                 },
             )
-            llm_service = LLMQueueService(provider=llm_provider, settings=settings)
+            llm_service = LLMQueueService(
+                provider=llm_provider, settings=settings, database_name=settings.current_database
+            )
 
             # Update context before re-registering handlers (setup_llm_handlers reads from ctx)
             ctx["settings"] = settings
@@ -361,10 +370,15 @@ async def reload_llm_provider(ctx: WorkerContext) -> bool:
             ctx["llm_service"] = llm_service
             ctx["engine_settings"] = engine_settings  # reuse the build above
 
+            # Before the handlers take the process's embedder: a changed
+            # model, key or address must not keep embedding with the old one.
+            refresh_embedding_service(engine_settings)
+
             # Re-register ALL handlers so services (IndexingService, etc.) pick up
             # the new engine_settings including the updated embedding model.
             await setup_llm_handlers(ctx)
             await setup_operations_handlers(ctx)
+            await install_task_databases(ctx)
 
             logger.info(
                 "llm_provider_reloaded",
@@ -386,6 +400,7 @@ async def reload_llm_provider(ctx: WorkerContext) -> bool:
                 ctx["llm_service"] = prev_llm_service
             if prev_engine_settings is not None:
                 ctx["engine_settings"] = prev_engine_settings
+            restore_embedding_service(prev_embedder)
             return False
     finally:
         _reload_lock.release()

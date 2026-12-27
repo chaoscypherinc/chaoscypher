@@ -13,6 +13,7 @@ import pytest
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.services.workflows.engine.builder import build_workflow_graph
 from chaoscypher_core.services.workflows.engine.state import WorkflowState
+from chaoscypher_core.services.workflows.engine.validator import WorkflowValidator
 
 
 class RecordingToolExecutor:
@@ -385,4 +386,117 @@ def test_builder_rejects_step_missing_id() -> None:
     }
 
     with pytest.raises(ValidationError, match="Missing 'id'"):
+        build_workflow_graph(workflow_def, RecordingToolExecutor())
+
+
+@pytest.mark.asyncio
+async def test_a_step_reads_the_default_of_an_input_that_was_not_given() -> None:
+    """A null is no value either; an input that was given keeps its own, false and 0 too."""
+    tool_executor = RecordingToolExecutor()
+    names = ("size", "tone", "loud", "topic")
+    workflow_def = {
+        "id": "wf-defaults",
+        "name": "Inputs with defaults",
+        "input_schema": {
+            "required": ["size", "tone"],
+            "properties": {
+                "size": {"type": "integer", "default": 3},
+                "tone": {"default": "calm"},
+                "loud": {"default": True},
+                "topic": {"type": "string"},
+            },
+        },
+        "steps": [
+            _step("a", step_number=1, configuration={n: f"{{{{inputs.{n}}}}}" for n in names})
+        ],
+    }
+    inputs = {"tone": None, "loud": False}
+
+    assert WorkflowValidator.validate_inputs(workflow_def, inputs) == []
+    compiled = build_workflow_graph(workflow_def, tool_executor).compile()
+    await compiled.ainvoke(
+        WorkflowState(
+            workflow_id="wf-defaults", execution_id="e", database_name="db", initial_inputs=inputs
+        )
+    )
+
+    assert tool_executor.calls == [("a", {"size": 3, "tone": "calm", "loud": False, "topic": None})]
+
+
+@pytest.mark.parametrize("prop", [{}, {"default": None}, True])
+def test_a_required_input_without_a_default_is_still_missing(prop: Any) -> None:
+    workflow_def = {"input_schema": {"required": ["topic"], "properties": {"topic": prop}}}
+
+    assert WorkflowValidator.validate_inputs(workflow_def, {}) == [
+        "Missing required input: 'topic'"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start_box",
+    [
+        "trigger",
+        "trigger-new-1766500000000",
+        "trigger-6f1c2f0e-3a55-4b0e-9d5e-0d6a1b2c3d4e",
+        "entry",
+        "entry-1766500000000",
+    ],
+)
+async def test_a_saved_link_from_the_start_box_does_not_stop_the_run(start_box: str) -> None:
+    """Older saves kept the builder's start boxes, a trigger's too, as a dependency."""
+    tool_executor = RecordingToolExecutor()
+    workflow_def = {
+        "id": "wf-start",
+        "name": "Saved before the start box was left out",
+        "steps": [
+            _step("a", step_number=1, depends_on=[start_box]),
+            _step("b", step_number=2, depends_on=[start_box, "a"]),
+        ],
+    }
+
+    assert WorkflowValidator.validate_workflow(workflow_def) == []
+    compiled = build_workflow_graph(workflow_def, tool_executor).compile()
+    await compiled.ainvoke(
+        WorkflowState(workflow_id="wf-start", execution_id="exec-1", database_name="db")
+    )
+
+    assert [tool_id for tool_id, _inputs in tool_executor.calls] == ["a", "b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step_id", ["trigger", "trigger-new-1"])
+async def test_a_step_named_like_the_start_box_is_still_waited_for(step_id: str) -> None:
+    """Only an id no step has is the start box."""
+    tool_executor = RecordingToolExecutor()
+    workflow_def = {
+        "id": "wf-named",
+        "name": "A real step called trigger",
+        "steps": [
+            _step("a", step_number=1, depends_on=[step_id]),
+            _step(step_id, step_number=2),
+        ],
+    }
+
+    compiled = build_workflow_graph(workflow_def, tool_executor).compile()
+    await compiled.ainvoke(
+        WorkflowState(workflow_id="wf-named", execution_id="exec-1", database_name="db")
+    )
+
+    assert [tool_id for tool_id, _inputs in tool_executor.calls] == [step_id, "a"]
+
+
+@pytest.mark.parametrize("ghost", ["ghost", "step-1766500000000", "entry-point", "my-trigger"])
+def test_any_other_unknown_dependency_is_still_an_error(ghost: str) -> None:
+    """The exception covers the start boxes; an unsaved step's id is a link that was lost."""
+    workflow_def = {
+        "id": "wf-ghost",
+        "name": "Ghost",
+        "steps": [_step("a", step_number=1, depends_on=["trigger", ghost])],
+    }
+
+    errors = WorkflowValidator.validate_workflow(workflow_def)
+    assert len(errors) == 1
+    assert ghost in errors[0]
+    with pytest.raises(ValidationError, match=ghost):
         build_workflow_graph(workflow_def, RecordingToolExecutor())

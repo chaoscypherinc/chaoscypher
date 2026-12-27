@@ -7,6 +7,7 @@ import Graph from 'graphology';
 import type { NodeAttributes, EdgeAttributes } from '../../types';
 import type { Node as ApiNode, Edge as ApiEdge, Template } from '../../../../types';
 import { useNodeEdgeManager } from '../useNodeEdgeManager';
+import { makeWrapper } from '../../../../test/renderWithProviders';
 import { SOURCE_GROUP_PREFIX, unresolvedBucketId, UNRESOLVED_EDGE_PREFIX } from '../../types';
 
 /** The hub for unresolved nodes with no known source. */
@@ -131,8 +132,9 @@ function renderManager(
   setError = vi.fn<(err: string | null) => void>(),
   setIsPropertiesPanelOpen = vi.fn<(open: boolean) => void>(),
 ) {
-  return renderHook(() =>
-    useNodeEdgeManager({ graph, setError, setIsPropertiesPanelOpen }),
+  return renderHook(
+    () => useNodeEdgeManager({ graph, setError, setIsPropertiesPanelOpen }),
+    { wrapper: makeWrapper() },
   );
 }
 
@@ -729,6 +731,23 @@ describe('useNodeEdgeManager', () => {
       });
       expect(graph.hasEdge('edge-new')).toBe(true);
       expect(returnedId).toBe('edge-new');
+    });
+
+    it('takes the orphan flag off both ends, and nothing else', async () => {
+      const graph = makeGraph();
+      graph.addNode('src', makeNodeAttrs({ nodeId: 'src', content: { orphan: true, title: 'Count' } }));
+      graph.addNode('tgt', makeNodeAttrs({ nodeId: 'tgt', content: { orphan: 'yes' } }));
+      mockEdgeApiCreate.mockResolvedValueOnce(
+        makeApiEdge({ id: 'edge-new', source_node_id: 'src', target_node_id: 'tgt' }),
+      );
+
+      const { result } = renderManager(graph);
+      await act(async () => {
+        await result.current.handleEdgeCreate('src', 'tgt', 'etpl1');
+      });
+
+      expect(graph.getNodeAttribute('src', 'content')).toEqual({ title: 'Count' });
+      expect(graph.getNodeAttribute('tgt', 'content')).toEqual({ orphan: 'yes' }); // the text's own value
     });
 
     it('uses empty string label when none is provided', async () => {

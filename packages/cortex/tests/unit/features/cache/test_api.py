@@ -28,7 +28,6 @@ from chaoscypher_core.app_config import (
 from chaoscypher_core.app_config.engine_factory import build_engine_settings
 from chaoscypher_core.cache import CacheEntry, SqliteCacheStore, encode_value, wiring
 from chaoscypher_core.settings import CacheStoreSettings
-from chaoscypher_cortex.shared.auth.dependencies import get_current_username
 
 
 @pytest.fixture
@@ -63,14 +62,10 @@ def notifications(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.fixture
-def app(data_dir: Path, notifications: list[str]) -> FastAPI:
-    """The real Cortex app, auth bypassed as nginx would."""
+def app(data_dir: Path, notifications: list[str], real_app: FastAPI) -> FastAPI:
+    """The real Cortex app over this file's data directory and recorded notifications."""
     del data_dir, notifications
-    from chaoscypher_cortex.app_factory import create_app
-
-    application = create_app()
-    application.dependency_overrides[get_current_username] = lambda: "test-user"
-    return application
+    return real_app
 
 
 @pytest.fixture

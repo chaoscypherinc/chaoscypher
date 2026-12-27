@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from chaoscypher_core.exceptions import NotFoundError
+from chaoscypher_core.exceptions import ConflictError, NotFoundError
 from chaoscypher_cortex.features.pause.service import PauseService
 
 
@@ -28,7 +28,12 @@ def _adapter_stub() -> MagicMock:
         yield MagicMock()
 
     adapter.session_scope = _scope
+    adapter.get_oldest_waiting_extraction.return_value = None
     return adapter
+
+
+def _settings() -> MagicMock:
+    return MagicMock(current_database="default")
 
 
 @pytest.mark.asyncio
@@ -37,7 +42,9 @@ async def test_pause_source_delegates() -> None:
     repo.pause_source = MagicMock(return_value=1)
     recovery = AsyncMock()
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     await service.pause_source(source_id="s-1", database_name="default", reason="x")
 
     repo.pause_source.assert_called_once_with(source_id="s-1", database_name="default", reason="x")
@@ -49,11 +56,28 @@ async def test_pause_source_missing_raises_not_found() -> None:
     """Pausing a nonexistent source 404s instead of reporting success."""
     repo = MagicMock()
     repo.pause_source = MagicMock(return_value=0)
+    repo.source_exists = MagicMock(return_value=False)
     recovery = AsyncMock()
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     with pytest.raises(NotFoundError):
         await service.pause_source(source_id="nope", database_name="default", reason=None)
+
+
+@pytest.mark.asyncio
+async def test_pausing_a_source_an_mcp_client_extracts_is_a_conflict() -> None:
+    """The source is there, so "not found" would send the caller looking for it."""
+    repo = MagicMock()
+    repo.pause_source = MagicMock(return_value=0)
+    repo.source_exists = MagicMock(return_value=True)
+
+    service = PauseService(
+        repository=repo, source_recovery=AsyncMock(), adapter=_adapter_stub(), settings=_settings()
+    )
+    with pytest.raises(ConflictError, match="MCP client"):
+        await service.pause_source(source_id="s-1", database_name="default", reason=None)
 
 
 @pytest.mark.asyncio
@@ -64,7 +88,9 @@ async def test_resume_source_triggers_recovery() -> None:
     recovery = AsyncMock()
     recovery.recover_source = AsyncMock(return_value=True)
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     await service.resume_source(source_id="s-1", database_name="default")
 
     repo.resume_source.assert_called_once_with(source_id="s-1", database_name="default")
@@ -78,7 +104,9 @@ async def test_resume_source_missing_raises_not_found_without_recovery() -> None
     repo.resume_source = MagicMock(return_value=0)
     recovery = AsyncMock()
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     with pytest.raises(NotFoundError):
         await service.resume_source(source_id="nope", database_name="default")
     recovery.recover_source.assert_not_awaited()
@@ -90,7 +118,9 @@ async def test_pause_sources_bulk_returns_count() -> None:
     repo.pause_sources = MagicMock(return_value=5)
     recovery = AsyncMock()
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     count = await service.pause_sources(
         source_ids=["a", "b", "c", "d", "e"],
         database_name="default",
@@ -106,7 +136,9 @@ async def test_resume_sources_triggers_recovery_per_source() -> None:
     recovery = AsyncMock()
     recovery.recover_source = AsyncMock(return_value=True)
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     count = await service.resume_sources(source_ids=["a", "b", "c"], database_name="default")
 
     assert count == 3
@@ -121,7 +153,9 @@ async def test_resume_sources_continues_on_per_source_error() -> None:
     recovery = AsyncMock()
     recovery.recover_source = AsyncMock(side_effect=[True, RuntimeError("boom"), True])
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     count = await service.resume_sources(source_ids=["a", "b", "c"], database_name="default")
 
     assert count == 3
@@ -133,7 +167,9 @@ async def test_pause_system() -> None:
     repo = MagicMock()
     recovery = AsyncMock()
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     await service.pause_system(reason="deploy")
 
     repo.pause_system.assert_called_once_with(reason="deploy", paused_by="user")
@@ -148,7 +184,9 @@ async def test_resume_system_does_not_trigger_per_source_recovery() -> None:
     repo = MagicMock()
     recovery = AsyncMock()
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     await service.resume_system()
 
     repo.resume_system.assert_called_once()
@@ -167,7 +205,9 @@ async def test_get_system_status_shape() -> None:
     )
     recovery = AsyncMock()
 
-    service = PauseService(repository=repo, source_recovery=recovery, adapter=_adapter_stub())
+    service = PauseService(
+        repository=repo, source_recovery=recovery, adapter=_adapter_stub(), settings=_settings()
+    )
     status = await service.get_system_status()
 
     assert status == {

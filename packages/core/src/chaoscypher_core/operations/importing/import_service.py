@@ -22,6 +22,7 @@ from chaoscypher_core.constants import (
     OP_BUILD_GRAPH_SNAPSHOT,
     OP_EMBED_CHUNKS,
     OP_EXTRACT_CHUNK,
+    OP_FINALIZE_EXTRACTION,
     OP_IMPORT_ANALYSIS,
     OP_IMPORT_CCX,
     OP_IMPORT_COMMIT,
@@ -68,6 +69,7 @@ from chaoscypher_core.operations.queue_utils import (
 )
 from chaoscypher_core.queue import queue_client
 from chaoscypher_core.queue.handler_spec import HandlerSpec
+from chaoscypher_core.queue.task_database import settings_for_database, task_database_name
 from chaoscypher_core.services.events import event_bus
 from chaoscypher_core.services.sources import source_heartbeat
 from chaoscypher_core.utils.id import generate_id
@@ -229,6 +231,23 @@ def _upsert_extraction_tasks(
     return created
 
 
+def _waiting_file_info(
+    file_info: dict[str, Any], analysis_depth: str, generate_embeddings: bool
+) -> dict[str, Any]:
+    """The ``file_info`` a waiting source keeps: its analysis task's whole payload."""
+    return {
+        **file_info,
+        "analysis_depth": analysis_depth,
+        "generate_embeddings": generate_embeddings,
+    }
+
+
+def _already_extracting(file_id: str) -> dict[str, Any]:
+    """The result of an analysis whose source another task extracts."""
+    logger.info("import_analysis_already_running", file_id=file_id)
+    return {"skipped": "already_extracting", "file_id": file_id}
+
+
 def _try_claim_or_wait(
     *,
     adapter: SqliteAdapter,
@@ -237,6 +256,7 @@ def _try_claim_or_wait(
     analysis_depth: str,
     generate_embeddings: bool,
     file_info: dict[str, Any],
+    resume: bool = False,
 ) -> dict[str, Any] | None:
     """Atomically claim the extraction slot or mark source as waiting.
 
@@ -251,15 +271,24 @@ def _try_claim_or_wait(
         analysis_depth: Extraction depth (quick/full).
         generate_embeddings: Whether to generate embeddings.
         file_info: File metadata dict.
+        resume: The source is extracting and no other task works on it: go on
+            with the run a crash cut off.
 
     Returns:
-        A "waiting" result dict if the slot was not claimed, or None
-        if the slot was claimed and extraction should proceed.
+        A "waiting" result dict if the slot was not claimed, a "skipped" one
+        if another task claimed this source first, or None if the slot was
+        claimed and extraction should proceed.
     """
-    claimed = adapter.try_claim_extraction(file_id, database_name, depth=analysis_depth)
+    claimed = adapter.try_claim_extraction(
+        file_id, database_name, depth=analysis_depth, resume=resume
+    )
     if claimed:
         logger.info("extraction_starting", file_id=file_id, reason="extraction_slot_claimed")
         return None
+
+    current = adapter.get_source(file_id, database_name)
+    if not resume and current and current.get("status") == SourceStatus.EXTRACTING:
+        return _already_extracting(file_id)
 
     extracting_count = adapter.get_extracting_source_count(database_name)
     logger.info(
@@ -269,12 +298,9 @@ def _try_claim_or_wait(
         reason="another_source_extracting",
     )
 
-    waiting_file_info = {
-        **file_info,
-        "analysis_depth": analysis_depth,
-        "generate_embeddings": generate_embeddings,
-    }
-    adapter.mark_extraction_waiting(file_id, waiting_file_info)
+    adapter.mark_extraction_waiting(
+        file_id, _waiting_file_info(file_info, analysis_depth, generate_embeddings)
+    )
 
     return {
         "status": "waiting",
@@ -563,15 +589,8 @@ def _build_extraction_config(
             "extraction_max_tokens": engine_settings.llm.extraction_max_tokens,
             "extraction_examples_enabled": engine_settings.llm.extraction_examples_enabled,
             "extraction_examples_max_chars": engine_settings.llm.extraction_examples_max_chars,
-            "loop_max_out_of_bounds": engine_settings.extraction.loop_max_out_of_bounds,
             "loop_max_source_type_repeat": engine_settings.extraction.loop_max_source_type_repeat,
             "loop_max_property_repeat": engine_settings.extraction.loop_max_property_repeat,
-            "loop_invalid_relationship_rate_warmup": (
-                engine_settings.extraction.loop_invalid_relationship_rate_warmup
-            ),
-            "loop_invalid_relationship_rate_threshold": (
-                engine_settings.extraction.loop_invalid_relationship_rate_threshold
-            ),
             "known_entities_limit": engine_settings.extraction.known_entities_limit,
             "snapshot_version": 2,
         }
@@ -895,6 +914,14 @@ class ImportOperationsService:
             extra_metadata=extra_metadata,
         )
 
+    async def queue_index_imported_nodes(
+        self, node_ids: list[str], *, database_name: str, priority: int = 50, reembed: bool = False
+    ) -> str:
+        """Queue embedding and search-indexing of a list of nodes."""
+        return await _queue_index_imported_nodes(
+            node_ids, database_name=database_name, priority=priority, reembed=reembed
+        )
+
     # ------------------------------------------------------------------
     # Handler dispatchers -- thin wrappers that delegate to sub-modules
     # ------------------------------------------------------------------
@@ -982,7 +1009,7 @@ class ImportOperationsService:
 
         logger.info("import_commit_operation_processing", file_id=file_id, auto_enable=auto_enable)
 
-        settings = get_settings()
+        settings = settings_for_database(get_settings(), task_database_name(data, metadata))
         database_name = settings.current_database
 
         # Pause guard: runs before the idempotency fast path so a paused
@@ -1245,9 +1272,11 @@ class ImportOperationsService:
                     )
 
             _commit_fname = file_info_dict.get("filename", "unknown")
+            merged = result.get("followups_complete", True)
             event_bus.emit(
                 "task_completed",
-                action=f"Committed to graph: {_commit_fname}",
+                action=f"Committed to graph: {_commit_fname}"
+                + ("" if merged else " (merging names with the rest of the graph did not finish)"),
                 source="worker",
                 details={
                     "source_id": file_id,
@@ -1364,7 +1393,7 @@ class ImportOperationsService:
             mode="distributed_chunk_extraction",
         )
 
-        settings = get_settings()
+        settings = settings_for_database(get_settings(), task_database_name(data, metadata))
         # Build the EngineSettings view once for engine-relevant reads
         # (domain registry, chunking/analysis knobs). ``settings`` is retained
         # for app-only reads (queue priorities) and the boundary builders
@@ -1390,6 +1419,14 @@ class ImportOperationsService:
                     scope=pause_check.scope,
                     reason=pause_check.reason,
                 )
+                # This task was the source's only claim on an extraction: it
+                # waits in line (again) until the resume takes the next one.
+                paused_source = adapter.get_source(file_id, settings.current_database)
+                if paused_source and paused_source.get("status") == SourceStatus.INDEXED:
+                    adapter.mark_extraction_waiting(
+                        file_id,
+                        _waiting_file_info(_file_info, analysis_depth, generate_embeddings),
+                    )
                 return {"skipped": "paused"}
 
         # Claim the extraction slot or enqueue as waiting
@@ -1525,6 +1562,21 @@ class ImportOperationsService:
         # Never leak: if a code path claims the slot and neither
         # finalizes nor fails, the extraction queue stalls with no
         # recovery. Audit fix F41.
+        #
+        # A source that is extracting already is claimed again only to resume
+        # what a crash cut off: with another task alive its chunks would be
+        # queued twice. The first claim itself refuses a source that another
+        # process claimed since this read.
+        current = adapter.get_source(file_id, settings.current_database)
+        resume = current is not None and current.get("status") == SourceStatus.EXTRACTING
+        if resume and await queue_client.task_exists_for_source(
+            source_id=file_id,
+            database_name=settings.current_database,
+            operations=[OP_IMPORT_ANALYSIS, OP_EXTRACT_CHUNK, OP_FINALIZE_EXTRACTION],
+            except_task_id=task_id,
+        ):
+            return _already_extracting(file_id)
+
         waiting_result = _try_claim_or_wait(
             adapter=adapter,
             file_id=file_id,
@@ -1532,6 +1584,7 @@ class ImportOperationsService:
             analysis_depth=analysis_depth,
             generate_embeddings=generate_embeddings,
             file_info=_file_info,
+            resume=resume,
         )
         if waiting_result is not None:
             return waiting_result

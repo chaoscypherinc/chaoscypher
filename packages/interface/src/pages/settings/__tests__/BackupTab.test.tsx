@@ -61,6 +61,7 @@ function makeBackup(over: Partial<BackupInfo> = {}): BackupInfo {
     filename: 'backup_20260101_120000.db',
     size: 1024 * 1024,
     created_at: '20260101_120000',
+    scheduled: false,
     ...over,
   };
 }
@@ -104,6 +105,17 @@ describe('BackupTab', () => {
       expect(screen.getByText('backup_20260102_120000.db')).toBeInTheDocument();
       // Summary: "(2 backups, ... total)"
       expect(screen.getByText(/2 backups/i)).toBeInTheDocument();
+    });
+
+    it('says which backups the schedule made', async () => {
+      list.mockResolvedValue([
+        makeBackup({ filename: 'app_20260102_120000.db', scheduled: true }),
+        makeBackup({ filename: 'app_20260101_120000.db' }),
+      ]);
+      renderTab();
+      const scheduled = await screen.findByRole('row', { name: /app_20260102_120000/ });
+      expect(scheduled).toHaveTextContent('Scheduled');
+      expect(screen.getByRole('row', { name: /app_20260101_120000/ })).toHaveTextContent('Manual');
     });
 
     it('renders the UTC filename stamp in the viewer local time zone', async () => {
@@ -233,7 +245,10 @@ describe('BackupTab', () => {
       fireEvent.click(within(row as HTMLElement).getByLabelText('Download'));
 
       await waitFor(() => {
-        expect(download).toHaveBeenCalledWith('backup_dl.db');
+        expect(download).toHaveBeenCalledWith({
+          database: 'chaoscypher',
+          filename: 'backup_dl.db',
+        });
       });
     });
 
@@ -266,6 +281,11 @@ describe('BackupTab', () => {
     it('opens the confirm dialog with the safety warning', async () => {
       await openRestoreDialog();
       const dialog = screen.getByRole('dialog');
+      expect(
+        within(dialog).getByRole('checkbox', {
+          name: 'I understand this will replace the database chaoscypher',
+        }),
+      ).toBeInTheDocument();
       expect(
         within(dialog).getByText(/safety backup of the current database will be created automatically/i),
       ).toBeInTheDocument();
@@ -302,10 +322,13 @@ describe('BackupTab', () => {
       fireEvent.click(within(dialog).getByRole('button', { name: /^restore$/i }));
 
       await waitFor(() => {
-        expect(restore).toHaveBeenCalledWith('backup_restore.db');
+        expect(restore).toHaveBeenCalledWith({
+          database: 'chaoscypher',
+          filename: 'backup_restore.db',
+        });
       });
       await waitFor(() => {
-        expect(screen.getByText(/database restored from/i)).toBeInTheDocument();
+        expect(screen.getByText(/database chaoscypher restored from/i)).toBeInTheDocument();
       });
     });
 
@@ -320,7 +343,7 @@ describe('BackupTab', () => {
       fireEvent.click(within(dialog).getByRole('button', { name: /^restore$/i }));
 
       await waitFor(() => {
-        expect(screen.getByText(/failed to restore from backup_restore\.db/i)).toBeInTheDocument();
+        expect(screen.getByText(/failed to restore from backup_restore\.db: restore failed/i)).toBeInTheDocument();
       });
     });
 
@@ -357,7 +380,10 @@ describe('BackupTab', () => {
       fireEvent.click(within(dialog).getByRole('button', { name: /^delete$/i }));
 
       await waitFor(() => {
-        expect(deleteBackup).toHaveBeenCalledWith('backup_del.db');
+        expect(deleteBackup).toHaveBeenCalledWith({
+          database: 'chaoscypher',
+          filename: 'backup_del.db',
+        });
       });
       await waitFor(() => {
         expect(screen.getByText(/deleted backup_del\.db/i)).toBeInTheDocument();

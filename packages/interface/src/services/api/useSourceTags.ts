@@ -12,16 +12,16 @@
  *   - `useAllTags` — the full tag catalog used to populate the
  *     autocomplete (`['tags']`).
  *   - `useAssignTag` / `useUnassignTag` / `useCreateAndAssignTag` — the
- *     add/remove/create mutations. Each invalidates the source-scoped
- *     `['source', sourceId, 'tags']` key (and the global `['tags']`
- *     catalog when it changes) so the chips re-fetch after a mutation,
- *     matching the source-key convention used elsewhere on SourcePage.
+ *     add/remove/create mutations. Each invalidates the source, its tags
+ *     included, and every sources list (whose rows show tags, and whose tag
+ *     filter reads them), plus the `['tags']` catalog when it changes.
  */
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UseQueryResult } from '@tanstack/react-query';
 
 import { sourcesApi, tagsApi } from './sources';
+import { invalidateSource, invalidateSourceLists } from './useSources';
 import type { SourceTag } from '../../types';
 
 // ========================================
@@ -65,7 +65,7 @@ export function useAssignTag(sourceId: string) {
   return useMutation<void, Error, string>({
     mutationFn: (tagId) => sourcesApi.assignTag(sourceId, tagId),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: sourceTagsQueryKey(sourceId) });
+      void invalidateSource(qc, sourceId);
     },
   });
 }
@@ -76,7 +76,7 @@ export function useUnassignTag(sourceId: string) {
   return useMutation<void, Error, string>({
     mutationFn: (tagId) => sourcesApi.unassignTag(sourceId, tagId),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: sourceTagsQueryKey(sourceId) });
+      void invalidateSource(qc, sourceId);
     },
   });
 }
@@ -95,7 +95,7 @@ export function useCreateAndAssignTag(sourceId: string) {
       await sourcesApi.assignTag(sourceId, newTag.id);
     },
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: sourceTagsQueryKey(sourceId) });
+      void invalidateSource(qc, sourceId);
       void qc.invalidateQueries({ queryKey: ALL_TAGS_QUERY_KEY });
     },
   });
@@ -109,6 +109,7 @@ export function useRefreshTags(sourceId: string) {
   const qc = useQueryClient();
   return () => {
     void qc.invalidateQueries({ queryKey: sourceTagsQueryKey(sourceId) });
+    void invalidateSourceLists(qc);
     void qc.invalidateQueries({ queryKey: ALL_TAGS_QUERY_KEY });
   };
 }

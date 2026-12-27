@@ -37,15 +37,34 @@ The loader will be automatically discovered and registered by the LoaderRegistry
 
 from __future__ import annotations
 
+import copy
+import functools
+import zipfile
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from chaoscypher_core.exceptions import LoaderFileTooLargeError
+from chaoscypher_core.exceptions import LoaderFileTooLargeError, ValidationError
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from chaoscypher_core.plugins import PluginMetadata
     from chaoscypher_core.settings import EngineSettings
+
+
+# How much of a zip's part is unpacked at a time to measure it.
+_STEP_BYTES = 1024 * 1024
+# What ``zipfile`` raises on a part that is damaged, cut short, encrypted or of a kind
+# it cannot read (``NotImplementedError`` is a ``RuntimeError``).
+_UNREADABLE_PART = (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError)
+
+
+class _HasSettings(Protocol):
+    """A loader, as far as its guard needs it."""
+
+    settings: EngineSettings | None
 
 
 class BaseLoader(Protocol):
@@ -192,4 +211,109 @@ def check_loader_file_size(
         )
 
 
-__all__ = ["BaseLoader", "check_loader_file_size", "documents_to_dict"]
+def max_unpacked_bytes(settings: EngineSettings | None) -> int:
+    """What a zip-type document may unpack to; the default holds without settings."""
+    from chaoscypher_core.settings import LoaderSettings
+
+    return (settings.loader if settings is not None else LoaderSettings()).max_unpacked_bytes
+
+
+def reads_zip_document[L: _HasSettings](
+    load: Callable[[L, str], list[dict[str, Any]]],
+) -> Callable[[L, str], list[dict[str, Any]]]:
+    """Guard the ``load_document`` of a zip-type format (DOCX, PPTX, XLSX, EPUB).
+
+    The file and what it unpacks to are measured before the parser runs. A damaged part
+    that the parser never reads does no harm; when it does read one, the error is a
+    ``ValidationError`` that names the part.
+    """
+
+    @functools.wraps(load)
+    def guarded(self: L, filepath: str) -> list[dict[str, Any]]:
+        damaged = check_zip_document_size(filepath, self.settings)
+        try:
+            return load(self, filepath)
+        except _UNREADABLE_PART as exc:
+            if damaged is None:
+                raise
+            msg = f"File '{Path(filepath).name}' is damaged: its part '{damaged}' cannot be read"
+            raise ValidationError(msg, field="content") from exc
+
+    return guarded
+
+
+def check_zip_document_size(filepath: str | Path, settings: EngineSettings | None) -> str | None:
+    """Reject a zip-type document that is too large, packed or unpacked.
+
+    Its parser holds the unpacked parts in memory, and a file of a few hundred kB can
+    unpack to gigabytes, so ``settings.loader.max_unpacked_bytes`` holds for their sum. The
+    sizes a zip lists are its own claim, and a reader unpacks a part before it finds the
+    claim false: every part is therefore unpacked once here, a little at a time, and what
+    comes out is counted, whatever the zip lists.
+
+    A file that is no zip at all passes: its parser reports that in its own words.
+
+    Returns:
+        The first part that is damaged or not of the size and checksum listed, or None.
+
+    Raises:
+        LoaderFileTooLargeError: If the file or its unpacked parts exceed their cap.
+        ValidationError: If a part uses a compression these formats do not have (its
+            decoder could not be kept to small steps).
+    """
+    check_loader_file_size(filepath, settings)
+    limit = max_unpacked_bytes(settings)
+    path = Path(filepath)
+    unpacked = 0
+    damaged: str | None = None
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for part in zf.infolist():
+                if part.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    msg = f"File '{path.name}' uses a compression its format does not allow"
+                    raise ValidationError(msg, field="content")
+                size, intact = _unpacked_size(zf, part, limit - unpacked)
+                unpacked += size
+                if unpacked > limit:
+                    raise LoaderFileTooLargeError(
+                        filename=path.name,
+                        actual_bytes=unpacked,
+                        max_bytes=limit,
+                        unpacked=True,
+                    )
+                if not intact and damaged is None:
+                    damaged = part.filename
+    except zipfile.BadZipFile:
+        return None
+    return damaged
+
+
+def _unpacked_size(zf: zipfile.ZipFile, part: zipfile.ZipInfo, limit: int) -> tuple[int, bool]:
+    """How many bytes a part holds, counted no further than just past ``limit``.
+
+    The second value says whether it could be read to its end and is what the zip lists.
+    """
+    # ``zipfile`` cuts what it returns to the size listed, after unpacking it. Read
+    # through a copy that lists more than the limit, the part shows its true size.
+    probe = copy.copy(part)
+    probe.file_size = limit + 1
+    del probe.CRC
+    size = checksum = 0
+    try:
+        with zf.open(probe) as content:
+            while piece := content.read(_STEP_BYTES):
+                size += len(piece)
+                checksum = zlib.crc32(piece, checksum)
+    except _UNREADABLE_PART:
+        return size, False
+    return size, size == part.file_size and checksum == part.CRC
+
+
+__all__ = [
+    "BaseLoader",
+    "check_loader_file_size",
+    "check_zip_document_size",
+    "documents_to_dict",
+    "max_unpacked_bytes",
+    "reads_zip_document",
+]

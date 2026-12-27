@@ -6,10 +6,13 @@ description: Explore and manage your Chaos Cypher knowledge graph — browse nod
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 
 # Knowledge Graph
 
 The knowledge graph is where extracted knowledge lives as structured data. Entities become **nodes**, connections become **edges**, and **templates** define the schema for each type.
+
+<CallingTheApi />
 
 ## Nodes
 
@@ -49,11 +52,11 @@ Nodes are created in two ways:
 
 
 ```bash
-# Create with required flags
-chaoscypher graph node create -t Person -l "Marie Curie"
+# Create with required flags; -t takes a template's ID or exact name (chaoscypher graph template list)
+chaoscypher graph node create -t system_template_person -l "Marie Curie"
 
 # Create with properties
-chaoscypher graph node create -t Person -l "Marie Curie" \
+chaoscypher graph node create -t system_template_person -l "Marie Curie" \
   -p nationality="Polish-French" -p field=Physics
 
 # Interactive wizard (prompts for everything)
@@ -80,7 +83,7 @@ with Engine("./data/databases/default") as engine:
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/nodes \
+curl -X POST http://localhost/api/v1/nodes \
   -H "Content-Type: application/json" \
   -d '{
     "template_id": "person-template-id",
@@ -95,6 +98,22 @@ curl -X POST http://localhost:8080/api/v1/nodes \
 </TabItem>
 </Tabs>
 
+
+### Correcting Nodes and Edges {#correcting-by-hand}
+
+You can change a node's label and properties on its page, in the canvas, with `chaoscypher graph node update`, through the API or with the Python SDK. Edges work the same way. **What you change by hand wins.** Deleting another source, importing one, or a later merge does not undo it.
+
+- Only the fields you changed are kept. Every other field goes on following the sources.
+- To undo a correction, set the field back to what the sources say. It then follows them again.
+- A correction does not keep an item in the graph. When the last source that mentions it is deleted, the item goes, and your correction with it.
+- When a merge joins two items you corrected, the corrections of both are kept. Where they differ, the item that stays wins.
+- An AI agent's or the chat's `update_node` is not a correction by hand: a source that comes or goes can replace it, and it cannot change a field you corrected. The agent is told which fields it could not change. A script that uses the API, the CLI or the SDK counts as you.
+- An item you typed in yourself is yours whole: an agent can add properties to it, but cannot change its name or the properties you gave it.
+- An agent cannot delete an item you typed in or corrected, or one with a relationship you typed in or corrected. You can.
+- **Re-extracting** a source, retrying its commit, or refreshing a page of a site reads its items again. Your corrections wait for that and go back on each item that returns with the same name and type. An item that does not return loses them. If the extraction fails or is cancelled, they wait for the next one that finishes. Deleting the source deletes them too, so adding it again starts fresh.
+- An edge you drew yourself waits the same way when re-extracting takes one of its items away, and is drawn again when both items are back. If one does not come back, or two items now fit its name and type, the edge is gone. It is also gone when both have become one item. While the extraction of a source that mentions a missing item is failed or cancelled, the edge goes on waiting for one that finishes. The edge comes back as you drew it, but without the citations and the source mentions it had gained since. If you delete the source its type came from while it waits, it comes back with another type of that name, or as a plain `link`.
+- The API lists an item's corrected fields as `corrected_fields`. The web interface does not show them yet.
+- An exported package holds the corrected values. It does not say that they were corrected.
 
 ### Node Statistics
 
@@ -152,15 +171,15 @@ Like nodes, edges are created through extraction or manually:
 
 ```bash
 # Create a directed link
-chaoscypher graph link create nd_person1 nd_company1 --type "works_for"
+chaoscypher graph link create nd_person1 nd_company1 --type system_edge_works_at
 
 # Create with a custom label
 chaoscypher graph link create nd_node1 nd_node2 \
-  -t "influences" -l "strongly influences"
+  -t system_edge_influences -l "strongly influences"
 
 # Create bidirectional links (creates two edges)
 chaoscypher graph link create nd_node1 nd_node2 \
-  -t "related_to" --bidirectional
+  -t system_edge_related_to --bidirectional
 ```
 
 </TabItem>
@@ -181,7 +200,7 @@ with Engine("./data/databases/default") as engine:
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/edges \
+curl -X POST http://localhost/api/v1/edges \
   -H "Content-Type: application/json" \
   -d '{
     "template_id": "edge-template-id",
@@ -236,7 +255,7 @@ An edge template defines a relationship type:
 
 ### Template Lifecycle
 
-- Templates are created automatically during entity extraction (based on detected entity types)
+- Every database has a set of built-in templates. Committing an extracted source adds the ones it needs: one for each of the [core entity types](domains.md#the-floor) it contains, and one for each relationship type. An entity's finer type, shown as `Person · Character`, is kept on the node, not as a template of its own
 - You can also create templates manually before extraction to guide the schema
 - Deleting a template is blocked while nodes or edges are using it. `force=true` overrides the block by **also deleting every node and edge that uses the template** — it is a cascade delete, not just a confirmation skip
 - Template embeddings can be regenerated for improved semantic matching
@@ -245,7 +264,7 @@ Templates also support `icon` and `color` fields for visual identification. The 
 
 :::tip
 
-Templates created during extraction reflect the AI's understanding of entity types. You can edit templates after extraction to refine the schema for your domain.
+You can edit the templates an extraction made, for example to add properties you want to fill in by hand.
 
 :::
 
@@ -259,26 +278,30 @@ The web UI provides an interactive graph canvas for exploring the knowledge grap
 
 - **Pan** — Click and drag the background
 - **Zoom** — Scroll wheel or pinch gesture
-- **Select** — Click a node to view its details
+- **Select** — Click a node to select it; double-click it to open its details panel
 
 ### Exploring Connections
 
-Click any node to see:
+Double-click a node, or right-click it and choose **Edit Properties**, to open its **Properties** panel. It shows:
 
-- Its properties and template type
-- Connected nodes (neighbors) with relationship labels
-- Source citations from extracted documents
-- Edge count and relationship type distribution
+- Its label, template and properties, which you can change there
+- Its connected nodes, each with the relationship's label and direction
+- The source document it comes from
+
+The **Entities** and **Relationships** pages in the sidebar list everything in the graph, whether the canvas shows it or not. An entity's own page shows more, in four tabs:
+
+- **Details**: its type, properties and tags
+- **Connections**: the entities it is connected to, as a list you can sort by most connected, by relationship or by name
+- **Sources**: the citations from your documents
+- **Raw JSON**: the stored record
 
 ![Entity detail with properties, connections, and metadata](/img/screenshots/entity-detail.png)
 
-The connections panel shows directly connected nodes, sortable by edge count, label, or relationship type.
-
 ### Performance
 
-The graph canvas uses a bulk API endpoint (`/api/v1/graph/canvas`) to load all nodes, edges, and templates in a single request with minimal data — only the fields needed for rendering (no properties, embeddings, or timestamps). This keeps load times fast even for large graphs.
+The graph canvas uses a bulk API endpoint (`/api/v1/graph/canvas`) to load all nodes, edges, and templates in a single request with minimal data — only the fields needed for rendering (no embeddings or timestamps, and of the properties only the marks for what the extraction was unsure about). This keeps load times fast even for large graphs.
 
-For extremely large graphs, rendering is capped at **5,000 nodes** and **15,000 edges** to prevent browser memory issues. If your graph exceeds these limits, the canvas will show a truncated view. These limits are configurable in `settings.yaml` under `pagination.canvas_max_nodes` and `pagination.canvas_max_edges`.
+For extremely large graphs, rendering is capped at **5,000 nodes** and **15,000 edges** to prevent browser memory issues. If your graph exceeds these limits, the canvas shows part of the graph and says so; filter by source to see the rest. These limits are configurable in `settings.yaml` under `pagination.canvas_max_nodes` and `pagination.canvas_max_edges`.
 
 ### Source Filter
 
@@ -300,7 +323,7 @@ Batch operations are queued and processed in the background. Monitor progress th
 
 ## Graph Storage
 
-The knowledge graph is persisted in `app.db` alongside all other application data. Three patterns serve reads at different depths: 1-hop neighbor lookups go through indexed SQL on `graph_edges`; multi-hop algorithms (PageRank, shortest path, community detection, betweenness) load the graph into a [rustworkx](https://www.rustworkx.org/) compiled-Rust graph and run there; dashboard summaries read a precomputed snapshot row.
+The knowledge graph is persisted in `app.db` alongside all other application data. Three patterns serve reads at different depths: 1-hop neighbor lookups go through indexed SQL on `graph_edges`; multi-hop algorithms (PageRank, shortest path, community detection) load the graph into a [rustworkx](https://www.rustworkx.org/) compiled-Rust graph and run there; dashboard summaries read a precomputed snapshot row.
 
 | Component | Description |
 |-----------|-------------|
@@ -330,15 +353,15 @@ Entities extracted from one document can appear scattered across the graph — t
 | **Double-click** source group node | Toggle expand/collapse |
 | **Right-click** source group node | Context menu: Expand/Collapse, View Source Document |
 | **Right-click** canvas | Expand All / Collapse All Source Groups |
-| **Click** source group node | Properties panel shows source metadata |
+| **Click** source group node | Selects it; an open properties panel shows the source's details |
 | **Drag** source group node | All member entities move together |
 
 ### Collapsed vs Expanded
 
-**Collapsed (default):** Only the source group node is visible. Member entities with connections to other parts of the graph stay visible (they're "pulled out" of the group). Isolated entities are hidden.
+**Collapsed:** Only the source group node is visible. Every member entity is hidden, including those connected to other parts of the graph.
 
-**Expanded:** All member entities are visible with thin provenance lines connecting them to the source group node. Semantic edges between members are also visible.
+**Expanded (default):** All member entities are visible with thin provenance lines connecting them to the source group node. Semantic edges between members are also visible.
 
 ### Provenance on Entity Nodes
 
-When you click an entity that belongs to a source group, the properties panel shows an **"Extracted from"** section with the source image name. Clicking it selects the source group node in the graph.
+The properties panel of an entity that belongs to a source group has an **"Extracted from"** section with the source's name. Clicking it selects the source group node in the graph.

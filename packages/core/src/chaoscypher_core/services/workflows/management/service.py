@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_core.exceptions import AuthorizationError
 from chaoscypher_core.services.workflows.management.io import WorkflowPortabilityService
 from chaoscypher_core.utils.id import generate_id
 
@@ -247,7 +248,7 @@ class WorkflowService:
         return True
 
     def delete_workflow(self, workflow_id: str) -> bool:
-        """Delete workflow.
+        """Delete a workflow with its steps, run history and triggers.
 
         Args:
             workflow_id: Workflow ID
@@ -255,10 +256,16 @@ class WorkflowService:
         Returns:
             True if deleted, False if not found
 
+        Raises:
+            AuthorizationError: If it is a system workflow
+
         """
         workflow = self.storage.get_workflow(workflow_id)
         if not workflow:
             return False
+        if workflow.get("is_system"):
+            msg = "Cannot delete system workflows"
+            raise AuthorizationError(msg)
 
         workflow_name = workflow.get("name")
         self.storage.delete_workflow(workflow["id"])
@@ -417,94 +424,6 @@ class WorkflowService:
         count = self.storage.delete_workflow_steps(workflow_id)
         logger.info("workflow_steps_deleted", workflow_id=workflow_id, deleted_count=count)
         return count
-
-    # ========================================================================
-    # Workflow Statistics
-    # ========================================================================
-
-    def get_workflow_statistics(self, workflow_id: str) -> dict[str, Any] | None:
-        """Get workflow execution statistics.
-
-        Args:
-            workflow_id: Workflow ID
-
-        Returns:
-            Statistics dictionary or None
-
-        """
-        # Storage layer already returns dict - no conversion needed
-        return self.storage.get_workflow_statistics(workflow_id)
-
-    def update_workflow_statistics(
-        self,
-        workflow_id: str,
-        duration_ms: int,
-        status: str,
-    ) -> None:
-        """Update workflow statistics after execution.
-
-        Args:
-            workflow_id: Workflow ID
-            duration_ms: Execution duration in milliseconds
-            status: Execution status ('success', 'failed', 'cancelled')
-
-        """
-        now = datetime.now(UTC)
-        stats = self.storage.get_workflow_statistics(workflow_id)
-
-        if not stats:
-            # Create new stats dict
-            stats_dict = {
-                "workflow_id": workflow_id,
-                "total_executions": 0,
-                "successful_executions": 0,
-                "failed_executions": 0,
-                "cancelled_executions": 0,
-                "avg_duration_ms": 0,
-                "min_duration_ms": None,
-                "max_duration_ms": None,
-                "last_execution_at": None,
-                "last_success_at": None,
-                "last_failure_at": None,
-                "updated_at": now,
-            }
-            stats = self.storage.create_workflow_statistics(stats_dict)
-
-        # Build updates dict (storage returns dict, so use dict access)
-        total_executions = stats.get("total_executions", 0) + 1
-        successful = stats.get("successful_executions", 0)
-        failed = stats.get("failed_executions", 0)
-        cancelled = stats.get("cancelled_executions", 0)
-        min_dur = stats.get("min_duration_ms")
-        max_dur = stats.get("max_duration_ms")
-        avg_dur = stats.get("avg_duration_ms", 0)
-
-        updates: dict[str, Any] = {
-            "total_executions": total_executions,
-            "last_execution_at": now,
-            "updated_at": now,
-        }
-
-        if status == "success":
-            updates["successful_executions"] = successful + 1
-            updates["last_success_at"] = now
-        elif status == "failed":
-            updates["failed_executions"] = failed + 1
-            updates["last_failure_at"] = now
-        elif status == "cancelled":
-            updates["cancelled_executions"] = cancelled + 1
-
-        # Update duration stats
-        if min_dur is None or duration_ms < min_dur:
-            updates["min_duration_ms"] = duration_ms
-        if max_dur is None or duration_ms > max_dur:
-            updates["max_duration_ms"] = duration_ms
-
-        # Calculate average duration
-        total_duration = avg_dur * (total_executions - 1) + duration_ms
-        updates["avg_duration_ms"] = int(total_duration / total_executions)
-
-        self.storage.update_workflow_statistics(workflow_id, updates)
 
     # ========================================================================
     # Workflow Export/Import (Delegated to WorkflowPortabilityService)

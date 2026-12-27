@@ -4,20 +4,22 @@
 /**
  * Generic Selection State Hook
  *
- * Manages a set of selected item IDs with toggle, toggle-all,
- * clear, and membership-check operations. Uses Set internally
- * for O(1) lookups.
+ * Manages a set of selected item IDs with toggle, toggle-all, clear, and
+ * membership-check operations. A selection only ever holds rows that are on
+ * screen: the caller names them, and a ticked row that leaves (another page,
+ * another filter, deleted elsewhere) is dropped, so a bulk action can never
+ * reach a row the person cannot see.
  */
 
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback } from 'react';
 
 interface UseSelectionReturn<T extends string | number> {
-  /** Set of currently selected IDs */
+  /** The ticked rows, all of them on screen */
   selected: Set<T>;
   /** Toggle selection of a single item */
   toggle: (id: T) => void;
-  /** Toggle all items: selects all if not all selected, clears if all selected */
-  toggleAll: (ids: T[]) => void;
+  /** Tick every row on screen, or none when they all are */
+  toggleAll: () => void;
   /** Clear all selections */
   clear: () => void;
   /** Check if an item is selected */
@@ -29,77 +31,52 @@ interface UseSelectionReturn<T extends string | number> {
 /**
  * Hook for managing selection state in lists and tables
  *
- * Provides Set-based selection with efficient toggle operations.
- * The toggleAll function selects all provided IDs when not all
- * are currently selected, and clears selection when they all are.
- *
  * @typeParam T - The type of item IDs (string or number)
- * @returns Selection state and control functions
+ * @param onScreen - The IDs of the rows on screen that can be ticked
  *
  * @example
  * ```tsx
- * const selection = useSelection<string>();
+ * const selection = useSelection(rows.map(row => row.id));
  *
- * // Select-all checkbox
- * <Checkbox
- *   checked={selection.selectedCount === items.length && items.length > 0}
- *   indeterminate={selection.selectedCount > 0 && selection.selectedCount < items.length}
- *   onChange={() => selection.toggleAll(items.map(i => i.id))}
- * />
- *
- * // Per-row checkbox
- * {items.map(item => (
- *   <Checkbox
- *     key={item.id}
- *     checked={selection.isSelected(item.id)}
- *     onChange={() => selection.toggle(item.id)}
- *   />
- * ))}
- *
- * // Bulk action
- * <Button
- *   disabled={selection.selectedCount === 0}
- *   onClick={() => handleDelete([...selection.selected])}
- * >
+ * <Checkbox checked={selection.isSelected(row.id)} onChange={() => selection.toggle(row.id)} />
+ * <Button onClick={() => handleDelete([...selection.selected])}>
  *   Delete ({selection.selectedCount})
  * </Button>
  * ```
  */
-export function useSelection<T extends string | number = string>(): UseSelectionReturn<T> {
-  const [selected, setSelected] = useState<Set<T>>(new Set());
+export function useSelection<T extends string | number = string>(
+  onScreen: readonly T[],
+): UseSelectionReturn<T> {
+  const [ticked, setTicked] = useState<Set<T>>(new Set());
+
+  const visible = new Set(onScreen);
+  const kept = [...ticked].filter((id) => visible.has(id));
+  const selected = kept.length === ticked.size ? ticked : new Set(kept);
+  // Forget rows that left, so they do not come back ticked with their page.
+  if (selected !== ticked) setTicked(selected);
 
   const toggle = useCallback((id: T) => {
-    setSelected((prev) => {
+    setTicked((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
+      if (!next.delete(id)) next.add(id);
       return next;
     });
   }, []);
 
-  const toggleAll = useCallback((ids: T[]) => {
-    setSelected((prev) => {
-      const allSelected = ids.length > 0 && ids.every((id) => prev.has(id));
-      if (allSelected) {
-        return new Set();
-      }
-      return new Set(ids);
-    });
-  }, []);
+  const toggleAll = () => {
+    setTicked(selected.size === visible.size ? new Set() : visible);
+  };
 
   const clear = useCallback(() => {
-    setSelected(new Set());
+    setTicked(new Set());
   }, []);
 
-  const isSelected = useCallback(
-    (id: T) => selected.has(id),
-    [selected]
-  );
-
-  const selectedCount = useMemo(() => selected.size, [selected]);
-
-  return { selected, toggle, toggleAll, clear, isSelected, selectedCount };
+  return {
+    selected,
+    toggle,
+    toggleAll,
+    clear,
+    isSelected: (id) => selected.has(id),
+    selectedCount: selected.size,
+  };
 }

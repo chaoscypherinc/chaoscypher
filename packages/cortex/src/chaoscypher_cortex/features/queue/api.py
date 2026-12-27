@@ -47,6 +47,7 @@ from chaoscypher_cortex.shared.api.dependencies import (
 from chaoscypher_cortex.shared.api.responses import (
     AUTH_ERROR_RESPONSES,
     COMMON_ERROR_RESPONSES,
+    CONFLICT_RESPONSE,
     NOT_FOUND_RESPONSE,
     RATE_LIMIT_RESPONSE,
     SERVICE_UNAVAILABLE_RESPONSE,
@@ -82,8 +83,11 @@ async def queue_task(
     """Queue a new task.
 
     **Request Body:**
-    - `queue`: Queue name (e.g., "operations", "llm")
-    - `operation`: Operation name (e.g., "import_ccx", "chat_completion")
+    - `queue`: The queue that runs the operation ("operations" or "llm")
+    - `operation`: One of `export_graph`, `export_by_sources`,
+      `recalculate_quality_scores`, `regenerate_template_embeddings`,
+      `rebuild_search_indexes`, `cleanup_orphans`. Every other operation has its
+      own endpoint and is refused here.
     - `data`: Operation-specific data
     - `priority`: Task priority (0-100; omitted → `settings.priorities.background`, 50 by default)
     - `metadata`: Optional metadata for filtering
@@ -92,6 +96,7 @@ async def queue_task(
     - task_id: Unique identifier for tracking
 
     **Errors:**
+    - 400: Operation not allowed here, wrong queue for it, or another database named
     - 503: Queue service unavailable
     """
     return await queue_service.enqueue_task(
@@ -128,6 +133,9 @@ async def list_tasks(
     - Canonical ``{data, pagination}`` envelope plus ``total_in_queue``
       (active tasks across matched queues, used by the UI's
       "N tasks in queue" indicator).
+
+    **Errors:**
+    - 503: Queue service unavailable
     """
     page, page_size = pagination
     queue_list = queues.split(",") if queues else None
@@ -261,6 +269,7 @@ async def cancel_task(
         **COMMON_ERROR_RESPONSES,
         **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
+        **CONFLICT_RESPONSE,
         **RATE_LIMIT_RESPONSE,
         **SERVICE_UNAVAILABLE_RESPONSE,
     },
@@ -279,6 +288,7 @@ async def retry_task(
     **Errors:**
     - 400: Task is not in failed status
     - 404: Task not found
+    - 409: Another retry of the task came first
     - 503: Queue service unavailable
     """
     return await queue_service.retry_task(task_id)
@@ -418,6 +428,7 @@ async def get_queue_stats(
     - Queue statistics (queued, running, completed, failed)
 
     **Errors:**
+    - 404: No such queue
     - 503: Queue service unavailable
     """
     return QueueStatsByName(**await queue_service.get_queue_stats(queue_name))
@@ -437,13 +448,15 @@ async def get_health(
 ) -> QueueHealthResponse:
     """Get queue system health status.
 
+    Asks Valkey each time, for at most two seconds. Always 200: read ``status``.
+
     **Returns:**
     - Health status (healthy/unavailable)
     - Connection status
     - System type (valkey)
     - Worker configuration note
     """
-    return queue_service.get_health()
+    return await queue_service.get_health()
 
 
 @router.post(
@@ -474,6 +487,7 @@ async def reconcile_queue_endpoint(
     - `recovered_orphans`: count of IDs with no backing hash removed
     - `recovered_crashed`: count of abandoned tasks requeued
     - `failed_unrecoverable`: count of abandoned tasks marked failed
+    - `recovered_stranded`: count of lost queued tasks put back in the queue
 
     **Admin-only.**
 

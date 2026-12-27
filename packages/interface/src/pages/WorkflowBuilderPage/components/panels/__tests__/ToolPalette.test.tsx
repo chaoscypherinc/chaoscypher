@@ -6,8 +6,7 @@
  *
  * Pins the palette's behaviour across the TanStack Query migration: it loads
  * system tools and groups them into category accordions, filters by the search
- * box, and on load failure falls back to the bundled sample tools while showing
- * a warning. Mocks at the apiClient layer so the real service modules and query
+ * box, and on load failure says so and offers another try. Mocks at the apiClient layer so the real service modules and query
  * hooks run unchanged.
  */
 
@@ -73,16 +72,24 @@ describe('ToolPalette', () => {
     });
   });
 
-  it('falls back to sample tools and warns on load failure', async () => {
+  it('offers no tools but another try when they cannot be loaded', async () => {
+    let fails = true;
     mockedApiClient.get.mockImplementation((url: string) => {
-      if (url === '/tools/system') return Promise.reject(new Error('boom'));
-      return Promise.resolve({ data: {} });
+      if (url !== '/tools/system') return Promise.resolve({ data: {} });
+      return fails ? Promise.reject(new Error('boom')) : Promise.resolve({ data: [AI_TOOL] });
     });
     renderPalette();
 
-    // Warning alert surfaces.
-    expect(await screen.findByText('Failed to load tools')).toBeTruthy();
-    // Sample data still renders the AI Tools category.
+    expect(await screen.findByText(/Could not load tools: boom/)).toBeTruthy();
+    expect(screen.queryByText('AI Tools')).toBeNull();
+    expect(screen.queryByText('No tools available.')).toBeNull();
+    // The triggers come from the page, not the server.
+    expect(screen.getByText('Triggers')).toBeTruthy();
+
+    fails = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+
     expect(await screen.findByText('AI Tools')).toBeTruthy();
+    expect(screen.queryByText(/Could not load tools/)).toBeNull();
   });
 });

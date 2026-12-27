@@ -482,3 +482,76 @@ def test_no_result_has_a_uuid_or_a_brace() -> None:
     assert not re.search(r"[0-9a-f]{32}", text), text
     assert "{" not in text and "}" not in text, text
     assert text.isascii(), text
+
+
+# ---------------------------------------------------------------------------
+# small answers
+# ---------------------------------------------------------------------------
+
+
+def _three_chats_and_passages(budget: int, **over: Any) -> str:
+    prov = FakeProv(
+        {
+            **{
+                f"c{i}": Provenance("memory", "alice", None, date(2026, 10, i + 1), None, None)
+                for i in range(3)
+            },
+            **{f"d{i}": Provenance("doc", None, "Manual", None, None, None) for i in range(3)},
+        }
+    )
+    chats = _result(
+        [_chunk(f"c{i}", f"I left the spare key number {i} at home.") for i in range(3)]
+    )
+    manual = _result([_chunk(f"d{i}", "Hold the button for a while. " * 20) for i in range(3)])
+    return _recall(chats, prov, manual, budget=budget, **over)
+
+
+@pytest.mark.parametrize("budget", [300, 400, 600, 800])
+def test_the_passages_never_take_more_than_half_a_small_answer(budget: int) -> None:
+    text = _three_chats_and_passages(budget)
+    assert len(text) <= budget
+    at = text.find("Passages:")
+    passages = text[at:].split("\n(")[0] if at >= 0 else ""
+    assert len(passages) <= budget // 2
+    assert "spare key number 0 at home." in text
+
+
+def test_at_the_shipped_size_the_passages_stay_whole() -> None:
+    text = _three_chats_and_passages(6000)
+    assert text.count("[doc Manual]") == 3 and "more" not in text
+
+
+def test_passages_alone_may_fill_the_answer() -> None:
+    prov = FakeProv(
+        {f"d{i}": Provenance("doc", None, "Manual", None, None, None) for i in range(3)}
+    )
+    manual = _result([_chunk(f"d{i}", "Hold the button for a while. " * 20) for i in range(3)])
+    assert _recall(_result([]), prov, manual, budget=1200).count("[doc Manual]") == 3
+
+
+@pytest.mark.parametrize("budget", range(82, 400, 7))  # the setting starts at 200
+def test_a_small_answer_shows_no_scrap_of_a_chat_and_counts_memories(budget: int) -> None:
+    text = _three_chats_and_passages(budget)
+    assert len(text) <= budget
+    shown = [line for line in text.splitlines() if line.startswith("  User: I left")]
+    assert all(len(line.strip()) >= 20 for line in shown)
+    heads = text.count("[alice 2026-10-0")
+    assert heads == len(shown)  # a head never stands without its chat
+    if heads < 3:
+        assert f"({3 - heads} more, ask with more=true)" in text
+
+
+@pytest.mark.parametrize("name", [100, 150, 170, 180, 300])
+def test_an_answer_is_never_the_count_alone(name: int) -> None:
+    """The smallest answer the settings allow, and a speaker's name that takes all of it."""
+    prov = FakeProv(
+        {
+            f"c{i}": Provenance("memory", "a" * name, None, date(2026, 10, i + 1), None, None)
+            for i in range(2)
+        }
+    )
+    chats = _result([_chunk(f"c{i}", "I left the spare key at home. " * 20) for i in range(2)])
+    text = _recall(chats, prov, budget=200)
+    assert len(text) <= 200
+    first, tail = text.splitlines()[0], text.splitlines()[-1]
+    assert first.startswith("[aaa") and tail == "(1 more, ask with more=true)"

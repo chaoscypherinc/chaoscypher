@@ -30,9 +30,8 @@ async def test_zero_chunk_after_non_empty_input_raises(
     adapter = MagicMock()
     engine_settings = MagicMock()
     settings = MagicMock()
-    # Pin data_dir to tmp_path so the incidental persist_original_text
-    # write lands inside the pytest-managed tmp tree rather than
-    # stringifying the MagicMock into a CWD directory (issue #249).
+    # Pin data_dir to tmp_path: a MagicMock in a path would name a
+    # directory in the current folder (issue #249).
     engine_settings.paths.data_dir = str(tmp_path)
     settings.data_dir = str(tmp_path)
 

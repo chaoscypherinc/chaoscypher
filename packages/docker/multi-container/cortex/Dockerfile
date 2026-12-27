@@ -1,4 +1,6 @@
 # Chaos Cypher Cortex - Full-featured backend API
+FROM ghcr.io/astral-sh/uv:0.12.21@sha256:a7aed3216253ee804de3e2d8afa5073baa1a177335345d43845cd4165e43b711 AS uv
+
 FROM python:3.14.10-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS wheels-builder
 
 ENV PIP_ROOT_USER_ACTION=ignore \
@@ -6,16 +8,21 @@ ENV PIP_ROOT_USER_ACTION=ignore \
 
 WORKDIR /build
 
+# uv reads the lock, pip installs from it. Every workspace member's pyproject.toml is
+# needed to read the lock, also those of packages this image does not contain.
+COPY --from=uv /uv /usr/local/bin/uv
+COPY packages/docker/config/install-locked.sh /usr/local/bin/install-locked.sh
+COPY pyproject.toml uv.lock /build/
 COPY packages/core/pyproject.toml   /build/packages/core/pyproject.toml
 COPY packages/cortex/pyproject.toml /build/packages/cortex/pyproject.toml
+COPY packages/neuron/pyproject.toml /build/packages/neuron/pyproject.toml
+COPY packages/cli/pyproject.toml    /build/packages/cli/pyproject.toml
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip build
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --prefix=/install --ignore-installed \
-        --index-url https://download.pytorch.org/whl/cpu \
-        torch==2.10.0
+    install-locked.sh /install chaoscypher-core chaoscypher-cortex
 
 COPY packages/core/README.md   /build/packages/core/README.md
 COPY packages/core/src         /build/packages/core/src
@@ -26,12 +33,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python -m build --wheel --outdir /wheels /build/packages/core && \
     python -m build --wheel --outdir /wheels /build/packages/cortex
 
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --prefix=/install --ignore-installed \
-        --find-links=/wheels \
-        --extra-index-url https://download.pytorch.org/whl/cpu \
-        /wheels/chaoscypher_core-*.whl \
-        /wheels/chaoscypher_cortex-*.whl
+# --no-deps: everything they need came from the lock above.
+RUN pip install --prefix=/install --ignore-installed --no-deps /wheels/*.whl
 
 FROM python:3.14.10-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 

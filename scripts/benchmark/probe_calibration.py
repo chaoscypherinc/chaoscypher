@@ -10,18 +10,33 @@ Prints each probe's pass rate over the models that ran it and whether that
 rate sits in its tier's calibration band (easy >= 90%, medium 50-80%,
 hard 10-50%). Section H is the production-shaped tier, so every probe in it
 is judged against the hard band regardless of the legacy tier in its id.
+
+Rows that are not one measurement (another probe scorer, prompt or fixture;
+``results.probe_comparability_findings``) are refused: a pass rate pooled
+over them is a rate of nothing.
 """
 
 import json
 import sys
 from collections import defaultdict
+from pathlib import Path
+
+from chaoscypher_core.benchmark.results import load_results, probe_comparability_findings
 
 
 BANDS = {"easy": (0.90, 1.01), "medium": (0.50, 0.80), "hard": (0.10, 0.50)}
 
 
 def main() -> None:
-    """Print the calibration table for one results file."""
+    """Print the calibration table for one results file.
+
+    Raises:
+        SystemExit: When the file's probe rows are not one measurement.
+    """
+    findings = probe_comparability_findings(load_results(Path(sys.argv[1])))
+    if findings:
+        msg = f"probe rows are not one measurement, no pass rate: {'; '.join(findings)}"
+        raise SystemExit(msg)
     with open(sys.argv[1], encoding="utf-8") as fh:
         payload = json.load(fh)
     section = sys.argv[2] if len(sys.argv) > 2 else None
@@ -48,7 +63,7 @@ def main() -> None:
         tier = pid.split("-")[1]
         k = sum(passed[pid].values())
         rate = k / n
-        lo, hi = BANDS["hard"] if pid.endswith("-carrier") else BANDS[tier]
+        lo, hi = BANDS["hard"] if "-carrier" in pid else BANDS[tier]
         tag = "in band" if lo <= rate < hi else ("too easy" if rate >= hi else "too hard")
         if tag != "in band":
             off_band.append(f"{pid} ({tag}, {rate:.0%})")

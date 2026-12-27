@@ -1,7 +1,7 @@
 # Copyright (C) 2024-2026 Chaos Cypher, Inc.
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Self-signed TLS certificate generation.
+"""TLS certificates: a self-signed one, and the check of one supplied.
 
 Generates RSA 4096-bit certificates with SAN for localhost and optional hostnames.
 """
@@ -13,10 +13,12 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.utils.secure_write import atomic_secret_write
 
 
@@ -24,7 +26,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _write_private_key(key_path: Path, data: bytes) -> None:
+def write_certificate(cert_path: Path, data: bytes) -> None:
+    """Write the certificate atomically, so nginx never reads half of one."""
+    atomic_secret_write(cert_path, data, prefix=".server_crt_")
+
+
+def write_private_key(key_path: Path, data: bytes) -> None:
     """Write the private key atomically with owner-only permissions.
 
     Thin wrapper over the shared ``atomic_secret_write`` helper (this
@@ -32,6 +39,42 @@ def _write_private_key(key_path: Path, data: bytes) -> None:
     callers read domain language.
     """
     atomic_secret_write(key_path, data, prefix=".server_key_")
+
+
+def check_certificate_pair(cert_pem: bytes, key_pem: bytes) -> None:
+    """Refuse a certificate and key that no server could use together.
+
+    Args:
+        cert_pem: PEM certificate, followed by its chain if there is one.
+        key_pem: PEM private key, without a passphrase.
+
+    Raises:
+        ValidationError: Either cannot be read, the certificate has expired or is not
+            valid yet, or the key is another certificate's.
+    """
+    encoding = serialization.Encoding.DER
+    public = serialization.PublicFormat.SubjectPublicKeyInfo
+    try:
+        certificate = x509.load_pem_x509_certificates(cert_pem)[0]
+        certified = certificate.public_key().public_bytes(encoding, public)
+    except (ValueError, UnsupportedAlgorithm) as exc:
+        msg = "The certificate file is not a PEM certificate"
+        raise ValidationError(msg, field="cert_file") from exc
+    now = datetime.now(UTC)
+    if certificate.not_valid_after_utc < now:
+        msg = f"The certificate expired on {certificate.not_valid_after_utc:%Y-%m-%d}"
+        raise ValidationError(msg, field="cert_file")
+    if certificate.not_valid_before_utc > now:
+        msg = f"The certificate is not valid before {certificate.not_valid_before_utc:%Y-%m-%d}"
+        raise ValidationError(msg, field="cert_file")
+    try:
+        key = serialization.load_pem_private_key(key_pem, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        msg = "The key file is not a PEM private key without a passphrase"
+        raise ValidationError(msg, field="key_file") from exc
+    if key.public_key().public_bytes(encoding, public) != certified:
+        msg = "The key does not belong to the certificate"
+        raise ValidationError(msg, field="key_file")
 
 
 def generate_self_signed_cert(
@@ -82,8 +125,8 @@ def generate_self_signed_cert(
     cert_path.parent.mkdir(parents=True, exist_ok=True)
     key_path.parent.mkdir(parents=True, exist_ok=True)
 
-    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    _write_private_key(
+    write_certificate(cert_path, cert.public_bytes(serialization.Encoding.PEM))
+    write_private_key(
         key_path,
         key.private_bytes(
             encoding=serialization.Encoding.PEM,

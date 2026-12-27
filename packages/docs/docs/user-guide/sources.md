@@ -6,16 +6,13 @@ description: Upload and manage document sources in Chaos Cypher — PDFs, web pa
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 
 # Sources
 
 Sources are the foundation of Chaos Cypher. A source is any document — PDF, Word file, web page, image, audio, or video — that you import into the system for indexing, search, and knowledge extraction.
 
-:::note[API port]
-
-The `curl` examples on this page use `http://localhost:8080`, which is the API port for the multi-container development stack. The all-in-one container (the primary install) serves the API on port **80** instead — use `http://localhost/api/v1/...` there.
-
-:::
+<CallingTheApi />
 
 ## Uploading Sources
 
@@ -57,7 +54,7 @@ print(f"Created {len(result.nodes)} nodes, {len(result.edges)} edges")
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/sources \
+curl -X POST http://localhost/api/v1/sources \
   -F "file=@document.pdf"
 ```
 
@@ -106,7 +103,7 @@ for f in files:
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/sources/batch \
+curl -X POST http://localhost/api/v1/sources/batch \
   -F "files=@doc1.pdf" \
   -F "files=@doc2.pdf" \
   -F "files=@doc3.txt"
@@ -150,7 +147,7 @@ print(f"Created {len(result.nodes)} nodes")
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/sources/url \
+curl -X POST http://localhost/api/v1/sources/url \
   -H "Content-Type: application/json" \
   -d '{"url": "https://example.com/article"}'
 ```
@@ -159,7 +156,7 @@ curl -X POST http://localhost:8080/api/v1/sources/url \
 </Tabs>
 
 
-The system fetches the page, extracts clean text content, and processes it like any other source. URLs must be HTTP/HTTPS and the extracted content must be at least 50 characters.
+The system fetches the page, extracts clean text content, and processes it like any other source. URLs must be HTTP/HTTPS, and a web page must hold at least 50 characters of text. A text, Markdown, CSV, XML or JSON file may be shorter, but not empty.
 
 To import every page of a documentation site at once, see [Import a Docs Site](site-import.md).
 
@@ -178,6 +175,12 @@ To import every page of a documentation site at once, see [Import a Docs Site](s
 | **Archives** | ZIP, TAR.GZ / TGZ (files extracted and processed individually) |
 
 The complete list of extensions each loader accepts is in [Loaders](loaders.md).
+
+:::note[Some formats need the CLI or a setting]
+
+The web upload and URL imports do not take audio, video, TIFF, BMP, XHTML, reStructuredText or `.xlsm` files by default, and the file picker leaves them out. Add them with `chaoscypher source add`, or put their media type (for example `audio/mpeg`) in `batching.upload_content_type_allowlist` in `settings.yaml`. That setting replaces the default list, so keep the types you still want.
+
+:::
 
 :::info[File size limit]
 
@@ -294,7 +297,7 @@ Automatically runs after extraction. Imports extracted entities and relationship
 | Create graph nodes | One node per entity |
 | Create graph edges | One edge per relationship |
 | Create templates | Node type templates for the graph |
-| Link to source | Document node with provenance |
+| Link to source | A citation from each entity and relationship to the text it comes from |
 
 ### Status Flow
 
@@ -401,17 +404,17 @@ See [`source tag`](../reference/cli/sources.md#source-tag) for every option.
 
 ```bash
 # Upload with tags (repeat the form field) and a summary
-curl -X POST http://localhost:8080/api/v1/sources \
+curl -X POST http://localhost/api/v1/sources \
   -F "file=@report.pdf" -F "tags=research" -F "tags=project:alpha" \
   -F "summary=Quarterly research report."
 
 # Add and remove tags by name
-curl -X PATCH http://localhost:8080/api/v1/sources/{source_id}/tags \
+curl -X PATCH http://localhost/api/v1/sources/{source_id}/tags \
   -H "Content-Type: application/json" \
   -d '{"add": ["q3"], "remove": ["draft"]}'
 
 # List the sources carrying both tags
-curl "http://localhost:8080/api/v1/sources?tags=research&tags=project:alpha&match=all"
+curl "http://localhost/api/v1/sources?tags=research&tags=project:alpha&match=all"
 ```
 
 See [Sources API — tags](../reference/api/sources.md#edit-a-sources-tags-by-name).
@@ -456,7 +459,7 @@ Uncheck **Content Filtering** in the upload dialog.
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/sources \
+curl -X POST http://localhost/api/v1/sources \
   -F "file=@document.pdf" \
   -F "content_filtering=false"
 ```
@@ -479,18 +482,18 @@ Uploaded content is normalized to fix common issues:
 - Whitespace normalization (consistent line breaks, trimmed excess)
 - OCR artifact cleanup
 
-Normalization defaults off for `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson`, `.xml`. You can override per-upload.
+Normalization defaults off for `.csv`, `.tsv`, `.json`, `.jsonl` and `.ndjson`. You can override per-upload.
 
 To override the default for a specific file:
 
 ```bash
 # Force normalization on for a CSV
-curl -X POST http://localhost:8080/api/v1/sources \
+curl -X POST http://localhost/api/v1/sources \
   -F "file=@data.csv" \
   -F "enable_normalization=true"
 
 # Force normalization off for a PDF
-curl -X POST http://localhost:8080/api/v1/sources \
+curl -X POST http://localhost/api/v1/sources \
   -F "file=@report.pdf" \
   -F "enable_normalization=false"
 ```
@@ -528,7 +531,7 @@ Source enable/disable is managed via the API or Web UI.
 
 
 ```bash
-curl -X PATCH http://localhost:8080/api/v1/sources/{source_id} \
+curl -X PATCH http://localhost/api/v1/sources/{source_id} \
   -H "Content-Type: application/json" \
   -d '{"enabled": false}'
 ```
@@ -545,19 +548,19 @@ An entity that two sources both mention can be merged into one node in the knowl
 
 Deleting a source permanently removes:
 
-- The source file record
+- The source record, the uploaded file and the page images made from it
 - All document chunks and embeddings
 - Associated citations
 - Extraction job data
 - The entities and relationships only this source mentions
 
-Content another source also mentions is kept. An entity or relationship merged from several sources stays in the graph and is rebuilt from the sources that remain: its name, aliases and description become what those sources say, with nothing left from the deleted one. Re-committing or re-extracting a source works the same way: its previous contribution is taken out, other sources' content stays, and the new commit merges back in.
+Content another source also mentions is kept. An entity or relationship merged from several sources stays in the graph and is rebuilt from the sources that remain: its name, aliases and description become what those sources say, with nothing left from the deleted one. What you [corrected by hand](knowledge-graph.md#correcting-by-hand) stays as you set it. Re-committing or re-extracting a source works the same way: its previous contribution is taken out, other sources' content stays, and the new commit merges back in.
 
 <Tabs>
 <TabItem value="web-ui" label="Web UI">
 
 
-Click the delete button on a source and confirm the deletion.
+Choose **Delete** in the source's action menu and confirm.
 
 </TabItem>
 <TabItem value="cli" label="CLI">
@@ -576,7 +579,7 @@ chaoscypher source delete SOURCE_ID --force
 
 
 ```bash
-curl -X DELETE http://localhost:8080/api/v1/sources/{source_id}
+curl -X DELETE http://localhost/api/v1/sources/{source_id}
 ```
 
 </TabItem>
@@ -626,7 +629,7 @@ chaoscypher source get SOURCE_ID
 
 
 ```bash
-curl http://localhost:8080/api/v1/sources/{source_id}
+curl http://localhost/api/v1/sources/{source_id}
 ```
 
 </TabItem>

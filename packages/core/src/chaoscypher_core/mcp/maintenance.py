@@ -29,6 +29,7 @@ from mcp.types import TextContent, Tool
 from chaoscypher_core.database.engine import get_db_path
 from chaoscypher_core.database.migrations.runner import pending_revisions
 from chaoscypher_core.database.migrations.state import (
+    PUT_BACK_MESSAGE,
     describe_apply_failure,
     get_upgrade_state,
 )
@@ -75,6 +76,7 @@ def _handle_upgrade_status(database_name: str) -> dict[str, Any]:
             for migration in pending.blocked_on
         ],
         "message": pending.message,
+        "put_back": pending.put_back,
         "last_backup": pending.last_backup,
         "last_applied": state.last_applied,
     }
@@ -87,6 +89,8 @@ def _handle_apply_upgrade(database_name: str, *, confirm_destructive: bool) -> d
     human path), so the gate is enforced HERE before we call it. A held
     migration (its preview lists changes to the data) asks first, listing every
     change, as a destructive one does; ``confirm_destructive=true`` confirms both.
+    So does a database a person put back to before the upgrade (``put_back``): going
+    on again is that person's choice, not an agent's.
     A preview that fails is listed as a line and still asks. The previews are read
     here, outside the upgrade lock ``UpgradeService.apply`` takes, so another
     process may apply in between; the apply then finds nothing pending.
@@ -103,6 +107,16 @@ def _handle_apply_upgrade(database_name: str, *, confirm_destructive: bool) -> d
             "message": (
                 "No pending migrations — the database is already up to date. "
                 "Reconnect the MCP server to use the knowledge-graph tools."
+            ),
+        }
+
+    if get_upgrade_state(db_path).put_back and not confirm_destructive:
+        return {
+            "success": False,
+            "error_code": "CONFIRM_REQUIRED",
+            "error": (
+                f"{PUT_BACK_MESSAGE} Ask the person which one they want. To upgrade, "
+                "re-call apply_upgrade with confirm_destructive=true."
             ),
         }
 

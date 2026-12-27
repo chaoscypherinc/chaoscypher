@@ -89,3 +89,96 @@ async def test_stop_cancels_running_event_loop_task() -> None:
     await ex.stop()
     assert ex.is_running is False
     assert ex._process_task is None
+
+
+def _recording(handled: list[str]) -> TriggerExecutor:
+    """An executor whose triggers are looked up (and found empty) one event at a time."""
+    ex = _bare_executor()
+    ex._event_queue_timeout = 0.01
+    ex.trigger_service.list_triggers.side_effect = lambda event_source, enabled: (
+        handled.append(event_source) or []
+    )
+    return ex
+
+
+async def _until(count: int, handled: list[str]) -> None:
+    async with asyncio.timeout(5):
+        while len(handled) < count:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_dispatcher_hands_its_events_on() -> None:
+    """A settings save replaced it, and what waited in its queue was gone."""
+    handled: list[str] = []
+    old, new = _recording([]), _recording(handled)
+    old.publish_event_sync("waits", {})
+
+    new.take_over(old)
+    old.publish_event_sync("from a task that still runs", {})
+    await new.start()
+    await _until(2, handled)
+    await new.stop()
+
+    assert handled == ["waits", "from a task that still runs"]
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_dispatcher_ends_the_event_it_is_on() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    ended: list[str] = []
+    old, new = _bare_executor(), _bare_executor()
+
+    async def slow(event: dict[str, str]) -> None:
+        entered.set()
+        await release.wait()
+        ended.append(event["source"])
+
+    old._handle_event = slow  # type: ignore[method-assign,assignment]
+    await old.start()
+    old.publish_event_sync("slow", {})
+    await entered.wait()
+
+    new.take_over(old)
+    await new.start()
+    loop = old._process_task
+    assert loop is not None and not loop.done()
+    release.set()
+    await asyncio.wait_for(loop, 5)
+    await new.stop()
+
+    assert ended == ["slow"]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_also_stops_the_event_a_replaced_dispatcher_is_on() -> None:
+    old, new = _bare_executor(), _bare_executor()
+    entered = asyncio.Event()
+
+    async def endless(event: dict[str, str]) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    old._handle_event = endless  # type: ignore[method-assign,assignment]
+    await old.start()
+    old.publish_event_sync("x", {})
+    await entered.wait()
+    new.take_over(old)
+    await new.start()
+    await asyncio.wait_for(new.stop(), 5)
+
+    assert old._process_task is not None and old._process_task.done()
+
+
+@pytest.mark.asyncio
+async def test_finish_handles_what_waits_and_then_stops() -> None:
+    handled: list[str] = []
+    ex = _recording(handled)
+    await ex.start()
+    for name in ("a", "b", "c"):
+        ex.publish_event_sync(name, {})
+    await asyncio.wait_for(ex.finish(), 5)
+
+    assert handled == ["a", "b", "c"]
+    assert not ex.is_running
+    assert ex._process_task is None

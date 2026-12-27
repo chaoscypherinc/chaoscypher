@@ -19,6 +19,7 @@
  */
 
 import {
+  keepPreviousData,
   useInfiniteQuery,
   useMutation,
   useQuery,
@@ -27,12 +28,14 @@ import {
 
 import { nodeApi } from './nodes';
 import { apiClient } from './client';
+import { saveEdits, type Edits } from './edits';
 import type {
   Node,
   Citation,
   CitationListResponse,
   ConnectedNode,
   ConnectionsResponse,
+  EdgeEndpoint,
 } from '../../types';
 
 const NODES_QUERY_KEY = ['nodes'] as const;
@@ -61,11 +64,46 @@ export function useNode(nodeId: string | null | undefined) {
   });
 }
 
+const NODE_SEARCH_SIZE = 20;
+
+/**
+ * The first entities whose name contains `text` (any, for ''), and how many
+ * there are in all. For picking one: never loads every entity.
+ */
+export function useNodeSearch(text: string) {
+  return useQuery<{ nodes: EdgeEndpoint[]; total: number }>({
+    queryKey: [...NODES_QUERY_KEY, 'search', text],
+    queryFn: async () => {
+      const response = await nodeApi.listPaginated(1, NODE_SEARCH_SIZE, {
+        minimal: true,
+        search: text,
+      });
+      return {
+        nodes: (response.data ?? []).map(({ id, label, template_id }) => ({
+          id,
+          label: label || id,
+          template_id,
+        })),
+        total: response.pagination?.total ?? 0,
+      };
+    },
+    placeholderData: keepPreviousData,
+    staleTime: 0,
+  });
+}
+
+interface NodeEdits extends Edits {
+  position?: { x: number; y: number };
+}
+
+/** Save a person's edits to a node ({@link saveEdits}) and refresh every cached copy of it. */
 export function useUpdateNode() {
   const qc = useQueryClient();
-  return useMutation<Node, Error, { id: string; updates: Partial<Node> }>({
-    mutationFn: ({ id, updates }) => nodeApi.update(id, updates),
+  return useMutation<Node, Error, { id: string; edits: NodeEdits }>({
+    mutationFn: ({ id, edits }) => saveEdits<Node, NodeEdits>(nodeApi, id, edits),
     onSuccess: (data) => {
+      // Shown at once: an editor opened before the refetch must not start from the old item.
+      qc.setQueryData<Node>(nodeQueryKey(data.id), (old) => old && { ...old, ...data });
       void qc.invalidateQueries({ queryKey: nodeQueryKey(data.id) });
       void qc.invalidateQueries({ queryKey: NODES_QUERY_KEY });
     },
@@ -82,12 +120,14 @@ export function useDeleteNode() {
   });
 }
 
-interface NodeConnectionsPage {
-  items: ConnectedNode[];
+interface NodeItemsPage<T> {
+  items: T[];
   total: number;
   hasNext: boolean;
   page: number;
 }
+
+const nextPage = (last: NodeItemsPage<unknown>) => (last.hasNext ? last.page + 1 : undefined);
 
 /**
  * Infinite, sortable list of a node's connected entities. The Connections tab
@@ -98,7 +138,7 @@ export function useNodeConnections(
   nodeId: string | null | undefined,
   sortBy: string,
 ) {
-  return useInfiniteQuery<NodeConnectionsPage>({
+  return useInfiniteQuery<NodeItemsPage<ConnectedNode>>({
     queryKey: nodeId
       ? nodeConnectionsQueryKey(nodeId, sortBy)
       : ['node', 'none', 'connections', sortBy],
@@ -117,25 +157,33 @@ export function useNodeConnections(
       };
     },
     initialPageParam: 1,
-    getNextPageParam: (lastPage) => (lastPage.hasNext ? lastPage.page + 1 : undefined),
+    getNextPageParam: nextPage,
     enabled: nodeId != null,
   });
 }
 
 /**
- * A node's source citations. Disabled by default (`enabled` flag) so the
+ * A node's source citations, a page at a time (`fetchNextPage`). Disabled by default (`enabled` flag) so the
  * detail page can defer the fetch until the Sources tab is opened.
  */
 export function useNodeCitations(
   nodeId: string | null | undefined,
   enabled: boolean,
 ) {
-  return useQuery<{ items: Citation[]; total: number }>({
+  return useInfiniteQuery<NodeItemsPage<Citation>>({
     queryKey: nodeId ? nodeCitationsQueryKey(nodeId) : ['node', 'none', 'citations'],
-    queryFn: async () => {
-      const response: CitationListResponse = await nodeApi.getCitations(nodeId as string);
-      return { items: response.data, total: response.pagination.total };
+    queryFn: async ({ pageParam }) => {
+      const page = pageParam as number;
+      const response: CitationListResponse = await nodeApi.getCitations(nodeId as string, page);
+      return {
+        items: response.data,
+        total: response.pagination.total,
+        hasNext: response.pagination.has_next,
+        page,
+      };
     },
+    initialPageParam: 1,
+    getNextPageParam: nextPage,
     enabled: nodeId != null && enabled,
   });
 }

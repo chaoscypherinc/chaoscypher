@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from chaoscypher_core.adapters.sqlite.models import GraphEdge
 from chaoscypher_core.adapters.sqlite.session import get_session
 from chaoscypher_core.database.migrations.runner import upgrade_to_head
-from chaoscypher_core.exceptions import NotFoundError, ValidationError
+from chaoscypher_core.exceptions import DatabaseReplacedError, NotFoundError, ValidationError
 from chaoscypher_core.repo_factories import get_graph_repository
 from chaoscypher_core.services.workflows.tools.engine.executor import ToolExecutorService
 from chaoscypher_core.services.workflows.tools.engine.handlers.decorators import tool_handler
@@ -59,6 +59,7 @@ ERRORS: list[tuple[BaseException, str]] = [
         ),
         "DATABASE_BUSY",
     ),
+    (DatabaseReplacedError(), "DATABASE_REPLACED"),
     (_integrity("FOREIGN KEY constraint failed"), "MISSING_REFERENCE"),
     (_integrity("UNIQUE constraint failed: graph_nodes.id"), "DUPLICATE"),
     (ValidationError(MEMORY_TEXT, field="label"), "INVALID_INPUT"),

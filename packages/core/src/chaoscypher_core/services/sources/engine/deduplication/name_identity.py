@@ -1399,7 +1399,7 @@ def with_pipeline_flag(
 
 
 ORPHAN_KEY = "orphan"
-"""Stored node property: the entity had no relationship when its source was committed.
+"""Stored node property: the entity had no relationship when its source was committed, and has none.
 
 ``True`` on a committed node the commit kept although no edge touched it
 (keep, flag, never delete, 2026-10-07): it carries evidence
@@ -1407,8 +1407,10 @@ ORPHAN_KEY = "orphan"
 consumers decide; until then the commit's orphan filter deleted it, description
 and all ("Márya Lvóvna Karágina", Julie's mother, on the v4b generic arm).
 Written by the commit (``commit.service.flag_orphan_entities``), which also
-clears a stale ``True`` from an entity that has an edge; an extracted
-``orphan`` property of any other value is the text's and is left alone. A
+clears a stale ``True`` from an entity that has an edge. The graph repository
+takes it off both ends of every edge written later, whoever writes it
+(``MembershipOperationsMixin._connect``); deleting an edge does not put it back.
+An extracted ``orphan`` property of any other value is the text's and is left alone. A
 resolver merge keeps it only when every merged node carried it
 (``EntityProcessor._merge_properties``): the edges of each move onto the kept
 node."""
@@ -1476,7 +1478,7 @@ One key for both, read through :func:`pipeline_flag` like every flag.
   description (``entity_cleaner.carries_evidence``), kept instead of dropped
   with the reason beside it (:data:`EVIDENCE_REASON_KEY`); one carrying
   nothing is still dropped. It ranks doubtful (:attr:`NodeStanding.doubtful`)
-  and sits in the canvas's "Unresolved" region; a merge keeps it only when
+  and sits under the canvas's "Unresolved" hub; a merge keeps it only when
   every merged mention carried it (a mention its sentence names evidences
   the entity)."""
 
@@ -1579,7 +1581,7 @@ PIPELINE_FLAG_KEYS: tuple[str, ...] = (
 )
 """Every stored node property the pipeline writes as a flag (``True`` exactly), in display order.
 
-What the graph canvas projects for its "Unresolved" region (cortex
+What the graph canvas projects for its "Unresolved" hub (cortex
 ``GraphService.get_canvas_data``); the interface reads them through one
 table (``packages/interface/src/utils/nodeFlags.ts``, ``NODE_FLAGS``), which
 lists the same keys (a cortex test pins the two). A new flag joins both lists."""
@@ -1609,12 +1611,8 @@ PIPELINE_WRITTEN_KEYS: frozenset[str] = frozenset(
 """The entity properties the pipeline's flags write (each flag and the companions beside it): none
 of them is something the text says of the entity (``entity_cleaner.kept_as_reference``)."""
 
-UNANIMOUS_FLAG_KEYS: tuple[str, ...] = (
-    ORPHAN_KEY,
-    LOW_PLAUSIBILITY_KEY,
-    UNPLACED_TYPE_KEY,
-    UNEVIDENCED_KEY,
-    EXCLUDED_NAME_KEY,
+UNANIMOUS_FLAG_KEYS: tuple[str, ...] = tuple(
+    key for key in PIPELINE_FLAG_KEYS if key != DESCRIPTOR_REFERENCE_KEY
 )
 """The node flags a merge keeps only when every merged record carried them.
 

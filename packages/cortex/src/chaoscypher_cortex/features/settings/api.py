@@ -37,7 +37,8 @@ DELETE /api/v1/settings/tls - Disable TLS (admin)
 import asyncio
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException, UploadFile, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, UploadFile, status
+from pydantic import ValidationError
 
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
 
 from chaoscypher_core.app_config import (
     ConfigManager,
+    SecuritySettings,
     Settings,
     get_config_manager,
     get_current_database_name,
@@ -54,6 +56,7 @@ from chaoscypher_core.app_config import (
 from chaoscypher_core.app_config import (
     get_settings as get_settings_dep,
 )
+from chaoscypher_core.utils.network_access import NetworkAccess, read_surroundings
 from chaoscypher_cortex.features.settings.logging_service import LoggingService
 from chaoscypher_cortex.features.settings.models import (
     ApplyPresetRequest,
@@ -63,6 +66,7 @@ from chaoscypher_cortex.features.settings.models import (
     CloudModelsResponse,
     CloudProviderInfo,
     CuratedEmbeddingModelInfo,
+    EmbeddingDefaultInfo,
     EmbeddingModelsResponse,
     LLMHealthResponse,
     LLMVerifyRequest,
@@ -85,7 +89,7 @@ from chaoscypher_cortex.features.settings.models import (
     TLSStatusResponse,
     VRAMPresetResponse,
 )
-from chaoscypher_cortex.features.settings.service import SettingsService
+from chaoscypher_cortex.features.settings.service import SettingsService, changed_sections
 from chaoscypher_cortex.shared.api.errors import (
     raise_if_not_found,
     read_capped_upload,
@@ -102,6 +106,8 @@ from chaoscypher_cortex.shared.api.responses import (
     QueuedResetResponse,
 )
 from chaoscypher_cortex.shared.auth.dependencies import CurrentUsername
+from chaoscypher_cortex.shared.network_access import caller_of, would_be_refused
+from chaoscypher_cortex.shared.worker_notify import WORKER_SETTINGS_SECTIONS
 
 
 router = APIRouter()
@@ -173,24 +179,59 @@ async def get_settings(
     return MaskedSettingsResponse.model_validate(mask_settings_dict(settings.model_dump()))
 
 
+def _refuse_to_lose_access(request: Request, settings: Settings, sent: object) -> None:
+    """Refuse a change of ``security`` after which the sender could not come back.
+
+    Raises:
+        HTTPException: 409 ``WOULD_LOSE_ACCESS``.
+    """
+    if not isinstance(sent, dict):
+        return
+    try:
+        security = SecuritySettings(**{**settings.security.model_dump(), **sent})
+    except ValidationError:
+        return  # the save says what is wrong with it
+    if security == settings.security:
+        return
+    if security.network_access is NetworkAccess.UNANSWERED and not settings.setup_completed:
+        return  # before the setup nobody is refused
+    if would_be_refused(caller_of(request.scope, settings), read_surroundings(), security):
+        raise HTTPException(
+            status_code=409,
+            detail=ErrorDetail(
+                code="WOULD_LOSE_ACCESS",
+                message=(
+                    "With this change you could not open Chaos Cypher from here any more. "
+                    "Nothing was saved. Send accept_losing_access=true to do it all the same."
+                ),
+            ).model_dump(),
+        )
+
+
 @router.patch(
     "",
     response_model=SettingsUpdateResponse,
     responses={
         **COMMON_ERROR_RESPONSES,
         **AUTH_ERROR_RESPONSES,
+        **CONFLICT_RESPONSE,
     },
 )
 async def update_settings(
     _: CurrentUsername,
+    request: Request,
     settings_update: SettingsUpdateRequest,
     settings_service: Annotated[SettingsService, Depends(get_settings_service)],
+    accept_losing_access: Annotated[
+        bool,
+        Query(description="Save also a change that locks out the device this is sent from"),
+    ] = False,
 ) -> SettingsUpdateResponse:
     """Update application settings (partial update).
 
     **Automatic Trigger Sync:**
     - When `enable_auto_embedding` changes, automatically updates system triggers
-    - Syncs triggers for node.created and node.updated events
+    - Switches the system triggers on ``node.create``
     - Only affects system workflows (not user-created workflows)
 
     **Hot-Reload:**
@@ -200,6 +241,14 @@ async def update_settings(
 
     **Warnings:**
     - When vector_dimensions changes, returns a warning about orphaned embeddings
+    - When the environment sets a value that was saved, returns a warning that names it
+    - When a setting that belongs to the deployment is sent with another value,
+      returns a warning that names it and leaves it as it is
+    - When settings are sent that an upgrade retired, returns one warning that names them
+
+    **Losing access:**
+    - A change of ``security`` after which this caller would be refused is not saved: 409
+      ``WOULD_LOSE_ACCESS``, unless ``accept_losing_access=true`` says that it is meant
 
     **Request Body (``SettingsUpdateRequest``):**
     - Any valid settings fields to update as nested dicts keyed by group
@@ -219,18 +268,27 @@ async def update_settings(
     # (which expects the same shape as settings.yaml).
     update_dict = settings_update.model_dump(exclude_none=True, exclude_unset=True)
     strip_masked_values(update_dict)
+    if not accept_losing_access:
+        _refuse_to_lose_access(request, old_settings, update_dict.get("security"))
     updated = await settings_service.update_settings(update_dict)
 
     # Detect warnings (e.g., dimension changes with existing data)
-    warnings = settings_service.get_update_warnings(old_settings, updated)
+    warnings = [
+        *settings_service.get_update_warnings(old_settings, updated),
+        *settings_service.get_environment_warnings(updated),
+        *settings_service.get_preset_warnings(updated),
+        *settings_service.get_ignored_warnings(settings_update.ignored, updated),
+        *settings_service.get_retired_warnings(settings_update.retired),
+    ]
 
     # Notify the workers when a section they read changed (llm, search,
     # embedding, cache, graphrag: worker_notify.WORKER_SETTINGS_SECTIONS), so a
     # running chat sees e.g. graphrag.include_unevidenced_edges on its next request.
-    await settings_service.notify_workers_of_sections(update_dict.keys())
+    sections = changed_sections(update_dict, old_settings, updated)
+    await settings_service.notify_workers_of_sections(sections)
 
     # Invalidate Cortex singletons if embedding/search settings changed
-    if "embedding" in update_dict or "search" in update_dict:
+    if "embedding" in sections or "search" in sections:
         from chaoscypher_core.repo_factories.embedding_factory import (
             invalidate_embedding_service,
         )
@@ -269,6 +327,8 @@ async def reset_settings(
     - Default settings object with secrets masked
     """
     result = settings_service.reset_to_defaults()
+    # Every section was rewritten, so a running worker must reload all it reads.
+    await settings_service.notify_workers_of_sections(WORKER_SETTINGS_SECTIONS)
     return MaskedSettingsResponse.model_validate(mask_settings_dict(result.model_dump()))
 
 
@@ -465,17 +525,27 @@ async def get_embedding_models(_: CurrentUsername) -> EmbeddingModelsResponse:
     **Returns:**
     - `curated`: List of vetted local/Ollama embedding models with dimensions
     - `cloud`: Dictionary of cloud provider embedding models (openai, gemini)
+    - `defaults`: The model a new setup starts from, for `ollama` and `local`
 
     **Use cases:**
     - Populate embedding model selection dropdowns in UI
     - Auto-fill dimensions when a curated model is selected
+    - Pre-fill the embedding step of the setup wizard
     """
     from chaoscypher_core.embedding_registry import (
         CLOUD_EMBEDDING_MODELS,
         CURATED_EMBEDDING_MODELS,
+        get_default_model,
+        get_local_default_model,
     )
 
+    ollama, local = get_default_model(), get_local_default_model()
+
     return EmbeddingModelsResponse(
+        defaults={
+            "ollama": EmbeddingDefaultInfo(model=ollama.ollama, dimensions=ollama.dimensions),
+            "local": EmbeddingDefaultInfo(model=local.local, dimensions=local.dimensions),
+        },
         curated=[CuratedEmbeddingModelInfo(**m.model_dump()) for m in CURATED_EMBEDDING_MODELS],
         cloud={
             provider: [CloudEmbeddingModelInfo(**m.model_dump()) for m in models]
@@ -739,8 +809,9 @@ async def verify_ollama_url(
 async def verify_llm_provider(
     _: CurrentUsername,
     request: LLMVerifyRequest,
+    settings: Annotated[Settings, Depends(get_settings_dep)],
 ) -> LLMVerifyResponse:
-    """Verify a cloud LLM provider's API key against its public endpoint.
+    """Verify a cloud LLM provider's API key against the server it is for.
 
     Backs the wizard's "Test connection" affordance. This probe has no side
     effects: as of 2026-05-22 the action-gating model reads ``/llm/health`` in
@@ -750,6 +821,8 @@ async def verify_llm_provider(
     **Request Body:**
     - ``provider``: ``"openai"`` | ``"anthropic"`` | ``"gemini"``
     - ``api_key``: Cloud API key to probe with
+    - ``openai_base_url``: The server an OpenAI key is for (default: the saved
+      ``llm.openai_base_url``). The key is sent there and nowhere else.
 
     **Returns:**
     - ``success``: True when the provider returned 200
@@ -770,7 +843,16 @@ async def verify_llm_provider(
     # predicate is an API-key format check. This endpoint just returns the
     # probe result for the settings page's "Test Connection" button — no
     # side effects.
-    success, message = await verify_cloud_key(request.provider, request.api_key.get_secret_value())
+    saved = settings.llm.openai_base_url
+    base_url = saved if request.openai_base_url is None else request.openai_base_url
+    # The saved headers may hold secrets: they go to the server they were saved for only.
+    headers = settings.llm.openai_default_headers if base_url == saved else {}
+    success, message = await verify_cloud_key(
+        request.provider,
+        request.api_key.get_secret_value(),
+        openai_base_url=base_url,
+        openai_headers={name: value.get_secret_value() for name, value in headers.items()},
+    )
 
     return LLMVerifyResponse(
         success=success,
@@ -905,7 +987,7 @@ async def reset_source_processing(
     - All staged document chunks (not yet committed to sources)
     - All entity embeddings
     - All chunk extraction jobs and tasks
-    - Uploaded import files directory
+    - The files uploaded for those sources (backups do not contain them)
 
     **Preserves:**
     - Person-made nodes and edges
@@ -1027,6 +1109,7 @@ async def reset_knowledge(
     - Discovery sessions and AI suggestions
     - Knowledge graph (nodes, edges, templates, lenses, RDF triples)
     - Document sources (sources, chunks, citations, tags)
+    - The files uploaded for those sources (backups do not contain them)
     - Search indices (full-text and vector)
 
     **Preserves:**
@@ -1078,7 +1161,7 @@ async def reset_all_data(
     - Entire app.db file (workflows, tools, triggers, imports, chats, discovery)
     - All RDF graphs (knowledge, templates, lenses)
     - All search indices (full-text and vector)
-    - Uploaded import files
+    - The files uploaded for its sources (backups do not contain them)
     - Queue history
 
     **Recreates:**

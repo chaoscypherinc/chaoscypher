@@ -20,6 +20,7 @@ from click.testing import CliRunner
 from chaoscypher_cli.commands.workflow import workflow
 from chaoscypher_cli.commands.workflow.get import get
 from chaoscypher_cli.commands.workflow.list import list_workflows
+from chaoscypher_core.ports.types import WorkflowDict, WorkflowStepDict
 
 
 # ---------------------------------------------------------------------------
@@ -36,7 +37,6 @@ def _make_workflow(
     created_at: str = "2025-01-01T00:00:00Z",
     updated_at: str | None = "2025-06-01T12:00:00Z",
     last_run_at: str | None = None,
-    statistics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return a minimal workflow record."""
     record: dict[str, Any] = {
@@ -50,9 +50,7 @@ def _make_workflow(
     if updated_at is not None:
         record["updated_at"] = updated_at
     if last_run_at is not None:
-        record["last_run_at"] = last_run_at
-    if statistics is not None:
-        record["statistics"] = statistics
+        record["last_executed_at"] = last_run_at
     return record
 
 
@@ -68,7 +66,7 @@ def _make_step(
         "name": name,
         "tool_type": tool_type,
         "tool_id": tool_id,
-        "order": order,
+        "step_number": order,
     }
 
 
@@ -396,22 +394,45 @@ def test_get_table_shows_description_and_timestamps() -> None:
     assert "2025-06-10" in result.output
 
 
-def test_get_table_shows_statistics() -> None:
-    """Statistics block appears when the workflow has stats."""
+def test_fixtures_carry_only_keys_core_returns() -> None:
+    """The fixtures are Core's rows, not invented ones.
+
+    ``get`` read ``step["order"]``, ``last_run_at`` and a ``statistics`` block, none
+    of which Core returns (``step_number``, ``last_executed_at``, no such block), and
+    these helpers supplied the invented keys, so every test passed while the real
+    command printed 1, 2, 3 for any step numbers and never showed a last run.
+    """
+    workflow_row = _make_workflow(last_run_at="2025-06-10T00:00:00Z")
+    assert set(workflow_row) <= set(WorkflowDict.__annotations__)
+    assert set(_make_step()) <= set(WorkflowStepDict.__annotations__)
+
+
+def test_get_table_numbers_steps_by_step_number() -> None:
+    """The # column is the step's own number, not its position in the list."""
     runner = CliRunner()
-    stats = {"total_runs": 10, "successful_runs": 8, "failed_runs": 2}
-    wf = _make_workflow(statistics=stats)
-    mock_ctx = _make_mock_ctx(steps=[])
-    mock_ctx.workflow_service.get_workflow.return_value = wf
+    mock_ctx = _make_mock_ctx(steps=[_make_step(name="Only Step", order=7)])
+    mock_ctx.workflow_service.get_workflow.return_value = _make_workflow()
 
     with patch("chaoscypher_cli.commands.workflow.get.get_context", return_value=mock_ctx):
         result = runner.invoke(get, ["wf-001"])
 
     assert result.exit_code == 0, result.output
-    assert "Statistics" in result.output
-    assert "10" in result.output
-    assert "8" in result.output
-    assert "2" in result.output
+    (row,) = [line for line in result.output.splitlines() if "Only Step" in line]
+    assert row.split()[0] == "7"
+
+
+def test_list_table_names_a_missing_category() -> None:
+    """Core returns ``category: None``; ``.get(key, default)`` printed a blank cell."""
+    runner = CliRunner()
+    wf = _make_workflow()
+    wf["category"] = None
+    mock_ctx = _make_mock_ctx(workflows=[wf])
+
+    with patch("chaoscypher_cli.commands.workflow.list.get_context", return_value=mock_ctx):
+        result = runner.invoke(list_workflows, [])
+
+    assert result.exit_code == 0, result.output
+    assert "(none)" in result.output
 
 
 def test_get_json_format() -> None:

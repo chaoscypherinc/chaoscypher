@@ -12,12 +12,21 @@
 import type { ChatMessage } from '../../../types';
 import type { ExtendedChatMessage } from '../types';
 
+/** The normalized form of each cached message, for as long as that exists. */
+const normalizedByMessage = new WeakMap<ChatMessage, ExtendedChatMessage>();
+
 /**
  * Normalize messages from API to flatten extra_metadata fields into top-level
  * properties for consistent access throughout the chat UI.
+ *
+ * Cached messages are never mutated, so the same message object always gives
+ * the same normalized object. The bubbles rely on that: while one answer
+ * streams, only its bubble renders again.
  */
 export function normalizeMessages(messages: ChatMessage[]): ExtendedChatMessage[] {
   return messages.map(msg => {
+    const known = normalizedByMessage.get(msg);
+    if (known) return known;
     const normalized: ExtendedChatMessage = { ...msg };
     if (msg.extra_metadata) {
       // Flatten tool_calls from extra_metadata if not already present
@@ -85,6 +94,7 @@ export function normalizeMessages(messages: ChatMessage[]): ExtendedChatMessage[
         );
       }
     }
+    normalizedByMessage.set(msg, normalized);
     return normalized;
   });
 }

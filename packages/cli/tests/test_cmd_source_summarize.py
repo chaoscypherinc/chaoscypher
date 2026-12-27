@@ -27,7 +27,7 @@ from chaoscypher_cli.sources.service import CLISourceProcessingService
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import evict_engine, get_engine
 from chaoscypher_core.adapters.sqlite.models import SourceRow
-from chaoscypher_core.settings import EngineSettings, LLMSettings
+from chaoscypher_core.settings import EngineSettings
 
 
 DB = "default"
@@ -53,7 +53,7 @@ def _settings(data_dir: Path, *, configured: bool) -> EngineSettings:
         (data_dir / "settings.yaml").write_text(
             yaml.safe_dump({"setup_completed": True}), encoding="utf-8"
         )
-    settings = EngineSettings(llm=LLMSettings(chat_provider="ollama"), current_database=DB)
+    settings = EngineSettings(current_database=DB)
     settings.paths.data_dir = str(data_dir)
     return settings
 

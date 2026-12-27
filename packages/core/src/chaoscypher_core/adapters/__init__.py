@@ -11,24 +11,51 @@ Example:
     from chaoscypher_core.adapters import SqliteAdapter, create_embedding_provider
 """
 
-# Embedding providers
-from chaoscypher_core.adapters.embedding import create_embedding_provider
+from typing import TYPE_CHECKING
 
-# LLM providers
-from chaoscypher_core.adapters.llm import (
-    LLMProvider,
-    ProviderFactory,
-    get_llm_semaphore,
-    get_model_registry,
-    get_ollama_load_balancer,
-)
+from chaoscypher_core.utils.first_use import names_on_first_use
 
-# SQLite storage
-from chaoscypher_core.adapters.sqlite import (
-    SqliteAdapter,
-    evict_engine,
-    initialize_database,
-)
+
+if TYPE_CHECKING:
+    # Embedding providers
+    from chaoscypher_core.adapters.embedding import create_embedding_provider
+
+    # LLM providers
+    from chaoscypher_core.adapters.llm import (
+        LLMProvider,
+        ProviderFactory,
+        get_llm_semaphore,
+        get_model_registry,
+        get_ollama_load_balancer,
+    )
+
+    # SQLite storage
+    from chaoscypher_core.adapters.sqlite import (
+        SqliteAdapter,
+        evict_engine,
+        initialize_database,
+    )
+
+
+if not TYPE_CHECKING:  # the type checker reads the imports above, and knows a wrong name
+    __getattr__, __dir__ = names_on_first_use(
+        __name__,
+        {
+            "embedding": ("create_embedding_provider",),
+            "llm": (
+                "LLMProvider",
+                "ProviderFactory",
+                "get_llm_semaphore",
+                "get_model_registry",
+                "get_ollama_load_balancer",
+            ),
+            "sqlite": (
+                "SqliteAdapter",
+                "evict_engine",
+                "initialize_database",
+            ),
+        },
+    )
 
 
 # Session helpers (``get_session`` / ``get_db_session``) and the raw

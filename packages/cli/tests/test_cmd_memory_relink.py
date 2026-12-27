@@ -27,6 +27,7 @@ from chaoscypher_core.exceptions import LLMError
 from chaoscypher_core.mcp.memory_link import link_repository
 from chaoscypher_core.mcp.server import create_mcp_server
 from chaoscypher_core.models import MEMORY_SOURCE_TYPE, MemoryLinkState
+from chaoscypher_core.services.llm.configured import SETUP_ENV_VAR
 from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
     AIEntityExtractor,
 )
@@ -54,6 +55,8 @@ def _engine(path: Path) -> Engine:
 
 @pytest.fixture
 async def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[Engine]:
+    # setup done on the default provider: without it no model is configured and nothing links
+    monkeypatch.setenv(SETUP_ENV_VAR, "ollama")
     engine = _engine(tmp_path)
     cmd = importlib.import_module("chaoscypher_cli.commands.memory.relink")
     monkeypatch.setattr(cmd, "get_context", lambda **_kw: SimpleNamespace(_engine=engine))

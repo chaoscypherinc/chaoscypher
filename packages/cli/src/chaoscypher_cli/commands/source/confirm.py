@@ -5,7 +5,7 @@
 
 A source that was uploaded with auto-detection and no bypass is parked at
 ``awaiting_confirmation`` with a stored detection proposal. This command reads
-that proposal, lets the operator accept the recommended domain (``ranking[0]``)
+that proposal, lets the operator accept the proposed packs (``packs``)
 or override the domain and extraction options, flips the source back to
 ``indexed``, and runs extraction synchronously (the CLI has no worker/queue).
 
@@ -23,9 +23,11 @@ from typing import Any, get_args
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli.sources.domains import DOMAIN_NAMES, chosen_packs, pack_option
 from chaoscypher_cli.utils.console import print_caught_error
+from chaoscypher_core.constants import SOURCE_FETCH_LIMIT
 from chaoscypher_core.models import AnalysisDepth
 from chaoscypher_core.ports.types import FilteringMode
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
@@ -99,16 +101,19 @@ def confirm_cmd(
 
         with CLISourceProcessingService(ctx) as service:
             if confirm_all:
-                awaiting = [
-                    f
-                    for f in service.ctx.storage_adapter.list_files(
-                        database_name=service.ctx.database_name
-                    )
-                    if f.get("status") == SourceStatus.AWAITING_CONFIRMATION
-                ]
+                # Status filter in SQL, with the bulk ceiling: the adapter's
+                # default limit=100 would skip parked sources older than the
+                # newest 100.
+                awaiting = service.ctx.storage_adapter.list_files(
+                    database_name=service.ctx.database_name,
+                    status=SourceStatus.AWAITING_CONFIRMATION,
+                    limit=SOURCE_FETCH_LIMIT,
+                )
                 if not awaiting:
                     console.print("[dim]No sources awaiting confirmation.[/dim]")
                     return
+                count = len(awaiting)
+                console.print(f"{count} source{'' if count == 1 else 's'} awaiting confirmation")
                 if domain is not None:
                     console.print(
                         f"[yellow]--pack {domain} overrides every parked source's "
@@ -233,7 +238,7 @@ def _confirm_one(
     if not quiet:
         effective_depth = depth or source.get("extraction_depth") or "full"
         console.print(
-            f"\n[bold]Confirming:[/bold] [cyan]{source.get('filename', source_id)}[/cyan]  "
+            f"\n[bold]Confirming:[/bold] [cyan]{escape(source.get('filename') or source_id)}[/cyan]  "
             f"[dim](domain: {chosen}, depth: {effective_depth})[/dim]\n"
         )
 

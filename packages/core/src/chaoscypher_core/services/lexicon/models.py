@@ -22,19 +22,54 @@ Example:
 
 from __future__ import annotations
 
-import os
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from pydantic import BaseModel, Field, SecretStr, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_serializer
 
 
-# Module-private default for the four LexiconSettings request models below.
-# The canonical value lives in ``LexiconSettings.url`` (settings.py); this
-# private constant only seeds the Pydantic ``Field`` defaults in this
-# module, since ``Field(default=...)`` requires a literal at class
-# definition time. All non-pydantic call sites resolve the URL via
-# ``get_settings().lexicon.url`` so live updates to the setting take
-# effect without a process restart.
-_DEFAULT_LEXICON_URL = os.environ.get("LEXICON_URL", "https://lexicon.chaoscypher.com")
+_LEXICON_URL = "Lexicon API base URL (default: the hub in the settings)"
+
+# Unix times above this are milliseconds (as seconds, it is the year 5138).
+_MILLISECONDS_FROM = 100_000_000_000
+
+
+def _moment(value: Any) -> datetime | None:
+    """A time as a hub writes it (ISO 8601, or Unix seconds or milliseconds), if readable."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.isdecimal():
+            try:
+                moment = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+            return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+        value = int(text[:20])
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        return datetime.fromtimestamp(value / 1000 if value > _MILLISECONDS_FROM else value, UTC)
+    except OverflowError, OSError, ValueError:
+        return None
+
+
+def expiry_of(response: dict[str, Any]) -> str | None:
+    """When the token in a hub's answer expires, as ISO 8601.
+
+    Args:
+        response: The hub's answer, with ``expires_at`` (a time) or ``expires_in`` (seconds).
+
+    Returns:
+        The time, or None when the hub gave none that can be read.
+    """
+    moment = _moment(response.get("expires_at"))
+    seconds = response.get("expires_in")
+    if moment is None and isinstance(seconds, int | float) and not isinstance(seconds, bool):
+        try:
+            moment = datetime.now(UTC) + timedelta(seconds=seconds)
+        except OverflowError, ValueError:
+            return None
+    return moment.isoformat() if moment else None
 
 
 # =============================================================================
@@ -54,7 +89,7 @@ class LexiconDeviceCodeRequest(BaseModel):
         scope: Requested OAuth scopes.
     """
 
-    lexicon_url: str = Field(default=_DEFAULT_LEXICON_URL, description="Lexicon API base URL")
+    lexicon_url: str | None = Field(default=None, description=_LEXICON_URL)
     client_id: str = Field(default="chaoscypher", description="OAuth client identifier")
     scope: str = Field(default="read write", description="Requested OAuth scopes")
 
@@ -97,7 +132,7 @@ class LexiconPollRequest(BaseModel):
     """
 
     device_code: str = Field(description="Device code from initial request")
-    lexicon_url: str = Field(default=_DEFAULT_LEXICON_URL, description="Lexicon API base URL")
+    lexicon_url: str | None = Field(default=None, description=_LEXICON_URL)
     client_id: str = Field(default="chaoscypher", description="OAuth client identifier")
 
 
@@ -114,7 +149,7 @@ class LexiconLoginRequest(BaseModel):
 
     username: str = Field(description="Lexicon username")
     password: SecretStr = Field(description="Lexicon password")
-    lexicon_url: str = Field(default=_DEFAULT_LEXICON_URL, description="Lexicon API base URL")
+    lexicon_url: str | None = Field(default=None, description=_LEXICON_URL)
 
 
 class LexiconTokenRequest(BaseModel):
@@ -130,7 +165,7 @@ class LexiconTokenRequest(BaseModel):
 
     token: SecretStr = Field(description="JWT access token")
     username: str | None = Field(default=None, description="Optional username")
-    lexicon_url: str = Field(default=_DEFAULT_LEXICON_URL, description="Lexicon API base URL")
+    lexicon_url: str | None = Field(default=None, description=_LEXICON_URL)
 
 
 class LexiconAuthConfig(BaseModel):
@@ -144,7 +179,10 @@ class LexiconAuthConfig(BaseModel):
         refresh_token: Token for refreshing access.
         expires_at: Token expiration timestamp (ISO format).
         username: Authenticated username.
+        signed_in_hub: Address of the hub the token came from.
     """
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     # token + refresh_token use SecretStr so they redact in repr() and
     # logs. The field_serializer below preserves plaintext on
@@ -154,6 +192,7 @@ class LexiconAuthConfig(BaseModel):
     refresh_token: SecretStr | None = Field(default=None, description="Token for refreshing access")
     expires_at: str | None = Field(default=None, description="Token expiration timestamp")
     username: str | None = Field(default=None, description="Authenticated username")
+    signed_in_hub: str | None = Field(default=None, description="Hub the token came from")
 
     @field_serializer("token", "refresh_token", when_used="always")
     def _serialize_secret(self, v: SecretStr | None) -> str | None:
@@ -162,8 +201,14 @@ class LexiconAuthConfig(BaseModel):
 
     @property
     def is_authenticated(self) -> bool:
-        """Check if user has valid auth token."""
-        return self.token is not None
+        """Whether there is a token, as far as we know still a valid one."""
+        return self.token is not None and not self.is_expired
+
+    @property
+    def is_expired(self) -> bool:
+        """Whether the token's time is over. One without a readable time counts as valid."""
+        moment = _moment(self.expires_at)
+        return moment is not None and moment <= datetime.now(UTC)
 
 
 class LexiconAuthResponse(BaseModel):
@@ -176,12 +221,14 @@ class LexiconAuthResponse(BaseModel):
         username: Authenticated username (if applicable).
         lexicon_url: Lexicon URL used for the operation.
         message: Human-readable status message.
+        note: What else the person should know, if anything.
     """
 
     success: bool = Field(description="Whether the operation succeeded")
     username: str | None = Field(default=None, description="Authenticated username")
     lexicon_url: str = Field(description="Lexicon URL used for the operation")
     message: str = Field(description="Human-readable status message")
+    note: str | None = Field(default=None, description="What else the person should know")
 
 
 class LexiconAuthStatus(BaseModel):
@@ -193,13 +240,16 @@ class LexiconAuthStatus(BaseModel):
         authenticated: Whether user is authenticated.
         username: Authenticated username (if applicable).
         lexicon_url: Configured lexicon URL.
-        token_present: Whether a token is stored.
+        token_present: Whether a token is stored. With ``authenticated`` false, that
+            token expired or the hub refused it: the person has to sign in again.
+        note: Why the token is not sent to the hub, if it is not.
     """
 
     authenticated: bool = Field(description="Whether user is authenticated")
     username: str | None = Field(default=None, description="Authenticated username")
     lexicon_url: str | None = Field(default=None, description="Configured lexicon URL")
     token_present: bool = Field(description="Whether a token is stored")
+    note: str | None = Field(default=None, description="Why the token is not sent, if it is not")
 
 
 # =============================================================================

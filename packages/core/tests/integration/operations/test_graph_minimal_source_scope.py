@@ -103,7 +103,7 @@ def test_nodes_minimal_template_filter_applies_before_limit(graph_repo: GraphRep
     graph_repo.session.maybe_commit()
 
     nodes = graph_repo.list_nodes_minimal(
-        limit=2, include_disabled_sources=True, source_ids=["src-b"], template_id="tpl2"
+        limit=2, include_disabled_sources=True, source_ids=["src-b"], template_ids=["tpl2"]
     )
     assert [n.id for n in nodes] == ["zz-n0", "zz-n1"]
 

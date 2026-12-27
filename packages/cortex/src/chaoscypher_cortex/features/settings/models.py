@@ -16,9 +16,22 @@ uses ``extra='allow'`` and documents each known top-level group while
 still giving FastAPI/OpenAPI a named reference.
 """
 
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
+
+from chaoscypher_core.settings import check_server_address
+from chaoscypher_core.utils.database_name import is_valid_database_name
+from chaoscypher_core.utils.url_safety import OPENAI_URL_SETTING
 
 
 # ============================================================================
@@ -153,8 +166,24 @@ class LLMVerifyRequest(BaseModel):
     instead — Ollama needs a URL, not a key.
     """
 
+    # An address may hold a password.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     provider: str  # "openai" | "anthropic" | "gemini"
     api_key: SecretStr
+    openai_base_url: str | None = Field(
+        default=None,
+        description=(
+            "The server an OpenAI key is for, as typed in the form. "
+            "Omit it to use the saved ``llm.openai_base_url``."
+        ),
+    )
+
+    @field_validator("openai_base_url")
+    @classmethod
+    def _validate_openai_base_url(cls, v: str | None) -> str | None:
+        """Refuse what the setting itself refuses."""
+        return check_server_address(v, OPENAI_URL_SETTING) if v else v
 
 
 class LLMVerifyResponse(BaseModel):
@@ -246,8 +275,13 @@ class SettingsWarning(BaseModel):
 # X-Auth-User header) and bricks the container on the next restart when
 # CHAOSCYPHER_ALLOW_DEV_MODE is unset; the ``local_auth`` secrets/paths are owned
 # by the auth setup flow and the on-disk secret files. The frontend round-trips
-# the full settings object on save, so these are silently stripped, not 422'd.
-_PROTECTED_TOP_LEVEL_KEYS = frozenset({"dev_mode"})
+# the full settings object on save, so these are stripped, not 422'd; a sent value
+# that differs from the one in force is named in the answer's warnings.
+#
+# Where files are (``tls``, ``paths``, a cache's folder) is the
+# deployment's to say, in settings.yaml or the environment: the app writes, reads
+# and removes files there, so a caller who could move it could do so anywhere.
+_PROTECTED_TOP_LEVEL_KEYS = frozenset({"dev_mode", "tls", "paths"})
 _PROTECTED_LOCAL_AUTH_FIELDS = frozenset(
     {
         "edge_auth_token",
@@ -259,6 +293,16 @@ _PROTECTED_LOCAL_AUTH_FIELDS = frozenset(
         "credentials_path",
     }
 )
+_PROTECTED_FIELDS: dict[str, frozenset[str]] = {
+    "local_auth": _PROTECTED_LOCAL_AUTH_FIELDS,
+    "backup": frozenset({"backup_dir"}),
+    "cache": frozenset({"dir"}),
+    "search": frozenset({"rerank_cache_dir"}),
+}
+# Written by the hub sign-in alone. The page sends the whole settings object back, so an
+# older copy of these would otherwise tie the token to another name, date or hub. The
+# refresh value is not kept at all: nothing uses it.
+_HUB_SIGN_IN_FIELDS = frozenset({"username", "refresh_token", "expires_at", "signed_in_hub"})
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -277,15 +321,30 @@ class SettingsUpdateRequest(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    @model_validator(mode="before")
+    _ignored: dict[str, Any] = PrivateAttr(default_factory=dict)
+    _retired: list[str] = PrivateAttr(default_factory=list)
+
+    @property
+    def ignored(self) -> dict[str, Any]:
+        """The protected settings that were sent and left out, by dotted name."""
+        return self._ignored
+
+    @property
+    def retired(self) -> list[str]:
+        """The settings that were sent and no longer exist, by dotted name."""
+        return self._retired
+
+    @model_validator(mode="wrap")
     @classmethod
-    def _reject_unknown_keys(cls, data: Any) -> Any:
+    def _reject_unknown_keys(cls, data: Any, handler: ModelWrapValidatorHandler[Self]) -> Self:
         """Reject unknown top-level keys and strip security-sensitive ones."""
         if not isinstance(data, dict):
-            return data
+            return handler(data)
         # Imported here to avoid a module-load cycle via app_config.
-        from chaoscypher_core.app_config import Settings
+        from chaoscypher_core.app_config import Settings, without_retired_keys
 
+        # A page left open over an upgrade sends the old keys back with all the others.
+        data, retired = without_retired_keys(data)
         allowed = set(Settings.model_fields)
         unknown = sorted(set(data) - allowed)
         if unknown:
@@ -298,11 +357,7 @@ class SettingsUpdateRequest(BaseModel):
         # duplicating the check here turns a traversal attempt into a
         # clean 422 instead of a 500 from the service layer.
         current_database = data.get("current_database")
-        if isinstance(current_database, str) and (
-            not current_database
-            or len(current_database) > 64
-            or not current_database.replace("_", "").replace("-", "").isalnum()
-        ):
+        if isinstance(current_database, str) and not is_valid_database_name(current_database):
             msg = (
                 "current_database must be a valid database name "
                 "(alphanumeric, underscores and hyphens allowed, max 64 chars)"
@@ -311,12 +366,22 @@ class SettingsUpdateRequest(BaseModel):
 
         # Drop protected keys so PATCH can never change them.
         sanitized = {k: v for k, v in data.items() if k not in _PROTECTED_TOP_LEVEL_KEYS}
-        local_auth = sanitized.get("local_auth")
-        if isinstance(local_auth, dict):
-            sanitized["local_auth"] = {
-                k: v for k, v in local_auth.items() if k not in _PROTECTED_LOCAL_AUTH_FIELDS
+        ignored = {k: v for k, v in data.items() if k in _PROTECTED_TOP_LEVEL_KEYS}
+        for section, protected in _PROTECTED_FIELDS.items():
+            values = sanitized.get(section)
+            if isinstance(values, dict):
+                sanitized[section] = {k: v for k, v in values.items() if k not in protected}
+                ignored |= {f"{section}.{k}": v for k, v in values.items() if k in protected}
+        # Left out without a warning: that one says to set the value in settings.yaml.
+        lexicon = sanitized.get("lexicon")
+        if isinstance(lexicon, dict):
+            sanitized["lexicon"] = {
+                k: v for k, v in lexicon.items() if k not in _HUB_SIGN_IN_FIELDS
             }
-        return sanitized
+        request = handler(sanitized)
+        request._ignored = ignored  # noqa: SLF001 - its own class
+        request._retired = retired  # noqa: SLF001 - its own class
+        return request
 
 
 class SettingsUpdateResponse(BaseModel):
@@ -449,9 +514,19 @@ class CloudEmbeddingModelInfo(BaseModel):
     current: bool = Field(default=True, description="Whether this model is currently available")
 
 
+class EmbeddingDefaultInfo(BaseModel):
+    """The embedding model a new setup starts from on one provider."""
+
+    model: str = Field(description="Provider-specific model name")
+    dimensions: int = Field(description="Native embedding dimensions")
+
+
 class EmbeddingModelsResponse(BaseModel):
     """Curated and cloud embedding models used to populate selection UIs."""
 
+    defaults: dict[str, EmbeddingDefaultInfo] = Field(
+        description="The model a new setup starts from, keyed by provider (ollama, local)",
+    )
     curated: list[CuratedEmbeddingModelInfo] = Field(
         description="Vetted local/Ollama embedding models with known dimensions",
     )

@@ -12,13 +12,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from chaoscypher_core.exceptions import ChaosCypherException
+from chaoscypher_core.exceptions import ChaosCypherException, NotFoundError
 
 
 class PathOutsideSandboxError(ChaosCypherException):
     """Raised when a candidate path resolves outside the sandbox base.
 
-    Maps to HTTP 400 (bad request) at the API layer.
+    Maps to HTTP 400 (bad request) at the API layer. The message leaves the base out:
+    it reaches an MCP client, and the base is a path of the host's.
     """
 
     def __init__(self, candidate: str, base: str) -> None:
@@ -30,7 +31,7 @@ class PathOutsideSandboxError(ChaosCypherException):
 
         """
         super().__init__(
-            message=f"Path '{candidate}' is outside sandbox '{base}'",
+            message=f"Path '{candidate}' is outside the sandbox",
             code="PATH_OUTSIDE_SANDBOX",
             details={"candidate": candidate, "base": base},
         )
@@ -47,7 +48,9 @@ def resolve_within(base: Path | str, candidate: Path | str) -> Path:
              the helper idempotent — passing the helper's own output back
              in returns the same path instead of raising.
            - **Relative candidate**: resolve as ``(base / candidate)``
-             with ``strict=True``. Missing files raise.
+             with ``strict=True``.
+           - **Missing file**: ``NotFoundError`` when its place is inside
+             *base*; otherwise refused as outside, whether it exists or not.
         3. Assert the resolved path is equal to or under ``base.resolve()``.
            Symlink escapes (a relative entry pointing at an outside
            target) are caught here.
@@ -72,12 +75,14 @@ def resolve_within(base: Path | str, candidate: Path | str) -> Path:
 
     Raises:
         PathOutsideSandboxError: If the candidate escapes the sandbox via
-            ``..``, an absolute path outside *base*, a missing file, or
-            a symlink pointing outside *base*.
+            ``..``, an absolute path outside *base*, or a symlink pointing
+            outside *base*.
+        NotFoundError: If there is no such file inside *base*.
 
     """
     base_path = Path(base)
     candidate_path = Path(candidate)
+    resolved_base = base_path.resolve()
 
     # Traversal is always rejected, regardless of absolute vs relative.
     if any(part == ".." for part in candidate_path.parts):
@@ -93,10 +98,13 @@ def resolve_within(base: Path | str, candidate: Path | str) -> Path:
             resolved = candidate_path.resolve(strict=True)
         else:
             resolved = (base_path / candidate_path).resolve(strict=True)
-    except (FileNotFoundError, OSError) as exc:
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if (base_path / candidate_path).resolve().is_relative_to(resolved_base):
+            raise NotFoundError("File", candidate_path.name) from exc
+        raise PathOutsideSandboxError(str(candidate), str(base)) from exc
+    except OSError as exc:
         raise PathOutsideSandboxError(str(candidate), str(base)) from exc
 
-    resolved_base = base_path.resolve()
     try:
         resolved.relative_to(resolved_base)
     except ValueError as exc:

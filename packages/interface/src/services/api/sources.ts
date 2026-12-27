@@ -26,14 +26,12 @@ export type { ExtractionDomain } from './sourceProcessing';
  */
 const NORMALIZATION_DISABLED: Set<string> = new Set([
   // Structured data — exact content preservation required
-  'csv', 'json', 'jsonl', 'ttl', 'rdf', 'nt',
-  // Code — whitespace is semantically meaningful
-  'py', 'js', 'ts', 'jsx', 'tsx',
+  'csv', 'json', 'jsonl', 'ndjson',
 ]);
 
 /**
  * Get recommended normalization setting based on file extension.
- * Returns true (enabled) by default — only disabled for code and structured data.
+ * Returns true (enabled) by default — only disabled for structured data.
  */
 export const getRecommendedNormalization = (filename: string): boolean => {
   const ext = filename.split('.').pop()?.toLowerCase() || '';

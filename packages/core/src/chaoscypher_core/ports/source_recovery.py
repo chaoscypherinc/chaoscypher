@@ -53,6 +53,10 @@ class SourceRecoveryPorts(Protocol):
         """Return the singleton ``SystemState`` row (global pause flag etc.)."""
         ...
 
+    def clear_taken_extraction(self, source_id: str) -> None:
+        """Remove the mark a taken waiter keeps until its extraction is queued."""
+        ...
+
     # --- Recovery-tracking mutators ---
 
     def increment_source_recovery_attempts(self, *, source_id: str, database_name: str) -> None:

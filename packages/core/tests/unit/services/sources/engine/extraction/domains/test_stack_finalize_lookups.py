@@ -38,7 +38,7 @@ from chaoscypher_core.settings import EngineSettings
 
 
 def _stack(*packs: str) -> DomainStack:
-    return DomainStack.resolve(get_domain_registry(), packs)
+    return DomainStack.resolve(get_domain_registry(None), packs)
 
 
 def test_the_quality_scores_are_the_floors_per_core_type_and_the_packs_per_subtype() -> None:
@@ -67,15 +67,15 @@ def test_the_scorer_reads_a_subtype_score_before_the_core_types() -> None:
 
 @pytest.mark.parametrize("name", ["literary", "historical+literary", "generic"])
 def test_quality_config_of_reads_the_label_as_its_stack(name: str) -> None:
-    registry = get_domain_registry()
+    registry = get_domain_registry(None)
     assert (
-        quality_config_of(name)
+        quality_config_of(name, settings=EngineSettings())
         == DomainStack.from_domain_name(registry, name).get_quality_scoring()
     )
 
 
 def test_no_name_keeps_the_scorer_defaults() -> None:
-    assert quality_config_of(None) == {}
+    assert quality_config_of(None, settings=EngineSettings()) == {}
 
 
 def test_the_content_exclusions_are_every_members() -> None:
@@ -152,7 +152,7 @@ def test_a_forced_unknown_pack_is_refused_not_downgraded() -> None:
 
 
 def test_the_fingerprint_of_a_label_is_one_hash_over_its_packs() -> None:
-    registry = get_domain_registry()
+    registry = get_domain_registry(None)
     literary = registry.get_domain_fingerprint("literary")
     historical = registry.get_domain_fingerprint("historical")
     both = registry.get_domain_fingerprint("historical+literary")
@@ -168,7 +168,7 @@ def test_the_fingerprint_of_a_label_is_one_hash_over_its_packs() -> None:
 
 
 def test_the_domain_info_lists_a_packs_subtypes_with_their_icons() -> None:
-    info = {d["name"]: d for d in get_domain_registry().list_domain_info()}
+    info = {d["name"]: d for d in get_domain_registry(None).list_domain_info()}
     assert info["generic"]["subtypes"] == []
     character = next(s for s in info["literary"]["subtypes"] if s["key"] == "character")
     assert character["of"] == "Person"

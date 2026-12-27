@@ -178,17 +178,17 @@ def test_the_confidence_is_the_first_packs_capped_score(registry: DomainRegistry
     assert registry.proposal_confidence(proposal) == pytest.approx(0.95)
 
 
-def test_get_best_domain_is_the_first_proposed_pack(registry: DomainRegistry) -> None:
-    """The deprecated wrapper: ``packs[0]`` at its confidence, else the floor at 0.1."""
+def test_the_floor_alone_reports_its_own_confidence(registry: DomainRegistry) -> None:
+    """The first proposed pack's score, else 0.1 for the floor alone."""
     _install(registry, literary=_BASE + 0.40, historical=_BASE + 0.80)
-    domain, confidence = registry.get_best_domain("t", "x.txt", {})
-    assert domain.name == "historical"
-    assert confidence == pytest.approx(_BASE + 0.80)
+    proposal = registry.propose_packs("t", "x.txt", {})
+    assert proposal.packs[0] == "historical"
+    assert registry.proposal_confidence(proposal) == pytest.approx(_BASE + 0.80)
 
     _install(registry, news=_BASE + 0.10)
-    domain, confidence = registry.get_best_domain("t", "x.txt", {})
-    assert domain.name == "generic"
-    assert confidence == FLOOR_ONLY_CONFIDENCE
+    proposal = registry.propose_packs("t", "x.txt", {})
+    assert proposal.packs == ()
+    assert registry.proposal_confidence(proposal) == FLOOR_ONLY_CONFIDENCE
 
 
 # --- The rule, on the real plugins -----------------------------------------
@@ -224,8 +224,8 @@ def test_the_first_proposed_pack_is_not_always_ranking_zero(registry: DomainRegi
     """The top raw score short of its own floor, the runner-up clearing it: the runner-up is first.
 
     legal's base score is 0.3 and technical's 0.2, so legal's higher raw score
-    carries less evidence. The wrapper and the confidence read the proposal's
-    first pack, never ``ranking[0]``.
+    carries less evidence. The confidence reads the proposal's first pack,
+    never ``ranking[0]``.
     """
     # legal 0.58 on base 0.3 (evidence 0.28); technical 0.55 on base 0.2 (evidence 0.35)
     _install(registry, legal=0.3 + _FLOOR - 0.02, technical=0.2 + _FLOOR + 0.05)
@@ -239,7 +239,4 @@ def test_the_first_proposed_pack_is_not_always_ranking_zero(registry: DomainRegi
     first = registry.first_proposed(proposal)
     assert first is not None and first.domain.name == "technical"
     assert registry.proposal_confidence(proposal) == pytest.approx(0.2 + _FLOOR + 0.05)
-    domain, confidence = registry.get_best_domain("t", "x.txt", {})
-    assert domain.name == "technical"
-    assert confidence == pytest.approx(0.2 + _FLOOR + 0.05)
     assert registry.first_proposed(PackProposal((), [], True, "no_pack_above_floor")) is None

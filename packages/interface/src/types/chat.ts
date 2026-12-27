@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Chat domain type definitions for Chaos Cypher frontend
+import type { ElementKind } from './graph';
 
 /**
  * Summary of an entity reference for interactive display in chat.
@@ -9,7 +10,7 @@
  */
 export interface EntityReferenceSummary {
   id: string;
-  type: 'node' | 'edge';
+  type: ElementKind;
   label: string;
   template_id?: string | null;
   template_name?: string | null;
@@ -75,6 +76,12 @@ export interface TimingInfo {
   output_tokens?: number;
   tokens_per_sec?: number;
   tool_calls?: ToolTiming[];
+}
+
+/** The timings a running turn has reported so far (live only, never persisted). */
+export interface StreamingTiming {
+  thinking_ms?: number;
+  tool_calls?: Pick<ToolTiming, 'duration_ms' | 'tool_call_id'>[];
 }
 
 /**
@@ -171,6 +178,7 @@ export interface ChatMessage {
       per_citation?: Record<string, { verdict: string; reason: string }>;
     };
     warnings?: ChatStreamWarning[];
+    streaming_timing?: StreamingTiming;
   };
 }
 
@@ -208,8 +216,8 @@ export interface PendingToolApproval {
    * this chat, which may differ from the chat currently on screen.
    */
   chat_id: string;
-  /** Tool-call ID the backend is waiting on. Unique per chat turn. */
-  tool_call_id: string;
+  /** The backend's id of this question (not the model's call id, which can repeat). */
+  approval_id: string;
   /** Human-readable tool name (e.g. `create_node`). */
   tool_name: string;
   /** Parsed arguments object the LLM wants to pass. */

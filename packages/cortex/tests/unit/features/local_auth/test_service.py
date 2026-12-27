@@ -90,6 +90,29 @@ def test_verify_rejects_cookie_after_password_change(service: LocalAuthService) 
         service.verify_session_cookie(cookie)
 
 
+def test_verify_rejects_cookie_after_username_change(service: LocalAuthService) -> None:
+    """A renamed account ends the sessions of the old name."""
+    cookie = service.setup("admin", "password123")
+    renamed = service.change_username("admin", "password123", "root")
+    with pytest.raises(InvalidSessionCookie):
+        service.verify_session_cookie(cookie)
+    assert service.verify_session_cookie(renamed) == "root"
+
+
+def test_password_recovery_ends_every_session(service: LocalAuthService, tmp_path: Path) -> None:
+    """Recovery (delete credentials.json, set up again) keeps the signing secret.
+
+    The new file counted sessions from 1 again, so a cookie from before was good.
+    """
+    old = service.setup("admin", "forgotten-password")
+    (tmp_path / "credentials.json").unlink()
+    new = service.setup("admin", "password123")
+
+    with pytest.raises(InvalidSessionCookie):
+        service.verify_session_cookie(old)
+    assert service.verify_session_cookie(new) == "admin"
+
+
 def test_verify_api_key_match(service: LocalAuthService) -> None:
     service.setup("admin", "password123")
     resp = service.create_api_key("CLI")

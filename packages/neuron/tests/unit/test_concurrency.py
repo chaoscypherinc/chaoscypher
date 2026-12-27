@@ -90,7 +90,7 @@ def test_operations_queue_config_concurrency_is_eight(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # QueueWorker dispatch harness (fake-Valkey pattern from
 # core/tests/unit/queue/test_worker_process_loop_coverage.py, made stateful:
-# zpopmax pops preloaded task IDs and hgetall serves a per-task hash)
+# the claim script hands out preloaded task IDs and hgetall serves a per-task hash)
 # ---------------------------------------------------------------------------
 
 _QUEUE = "operations"
@@ -113,16 +113,14 @@ def _make_stateful_valkey(tasks: dict[str, str]) -> MagicMock:
     pending = list(tasks)
     valkey = MagicMock()
 
-    async def zpopmax(key: str, count: int = 1) -> list[tuple[bytes, float]]:
-        if pending:
-            return [(pending.pop(0).encode(), 50.0)]
-        return []
+    async def claim(**_call: Any) -> bytes | None:
+        return pending.pop(0).encode() if pending else None
 
     async def hgetall(key: str) -> dict[bytes, bytes]:
         task_id = key.rsplit(":", 1)[-1]
         return _task_hash(tasks[task_id])
 
-    valkey.zpopmax = zpopmax
+    valkey.register_script = MagicMock(return_value=claim)
     valkey.hgetall = hgetall
     valkey.hget = AsyncMock(return_value=None)  # no retry_after backoff
     valkey.hset = AsyncMock(return_value=1)

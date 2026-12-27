@@ -62,6 +62,7 @@ def _make_settings(
     settings.embedding.model = model
     settings.embedding.api_key = SecretStr(api_key) if api_key else None
     settings.embedding.api_base = api_base
+    settings.embedding.ollama_api_base = api_base if provider == "ollama" else None
     settings.embedding.ollama_instance_id = ollama_instance_id
     settings.search.vector_dimensions = vector_dimensions
     settings.paths.data_dir = data_dir
@@ -108,7 +109,7 @@ class TestCreateEmbeddingProvider:
         assert provider.base_url == "http://my-ollama:11434"
 
     def test_create_ollama_provider_with_api_base_override(self) -> None:
-        """api_base in embedding settings overrides ollama_base_url."""
+        """ollama_api_base in embedding settings overrides ollama_base_url."""
         settings = _make_settings(
             provider="ollama",
             model="qwen3-embedding:0.6b",
@@ -121,7 +122,7 @@ class TestCreateEmbeddingProvider:
         assert provider.base_url == "http://custom-ollama:9999"
 
     def test_create_ollama_provider_with_instance_match(self) -> None:
-        """Matching ollama instance provides base_url when api_base is None."""
+        """Matching ollama instance provides base_url when ollama_api_base is None."""
         from chaoscypher_core.settings import OllamaInstance
 
         instances = [
@@ -305,7 +306,7 @@ class TestEmbeddingCacheWiring:
             first = await provider.embed("Pierre kept the accounts.")
             second = await provider.embed("Pierre kept the accounts.")
             assert first.embedding == second.embedding
-            assert len(requests) == 1 and builds == ["qwen3-embedding:0.6b"]
+            assert len(requests) == 1 and builds == ["qwen3-embedding:0.6b"] * 2
             # the autouse fixture keeps every store in its own directory, never the data dir
             assert (llm_cache_in_tmp / "embeddings.db").exists()
             assert not (tmp_path / "cache" / "llm" / "embeddings.db").exists()

@@ -65,6 +65,7 @@ export default function SetupPage() {
   const wizard = useSetupWizard({ initialStep });
   const { step, working, setWorking, submitting, error, onAccountComplete, continueStep, backStep } =
     wizard;
+  const busy = submitting || wizard.awaitingEmbeddingDefaults;
 
   const renderStepBody = () => {
     if (step === 0) return <AccountStep onComplete={onAccountComplete} />;
@@ -95,7 +96,7 @@ export default function SetupPage() {
   // user. On click we surface a soft warning + Skip button to make
   // the trade-off explicit at the wizard moment, then advance.
   const continueDisabled =
-    submitting ||
+    busy ||
     !working ||
     (step === 2 && !embeddingStepHasMinimumInput(working));
 
@@ -170,6 +171,12 @@ export default function SetupPage() {
 
         {renderStepBody()}
 
+        {wizard.embeddingStaysLocal && (
+          <Alert severity="info" sx={{ mt: 2 }}>
+            The default models could not be read, so embeddings stay on the built-in local model.
+          </Alert>
+        )}
+
         {step > 0 && (
           <Box
             sx={{
@@ -186,9 +193,10 @@ export default function SetupPage() {
               variant="outlined"
               onClick={handleContinueClick}
               disabled={continueDisabled}
+              aria-label={continueLabel}
               sx={ghostButtonSx(ChaosCypherPalette.primary)}
             >
-              {submitting ? <CircularProgress size={20} color="inherit" /> : continueLabel}
+              {busy ? <CircularProgress size={20} color="inherit" /> : continueLabel}
             </Button>
           </Box>
         )}

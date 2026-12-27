@@ -48,6 +48,9 @@ class ReleasedRows:
     every surviving edge), under ``conventions``, the naming conventions the
     rebuild ranked by. The resolution runs after the commit, so the writer
     lock is never held across its whole-graph load and plan (#795).
+
+    ``put_back_template_ids`` are the types a source's delete put back for an edge
+    someone drew (``forget_in_held_edges``): the refresh gives them their vector.
     """
 
     deleted_node_ids: frozenset[str] = frozenset()
@@ -56,8 +59,21 @@ class ReleasedRows:
     touched_edge_ids: frozenset[str] = frozenset()
     stale_node_ids: frozenset[str] = frozenset()
     resolve_node_ids: frozenset[str] = frozenset()
+    put_back_template_ids: frozenset[str] = frozenset()
     conventions: Any = field(default=None, compare=False, repr=False)
     """A ``NameConventions`` (``deduplication.name_identity``); typed loosely so models stay leaf."""
+
+
+@dataclass(frozen=True)
+class RestoredEdits:
+    """What laying a source's held edits back changed (``restore_person_edits``).
+
+    ``node_ids`` are the nodes whose text a correction changed, ``template_ids`` the
+    types put back for an edge someone drew: both need a vector once this is committed.
+    """
+
+    node_ids: frozenset[str] = frozenset()
+    template_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -538,7 +554,7 @@ class TemplateCreate(BaseModel):
     """
 
     name: str = Field(..., description="Template name")
-    template_type: str = Field(..., description="Type: 'node' or 'edge'")
+    template_type: ElementKind = Field(..., description="Type: 'node' or 'edge'")
     description: str | None = Field(default=None, description="Template description")
     properties: list[PropertyDefinition] = Field(
         default_factory=list, description="Property definitions"
@@ -555,6 +571,8 @@ class TemplateUpdate(BaseModel):
 
     Used when updating existing templates via GraphRepository.update_template()
     All fields are optional - only provided fields will be updated.
+    The template's vector is not among them: it follows the name and
+    description, and only the embedding jobs write it.
     """
 
     name: str | None = Field(default=None, description="New template name")
@@ -564,15 +582,6 @@ class TemplateUpdate(BaseModel):
     )
     icon: str | None = Field(default=None, description="MUI icon name for visual identity")
     color: str | None = Field(default=None, description="Hex color for visual identity")
-    embedding: list[float] | None = Field(
-        default=None, description="Embedding vector for semantic search"
-    )
-    embedding_model: str | None = Field(
-        default=None, description="Model used to generate embedding"
-    )
-    embedding_dimensions: int | None = Field(
-        default=None, description="Dimensionality of embedding vector"
-    )
 
     model_config = ConfigDict(extra="forbid")
 
@@ -963,6 +972,13 @@ class LLMChatResponse(BaseModel):
     )
     instance_id: str | None = Field(
         default=None, description="Load balancer instance ID (set by load balancer path)"
+    )
+    cached: bool = Field(
+        default=False,
+        description=(
+            "Whether the completion cache answered: `usage` is then the original call's, "
+            "and nothing was spent."
+        ),
     )
     finish_reason: str | None = Field(
         default=None,

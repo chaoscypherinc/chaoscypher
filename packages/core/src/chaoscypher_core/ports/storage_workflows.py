@@ -94,32 +94,20 @@ class WorkflowStorageProtocol(Protocol):
         ...
 
     # Workflow Statistics
-    def get_workflow_statistics(self, workflow_id: str) -> dict[str, Any] | None:
-        """Get statistics for a workflow."""
-        ...
-
     def get_workflow_statistics_totals(self, *, database_name: str) -> dict[str, int]:
-        """Sum execution counters across every workflow in one database.
+        """Count the recorded runs of every workflow in one database, by outcome.
 
-        Single aggregate SELECT (SUM over total/successful/failed/cancelled
-        executions). Use instead of per-workflow ``get_workflow_statistics``
-        round-trips when only the global totals are needed.
+        One aggregate SELECT over the executions (the dashboard polls it).
 
         Returns:
             Dict with ``total_executions``, ``successful_executions``,
             ``failed_executions``, ``cancelled_executions`` — all 0 when
-            the database has no statistics rows.
+            the database has no runs.
         """
         ...
 
     def create_workflow_statistics(self, stats: dict[str, Any]) -> dict[str, Any]:
         """Create workflow statistics."""
-        ...
-
-    def update_workflow_statistics(
-        self, workflow_id: str, updates: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Update workflow statistics."""
         ...
 
     # ------------------------------------------------------------------

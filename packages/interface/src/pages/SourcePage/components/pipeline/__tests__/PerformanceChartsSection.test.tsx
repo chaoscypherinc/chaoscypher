@@ -8,16 +8,13 @@
  * chart components' own rendering — that's covered by their own
  * tests.
  *
- * Because recharts in jsdom doesn't paint full SVG content, we mock
- * the inner chart components to keep the test deterministic and
- * focused on the wrapper logic.
+ * The inner chart components are mocked to keep the test on the
+ * wrapper logic.
  */
 
 import { describe, it, expect, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 
-// Mock the three chart components — they import recharts which is
-// noisy in jsdom and unrelated to the wrapper behaviour under test.
 vi.mock('../../charts', () => ({
   ContextUtilizationChart: () => <div data-testid="ctx-chart" />,
   ProcessingTimeChart: () => <div data-testid="time-chart" />,

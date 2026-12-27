@@ -31,7 +31,7 @@ def _load_models_data() -> dict[str, Any]:
         logger.warning("cloud_models_file_not_found", path=str(_MODELS_FILE))
         return {}
 
-    with open(_MODELS_FILE) as f:
+    with open(_MODELS_FILE, encoding="utf-8") as f:
         data: dict[str, Any] = json.load(f)
         return data
 

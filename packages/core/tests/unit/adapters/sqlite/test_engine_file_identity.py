@@ -229,3 +229,45 @@ def test_a_stale_engine_is_disposed_outside_the_cache_lock(
 
     assert get_engine(path) is not first
     assert lock_held_during_dispose == [False]
+
+
+def test_an_engine_somebody_kept_follows_every_replacement(tmp_path: Path) -> None:
+    """The worker holds its engine for life: the cache replacing its own reached it only once."""
+    path = _db(tmp_path)
+    _create_table(path, "first")
+    kept = get_engine(path)
+    for name in ("second", "third"):
+        with kept.connect() as conn:
+            conn.execute(text("SELECT 1"))  # leaves an idle connection on this file
+        staged = path.with_name("staged.db")
+        with closing(sqlite3.connect(staged)) as conn:
+            conn.execute(f"CREATE TABLE {name}(x)")
+        staged.replace(path)
+        for suffix in ("-wal", "-shm"):
+            path.with_name(f"{path.name}{suffix}").unlink(missing_ok=True)
+        get_engine(path)
+
+        with kept.begin() as conn:
+            conn.execute(text(f"INSERT INTO {name} VALUES (1)"))
+
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute(f"SELECT count(*) FROM {name}").fetchone() == (1,)
+
+
+def test_a_wal_is_cut_back_after_a_large_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SQLite reuses a WAL at the largest size it ever had unless it is given a limit."""
+    monkeypatch.setattr(engine_module, "_WAL_SIZE_LIMIT_BYTES", 100_000)
+    path = _db(tmp_path)
+    _create_table(path, "t")
+    with get_engine(path).begin() as conn:
+        conn.execute(text("INSERT INTO t VALUES (zeroblob(5000000))"))
+    wal = path.with_name("app.db-wal")
+    assert wal.stat().st_size > 5_000_000
+
+    for _ in range(2):
+        with get_engine(path).begin() as conn:
+            conn.execute(text("INSERT INTO t VALUES (1)"))
+
+    assert wal.stat().st_size <= 100_000

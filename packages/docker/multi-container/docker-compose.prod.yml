@@ -10,6 +10,13 @@
 #   - Neuron: Unified worker (LLM + Operations queues)
 #   - Interface: Interaction layer (web UI)
 
+# Names: the services find each other as <service>.chaoscypher.internal, not by their
+# bare names. While a container is down, the engine passes its name on to your network's
+# name server, and whatever is called "valkey" there would get the queue password and
+# the jobs. No device gets a name under .internal by chance. The dot at the end of
+# QUEUE_HOST keeps your search domain from being added to the name. The bare names still
+# work, for your own additions.
+
 name: chaoscypher
 
 services:
@@ -86,7 +93,9 @@ services:
       retries: 3
       start_period: ${CHAOSCYPHER_VALKEY_HEALTH_START:-10s}
     networks:
-      - backend
+      backend:
+        aliases:
+          - valkey.chaoscypher.internal
     mem_limit: ${QUEUE_MEM_LIMIT:-2g}
     cpus: ${QUEUE_CPU_LIMIT:-1}
     logging:
@@ -115,11 +124,13 @@ services:
       - CHAOSCYPHER_DATA_DIR=/data
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
-      - QUEUE_HOST=valkey
+      - QUEUE_HOST=valkey.chaoscypher.internal.  # the dot at the end belongs to it, see the top
       - QUEUE_PORT=6379
       - QUEUE_DB=0
       - QUEUE_PASSWORD=${QUEUE_PASSWORD:?QUEUE_PASSWORD must be set for production}
       - CHAOSCYPHER_EDGE_AUTH_TOKEN_FILE=/run/chaoscypher-edge/.edge_auth_token
+      # What the interface's `ports` says (127.0.0.1), for setup: no code needed there.
+      - CHAOSCYPHER_PUBLISHED_ON=127.0.0.1
       - CHAOSCYPHER_ALLOWED_HOSTS=${CHAOSCYPHER_ALLOWED_HOSTS:-localhost,127.0.0.1,::1}
       # User-plugin kill switch — declared so the documented
       # CHAOSCYPHER_ALLOW_USER_PLUGINS=0 actually reaches this service.
@@ -146,8 +157,10 @@ services:
       retries: ${CHAOSCYPHER_HEALTH_RETRIES:-3}
       start_period: ${CHAOSCYPHER_HEALTH_START_PERIOD:-40s}
     networks:
-      - frontend
-      - backend
+      frontend:
+        aliases:
+          - cortex.chaoscypher.internal
+      backend:
     mem_limit: ${CORTEX_MEM_LIMIT:-8g}
     cpus: ${CORTEX_CPU_LIMIT:-2}
     logging:
@@ -177,6 +190,15 @@ services:
     # API routing is handled by the nginx proxy config (config/multi-interface-nginx.conf → proxy_pass to cortex).
     volumes:
       - edge-auth-data:/run/chaoscypher-edge:ro
+    # nginx asks for one name, which the engine answers itself, and needs none from
+    # outside. So the name server for everything else is one that is not there, and with
+    # ndots Docker says at once that a stopped cortex is unknown, instead of asking.
+    # Never copy ndots:1 to a service that has a working name server: Docker then asks
+    # outside for the name with your search domain first, and that answer wins.
+    dns:
+      - 127.0.0.1
+    dns_opt:
+      - ndots:1
     environment:
       - CHAOSCYPHER_EDGE_AUTH_TOKEN_FILE=/run/chaoscypher-edge/.edge_auth_token
     depends_on:
@@ -185,7 +207,7 @@ services:
       cortex:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8080/"]
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:8080/"]
       interval: ${CHAOSCYPHER_HEALTH_INTERVAL:-30s}
       timeout: ${CHAOSCYPHER_HEALTH_TIMEOUT:-10s}
       retries: ${CHAOSCYPHER_HEALTH_RETRIES:-3}
@@ -219,7 +241,7 @@ services:
       - CHAOSCYPHER_DATA_DIR=/data
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
-      - QUEUE_HOST=valkey
+      - QUEUE_HOST=valkey.chaoscypher.internal.  # the dot at the end belongs to it, see the top
       - QUEUE_PORT=6379
       - QUEUE_DB=0
       - QUEUE_PASSWORD=${QUEUE_PASSWORD:?QUEUE_PASSWORD must be set for production}
@@ -244,7 +266,9 @@ services:
     networks:
       - backend
     restart: unless-stopped
-    stop_grace_period: ${CHAOSCYPHER_WORKER_STOP_GRACE_PERIOD:-30s}
+    # The worker finishes running tasks for worker_shutdown_grace_seconds (30s default)
+    # and then still has to close down, so this is longer than that.
+    stop_grace_period: ${CHAOSCYPHER_WORKER_STOP_GRACE_PERIOD:-45s}
     mem_limit: ${NEURON_MEM_LIMIT:-8g}  # Memory limit for document processing
     cpus: ${NEURON_CPU_LIMIT:-2}
     logging:

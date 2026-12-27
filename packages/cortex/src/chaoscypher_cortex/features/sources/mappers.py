@@ -9,10 +9,14 @@ service/mapper layers, not API endpoints.
 """
 
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
+
+if TYPE_CHECKING:
+    from chaoscypher_core.app_config import Settings
+    from chaoscypher_core.services.sources.engine.extraction.domains.registry import DomainRegistry
 
 logger = structlog.get_logger(__name__)
 
@@ -38,10 +42,19 @@ def calculate_duration(started_at: str | None, completed_at: str | None) -> floa
         return None
 
 
-def build_domain_icon_map(database_name: str) -> dict[str, str | None]:
+def _domain_registry(settings: Settings, database_name: str) -> DomainRegistry:
+    """The packs of this installation, the user's own among them."""
+    from chaoscypher_core.app_config.engine_factory import build_engine_settings
+    from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
+
+    return get_domain_registry(build_engine_settings(settings), database_name=database_name)
+
+
+def build_domain_icon_map(settings: Settings, database_name: str) -> dict[str, str | None]:
     """Build a mapping of domain name → icon name from the domain registry.
 
     Args:
+        settings: Application settings: they name the folder of the user's own packs.
         database_name: Current database name for domain config lookup.
 
     Returns:
@@ -49,11 +62,7 @@ def build_domain_icon_map(database_name: str) -> dict[str, str | None]:
 
     """
     try:
-        from chaoscypher_core.services.sources.engine.extraction.domains import (
-            get_domain_registry,
-        )
-
-        registry = get_domain_registry(database_name=database_name)
+        registry = _domain_registry(settings, database_name)
         return {d["name"]: d.get("icon") for d in registry.list_domain_info()}
     except Exception as e:
         logger.warning("failed_to_load_domain_icons", error=str(e))
@@ -86,18 +95,14 @@ def enrich_domain_icons(
             )
 
 
-def build_domain_fingerprint_map(database_name: str) -> dict[str, str]:
+def build_domain_fingerprint_map(settings: Settings, database_name: str) -> dict[str, str]:
     """Build ``{domain_name: content_hash}`` from the live domain registry.
 
-    Mirrors ``build_domain_icon_map``. Uses the no-settings registry so the
-    hash matches what extraction-finalize stored. Empty dict on any failure.
+    Mirrors ``build_domain_icon_map``, the user's own packs included, as
+    extraction-finalize stores their hash too. Empty dict on any failure.
     """
     try:
-        from chaoscypher_core.services.sources.engine.extraction.domains import (
-            get_domain_registry,
-        )
-
-        registry = get_domain_registry(database_name=database_name)
+        registry = _domain_registry(settings, database_name)
         return {
             d["name"]: d["content_hash"]
             for d in registry.list_domain_info()
@@ -154,27 +159,34 @@ def add_duration_fields(source: dict[str, Any]) -> dict[str, Any]:
     return source
 
 
-def get_quality_config_for_domain(domain: str | None, database_name: str) -> dict[str, Any]:
+def get_quality_config_for_domain(
+    domain: str | None, settings: Settings, database_name: str
+) -> dict[str, Any]:
     """Load the quality_scoring config of the source's stack (``quality_config_of``).
 
     Args:
         domain: The source's ``extraction_domain`` (a pack's name or the packs' label).
+        settings: Application settings: they name the folder of the user's own packs.
         database_name: Current database name.
 
     Returns:
         Quality scoring configuration dict, or empty dict if not found.
 
     """
+    from chaoscypher_core.app_config.engine_factory import build_engine_settings
     from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
         quality_config_of,
     )
 
-    return quality_config_of(domain, database_name=database_name)
+    return quality_config_of(
+        domain, settings=build_engine_settings(settings), database_name=database_name
+    )
 
 
 def attach_quality_scores(
     entities: list[dict[str, Any]],
     file_info: dict[str, Any],
+    settings: Settings,
     database_name: str,
 ) -> None:
     """Compute and attach quality_score to each entity dict in-place.
@@ -184,13 +196,14 @@ def attach_quality_scores(
     Args:
         entities: List of entity dicts to score (modified in-place).
         file_info: Source file dict containing extraction_domain.
+        settings: Application settings: they name the folder of the user's own packs.
         database_name: Current database name for domain config lookup.
 
     """
     from chaoscypher_core.services.quality import QualityScorer, build_entity_chunk_mentions
 
     domain = file_info.get("extraction_domain")
-    quality_config = get_quality_config_for_domain(domain, database_name)
+    quality_config = get_quality_config_for_domain(domain, settings, database_name)
     scorer = QualityScorer(quality_config)
 
     # Canonical chunk-mention map (handles the table rows'

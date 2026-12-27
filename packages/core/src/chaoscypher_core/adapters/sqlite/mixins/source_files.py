@@ -1004,41 +1004,6 @@ class SourceLifecycleMixin(SqliteMixinBase):
     # User-Controlled Pause / Resume
     # ========================================================================
 
-    def set_source_paused(
-        self,
-        *,
-        source_id: str,
-        database_name: str,
-        is_paused: bool,
-        reason: str | None = None,
-    ) -> None:
-        """Set or clear the pause flag on a single source.
-
-        When `is_paused` is True, records `paused_at` (now, UTC) and
-        `paused_reason`. When False, clears both. Used by the pause
-        feature and by service-layer bulk operations.
-        """
-        self._ensure_connected()
-
-        values: dict[str, Any] = {"is_paused": is_paused}
-        if is_paused:
-            values["paused_at"] = datetime.now(UTC)
-            values["paused_reason"] = reason
-        else:
-            values["paused_at"] = None
-            values["paused_reason"] = None
-
-        stmt = (
-            update(SourceRow)
-            .where(
-                SourceRow.id == source_id,
-                SourceRow.database_name == database_name,
-            )
-            .values(**values)
-        )
-        self.session.execute(stmt)
-        self._maybe_commit()
-
     def create_url_placeholder(
         self,
         *,
@@ -1126,7 +1091,11 @@ class SourceLifecycleMixin(SqliteMixinBase):
         is_paused: bool,
         reason: str | None = None,
     ) -> int:
-        """Apply pause/resume to multiple sources in a single statement.
+        """Apply pause/resume to one or more sources in a single statement.
+
+        Pausing records ``paused_at`` and ``paused_reason``; resuming clears
+        both. A source an MCP client is extracting is not paused: the client
+        owns it, and nothing would clear the pause when it finishes.
 
         Returns the number of rows affected. An empty source_ids list
         short-circuits to 0 without touching the database.
@@ -1152,6 +1121,8 @@ class SourceLifecycleMixin(SqliteMixinBase):
             )
             .values(**values)
         )
+        if is_paused:
+            stmt = stmt.where(SourceRow.status != SourceStatus.MCP_EXTRACTING)
         result = self.session.execute(stmt)
         self._maybe_commit()
         return int(result.rowcount or 0)

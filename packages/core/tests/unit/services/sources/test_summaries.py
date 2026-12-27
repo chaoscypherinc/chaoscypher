@@ -78,7 +78,6 @@ def _settings(
             yaml.safe_dump({"setup_completed": True}), encoding="utf-8"
         )
     s = EngineSettings(
-        llm=LLMSettings(chat_provider="ollama"),
         source_processing=SourceProcessingSettings(**source_processing),
     )
     s.paths.data_dir = str(data_dir)

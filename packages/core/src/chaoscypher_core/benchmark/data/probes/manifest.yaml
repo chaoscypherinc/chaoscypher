@@ -1,5 +1,9 @@
 id: probes
 kind: probes
+# What the probes send: bumped when a passage, an exclusion or a type list
+# changes, or a probe is added or removed (a test pins the digest of each
+# version). Rows of two versions are never compared. A change to a check is
+# PROBE_SCORER_VERSION, not this.
 version: "0.1"
 domain: literary
 description: >
@@ -7,8 +11,8 @@ description: >
   the correct extraction is unambiguous, plus pass/fail checks a reader can
   verify by reading the passage. Probes call the real extraction prompts and
   the real line parser, so "pass" means the product could use the output.
-  Each probe exists at up to three difficulty tiers that change only the
-  passage, never the instruction or the checks.
+  Each probe exists at up to three difficulty tiers that change the passage
+  and what the checks look for in it, never the instruction.
 sections:
   - A_format.yaml
   - B_evidence.yaml

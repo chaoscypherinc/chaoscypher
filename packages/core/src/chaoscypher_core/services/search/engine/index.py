@@ -16,6 +16,7 @@ import structlog
 
 from chaoscypher_core.cache.call_site import call_site
 from chaoscypher_core.exceptions import OperationError, ValidationError
+from chaoscypher_core.services.embedding_skips import SkippedText, embed_readable, tell_skipped
 from chaoscypher_core.services.quality.counters import QualityCounter, increment_quality_counter
 
 
@@ -24,9 +25,13 @@ if TYPE_CHECKING:
     from chaoscypher_core.ports.embedding import EmbeddingProviderProtocol
     from chaoscypher_core.ports.index import IndexingProtocol
     from chaoscypher_core.ports.search import SearchRepositoryProtocol
+    from chaoscypher_core.ports.transactional import TransactionalSession
     from chaoscypher_core.settings import EngineSettings
 
 logger = structlog.get_logger(__name__)
+
+_ID_BATCH = 500
+"""Chunk ids per read: SQLite binds a limited number of values in a statement."""
 
 
 def chunk_embedding_text(chunk: dict[str, Any]) -> str:
@@ -45,22 +50,26 @@ def index_source_chunk_vectors(
     source_id: str,
     *,
     page_size: int,
+    session: TransactionalSession | None = None,
 ) -> int:
     """Push a source's stored chunk vectors into the chunk vector index; the number pushed.
 
     Streams ``(id, embedding)`` only, no chunk content (``iter_chunk_embeddings``),
     base64-decodes each float32 vector, prefixes the id with ``chunk:`` and
-    bulk-upserts. The vectors are already persisted on the chunk rows, so a
-    failure here leaves an index a rebuild can restore.
+    bulk-upserts. A vector of another dimension than the index's is queued for
+    re-embedding with its chunk's text. The vectors are already persisted on the
+    chunk rows, so a failure here leaves an index a rebuild can restore.
 
     Args:
         adapter: The storage adapter holding the chunks.
         search_repository: The search repository whose chunk index takes the vectors.
         source_id: The source whose chunks are pushed.
         page_size: Rows per read (``batching.chunk_fetch_limit``).
+        session: Optional caller session to share a transaction with (a failed
+            write then raises); see ``index_node``.
 
     Returns:
-        How many vectors were pushed.
+        How many stored vectors were read and handed over.
     """
     embeddings_to_index: list[tuple[str, list[float]]] = []
     for chunk_id, embedding in adapter.iter_chunk_embeddings(source_id, page_size=page_size):
@@ -69,7 +78,19 @@ def index_source_chunk_vectors(
 
     if not embeddings_to_index:
         return 0
-    search_repository.index_embeddings_batch(embeddings_to_index, item_type="chunk")
+    odd = [
+        item_id.removeprefix("chunk:")
+        for item_id, vector in embeddings_to_index
+        if len(vector) != search_repository.vector_dim
+    ]
+    texts = {
+        f"chunk:{chunk['id']}": chunk["content"]
+        for start in range(0, len(odd), _ID_BATCH)
+        for chunk in adapter.get_chunks_by_ids_batch(odd[start : start + _ID_BATCH])
+    }
+    search_repository.index_embeddings_batch(
+        embeddings_to_index, item_type="chunk", text_lookup=texts, session=session
+    )
     return len(embeddings_to_index)
 
 
@@ -164,6 +185,7 @@ class IndexingService:
         source_id: str,
         progress_callback: Callable[[int, int], None] | None = None,
         cancellation_check: Callable[[], Any] | None = None,
+        skipped: list[SkippedText] | None = None,
     ) -> dict[str, Any]:
         """Generate embeddings for pre-chunked data and prepare for indexing.
 
@@ -180,6 +202,7 @@ class IndexingService:
             source_id: Source ID
             progress_callback: Optional callback(processed, total) called after each batch.
             cancellation_check: Optional async callable returning True if task should stop.
+            skipped: Takes the chunks too long to embed, see :meth:`embed_chunks`.
 
         Returns:
             {
@@ -228,19 +251,25 @@ class IndexingService:
             # adapter scaffolding rather than a port concern); the production
             # repository (``SqliteAdapter``) exposes it as a public attribute.
             database_name = getattr(self.repository, "database_name", "default")
+            too_long: list[SkippedText] = []
             indexed_count = await self.embed_chunks(
                 chunks=small_chunks,
                 source_id=source_id,
                 database_name=database_name,
                 progress_callback=progress_callback,
                 cancellation_check=cancellation_check,
+                skipped=too_long,
             )
+            if skipped is None:
+                tell_skipped(too_long, database_name=database_name)
+            else:
+                skipped.extend(too_long)
 
             embedding_model = self._get_embedding_model_name()
             embedding_dimensions = self.settings.search.vector_dimensions
 
             return {
-                "chunks_count": indexed_count,
+                "chunks_count": indexed_count + len(too_long),  # stored, found by their words
                 "embedding_model": embedding_model,
                 "embedding_dimensions": embedding_dimensions,
             }
@@ -264,6 +293,8 @@ class IndexingService:
         cancellation_check: Callable[[], Any] | None = None,
         expected_dimensions: int | None = None,
         chunk_status: str | None = "indexed",
+        stamp: bool = True,
+        skipped: list[SkippedText] | None = None,
     ) -> int:
         """Embed a pre-fetched list of chunks and persist the vectors.
 
@@ -304,10 +335,18 @@ class IndexingService:
             chunk_status: Status every embedded chunk takes (``"indexed"``),
                 or None to leave each chunk's status as it is (embedding
                 chunks of a source that is already committed).
+            stamp: Set each chunk's ``embedded_at`` with its vector. False
+                for the queue stage, which marks a wave only after the
+                source's dimension is recorded.
+            skipped: Takes the chunks whose text is longer than the model may read. Such a
+                chunk is stored without a vector (an old one, of another model, is
+                cleared) and the others go on. Left out, the person is told here
+                (:func:`~chaoscypher_core.services.embedding_skips.tell_skipped`).
 
         Returns:
-            Number of chunks successfully embedded (total minus any
-            NotFound skips encountered during per-chunk persistence).
+            Number of chunks successfully embedded (total minus the ones too
+            long to embed and any NotFound skips encountered during
+            per-chunk persistence).
 
         Raises:
             ValidationError: When ``expected_dimensions`` is provided and
@@ -326,13 +365,26 @@ class IndexingService:
         )
 
         chunk_texts = [chunk_embedding_text(chunk) for chunk in chunks]
+        refused: dict[int, str] = {}
         embeddings = await self._generate_chunk_embeddings(
             chunk_texts,
             batch_size=self.settings.batching.embedding_batch_size,
             concurrency=self.settings.batching.embedding_concurrency,
             progress_callback=progress_callback,
             cancellation_check=cancellation_check,
+            refused=refused,
         )
+        too_long = [
+            SkippedText.of(
+                "chunk",
+                chunks[i]["id"],
+                f"{chunks[i].get('chunk_index', '?')} of source {source_id}",
+                chunk_texts[i],
+                reason,
+            )
+            for i, reason in refused.items()
+        ]
+        chunks = [chunk for i, chunk in enumerate(chunks) if i not in refused]
 
         embedding_model = self._get_embedding_model_name()
         # Resolve the expected dimension: caller-supplied per-source value
@@ -405,7 +457,7 @@ class IndexingService:
         # strict=True is belt-and-braces: the explicit length check above
         # already rejects mismatches with a richer error, but this guards
         # against future refactors that might bypass _validate_embeddings.
-        embeddings_by_chunk: dict[str, str] = {}
+        embeddings_by_chunk: dict[str, str | None] = dict.fromkeys(row.id for row in too_long)
         for chunk, embedding in zip(chunks, embeddings, strict=True):
             # Convert embedding to base64 for storage
             embedding_array = np.array(embedding, dtype=np.float32)
@@ -421,9 +473,29 @@ class IndexingService:
             embedding_model=embedding_model,
             embedding_dimensions=resolved_expected_dimensions,
             status=chunk_status,
+            stamp=stamp,
         )
+        for row in too_long:
+            await increment_quality_counter(
+                adapter=self.repository,
+                source_id=source_id,
+                database_name=database_name,
+                counter=QualityCounter.EMBEDDING_CHUNK_FAILURES,
+            )
+            logger.warning(
+                "embed_chunks_too_long_skipped",
+                source_id=source_id,
+                chunk_id=row.id,
+                chunk_chars=row.chars,
+            )
+        if skipped is None:
+            tell_skipped(too_long, database_name=database_name)
+        else:
+            skipped.extend(too_long)
+
         skipped_count = 0
-        for chunk_id in missing_ids:
+        long_ids = {row.id for row in too_long}
+        for chunk_id in (c for c in missing_ids if c not in long_ids):
             # Phase 7 audit-remediation (2026-05-09): P1 #6 — per-chunk
             # failure counter so operators see "23 of 25 succeeded"
             # granularity rather than a binary indexing-failed signal.
@@ -585,6 +657,7 @@ class IndexingService:
         concurrency: int = 1,
         progress_callback: Callable[[int, int], None] | None = None,
         cancellation_check: Callable[[], Any] | None = None,
+        refused: dict[int, str] | None = None,
     ) -> list[np.ndarray]:
         """Generate embeddings for text chunks in concurrent batches.
 
@@ -593,13 +666,16 @@ class IndexingService:
 
         Args:
             chunks: List of text strings.
-            batch_size: Number of chunks to process per API call.
+            batch_size: Number of chunks per dispatch; the provider splits one
+                into API calls of ``batching.embedding_api_batch_size``.
             concurrency: Number of parallel embedding requests per wave.
             progress_callback: Optional callback(processed, total) after each wave.
             cancellation_check: Optional async callable returning True to cancel.
+            refused: Takes the position of each text longer than the model may read, with
+                the reason. Left out, such a text raises.
 
         Returns:
-            List of numpy arrays (embeddings).
+            List of numpy arrays (embeddings), one per text that is not in ``refused``.
 
         Raises:
             OperationError: If no embedding provider is configured
@@ -625,6 +701,7 @@ class IndexingService:
 
         # Split all chunks into batches
         batches = [chunks[i : i + batch_size] for i in range(0, total, batch_size)]
+        api_batch_size = self.settings.batching.embedding_api_batch_size
         all_embeddings: list[np.ndarray] = []
         processed = 0
 
@@ -650,19 +727,22 @@ class IndexingService:
             with call_site("embeddings.index"):
                 results = await asyncio.gather(
                     *(
-                        self.embedding_service.batch_embed(batch, batch_size=len(batch))
+                        embed_readable(self.embedding_service, batch, batch_size=api_batch_size)
                         for batch in wave
                     )
                 )
 
             # Collect results in order
-            for result in results:
-                for embedding in result.embeddings:
+            for batch, (vectors, too_long) in zip(wave, results, strict=True):
+                for i, embedding in enumerate(vectors):
+                    if i in too_long and refused is not None:
+                        refused[processed + i] = too_long[i]
+                        continue
                     if not embedding:
-                        msg = "Empty embedding returned in batch"
+                        msg = too_long.get(i, "Empty embedding returned in batch")
                         raise ValidationError(msg, field="embedding")
                     all_embeddings.append(np.array(embedding, dtype=np.float32))
-                processed += result.total
+                processed += len(batch)
 
             if progress_callback:
                 progress_callback(processed, total)

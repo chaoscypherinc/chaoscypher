@@ -35,7 +35,7 @@ function makeDispatchers(): EventDispatchers {
     setIsStreamingActive: vi.fn<(value: boolean) => void>(),
     setContextInfo: vi.fn<(value: unknown) => void>(),
     setError: vi.fn<(value: unknown) => void>(),
-    setPendingApproval: vi.fn<(value: unknown) => void>(),
+    setPendingApprovals: vi.fn<(value: unknown) => void>(),
   } as unknown as EventDispatchers;
 }
 
@@ -74,6 +74,12 @@ function applySetMessagesWithPrev(
   return updater as unknown[];
 }
 
+/** The waiting approval questions after the event, given those before it. */
+function approvalsAfter(prev: unknown[]): unknown[] {
+  const mock = dispatchers.setPendingApprovals as ReturnType<typeof vi.fn>;
+  return (mock.mock.calls[0][0] as (prev: unknown[]) => unknown[])(prev);
+}
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -102,7 +108,6 @@ describe('createAccumulator', () => {
     expect(a.iterationContents).toEqual([]);
     expect(a.currentPhaseContent).toBe('');
     expect(a.streamingTiming).toEqual({});
-    expect(a.toolTimings).toEqual([]);
     expect(a.isDone).toBe(false);
   });
 });
@@ -549,8 +554,12 @@ describe('handleStreamEvent — tool_result', () => {
       false,
       doneCallbacks,
     );
-    expect(acc.toolTimings).toHaveLength(1);
-    expect(acc.toolTimings[0]).toMatchObject({ name: 'fetch', duration_ms: 150, tool_call_id: 'tc-2' });
+    const timings = [{ duration_ms: 150, tool_call_id: 'tc-2' }];
+    expect(acc.streamingTiming.tool_calls).toEqual(timings);
+    // The running answer's bubble reads them from its message.
+    const updater = (dispatchers.setMessages as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    const [bubble] = updater([{ role: 'assistant', content: '' }]);
+    expect(bubble.extra_metadata.streaming_timing.tool_calls).toEqual(timings);
   });
 
   it('does NOT record timing when duration_ms is absent', () => {
@@ -566,7 +575,7 @@ describe('handleStreamEvent — tool_result', () => {
       false,
       doneCallbacks,
     );
-    expect(acc.toolTimings).toHaveLength(0);
+    expect(acc.streamingTiming.tool_calls).toBeUndefined();
   });
 
   it('returns a non-zero timestamp', () => {
@@ -637,11 +646,11 @@ describe('handleStreamEvent — timing_update', () => {
 // ---------------------------------------------------------------------------
 
 describe('handleStreamEvent — tool_approval_required', () => {
-  it('calls setPendingApproval with the correct PendingToolApproval shape', () => {
+  it('queues the question with the correct PendingToolApproval shape', () => {
     handleStreamEvent(
       {
         type: 'tool_approval_required',
-        tool_call_id: 'tca-1',
+        approval_id: 'tca-1',
         tool_name: 'do_thing',
         arguments: { x: 1 },
         iteration: 2,
@@ -652,20 +661,21 @@ describe('handleStreamEvent — tool_approval_required', () => {
       false,
       doneCallbacks,
     );
-    expect(dispatchers.setPendingApproval).toHaveBeenCalledWith(
+    expect(approvalsAfter([])).toEqual([
       expect.objectContaining({
-        tool_call_id: 'tca-1',
+        approval_id: 'tca-1',
         tool_name: 'do_thing',
         arguments: { x: 1 },
         iteration: 2,
       }),
-    );
+    ]);
   });
 
-  it('logs an error and returns early when tool_call_id is missing', () => {
+  it('logs an error and returns early when approval_id is missing', () => {
     handleStreamEvent(
       {
         type: 'tool_approval_required',
+        tool_call_id: 'tca-0',
         tool_name: 'bad_tool',
       } as unknown as Record<string, unknown>,
       acc,
@@ -675,14 +685,14 @@ describe('handleStreamEvent — tool_approval_required', () => {
       doneCallbacks,
     );
     expect(logger.error).toHaveBeenCalled();
-    expect(dispatchers.setPendingApproval).not.toHaveBeenCalled();
+    expect(dispatchers.setPendingApprovals).not.toHaveBeenCalled();
   });
 
   it('defaults iteration to 0 when not a number', () => {
     handleStreamEvent(
       {
         type: 'tool_approval_required',
-        tool_call_id: 'tca-2',
+        approval_id: 'tca-2',
         tool_name: 'tool',
         iteration: 'not-a-number',
       } as unknown as Record<string, unknown>,
@@ -692,16 +702,14 @@ describe('handleStreamEvent — tool_approval_required', () => {
       false,
       doneCallbacks,
     );
-    expect(dispatchers.setPendingApproval).toHaveBeenCalledWith(
-      expect.objectContaining({ iteration: 0 }),
-    );
+    expect(approvalsAfter([])).toEqual([expect.objectContaining({ iteration: 0 })]);
   });
 
   it('returns a non-zero timestamp on success', () => {
     const result = handleStreamEvent(
       {
         type: 'tool_approval_required',
-        tool_call_id: 'tca-3',
+        approval_id: 'tca-3',
         tool_name: 'tool',
       } as unknown as Record<string, unknown>,
       acc,
@@ -723,7 +731,8 @@ describe('handleStreamEvent — tool_rejected', () => {
     handleStreamEvent(
       {
         type: 'tool_rejected',
-        tool_call_id: 'tcr-1',
+        approval_id: 'tcr-1',
+        tool_call_id: 'repeats',
         tool_name: 'risky_tool',
         decision: 'reject',
       } as unknown as Record<string, unknown>,
@@ -743,11 +752,12 @@ describe('handleStreamEvent — tool_rejected', () => {
     expect(JSON.parse(msg.content)).toMatchObject({ rejected: true, decision: 'reject' });
   });
 
-  it('clears the pending approval when tool_call_id matches', () => {
+  it('clears the pending approval when approval_id matches', () => {
     handleStreamEvent(
       {
         type: 'tool_rejected',
-        tool_call_id: 'tcr-1',
+        approval_id: 'tcr-1',
+        tool_call_id: 'repeats',
         tool_name: 'risky_tool',
         decision: 'reject',
       } as unknown as Record<string, unknown>,
@@ -757,29 +767,25 @@ describe('handleStreamEvent — tool_rejected', () => {
       false,
       doneCallbacks,
     );
-    // setPendingApproval receives an updater function
-    const mock = dispatchers.setPendingApproval as ReturnType<typeof vi.fn>;
-    const updater = mock.mock.calls[0][0];
-    // If prev matches the call id, it should return null
-    const resultMatch = (typeof updater === 'function')
-      ? updater({ tool_call_id: 'tcr-1' })
-      : updater;
-    expect(resultMatch).toBeNull();
-    // If prev doesn't match, it should return prev
-    const otherApproval = { tool_call_id: 'other' };
-    const resultNoMatch = (typeof updater === 'function')
-      ? updater(otherApproval)
-      : updater;
-    expect(resultNoMatch).toBe(otherApproval);
+    // Only the rejected question goes, whatever else waits.
+    const other = { approval_id: 'other', tool_call_id: 'repeats' };
+    expect(approvalsAfter([{ approval_id: 'tcr-1' }, other])).toEqual([other]);
   });
 
-  it('handles timeout decision with appropriate message', () => {
+  it.each([
+    ['timeout', 'slow_tool', 'timed out'],
+    ['reject', 'slow_tool', 'rejected by user'],
+    ['invalid_arguments', 'slow_tool', 'not valid JSON'],
+    ['invalid_arguments', '', 'named no tool'],
+    ['cut_off', 'slow_tool', 'ran out of room'],
+  ])('says why the call was refused: %s of "%s"', (decision, toolName, reason) => {
     handleStreamEvent(
       {
         type: 'tool_rejected',
-        tool_call_id: 'tcr-2',
-        tool_name: 'slow_tool',
-        decision: 'timeout',
+        approval_id: 'tcr-2',
+        tool_call_id: 'repeats',
+        tool_name: toolName,
+        decision,
       } as unknown as Record<string, unknown>,
       acc,
       dispatchers,
@@ -792,14 +798,15 @@ describe('handleStreamEvent — tool_rejected', () => {
     const msgs = (typeof updater === 'function' ? updater([]) : updater) as unknown[];
     const msg = msgs[0] as { content: string };
     const parsed = JSON.parse(msg.content) as { reason: string };
-    expect(parsed.reason).toContain('timed out');
+    expect(parsed.reason).toContain(reason);
   });
 
   it('returns a non-zero timestamp', () => {
     const result = handleStreamEvent(
       {
         type: 'tool_rejected',
-        tool_call_id: 'tcr-3',
+        approval_id: 'tcr-3',
+        tool_call_id: 'repeats',
         tool_name: 'tool',
         decision: 'reject',
       } as unknown as Record<string, unknown>,

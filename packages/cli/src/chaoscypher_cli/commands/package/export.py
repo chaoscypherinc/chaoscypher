@@ -15,11 +15,12 @@ from typing import TYPE_CHECKING
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error
+from chaoscypher_cli.utils.console import print_caught_error, print_file_named
 from chaoscypher_core.constants import INCLUDE_WORKFLOWS_HELP
 
 
@@ -53,6 +54,11 @@ console = Console()
     default=False,
     help="Include embedding vectors (default: no, for same-model migration)",
 )
+@click.option(
+    "--file-names/--no-file-names",
+    default=True,
+    help="Title a document without a title by its file name (default: yes)",
+)
 @click.option("--lens-id", help="Export only a specific lens by ID")
 @click.option("--database", "-d", default="default", help="Database name")
 @click.option(
@@ -69,6 +75,7 @@ def export(
     workflows: bool,
     sources: bool,
     embeddings: bool,
+    file_names: bool,
     lens_id: str | None,
     database: str,
     title: str | None,
@@ -116,7 +123,7 @@ def export(
         if output_path.suffix.lower() != ".ccx":
             output_path = output_path.with_name(output_path.name + ".ccx")
 
-        console.print(f"[cyan]Exporting to:[/cyan] {output_path}")
+        console.print(f"[cyan]Exporting to:[/cyan] {escape(str(output_path))}")
 
         with Progress(
             SpinnerColumn(),
@@ -134,6 +141,7 @@ def export(
                 include_embeddings=embeddings,
                 lens_id=lens_id,
                 title=title,
+                include_file_names=file_names,
             )
 
         # Write to file
@@ -143,6 +151,9 @@ def export(
         # Display results
         file_size = output_path.stat().st_size
         _display_export_results(output_path, file_size, ctx)
+        print_file_named(service.file_named, console)
+        for warning in service.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
 
     except Exception as e:
         print_caught_error(e, console=console)
@@ -166,7 +177,7 @@ def _display_export_results(output_path: Path, file_size: int, ctx: CLIContext) 
     table.add_column("Item", style="cyan")
     table.add_column("Value", justify="right")
 
-    table.add_row("Output file", str(output_path))
+    table.add_row("Output file", escape(str(output_path)))
     table.add_row("File size", format_size(file_size))
     table.add_row("Database", stats["database_name"])
     table.add_row("Nodes in DB", str(stats["nodes"]))
@@ -174,4 +185,4 @@ def _display_export_results(output_path: Path, file_size: int, ctx: CLIContext) 
     table.add_row("Templates in DB", str(stats["templates"]))
 
     console.print(table)
-    console.print(f"\n[green]✓ Export complete: {output_path}[/green]")
+    console.print(f"\n[green]✓ Export complete: {escape(str(output_path))}[/green]")

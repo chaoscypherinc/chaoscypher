@@ -31,8 +31,9 @@ import WarningAmberOutlinedIcon from '@mui/icons-material/WarningAmberOutlined';
 import { AccentSection } from '../../../components/AccentSection';
 import { ghostButtonSx, ghostCancelBtnSx, ghostDialogPaperSx } from '../../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../../theme/palette';
+import type { ExtractionDomain } from '../../../services/api/sourceProcessing';
 import type { UnifiedSource } from '../../../types';
-import { FLOOR_DOMAIN, packsLabel } from '../../../utils/packs';
+import { packsLabel, proposedPacks } from '../../../utils/packs';
 
 /**
  * Item passed to `onConfirmAll`. `packs` is informational/display-only — the
@@ -53,33 +54,31 @@ export interface BulkConfirmError {
 interface BulkConfirmDialogProps {
   open: boolean;
   sources: UnifiedSource[];
+  /** The registered domains: a proposal names only packs that are still registered. */
+  availableDomains: ExtractionDomain[];
   submitting: boolean;
   errors: BulkConfirmError[];
   onClose: () => void;
   onConfirmAll: (items: BulkConfirmItem[]) => void;
 }
 
-/** The packs detection proposed (the proposal's list, else an older proposal's one domain or top-ranked). */
-function proposedOf(s: UnifiedSource): string[] {
-  const proposal = s.proposed_extraction_options;
-  if (proposal?.packs) return proposal.packs;
-  const one = proposal?.detected_domain ?? s.detection_ranking?.[0]?.domain;
-  return one && one !== FLOOR_DOMAIN ? [one] : [];
-}
-
-/** Returns true when a source is NOT safe to bulk-confirm as-detected. */
-function isLowConfidence(s: UnifiedSource): boolean {
-  return !!s.detection_low_confidence || proposedOf(s).length === 0;
-}
-
 export function BulkConfirmDialog({
   open,
   sources,
+  availableDomains,
   submitting,
   errors,
   onClose,
   onConfirmAll,
 }: BulkConfirmDialogProps) {
+  // The registered packs arrive from their own query; until they do nothing
+  // can be said about a proposal, so nothing is flagged and nothing is sent.
+  const domainsLoaded = availableDomains.length > 0;
+  const proposedOf = (s: UnifiedSource) => proposedPacks(s, availableDomains);
+  /** Returns true when a source is NOT safe to bulk-confirm as-detected. */
+  const isLowConfidence = (s: UnifiedSource) =>
+    !!s.detection_low_confidence || (domainsLoaded && proposedOf(s).length === 0);
+
   const errorById = new Map(errors.map((e) => [e.source_id, e.error]));
 
   const confidentSources = sources.filter((s) => !isLowConfidence(s));
@@ -181,7 +180,7 @@ export function BulkConfirmDialog({
                     />
                   ) : (
                     <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                      {proposed.length ? packsLabel(proposed) : 'choose the packs'}
+                      {domainsLoaded ? packsLabel(proposed) : 'Loading the packs…'}
                     </Typography>
                   )}
                 </Box>
@@ -197,7 +196,7 @@ export function BulkConfirmDialog({
         <Button
           variant="outlined"
           onClick={handleConfirmAll}
-          disabled={submitting || sources.length === 0 || allLowConfidence}
+          disabled={submitting || !domainsLoaded || sources.length === 0 || allLowConfidence}
           startIcon={submitting ? <CircularProgress size={16} sx={{ color: 'primary.main' }} /> : undefined}
           sx={ghostButtonSx(ChaosCypherPalette.primary)}
           title={allLowConfidence ? 'All sources need individual review' : undefined}

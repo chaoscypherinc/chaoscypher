@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from chaoscypher_cli.commands.package.export import export
@@ -159,6 +160,41 @@ class TestServeHappyPathCortex:
         # read as the ``database:`` section and replace it with {} (2026-10-19 audit).
         assert env_used["CHAOSCYPHER_CURRENT_DATABASE"] == "my-project"
         assert "CHAOSCYPHER_DATABASE" not in env_used
+
+    def test_serve_opens_the_database_db_switch_chose(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With no ``--database`` the panel and the server both name the current database."""
+        monkeypatch.setenv("CHAOSCYPHER_DATABASE", "switched")
+        with (
+            patch(
+                "chaoscypher_cli.commands.runtime.serve.get_context",
+                return_value=_make_mock_ctx("switched"),
+            ),
+            patch("importlib.util.find_spec", return_value=MagicMock()),
+            patch("chaoscypher_cli.commands.runtime.serve.subprocess.run") as mock_run,
+        ):
+            result = CliRunner().invoke(serve, [])
+
+        assert result.exit_code == 0, result.output
+        assert "Database: switched" in result.output
+        env_used = mock_run.call_args[1]["env"]
+        assert env_used["CHAOSCYPHER_CURRENT_DATABASE"] == "switched"
+        assert "CHAOSCYPHER_DATABASE" not in env_used  # Cortex would read it as a section
+
+    def test_the_fallback_serves_the_database_db_switch_chose(self) -> None:
+        with (
+            patch(
+                "chaoscypher_cli.commands.runtime.serve.get_context",
+                return_value=_make_mock_ctx("switched"),
+            ),
+            patch("importlib.util.find_spec", return_value=None),
+            patch("chaoscypher_cli.commands.runtime.serve._run_builtin_server") as fallback,
+        ):
+            result = CliRunner().invoke(serve, [])
+
+        assert result.exit_code == 0, result.output
+        assert fallback.call_args[0][0] == "switched"
 
     def test_serve_output_shows_api_url(self) -> None:
         runner = CliRunner()
@@ -467,7 +503,7 @@ class TestServeKeyboardInterrupt:
 
 # ===========================================================================
 # mcp command
-# NOTE: configure_logging, langchain_text_splitters, stdio_server, and
+# NOTE: configure_logging, stdio_server, and
 # create_mcp_server are all imported LAZILY inside the mcp() function body,
 # so we must patch them at their SOURCE module paths (or use `create=True`
 # and patch the module at the source level).
@@ -500,10 +536,6 @@ class TestMcpHappyPath:
             patch(
                 "chaoscypher_core.database.migrations.state.get_upgrade_state",
                 return_value=MagicMock(ready=True),
-            ),
-            patch(
-                "chaoscypher_cli.mcp.command.langchain_text_splitters",
-                create=True,
             ),
             patch(
                 "chaoscypher_core.mcp.server.create_mcp_server",
@@ -541,10 +573,6 @@ class TestMcpHappyPath:
                 return_value=MagicMock(ready=True),
             ),
             patch(
-                "chaoscypher_cli.mcp.command.langchain_text_splitters",
-                create=True,
-            ),
-            patch(
                 "chaoscypher_core.mcp.server.create_mcp_server",
                 return_value=mock_server,
             ),
@@ -578,10 +606,6 @@ class TestMcpHappyPath:
                 return_value=MagicMock(ready=True),
             ),
             patch(
-                "chaoscypher_cli.mcp.command.langchain_text_splitters",
-                create=True,
-            ),
-            patch(
                 "chaoscypher_core.mcp.server.create_mcp_server",
                 return_value=mock_server,
             ),
@@ -613,10 +637,6 @@ class TestMcpHappyPath:
             patch(
                 "chaoscypher_core.database.migrations.state.get_upgrade_state",
                 return_value=MagicMock(ready=True),
-            ),
-            patch(
-                "chaoscypher_cli.mcp.command.langchain_text_splitters",
-                create=True,
             ),
             patch(
                 "chaoscypher_core.mcp.server.create_mcp_server",
@@ -653,10 +673,6 @@ class TestMcpHappyPath:
             patch(
                 "chaoscypher_core.database.migrations.state.get_upgrade_state",
                 return_value=MagicMock(ready=True),
-            ),
-            patch(
-                "chaoscypher_cli.mcp.command.langchain_text_splitters",
-                create=True,
             ),
             patch(
                 "chaoscypher_core.mcp.server.create_mcp_server",
@@ -1007,7 +1023,9 @@ class TestPackageExportHappyPath:
 
         assert "Export complete" in result.output or "✓" in result.output
 
-    def test_export_auto_filename_when_no_output_given(self, tmp_path: Path) -> None:
+    def test_export_auto_filename_when_no_output_given(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """When --output is omitted, export uses service.get_export_filename()."""
         runner = CliRunner()
 
@@ -1024,8 +1042,8 @@ class TestPackageExportHappyPath:
                 return_value=mock_service,
             ),
         ):
-            with runner.isolated_filesystem(temp_dir=tmp_path):
-                result = runner.invoke(export, [])
+            monkeypatch.chdir(tmp_path)
+            result = runner.invoke(export, [])
 
         assert result.exit_code == 0, result.output
         mock_service.get_export_filename.assert_called_once()

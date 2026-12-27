@@ -103,6 +103,11 @@ def private_text() -> Iterator[None]:
         _private.reset(token)
 
 
+def private_text_if(private: bool) -> contextlib.AbstractContextManager[None]:
+    """:func:`private_text` when ``private`` (a memory's text), else no change to what holds."""
+    return private_text() if private else contextlib.nullcontext()
+
+
 def outside_private_text() -> contextvars.Context:
     """A copy of the current context with :func:`private_text` off, for a task to run in.
 
@@ -188,6 +193,7 @@ __all__ = [
     "log_failure",
     "outside_private_text",
     "private_text",
+    "private_text_if",
     "text_is_private",
     "withhold_private_text",
 ]

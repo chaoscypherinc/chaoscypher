@@ -107,6 +107,9 @@ class _FakeGraph(EdgesByNode):
         shown = {n.id for n in self._visible()}
         return [e for e in self.edges if e.source_node_id in shown]
 
+    def member_source_ids(self) -> set[str]:
+        return {n.source_id for n in self.nodes}
+
     def list_nodes(self, limit: int, source_ids: list[str] | None = None, **_: Any) -> list[Any]:
         return [n for n in self._visible() if not source_ids or n.source_id in source_ids][:limit]
 
@@ -201,17 +204,17 @@ def _fakes(role: str, store: Any) -> Any:
 
 @pytest.fixture(scope="module")
 def adapters_read() -> list[str]:
-    return rs.sample_retrievals()
+    return list(rs.sample_retrievals())
 
 
 def test_reversing_every_repositorys_row_order_leaves_every_retrieval_unchanged(
     adapters_read: list[str],
 ) -> None:
-    assert rs.sample_retrievals(_reversing) == adapters_read
+    assert list(rs.sample_retrievals(_reversing)) == adapters_read
 
 
 def test_fakes_in_lookup_order_retrieve_what_the_adapters_do(adapters_read: list[str]) -> None:
-    assert rs.sample_retrievals(_fakes) == adapters_read
+    assert list(rs.sample_retrievals(_fakes)) == adapters_read
 
 
 def test_the_citation_adapter_returns_rows_out_of_lookup_order() -> None:

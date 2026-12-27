@@ -17,13 +17,19 @@ server-specific build resolver (the Ollama digest) is passed in.
 from __future__ import annotations
 
 import threading
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, Literal, cast
+from urllib.parse import urlsplit
 
 from chaoscypher_core.cache.chat import COMPLETIONS_NAMESPACE, CachedChatProvider
-from chaoscypher_core.cache.embedding import EMBEDDINGS_NAMESPACE, CachedEmbeddingProvider
-from chaoscypher_core.cache.keys import model_build_id
+from chaoscypher_core.cache.embedding import (
+    EMBEDDINGS_NAMESPACE,
+    CachedEmbeddingProvider,
+    is_vector,
+)
+from chaoscypher_core.cache.keys import embedding_key, model_build_id
 from chaoscypher_core.cache.sqlite_store import SqliteCacheStore
+from chaoscypher_core.cache.store import stored_value
 
 
 if TYPE_CHECKING:
@@ -73,6 +79,42 @@ def close_stores() -> None:
         for store in _STORES.values():
             store.close()
         _STORES.clear()
+
+
+def erase_between(settings: EngineSettings, start: float, end: float) -> bool:
+    """Erase what the product caches stored or served from ``start`` to ``end`` (epoch seconds).
+
+    For a forget (:meth:`~chaoscypher_core.cache.sqlite_store.SqliteCacheStore.erase_between`).
+    A cache that is off now may still have its file, so the files decide, not the switches;
+    none is created. Returns whether every removed byte is gone from disk.
+    """
+    namespaces = {"completions": COMPLETIONS_NAMESPACE, "embeddings": EMBEDDINGS_NAMESPACE}
+    erased = [
+        open_store(settings, name).erase_between(namespaces[name], start, end)
+        for name in CACHE_NAMES
+        if store_path(settings, name).exists()
+    ]
+    return all(erased)
+
+
+def erase_vectors(settings: EngineSettings, texts: Collection[str]) -> bool:
+    """Erase the vectors of ``texts`` from the embedding cache, whichever model made them.
+
+    A vector's key is a hash of its text and of what made it, so it is found by making the
+    key again: for every model build the cache holds, at the output size set now and at the
+    size of that build's own vectors (the setting may have changed since). The same text
+    embedded for something else goes too: it costs an embedding call, never data. Returns
+    whether every removed byte is gone from disk.
+    """
+    if not texts or not store_path(settings, "embeddings").exists():
+        return True
+    store = open_store(settings, "embeddings")
+    keys = []
+    for build, entry in store.one_per_build(EMBEDDINGS_NAMESPACE).items():
+        vector = stored_value(entry, namespace=EMBEDDINGS_NAMESPACE, key=build, shaped=is_vector)
+        sizes = {None, settings.search.vector_dimensions, *([len(vector)] if vector else [])}
+        keys += [embedding_key(build, text, dimensions=size) for text in texts for size in sizes]
+    return store.remove(EMBEDDINGS_NAMESPACE, keys)
 
 
 class LazyCacheStore:
@@ -209,6 +251,24 @@ ModelBuildReport = Callable[[str, str], Awaitable[Mapping[str, Any]]]
 """``(base_url, model) -> facts``: what a server says about a model (``digest``, ``server_version``)."""
 
 
+def endpoint_build_resolver(provider_type: str, base_url: str) -> ChatBuildResolver:
+    """A resolver of a model's build on a server that reports no digest: its URL names it.
+
+    For an OpenAI-compatible server other than the provider's own (vLLM, LM Studio):
+    two of them serving one model id never share an answer. Credentials and the query
+    are left out of the build, which the store keeps in plain text. New weights under
+    the same id on the same server cannot be told apart.
+    """
+    url = urlsplit(base_url)
+    server = f"{url.scheme}://{url.netloc.rpartition('@')[2]}{url.path.rstrip('/')}"
+
+    async def resolve(model: str) -> str | None:
+        """``model``'s build on that server."""
+        return model_build_id(provider_type, model, digest=None, server_version=server)
+
+    return resolve
+
+
 def digest_build_resolver(
     provider_type: str, base_url: str, report: ModelBuildReport
 ) -> ChatBuildResolver:
@@ -243,6 +303,9 @@ __all__ = [
     "ModelBuildReport",
     "close_stores",
     "digest_build_resolver",
+    "endpoint_build_resolver",
+    "erase_between",
+    "erase_vectors",
     "lazy_store",
     "open_store",
     "store_path",

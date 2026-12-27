@@ -27,6 +27,10 @@ POST /api/v1/sources/{source_id}/pause
 Pause processing for a single source. The source will not be picked up for
 extraction or recovery until it is resumed.
 
+A source an MCP client is extracting (`mcp_extracting`) belongs to that client
+and cannot be paused: the answer is `409 Conflict`. An unknown source answers
+`404 Not Found`.
+
 ```bash
 curl -X POST http://localhost/api/v1/sources/src_abc123/pause \
   -H "Content-Type: application/json" \
@@ -84,8 +88,9 @@ POST /api/v1/sources/pause
 ```
 
 Pause multiple sources in a single request. Returns the count of source
-rows matched by id in the current database — unknown ids are excluded,
-rows that were already paused are included.
+rows matched by id in the current database — unknown ids and sources an MCP
+client is extracting are left alone and not counted, rows that were already
+paused are counted.
 
 ```bash
 curl -X POST http://localhost/api/v1/sources/pause \

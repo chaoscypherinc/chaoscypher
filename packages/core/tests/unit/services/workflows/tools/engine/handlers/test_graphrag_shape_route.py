@@ -142,10 +142,11 @@ async def test_the_router_model_is_called_under_the_router_call_site() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_source_listing_records_the_relation_vocabulary_fault() -> None:
+async def test_unreadable_source_packs_record_the_relation_vocabulary_fault() -> None:
     h = _handler(router="rules")
     sources = MagicMock()
-    sources.list_sources.side_effect = RuntimeError("db gone")
+    sources.get_source_pack_rows.side_effect = RuntimeError("db gone")
+    h.graph.member_source_ids = lambda: {"s1"}
     sources.get_citations_batch.return_value = []
     h.source_storage = sources
     result = await h.graphrag_search(PATH_QUESTION)
@@ -239,10 +240,11 @@ async def test_a_registry_that_cannot_build_the_sources_packs_is_the_vocabulary_
 
     h = _handler(router="rules")
     sources = MagicMock()
-    sources.list_sources.return_value = ([{"forced_domain": "literary"}], 1)
+    sources.get_source_pack_rows.return_value = [{"forced_domain": "literary"}]
+    h.graph.member_source_ids = lambda: {"s1"}
     sources.get_citations_batch.return_value = []
     h.source_storage = sources
-    monkeypatch.setattr(domain_resolver, "packs_stack", lambda packs, settings: None)
+    monkeypatch.setattr(domain_resolver, "packs_stack", lambda *_a, **_k: None)
     result = await h.graphrag_search(PATH_QUESTION)
     assert result["retrieval_stats"]["faults"] == ["relation_vocabulary"]
 

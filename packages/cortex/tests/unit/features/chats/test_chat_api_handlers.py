@@ -15,6 +15,7 @@ tests/unit/features/nodes/test_node_handlers.py.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -944,6 +945,213 @@ class TestRetryChatTurnHandler:
             )
         assert exc_info.value.status_code == 409
 
+    @pytest.mark.asyncio
+    async def test_raises_409_when_the_last_question_is_already_answered(self) -> None:
+        """Retrying an answered turn would append a second answer to it."""
+        from chaoscypher_cortex.features.chats.api import retry_chat_turn
+
+        service = MagicMock()
+        chat = _chat_dict("chat-1")
+        chat["messages"] = [
+            {"role": "user", "content": "the question"},
+            {"role": "assistant", "content": "the answer"},
+            {"role": "system", "content": "Scope changed"},
+        ]
+        service.get_chat.return_value = chat
+
+        with (
+            patch("chaoscypher_core.services.llm.require_extraction_ready", new=AsyncMock()),
+            patch(
+                "chaoscypher_cortex.features.chats.api.queue_client.enqueue_task",
+                new=AsyncMock(return_value="task-7"),
+            ) as mock_enqueue,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await retry_chat_turn(
+                chat_id="chat-1", chat_service=service, settings=_settings(), _="test-user"
+            )
+        assert exc_info.value.status_code == 409
+        service.try_begin_processing.assert_not_called()
+        mock_enqueue.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_scope_note_after_the_question_does_not_block_a_retry(self) -> None:
+        """A scope change writes a system row; the question is still unanswered."""
+        from chaoscypher_cortex.features.chats.api import retry_chat_turn
+
+        service = MagicMock()
+        chat = self._chat_with_history()
+        chat["messages"].append({"role": "system", "content": "Scope changed"})
+        service.get_chat.return_value = chat
+
+        with (
+            patch("chaoscypher_core.services.llm.require_extraction_ready", new=AsyncMock()),
+            patch(
+                "chaoscypher_cortex.features.chats.api.queue_client.enqueue_task",
+                new=AsyncMock(return_value="task-7"),
+            ),
+        ):
+            result = await retry_chat_turn(
+                chat_id="chat-1", chat_service=service, settings=_settings(), _="test-user"
+            )
+        assert result.task_id == "task-7"
+
+
+# ---------------------------------------------------------------------------
+# A turn the queue does not take must not leave the chat "processing"
+# ---------------------------------------------------------------------------
+
+
+async def _call_turn_endpoint(endpoint: str, service: MagicMock) -> Any:
+    """Call /send, /retry or /regenerate with the same chat and settings."""
+    from chaoscypher_cortex.features.chats.api import regenerate_chat_turn, retry_chat_turn
+
+    common: dict[str, Any] = {
+        "chat_id": "chat-1",
+        "chat_service": service,
+        "settings": _settings(),
+        "_": "test-user",
+    }
+    if endpoint == "send":
+        return await send_message(message=ChatSendRequest(content="hi"), **common)
+    if endpoint == "retry":
+        return await retry_chat_turn(**common)
+    return await regenerate_chat_turn(**common)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("endpoint", ["send", "retry", "regenerate"])
+class TestTurnNotQueued:
+    """The status is claimed before the enqueue, so a failed enqueue gives it back."""
+
+    @staticmethod
+    def _service() -> MagicMock:
+        service = MagicMock()
+        chat = _chat_dict("chat-1", status="error")
+        chat["messages"] = [{"id": "m1", "role": "user", "content": "the question"}]
+        service.get_chat.return_value = chat
+        return service
+
+    @pytest.mark.asyncio
+    async def test_unreachable_queue_marks_the_chat_failed_and_answers_503(
+        self, endpoint: str
+    ) -> None:
+        """The chat ends in ``error`` (Retry works at once), not in ``processing``."""
+        service = self._service()
+        with (
+            patch("chaoscypher_core.services.llm.require_extraction_ready", new=AsyncMock()),
+            patch(
+                "chaoscypher_cortex.features.chats.api.queue_client.enqueue_task",
+                new=AsyncMock(side_effect=ConnectionError("valkey down")),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await _call_turn_endpoint(endpoint, service)
+
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.detail["code"] == "CHAT_NOT_QUEUED"
+        service.update_chat_status.assert_called_once_with("chat-1", "error")
+
+    @pytest.mark.asyncio
+    async def test_full_queue_keeps_its_own_answer(self, endpoint: str) -> None:
+        """``QueueFullError`` still maps to 429, and the status is given back too."""
+        from chaoscypher_core.exceptions import QueueFullError
+
+        service = self._service()
+        with (
+            patch("chaoscypher_core.services.llm.require_extraction_ready", new=AsyncMock()),
+            patch(
+                "chaoscypher_cortex.features.chats.api.queue_client.enqueue_task",
+                new=AsyncMock(side_effect=QueueFullError("llm", current_depth=5, max_depth=5)),
+            ),
+            pytest.raises(QueueFullError),
+        ):
+            await _call_turn_endpoint(endpoint, service)
+
+        service.update_chat_status.assert_called_once_with("chat-1", "error")
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_request_marks_the_chat_failed_and_stays_cancelled(
+        self, endpoint: str
+    ) -> None:
+        """A client that leaves during the enqueue does not leave the chat ``processing``."""
+        service = self._service()
+        with (
+            patch("chaoscypher_core.services.llm.require_extraction_ready", new=AsyncMock()),
+            patch(
+                "chaoscypher_cortex.features.chats.api.queue_client.enqueue_task",
+                new=AsyncMock(side_effect=asyncio.CancelledError),
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await _call_turn_endpoint(endpoint, service)
+
+        service.update_chat_status.assert_called_once_with("chat-1", "error")
+
+    @pytest.mark.asyncio
+    async def test_a_failing_status_write_does_not_hide_the_queue_failure(
+        self, endpoint: str
+    ) -> None:
+        """The caller still hears that the turn was not queued."""
+        service = self._service()
+        service.update_chat_status.side_effect = RuntimeError("database is locked")
+        with (
+            patch("chaoscypher_core.services.llm.require_extraction_ready", new=AsyncMock()),
+            patch(
+                "chaoscypher_cortex.features.chats.api.queue_client.enqueue_task",
+                new=AsyncMock(side_effect=ConnectionError("valkey down")),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await _call_turn_endpoint(endpoint, service)
+        assert exc_info.value.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# generate_title — an unusable reply keeps the title the chat has
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestGenerateTitle:
+    """The model's reply becomes the title only when it is one."""
+
+    @staticmethod
+    async def _generate(reply: str) -> MagicMock:
+        service = MagicMock()
+        chat = _chat_dict("chat-1")
+        chat["messages"] = [{"role": "user", "content": "how do I parse JSON"}]
+        service.get_chat.return_value = chat
+        settings = _settings()
+        settings.chat_context.title_generation_max_chars = 500
+        settings.chat_context.auto_generated_title_max_words = 10
+        llm_queue = MagicMock()
+        llm_queue.queue_operation = AsyncMock(return_value="task-1")
+        llm_queue.wait_for_result = AsyncMock(return_value={"content": reply})
+        with patch(
+            "chaoscypher_core.llm_queue.queue_factory.get_llm_queue_service",
+            return_value=llm_queue,
+        ):
+            await generate_title(
+                chat_id="chat-1", chat_service=service, settings=settings, _="test-user"
+            )
+        return service
+
+    @pytest.mark.asyncio
+    async def test_a_usable_reply_is_saved(self) -> None:
+        """A short reply is stored without its quotes and full stop."""
+        service = await self._generate('"Parsing JSON in Python."')
+        service.update_chat.assert_called_once_with(
+            chat_id="chat-1", updates={"title": "Parsing JSON in Python"}
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reply", ["", '""', "word " * 40])
+    async def test_an_unusable_reply_keeps_the_existing_title(self, reply: str) -> None:
+        """Empty or over-long replies must not overwrite a good title."""
+        service = await self._generate(reply)
+        service.update_chat.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # export_chat — JSON + Markdown export
@@ -1012,6 +1220,8 @@ class TestExportChatHandler:
         body = _json.loads(result.body)
         assert body["data"]["id"] == "chat-1"
         assert len(body["data"]["messages"]) == 3
+        # An export is the whole conversation, not the window a view loads.
+        service.get_chat.assert_called_once_with("chat-1", full_history=True)
         # The export rides the ChatResponse surface: raw storage columns
         # (database_name, user_id) must not leak (2026-07-27 audit).
         assert "database_name" not in body["data"]

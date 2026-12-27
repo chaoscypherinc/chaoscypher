@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 from chaoscypher_core.cache.sqlite_store import SqliteCacheStore
@@ -185,3 +186,112 @@ def test_record_counts_several_calls_at_once(tmp_path: Path) -> None:
     store.record("embeddings", "embeddings.index", hit=False, count=2)
     s = store.stats("embeddings", _MB)
     assert (s.hits, s.misses, s.latency_saved_ms) == (3, 2, 30)
+
+
+def test_erase_between_takes_only_that_time_and_only_before_the_file_was_marked(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "c.db"
+    store = SqliteCacheStore(path, max_bytes=_MB)
+    store.put("completions", "a", _entry(10))
+    store.put("bench:r", "b", _entry(10))
+    far = time.time() + 60
+    # a build that keeps memories out opened this file before either entry: nothing to erase
+    assert store.erase_between("completions", 0, far)
+    assert store.get("completions", "a") is not None
+    store._con.execute("DELETE FROM meta WHERE k = 'private_text_kept_out_since'")
+    assert store.erase_between("completions", far, far + 1)
+    assert store.get("completions", "a") is not None
+    assert store.erase_between("completions", far, 0)  # the clock was set back in between
+    assert store.get("completions", "a") is None
+    assert store.get("bench:r", "b") is not None
+
+
+def test_one_entry_of_each_build_of_a_namespace(tmp_path: Path) -> None:
+    store = SqliteCacheStore(tmp_path / "c.db", max_bytes=_MB)
+    for n, build in enumerate(["b1", "b1", "b2"]):
+        value = f"{build} {n}".encode()
+        store.put("embeddings", f"k{n}", CacheEntry(value, build, "s", True, 1, len(value)))
+    store.put("other", "k", _entry(3))
+    found = store.one_per_build("embeddings")
+    assert {build: entry.value for build, entry in found.items()} == {"b1": b"b1 0", "b2": b"b2 2"}
+    assert store.one_per_build("nothing") == {}
+
+
+def test_a_removed_key_is_gone_from_the_files_bytes(tmp_path: Path) -> None:
+    store = SqliteCacheStore(tmp_path / "c.db", max_bytes=_MB)
+    value = b"zubrowkagrad" * 3
+    store.put("embeddings", "a", CacheEntry(value, "b", "other", True, 1, len(value)))
+    store.put("embeddings", "b", _entry(3))
+    store.put("other", "a", _entry(3))
+    store._con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert store.remove("embeddings", ["a", "never stored"])
+    assert all(b"zubrowkagrad" not in f.read_bytes() for f in tmp_path.iterdir())
+    assert store.get("embeddings", "b") is not None
+    assert store.get("other", "a") is not None  # a key of another namespace
+    assert store.stats("embeddings", _MB).bytes == 3
+    assert store.remove("embeddings", ["never stored"])
+
+
+def test_a_cleared_answer_is_gone_from_the_files_bytes(tmp_path: Path) -> None:
+    store = SqliteCacheStore(tmp_path / "c.db", max_bytes=_MB)
+    value = b"zubrowkagrad" * 3
+    store.put("completions", "a", CacheEntry(value, "b", "other", True, 1, len(value)))
+    store._con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert b"zubrowkagrad" in (tmp_path / "c.db").read_bytes()
+    store.clear()
+    assert all(b"zubrowkagrad" not in f.read_bytes() for f in tmp_path.iterdir())
+
+
+_OLD_SCHEMA = """
+CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+INSERT INTO meta VALUES ('schema_version', '1');
+CREATE TABLE entries (
+    namespace TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL,
+    model_build TEXT NOT NULL, call_site TEXT NOT NULL, seeded INTEGER NOT NULL,
+    bytes INTEGER NOT NULL, latency_ms INTEGER NOT NULL, created_at REAL NOT NULL,
+    last_hit_at REAL NOT NULL, hits INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (namespace, key)
+);
+"""
+_OLD_PUT = (
+    "INSERT INTO entries (namespace, key, value, model_build, call_site, seeded, bytes, "
+    "latency_ms, created_at, last_hit_at, hits) VALUES ('completions', ?, ?, 'b', 'other', 1, "
+    "9, 1, ?, ?, 0) ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value"
+)
+"""The schema and the put of 0.8.0, which cached a memory's answers."""
+
+
+def test_an_older_build_on_the_same_file_stores_nothing_more(tmp_path: Path) -> None:
+    path = tmp_path / "c.db"
+    old = sqlite3.connect(path, isolation_level=None)
+    old.executescript(_OLD_SCHEMA)
+    old.execute(_OLD_PUT, ("before", b"an answer", 1.0, 1.0))
+
+    store = SqliteCacheStore(path, max_bytes=_MB)
+    now = time.time()
+    old.execute(_OLD_PUT, ("after", b"zubrowkagrad", now, now))
+    old.execute(_OLD_PUT, ("before", b"zubrowkagrad", now, now))
+    old.close()
+
+    assert store.get("completions", "after") is None
+    kept = store.get("completions", "before")
+    assert kept is not None
+    assert kept.value == b"an answer"
+    store.put("completions", "new", _entry(3))
+    assert store.get("completions", "new") is not None
+
+
+def test_an_answer_an_older_build_evicted_goes_from_the_free_space(tmp_path: Path) -> None:
+    path = tmp_path / "c.db"
+    old = sqlite3.connect(path, isolation_level=None)
+    old.execute("PRAGMA secure_delete = OFF")
+    old.executescript(_OLD_SCHEMA)
+    for n in range(50):
+        old.execute(_OLD_PUT, (f"k{n}", b"zubrowkagrad" * 500, 1.0, 1.0))
+    old.execute("DELETE FROM entries WHERE key != 'k0'")
+    old.close()
+
+    store = SqliteCacheStore(path, max_bytes=_MB)
+    assert b"zubrowkagrad" in path.read_bytes()
+    assert store.erase_between("completions", 0, 2)
+    assert all(b"zubrowkagrad" not in f.read_bytes() for f in tmp_path.iterdir())

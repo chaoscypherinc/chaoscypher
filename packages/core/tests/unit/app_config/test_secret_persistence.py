@@ -36,7 +36,7 @@ def test_llm_and_embedding_api_keys_round_trip_through_config_manager(tmp_path):
                 "anthropic_api_key": "ant-real-456",
                 "gemini_api_key": "gem-real-789",
             },
-            "embedding": {"api_key": "emb-real-000"},
+            "embedding": {"provider": "openai", "openai_api_key": "emb-real-000"},
         }
     )
 
@@ -44,7 +44,7 @@ def test_llm_and_embedding_api_keys_round_trip_through_config_manager(tmp_path):
     assert on_disk["llm"]["openai_api_key"] == "sk-real-123"
     assert on_disk["llm"]["anthropic_api_key"] == "ant-real-456"
     assert on_disk["llm"]["gemini_api_key"] == "gem-real-789"
-    assert on_disk["embedding"]["api_key"] == "emb-real-000"
+    assert on_disk["embedding"]["openai_api_key"] == "emb-real-000"
 
     # A fresh manager loads them back as usable secrets (full round trip).
     reloaded = ConfigManager(settings_path=str(settings_path)).get_settings()

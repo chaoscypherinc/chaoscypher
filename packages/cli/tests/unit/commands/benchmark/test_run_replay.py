@@ -38,10 +38,12 @@ def _write_dataset_and_config(tmp_path: Path) -> tuple[Path, Path]:
     return datasets, configs
 
 
-def _install_pack(data_dir: Path, name: str, *, model_build: str | None) -> None:
+def _install_pack(
+    data_dir: Path, name: str, *, model_build: str | None, num_batch: str | None = None
+) -> None:
     """An installed pack under ``data_dir`` whose extractor is the config's, with or without a store."""
     from chaoscypher_core.benchmark.reference import LLM_STORE_FILE, reference_root, write_manifest
-    from chaoscypher_core.cache.export import file_sha256
+    from chaoscypher_core.utils.file_hash import file_sha256
 
     root = reference_root(data_dir) / name
     root.mkdir(parents=True)
@@ -56,6 +58,7 @@ def _install_pack(data_dir: Path, name: str, *, model_build: str | None) -> None
             "llm_store": LLM_STORE_FILE,
             "llm_store_sha256": file_sha256(root / LLM_STORE_FILE),
             "model_build": model_build,
+            **({"llm_store_num_batch": num_batch} if num_batch else {}),
         }
     write_manifest(
         root,
@@ -82,7 +85,7 @@ def _invoke(tmp_path: Path, *flags: str) -> tuple[Any, list[dict[str, Any]]]:
     from chaoscypher_cli.benchmark.config import load_config
     from chaoscypher_cli.benchmark.discovery import load_dataset_bundle
     from chaoscypher_core.app_config import get_settings
-    from chaoscypher_core.cache.build import pinned_build
+    from chaoscypher_core.cache.build import pinned_build, pinned_num_batch
 
     datasets, configs = _write_dataset_and_config(tmp_path)
     seen: list[dict[str, Any]] = []
@@ -94,6 +97,7 @@ def _invoke(tmp_path: Path, *flags: str) -> tuple[Any, list[dict[str, Any]]]:
                 "completions": cache.completions.require_hit,
                 "embeddings": cache.embeddings.require_hit,
                 "build": pinned_build("ollama", "local-model"),
+                "num_batch": pinned_num_batch("ollama", "local-model", configured=512),
             }
         )
         return []
@@ -121,7 +125,7 @@ def _invoke(tmp_path: Path, *flags: str) -> tuple[Any, list[dict[str, Any]]]:
 def test_a_plain_run_is_not_a_replay(tmp_path: Path, isolated_settings: Path) -> None:
     result, seen = _invoke(tmp_path)
     assert result.exit_code == 0, result.output
-    assert seen == [{"completions": False, "embeddings": False, "build": None}]
+    assert seen == [{"completions": False, "embeddings": False, "build": None, "num_batch": 512}]
 
 
 def test_replay_runs_with_refuse_on_miss_caches_and_restores_them(
@@ -132,18 +136,22 @@ def test_replay_runs_with_refuse_on_miss_caches_and_restores_them(
     result, seen = _invoke(tmp_path, "--replay")
     assert result.exit_code == 0, result.output
     # only completions are replayed: packs ship no embeddings, the embedder recomputes them
-    assert seen == [{"completions": True, "embeddings": False, "build": None}]
+    assert seen == [{"completions": True, "embeddings": False, "build": None, "num_batch": 512}]
     cache = get_settings().cache
     assert not cache.completions.require_hit and not cache.embeddings.require_hit
 
 
-def test_replay_pack_pins_the_extractor_build_its_manifest_records(
-    tmp_path: Path, isolated_settings: Path
+@pytest.mark.parametrize(("recorded", "pinned"), [(None, None), ("1024", 1024)])
+def test_replay_pack_pins_the_build_and_batch_size_its_manifest_records(
+    tmp_path: Path, isolated_settings: Path, recorded: str | None, pinned: int | None
 ) -> None:
-    _install_pack(isolated_settings, "book", model_build=_BUILD)
+    """A pack from before the batch size was keyed records none, and is replayed without one."""
+    _install_pack(isolated_settings, "book", model_build=_BUILD, num_batch=recorded)
     result, seen = _invoke(tmp_path, "--replay-pack", "book")
     assert result.exit_code == 0, result.output
-    assert seen == [{"completions": True, "embeddings": False, "build": _BUILD}]
+    assert seen == [
+        {"completions": True, "embeddings": False, "build": _BUILD, "num_batch": pinned}
+    ]
     assert _BUILD in " ".join(result.output.split())
 
 

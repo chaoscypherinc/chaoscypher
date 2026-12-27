@@ -4,6 +4,12 @@
 // Graph domain type definitions for Chaos Cypher frontend
 import type { PaginationMetadata } from '../services/crudApiFactory';
 
+/**
+ * What a graph element or a template is. The generated API types only say `string`, so
+ * `test_the_interfaces_copy_lists_its_backend_types_values` compares this with the backend's.
+ */
+export type ElementKind = 'node' | 'edge';
+
 export interface PropertyDefinition {
   name: string;
   display_name: string;
@@ -20,7 +26,7 @@ export interface Template {
   id: string;
   name: string;
   description?: string;
-  template_type: 'node' | 'edge';
+  template_type: ElementKind;
   properties: PropertyDefinition[];
   is_system: boolean;
   icon?: string | null;
@@ -111,6 +117,16 @@ export interface Edge {
   source_id?: string | null;
   created_at: string;
   updated_at?: string;
+  /** Its two entities, on a list asked for them (`withNodes`); null for one that is gone. */
+  source_node?: EdgeEndpoint | null;
+  target_node?: EdgeEndpoint | null;
+}
+
+/** An entity as the end of a relationship: enough to name it and draw its icon. */
+export interface EdgeEndpoint {
+  id: string;
+  label: string;
+  template_id: string;
 }
 
 export interface NodeCreateRequest {
@@ -182,7 +198,7 @@ export interface CanvasDataResponse {
   templates: CanvasTemplate[];
   total_nodes: number;
   total_edges: number;
-  /** True when the graph exceeds canvas rendering limits (100K nodes / 300K edges). */
+  /** True when the view holds more than the canvas limits, so some of it is left out. */
   truncated: boolean;
 }
 

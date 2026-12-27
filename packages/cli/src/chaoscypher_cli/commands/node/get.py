@@ -8,16 +8,16 @@ import sys
 from typing import Any
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.commands.node._edges import list_connected_edges
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
 from chaoscypher_core.app_config import get_settings
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()
@@ -45,12 +45,8 @@ def get(node_id: str, output_format: str, include_links: bool, database: str) ->
     try:
         ctx = get_context(database_name=database)
 
-        # Get node
+        # Get node (raises NotFoundError if missing)
         node = ctx.node_service.get_node(node_id)
-
-        if not node:
-            console.print(f"[red]Node not found:[/red] {node_id}")
-            sys.exit(1)
 
         # Get connected edges if requested
         edges = []
@@ -82,33 +78,29 @@ def get(node_id: str, output_format: str, include_links: bool, database: str) ->
             print_json(json.dumps(output, indent=2, default=str))
 
         elif output_format == "yaml":
-            try:
-                import yaml
-
-                output_yaml: dict[str, Any] = {"node": node}
-                if include_links:
-                    output_yaml["links"] = edges
-                console.print(yaml.dump(output_yaml, default_flow_style=False))
-            except ImportError:
-                console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
-                print_json(json.dumps({"node": node}, indent=2, default=str))
+            output_yaml: dict[str, Any] = {"node": node}
+            if include_links:
+                output_yaml["links"] = edges
+            print_yaml(output_yaml)
 
         else:  # table format
             # Node details table
-            table = Table(title=f"Node: {node_id}", show_header=True)
+            table = Table(title=f"Node: {escape(str(node_id))}", show_header=True)
             table.add_column("Field", style="cyan")
             table.add_column("Value", style="white")
 
             table.add_row("ID", node.get("id", ""))
-            table.add_row("Label", node.get("label", ""))
-            table.add_row("Template", node.get("template_id", ""))
+            table.add_row("Label", escape(node.get("label") or ""))
+            table.add_row("Template", escape(node.get("template_id") or ""))
             table.add_row("Created", str(node.get("created_at", "")))
             table.add_row("Updated", str(node.get("updated_at", "")))
 
             # Add properties
             properties = node.get("properties", {})
             if properties:
-                props_str = "\n".join(f"  {k}: {v}" for k, v in properties.items())
+                props_str = "\n".join(
+                    f"  {escape(str(k))}: {escape(str(v))}" for k, v in properties.items()
+                )
                 table.add_row("Properties", props_str)
             else:
                 table.add_row("Properties", "(none)")
@@ -148,7 +140,7 @@ def get(node_id: str, output_format: str, include_links: bool, database: str) ->
                         edge.get("id", ""),
                         direction,
                         related,
-                        edge.get("label", edge.get("template_id", "")),
+                        escape(edge.get("label") or edge.get("template_id") or ""),
                     )
 
                 console.print(links_table)

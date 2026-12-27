@@ -25,6 +25,7 @@ destination directory.
 
 from __future__ import annotations
 
+import gzip
 import io
 import tarfile
 import zipfile
@@ -32,7 +33,10 @@ from pathlib import Path
 
 import pytest
 
-from chaoscypher_core.services.sources.loaders.archive.exceptions import ArchiveSecurityError
+from chaoscypher_core.services.sources.loaders.archive.exceptions import (
+    ArchiveSecurityError,
+    UnsupportedArchiveError,
+)
 from chaoscypher_core.services.sources.loaders.archive.extractor import ArchiveExtractor
 from chaoscypher_core.settings import EngineSettings, PathSettings
 
@@ -130,6 +134,29 @@ class TestZipMemberSecurity:
         _extractor(tmp_path).extract(archive, dest)
 
         assert (dest / "docs" / "readme.txt").read_bytes() == b"hello"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(gzip.compress(b""), id="gzip-of-nothing"),
+        pytest.param(gzip.compress(b"one note"), id="gzip-of-a-short-text"),
+        pytest.param(gzip.compress(b"a line of a log\n" * 200), id="gzip-of-a-long-text"),
+        pytest.param(b"not even a gzip" * 100, id="no-gzip"),
+    ],
+)
+def test_a_gzip_without_a_tar_in_it_is_refused_in_one_plain_sentence(
+    tmp_path: Path, body: bytes
+) -> None:
+    archive = tmp_path / "notes.tar.gz"
+    archive.write_bytes(body)
+
+    with pytest.raises(UnsupportedArchiveError) as refused:
+        _extractor(tmp_path).extract(archive, tmp_path / "out")
+
+    assert refused.value.message == (
+        "This file is not a .tar.gz archive: there is no tar with documents inside it."
+    )
 
 
 class TestTarMemberSecurity:

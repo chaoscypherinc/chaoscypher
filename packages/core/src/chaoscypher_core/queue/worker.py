@@ -27,13 +27,24 @@ import random
 import signal
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.queue.client import GUARDED_OK, compose_pending_score
+from chaoscypher_core.exceptions import DatabaseNotReadyError
+from chaoscypher_core.queue.client import (
+    GUARDED_OK,
+    TASK_KEY_PREFIX,
+    compose_pending_score,
+    task_priority,
+)
 from chaoscypher_core.queue.reconciler import reconcile_queue
-from chaoscypher_core.queue.service import _execute_handler, classify_error
+from chaoscypher_core.queue.service import (
+    _execute_handler,
+    classify_error,
+    provider_wait_seconds,
+)
 from chaoscypher_core.queue.utils import iso_now as _iso_now
 from chaoscypher_core.queue.worker_timeouts import reconciler_cutoff_seconds
 from chaoscypher_core.utils.task_callbacks import log_task_exception
@@ -44,6 +55,14 @@ if TYPE_CHECKING:
 
 
 logger = structlog.get_logger(__name__)
+
+# How often a task whose database is not ready is asked for again, and for how long.
+_PUT_OFF_SECONDS = 300
+_PUT_OFF_LIMIT_SECONDS = 7 * 86400
+
+_CLAIM_DUE_SCRIPT = (Path(__file__).parent / "scripts" / "claim_due.lua").read_text(
+    encoding="utf-8"
+)
 
 
 async def _await_result(result: Any) -> Any:
@@ -143,7 +162,7 @@ async def _run_with_heartbeat(
 class QueueWorker:
     """Async queue worker with per-queue concurrency control.
 
-    Polls ``queue:{name}:pending`` sorted sets using ZPOPMAX, dispatches
+    Polls ``queue:{name}:pending`` sorted sets highest score first, dispatches
     tasks to registered handlers, and manages lifecycle via signals.
 
     Attributes:
@@ -194,6 +213,8 @@ class QueueWorker:
 
         """
         self.client = client
+        # Called by its hash: the text goes over only when the server does not know it.
+        self._claim_script = client.register_script(_CLAIM_DUE_SCRIPT)
         self.queues_config = queues_config
         self.handlers = handlers
         self.poll_interval = poll_interval
@@ -203,6 +224,8 @@ class QueueWorker:
         self._poller_error_delay = poller_error_delay
 
         self._running = False
+        # True once SIGTERM or Ctrl-C asked for the end, rather than the program itself.
+        self.signalled = False
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._pollers: list[asyncio.Task[Any]] = []
         self._background_tasks: list[asyncio.Task[Any]] = []
@@ -393,10 +416,11 @@ class QueueWorker:
             bg.cancel()
         await asyncio.gather(*self._background_tasks, return_exceptions=True)
 
-        # Clean up health keys
+        # Clean up health keys. The running set stays: what is left in it is
+        # another worker's task, or one whose end could not be recorded, and
+        # the reconciler finds both only there.
         for queue_name in self.queues_config:
             await self.client.delete(f"queue:{queue_name}:health")
-            await self.client.delete(f"queue:{queue_name}:running")
 
         logger.info("worker_stopped")
 
@@ -405,7 +429,7 @@ class QueueWorker:
     # ------------------------------------------------------------------
 
     async def _poll_queue(self, queue_name: str, config: dict[str, Any]) -> None:
-        """Poll a single queue using ZPOPMAX with semaphore gating.
+        """Poll a single queue with semaphore gating.
 
         Args:
             queue_name: Logical queue name (e.g. "llm").
@@ -414,7 +438,6 @@ class QueueWorker:
         """
         concurrency = config.get("concurrency", 1)
         semaphore = asyncio.Semaphore(concurrency)
-        pending_key = f"queue:{queue_name}:pending"
 
         logger.info(
             "poller_started",
@@ -434,26 +457,8 @@ class QueueWorker:
                 except TimeoutError:
                     continue  # Re-check self._running
 
-                # Pop highest-priority item (ZPOPMAX pops highest score first).
-                # Scores encode priority minus a seq/_PENDING_SCORE_SEQ_SCALE
-                # fraction (queue/client.py), so FIFO holds within a tier.
-                items = await self.client.zpopmax(pending_key, count=1)
-                if not items:
-                    semaphore.release()
-                    acquired = False
-                    await asyncio.sleep(self.poll_interval)
-                    continue
-
-                # Decode task ID
-                raw_id, score = items[0]
-                task_id = raw_id.decode() if isinstance(raw_id, bytes) else raw_id
-
-                # Check if task is scheduled for future retry (backoff not yet elapsed).
-                # retry_after is set by _retry_task() to time.time() + backoff.
-                retry_after = await self._get_retry_after(task_id)
-                if retry_after and retry_after > time.time():
-                    # Not ready yet — re-add with same score and release slot
-                    await _await_result(self.client.zadd(pending_key, {task_id: score}))
+                task_id = await self._claim_due(queue_name)
+                if task_id is None:
                     semaphore.release()
                     acquired = False
                     await asyncio.sleep(self.poll_interval)
@@ -497,24 +502,29 @@ class QueueWorker:
         """Callback when a task future completes."""
         self._active_tasks.pop(task_id, None)
 
-    async def _get_retry_after(self, task_id: str) -> float | None:
-        """Read the retry_after timestamp from a task hash, if set.
+    async def _claim_due(self, queue_name: str) -> str | None:
+        """Take the first due task out of the pending set (``claim_due.lua``).
+
+        Scores encode priority minus a seq/_PENDING_SCORE_SEQ_SCALE fraction
+        (queue/client.py), so FIFO holds within a tier. Tasks whose
+        ``retry_after`` has not come yet keep their place and hold up nobody.
 
         Args:
-            task_id: Task to check.
+            queue_name: Queue to take from.
 
         Returns:
-            Epoch timestamp when the task becomes eligible for retry,
-            or None if the task has no pending retry delay.
+            The task's id, or None when no pending task is due.
 
         """
-        raw = await _await_result(self.client.hget(f"queue:task:{task_id}", "retry_after"))
+        raw = await _await_result(
+            self._claim_script(
+                keys=[f"queue:{queue_name}:pending"],
+                args=[repr(time.time()), TASK_KEY_PREFIX],
+            )
+        )
         if raw is None:
             return None
-        try:
-            return float(raw)
-        except (ValueError, AttributeError):  # fmt: skip
-            return None
+        return raw.decode() if isinstance(raw, bytes) else str(raw)
 
     # ------------------------------------------------------------------
     # Task Processing
@@ -661,6 +671,11 @@ class QueueWorker:
         running_key = f"queue:{queue_name}:running"
         # Track retry info to schedule AFTER semaphore release
         pending_retry: tuple[int, int] | None = None
+        # What the provider asked to wait before that retry, in seconds.
+        provider_wait = 0.0
+        # The status that refused the claim. ``running`` means the task runs
+        # elsewhere: its set entry and heartbeat belong to that run and stay.
+        refused_by: str | None = None
         structlog.contextvars.bind_contextvars(task_id=task_id, queue=queue_name)
         try:
             # CLAIM ORDER: set the heartbeat key BEFORE adding to the
@@ -730,8 +745,10 @@ class QueueWorker:
                 return None
 
             # Mark running — guarded claim. On refusal the finally cleanup
-            # (SREM + semaphore release) still runs.
-            if not await self._claim_running(task_id, queue_name, task_data):
+            # (SREM + semaphore release) still runs, except for a duplicate of
+            # a running task, where only the semaphore is released.
+            refused_by = await self._claim_running(task_id, queue_name, task_data)
+            if refused_by is not None:
                 return None
 
             # Execute with timeout. When _queue_client is available,
@@ -815,28 +832,10 @@ class QueueWorker:
                 raise
 
             except Exception as exc:
-                # _execute_handler already updates the hash for permanent errors
-                # (and applies the dead-letter retention TTL itself).  For
-                # transient errors it re-raises, so we handle retry here.
-                error_type = classify_error(exc)
-                transient_retry_allowed = self._allows_queue_transient_retry(queue_name, operation)
-                if (
-                    error_type == "transient"
-                    and transient_retry_allowed
-                    and attempts + 1 < max_tries
-                ):
-                    pending_retry = (attempts + 1, max_tries)
-                elif error_type == "transient" and self._queue_client is not None:
-                    # Terminal transient — no retry budget left. Apply the
-                    # dead-letter retention TTL on top of the failed-status
-                    # write that ``_execute_handler`` already performed.
-                    await _await_result(
-                        self.client.expire(
-                            f"queue:task:{task_id}",
-                            self._queue_client.failed_result_ttl,
-                        )
-                    )
-                # For permanent errors, _execute_handler already marked as failed.
+                pending_retry = await self._after_handler_error(
+                    task_id, queue_name, operation, exc, task_data, max_tries
+                )
+                provider_wait = provider_wait_seconds(exc)
                 return None
 
         except Exception as exc:
@@ -854,18 +853,60 @@ class QueueWorker:
 
         finally:
             await self._finish_task_cleanup(
-                task_id, queue_name, running_key, semaphore, pending_retry
+                task_id,
+                queue_name,
+                running_key,
+                semaphore,
+                pending_retry,
+                provider_wait=provider_wait,
+                runs_elsewhere=refused_by == "running",
             )
+
+    async def _after_handler_error(
+        self,
+        task_id: str,
+        queue_name: str,
+        operation: str,
+        exc: Exception,
+        task_data: dict[str, Any],
+        max_tries: int,
+    ) -> tuple[int, int] | None:
+        """Decide what becomes of a task whose handler raised.
+
+        ``_execute_handler`` already updated the hash for permanent errors (and
+        applied the dead-letter retention TTL itself). For transient errors it
+        re-raises, so the retry is decided here.
+
+        Returns:
+            ``(attempt, max_tries)`` when the task is to be tried again.
+        """
+        if isinstance(exc, DatabaseNotReadyError):
+            # Before the running-set cleanup, so the task is always in a set.
+            await self._put_off_task(task_id, queue_name, exc.message, task_data)
+            return None
+        if classify_error(exc) != "transient":
+            return None
+        attempt = int(task_data.get("attempts", "0")) + 1
+        if self._allows_queue_transient_retry(queue_name, operation) and attempt < max_tries:
+            return attempt, max_tries
+        if self._queue_client is not None:
+            # Terminal transient — no retry budget left. Apply the dead-letter
+            # retention TTL on top of the failed-status write that
+            # ``_execute_handler`` already performed.
+            await _await_result(
+                self.client.expire(f"queue:task:{task_id}", self._queue_client.failed_result_ttl)
+            )
+        return None
 
     async def _claim_running(
         self,
         task_id: str,
         queue_name: str,
         task_data: dict[str, Any],
-    ) -> bool:
+    ) -> str | None:
         """Stamp ``running`` on the task hash, refusing a raced status change.
 
-        A cancel landing in the ZPOPMAX→dispatch window writes ``cancelled``
+        A cancel landing in the claim→dispatch window writes ``cancelled``
         while the task sits in neither the pending zset nor (yet) the running
         stamp; an unguarded HSET here would silently resurrect it and the
         handler would run anyway. With a queue client the claim is a guarded
@@ -874,14 +915,19 @@ class QueueWorker:
         plain HSET.
 
         Returns:
-            True when the claim succeeded and dispatch may proceed.
+            None when the claim succeeded and dispatch may proceed; otherwise
+            the status that refused it (``running`` for a second copy of a task
+            some worker is on).
         """
+        fields = {"started_at": _iso_now()}
+        if task_data.get("waiting_reason"):
+            fields["waiting_reason"] = ""
         if self._queue_client is not None:
             outcome = await self._queue_client.guarded_status_write(
                 task_id,
                 new_status="running",
                 allowed_from=("queued",),
-                extra_fields={"started_at": _iso_now()},
+                extra_fields=fields,
             )
             if outcome != GUARDED_OK:
                 logger.info(
@@ -890,8 +936,8 @@ class QueueWorker:
                     queue=queue_name,
                     outcome=outcome,
                 )
-                return False
-            return True
+                return str(outcome)
+            return None
 
         if task_data.get("status") in {"completed", "failed", "cancelled"}:
             logger.info(
@@ -900,14 +946,14 @@ class QueueWorker:
                 queue=queue_name,
                 outcome=task_data.get("status"),
             )
-            return False
+            return str(task_data["status"])
         await _await_result(
             self.client.hset(
                 f"queue:task:{task_id}",
-                mapping={"status": "running", "started_at": _iso_now()},
+                mapping={"status": "running", **fields},
             )
         )
-        return True
+        return None
 
     async def _finish_task_cleanup(
         self,
@@ -916,6 +962,9 @@ class QueueWorker:
         running_key: str,
         semaphore: asyncio.Semaphore,
         pending_retry: tuple[int, int] | None,
+        *,
+        provider_wait: float = 0.0,
+        runs_elsewhere: bool = False,
     ) -> None:
         """Ack completion, release the slot, schedule any retry, unbind context.
 
@@ -924,7 +973,8 @@ class QueueWorker:
         cleanup — the task stays in the running set and the reconciler
         recovers it once its heartbeat lapses, but the semaphore below must
         still be released, or the slot leaks until restart (a total stall on
-        the LLM queue, whose concurrency is 1).
+        the LLM queue, whose concurrency is 1). ``runs_elsewhere`` skips the
+        ack: this was a second copy of a task whose run is still going.
         """
         try:
             # COMPLETE ORDER: atomic SREM + DEL heartbeat via Lua. Both
@@ -933,7 +983,9 @@ class QueueWorker:
             # calls. Falls back to bare SREM when _queue_client is not
             # injected.
             try:
-                if self._queue_client is not None:
+                if runs_elsewhere:
+                    pass
+                elif self._queue_client is not None:
                     await self._queue_client.complete_task_atomic(queue_name, task_id)
                 else:
                     await _await_result(self.client.srem(running_key, task_id))
@@ -948,16 +1000,52 @@ class QueueWorker:
             # Schedule retry after semaphore is released
             if pending_retry is not None:
                 try:
-                    await self._retry_task(task_id, queue_name, pending_retry[0], pending_retry[1])
+                    await self._retry_task(
+                        task_id,
+                        queue_name,
+                        pending_retry[0],
+                        pending_retry[1],
+                        provider_wait=provider_wait,
+                    )
                 except Exception:
                     logger.exception(
                         "task_retry_schedule_failed", task_id=task_id, queue=queue_name
                     )
+            elif not runs_elsewhere:
+                try:
+                    await self._restore_cancelled(task_id)
+                except Exception:
+                    logger.exception("task_cancel_restore_failed", task_id=task_id)
         finally:
             structlog.contextvars.unbind_contextvars("task_id", "queue")
 
+    async def _restore_cancelled(self, task_id: str) -> None:
+        """Put ``cancelled`` back on a task the user cancelled and a failure overwrote.
+
+        A user's cancel beats a failure, but the failure writes do not look at
+        the status. Reading the flag after them closes the race: ``cancel_task``
+        sets the flag before the status, so a status that was overwritten has its
+        flag. The guard leaves a task that completed after all as it is.
+        """
+        if self._queue_client is None or not await self._queue_client.is_task_cancelled(task_id):
+            return
+        raw_ttl = await _await_result(self.client.hget(f"queue:task:{task_id}", "result_ttl"))
+        await self._queue_client.guarded_status_write(
+            task_id,
+            new_status="cancelled",
+            allowed_from=("failed",),
+            extra_fields={"error": "Task cancelled", "error_type": ""},
+            expire_seconds=int(raw_ttl or 3600),
+        )
+
     async def _retry_task(
-        self, task_id: str, queue_name: str, attempt: int, max_tries: int
+        self,
+        task_id: str,
+        queue_name: str,
+        attempt: int,
+        max_tries: int,
+        *,
+        provider_wait: float = 0.0,
     ) -> None:
         """Re-add a task to the pending queue with a delayed retry_after timestamp.
 
@@ -981,10 +1069,13 @@ class QueueWorker:
             queue_name: Queue to re-add to.
             attempt: Current attempt number (1-based).
             max_tries: Maximum allowed attempts.
+            provider_wait: Seconds the provider asked to wait (a rate limit);
+                the retry comes no earlier.
 
         """
         base_backoff = min(5 * (2 ** (attempt - 1)), 300)
         backoff = base_backoff * (0.5 + random.random())  # noqa: S311 — non-crypto jitter
+        backoff = max(backoff, provider_wait)
 
         logger.info(
             "task_retry_scheduled",
@@ -1033,6 +1124,8 @@ class QueueWorker:
                     "error": "",
                     "error_type": "",
                     "retry_after": str(time.time() + backoff),
+                    "waiting_since": "",
+                    "waiting_reason": "",
                 },
             )
             if outcome != GUARDED_OK:
@@ -1067,9 +1160,7 @@ class QueueWorker:
 
         # Get original priority
         raw_priority = await _await_result(self.client.hget(f"queue:task:{task_id}", "priority"))
-        priority = float(
-            raw_priority.decode() if isinstance(raw_priority, bytes) else raw_priority or "50"
-        )
+        priority = float(task_priority(raw_priority))
 
         # Composite score: a fresh seq from the SAME per-queue counter a
         # plain enqueue() draws from, so the retry takes the current tail
@@ -1080,11 +1171,62 @@ class QueueWorker:
         # two would cross and silently flip every outstanding retry to
         # the FRONT of its tier once the per-queue counter passed
         # ~1.965e11, well inside the documented tier-crossing ceiling.)
-        # Dispatch eligibility is unaffected either way: `_get_retry_after`
-        # is what actually gates a popped-but-not-yet-due task.
+        # Dispatch eligibility is unaffected either way: `claim_due.lua`
+        # passes over a task that is not due yet.
         seq = await _await_result(self.client.incr(f"queue:{queue_name}:seq"))
         score = compose_pending_score(priority, seq)
         await _await_result(self.client.zadd(f"queue:{queue_name}:pending", {task_id: score}))
+
+    async def _put_off_task(
+        self, task_id: str, queue_name: str, reason: str, task_data: dict[str, Any]
+    ) -> None:
+        """Queue a task again that could not begin: its database is not ready.
+
+        The user may take days to confirm an upgrade, so this uses up no try and
+        holds for every operation (nothing ran, so nothing can run twice). The
+        task is asked for again every ``_PUT_OFF_SECONDS`` and fails after
+        ``_PUT_OFF_LIMIT_SECONDS``. Its score lies below every priority tier: other
+        work goes first (see ``_PENDING_SCORE_SEQ_SCALE`` in ``queue/client.py``).
+        """
+        now = time.time()
+        since = float(task_data.get("waiting_since") or now)
+        if now - since > _PUT_OFF_LIMIT_SECONDS:
+            days = _PUT_OFF_LIMIT_SECONDS // 86400
+            await self._mark_task_failed_terminal(
+                task_id,
+                {
+                    "status": "failed",
+                    "error": f"Gave up after {days} days. {reason}",
+                    "error_type": "permanent",
+                    "completed_at": _iso_now(),
+                    "waiting_since": "",
+                    "waiting_reason": "",
+                },
+            )
+            return
+
+        due = now + _PUT_OFF_SECONDS
+        fields = {
+            "retry_after": str(due),
+            "waiting_since": str(since),
+            "waiting_reason": reason,
+        }
+        if self._queue_client is not None:
+            outcome = await self._queue_client.guarded_status_write(
+                task_id, new_status="queued", allowed_from=("running",), extra_fields=fields
+            )
+            if outcome != GUARDED_OK:  # cancelled meanwhile
+                logger.info(
+                    "task_put_off_refused", task_id=task_id, queue=queue_name, outcome=outcome
+                )
+                return
+        else:
+            await _await_result(
+                self.client.hset(f"queue:task:{task_id}", mapping={"status": "queued", **fields})
+            )
+        await _await_result(self.client.hincrby(f"queue:task:{task_id}", "attempts", -1))
+        await _await_result(self.client.zadd(f"queue:{queue_name}:pending", {task_id: -due}))
+        logger.info("task_put_off", task_id=task_id, queue=queue_name, error_message=reason)
 
     # ------------------------------------------------------------------
     # Health Publishing
@@ -1093,45 +1235,47 @@ class QueueWorker:
     async def _publish_health(self) -> None:
         """Publish worker health to the queue server every ``health_report_interval`` seconds.
 
-        Writes a hash per queue with running/queued counts, the configured
-        concurrency and a timestamp. The key's TTL is five times the publish
-        interval (floor 10 s) so it auto-expires if the worker dies without
-        flapping "offline" between publishes at a slower interval.
+        A failed write is logged and tried again at the next interval: ending here
+        would show a healthy worker as offline until it is restarted, and its
+        container's health check would restart it in the middle of its work.
         """
         try:
             while self._running:
-                for queue_name in self.queues_config:
-                    health_key = f"queue:{queue_name}:health"
-                    running_count = await _await_result(
-                        self.client.scard(f"queue:{queue_name}:running")
+                try:
+                    for queue_name in self.queues_config:
+                        await self._publish_queue_health(queue_name)
+                except Exception as exc:
+                    logger.warning(
+                        "health_publish_failed", error_type=type(exc).__name__, error=str(exc)
                     )
-                    queued_count = await _await_result(
-                        self.client.zcard(f"queue:{queue_name}:pending")
-                    )
-                    await _await_result(
-                        self.client.hset(
-                            health_key,
-                            mapping={
-                                "running": str(running_count),
-                                "queued": str(queued_count),
-                                "timestamp": _iso_now(),
-                                "concurrency": str(
-                                    self.queues_config[queue_name].get("concurrency", 1)
-                                ),
-                            },
-                        )
-                    )
-                    # TTL derived from the publish interval (5x, floor 10s)
-                    # so a slower configured interval can't let the key
-                    # expire between publishes and flap the worker
-                    # "offline" in the monitor.
-                    await _await_result(
-                        self.client.expire(health_key, max(10, self._health_report_interval * 5))
-                    )
-
                 await asyncio.sleep(self._health_report_interval)
         except asyncio.CancelledError:
             pass
+
+    async def _publish_queue_health(self, queue_name: str) -> None:
+        """Write one queue's health hash: running and queued counts, concurrency, timestamp.
+
+        The key's TTL is five times the publish interval (floor 10 s) so it
+        auto-expires if the worker dies without flapping "offline" between
+        publishes at a slower interval.
+        """
+        health_key = f"queue:{queue_name}:health"
+        running_count = await _await_result(self.client.scard(f"queue:{queue_name}:running"))
+        queued_count = await _await_result(self.client.zcard(f"queue:{queue_name}:pending"))
+        await _await_result(
+            self.client.hset(
+                health_key,
+                mapping={
+                    "running": str(running_count),
+                    "queued": str(queued_count),
+                    "timestamp": _iso_now(),
+                    "concurrency": str(self.queues_config[queue_name].get("concurrency", 1)),
+                },
+            )
+        )
+        await _await_result(
+            self.client.expire(health_key, max(10, self._health_report_interval * 5))
+        )
 
     # ------------------------------------------------------------------
     # Graceful Shutdown
@@ -1142,12 +1286,30 @@ class QueueWorker:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
-                loop.add_signal_handler(sig, self._request_shutdown)
+                loop.add_signal_handler(sig, self._end_on_signal)
             except NotImplementedError:
-                signal.signal(sig, lambda *_a: self._request_shutdown())
+                signal.signal(sig, lambda *_a: self._end_on_signal())
 
-    def _request_shutdown(self) -> None:
-        """Signal handler: request graceful shutdown."""
+    @staticmethod
+    def release_signal_handlers() -> None:
+        """Let a signal end the process again, once ``run`` has returned and it goes on."""
+        loop = asyncio.get_running_loop()
+        for sig, default in (
+            (signal.SIGTERM, signal.SIG_DFL),
+            (signal.SIGINT, signal.default_int_handler),
+        ):
+            try:
+                loop.remove_signal_handler(sig)
+            except NotImplementedError:
+                signal.signal(sig, default)
+
+    def _end_on_signal(self) -> None:
+        """Remember that the process was told to end, also when a stop is under way already."""
+        self.signalled = True
+        self.request_shutdown()
+
+    def request_shutdown(self) -> None:
+        """Stop claiming tasks; ``run`` returns once the active ones are done or cancelled."""
         if not self._running:
             return  # Already shutting down
         logger.info("shutdown_requested")

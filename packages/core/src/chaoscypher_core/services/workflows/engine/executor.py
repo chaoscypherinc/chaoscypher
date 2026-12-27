@@ -16,11 +16,12 @@ from typing import Any, Protocol, cast
 import structlog
 
 from chaoscypher_core.app_config import get_settings
-from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.exceptions import OperationError, ValidationError
 from chaoscypher_core.services.workflows.engine.interpolator import ParameterInterpolator
 from chaoscypher_core.services.workflows.engine.state import (
     WorkflowState,  # noqa: TC001 — must be runtime-importable; langgraph 1.1.9 calls inspect.signature(eval_str=True) when registering nodes.
 )
+from chaoscypher_core.services.workflows.engine.validator import with_input_defaults
 from chaoscypher_core.utils.retry import _backoff_delay
 
 
@@ -52,6 +53,17 @@ class WorkflowExecutor(Protocol):
         ...
 
 
+def _system_tool_id(
+    tool_type: str | None, tool_id: str | None, user_tool_resolver: Callable | None
+) -> str | None:
+    """The system tool a step ends up running; None for a nested workflow or an unknown tool."""
+    if tool_type in ("system_tool", "SYSTEM_TOOL"):
+        return tool_id
+    if tool_type in ("user_tool", "USER_TOOL") and user_tool_resolver:
+        return (user_tool_resolver(tool_id) or {}).get("system_tool_id")
+    return None
+
+
 async def _execute_step_tool(
     *,
     tool_type: str | None,
@@ -72,6 +84,7 @@ async def _execute_step_tool(
         ValidationError: unknown tool type, missing user-tool resolver, the
             resolved user tool is not found, or a nested workflow is requested
             without a workflow_executor.
+        OperationError: a nested workflow answered that it did not succeed.
     """
     if tool_type in ("system_tool", "SYSTEM_TOOL"):
         # Execute system tool directly via executor
@@ -118,6 +131,9 @@ async def _execute_step_tool(
             triggered_by="workflow",
             parent_execution_id=parent_execution_id,
         )
+        if result.get("success") is False:
+            msg = f"The nested workflow did not succeed: {result.get('error') or 'no reason given'}"
+            raise OperationError(msg, operation="nested_workflow")
         return cast("dict[str, Any]", result.get("outputs", {}))
 
     msg = f"Unknown tool type: {tool_type}"
@@ -129,6 +145,7 @@ def create_tool_execution_node(
     tool_executor: ToolExecutor,
     workflow_executor: WorkflowExecutor | None = None,
     user_tool_resolver: Callable | None = None,
+    input_schema: dict[str, Any] | None = None,
 ) -> Callable:
     """Create a tool execution node for LangGraph.
 
@@ -145,6 +162,8 @@ def create_tool_execution_node(
         tool_executor: ToolExecutor implementation (backend or CLI)
         workflow_executor: Optional WorkflowExecutor for nested workflows
         user_tool_resolver: Optional function to resolve user tools
+        input_schema: The workflow's input schema, for the defaults of the
+            inputs a run was not given
 
     Returns:
         Async function that transforms WorkflowState
@@ -228,7 +247,7 @@ def create_tool_execution_node(
             try:
                 # Build execution context for interpolation
                 context = {
-                    "inputs": state.initial_inputs,
+                    "inputs": with_input_defaults(input_schema, state.initial_inputs),
                     "steps": state.step_results,
                     "workflow_id": state.workflow_id,
                     "execution_id": state.execution_id,
@@ -239,8 +258,10 @@ def create_tool_execution_node(
                 # synchronous, and an interpolation error should route through
                 # the retry / continue_on_error path, not be reported as a
                 # tool timeout.
-                interpolated_params = ParameterInterpolator.interpolate_parameters(
-                    configuration, context
+                interpolated_params = ParameterInterpolator.interpolate_step(
+                    configuration,
+                    context,
+                    _system_tool_id(tool_type, tool_id, user_tool_resolver),
                 )
 
                 step_coro = _execute_step_tool(
@@ -333,6 +354,7 @@ def create_tool_execution_node(
             state.current_step = step_id
             return state
         state.error = f"Step {step_id} failed: {last_exc!s}"
+        state.failed_step = step_id
         state.status = "failed"
 
         return state
@@ -355,7 +377,7 @@ def create_error_handler_node() -> Callable:
             workflow_id=state.workflow_id,
             execution_id=state.execution_id,
             error=state.error,
-            failed_step=state.current_step,
+            failed_step=state.failed_step,
         )
         state.status = "failed"
         return state

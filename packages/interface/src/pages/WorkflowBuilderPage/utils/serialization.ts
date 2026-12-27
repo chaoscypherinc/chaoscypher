@@ -12,7 +12,6 @@ import type { Node, Edge } from '@xyflow/react';
 import type {
   WorkflowStepNodeData,
   TriggerNodeData,
-  ConditionalNodeData,
   EventTriggerNodeData,
   WorkflowMetadata,
   ValidationError,
@@ -23,89 +22,75 @@ import type { WorkflowStep, WorkflowStepCreate, WorkflowTrigger } from '../../..
 // Canvas to API Conversion (Serialize)
 // ============================================================================
 
-/**
- * A serialized workflow step together with its originating canvas node,
- * so save logic can correlate each step with its own node (and stepId).
- */
+/** A workflow step in API format, together with the canvas node it came from. */
 export interface SerializedStep {
   /** Canvas node id the step was serialized from. */
   nodeId: string;
-  /** Existing server-side step id, if the node was loaded from the API. */
-  stepId?: string;
-  /** Step payload in API format. */
+  /**
+   * Step payload. Until {@link withServerIds} has run, `depends_on` and the
+   * references in `configuration` name canvas nodes.
+   */
   step: WorkflowStepCreate;
 }
 
 /**
- * Convert canvas nodes and edges to API workflow steps, keeping each
- * step correlated with the canvas node it came from.
+ * Convert canvas nodes and edges to API workflow steps, in dependency order:
+ * a step always comes after the steps it depends on.
  */
 export function serializeWorkflowSteps(
   nodes: Node[],
   edges: Edge[]
 ): SerializedStep[] {
-  // Filter to only step nodes (exclude trigger nodes for now)
-  const stepNodes = nodes.filter(
-    (n) => n.type === 'stepNode' || n.type === 'conditionalNode'
-  );
+  const stepNodes = nodes.filter((n) => n.type === 'stepNode') as Node<WorkflowStepNodeData>[];
 
-  // Build dependency map from edges
-  const dependencyMap = buildDependencyMap(edges);
+  // Only steps can be depended on. An edge from the start box or a trigger
+  // says "this step is first", which the API writes as no dependency at all.
+  const stepNodeIds = new Set(stepNodes.map((n) => n.id));
+  const dependencyMap = buildDependencyMap(edges.filter((e) => stepNodeIds.has(e.source)));
 
-  // Topological sort for step ordering
-  const orderedNodes = topologicalSort(stepNodes, dependencyMap);
-
-  // Convert to API format
-  return orderedNodes.map((node, index) => {
-    const data = node.data as WorkflowStepNodeData | ConditionalNodeData;
-    const stepId = (node.data as { stepId?: string }).stepId;
-
-    if (node.type === 'stepNode') {
-      const stepData = data as WorkflowStepNodeData;
-      return {
-        nodeId: node.id,
-        stepId,
-        step: {
-          step_number: index + 1,
-          name: stepData.name,
-          description: stepData.description,
-          tool_type: stepData.toolType,
-          tool_id: stepData.toolId,
-          configuration: stepData.configuration || {},
-          depends_on: dependencyMap[node.id] || [],
-          continue_on_error: stepData.continueOnError || false,
-          thinking_mode: stepData.thinkingMode,
-        },
-      };
-    } else {
-      // Conditional node
-      const condData = data as ConditionalNodeData;
-      return {
-        nodeId: node.id,
-        stepId,
-        step: {
-          step_number: index + 1,
-          name: condData.name || 'Condition',
-          description: `Conditional branch: ${JSON.stringify(condData.condition)}`,
-          tool_type: 'system_tool' as const,
-          tool_id: 'logic.conditional',
-          configuration: { condition: condData.condition },
-          depends_on: dependencyMap[node.id] || [],
-          continue_on_error: false,
-        },
-      };
-    }
-  });
+  return topologicalSort(stepNodes, dependencyMap).map((node, index) => ({
+    nodeId: node.id,
+    step: {
+      step_number: index + 1,
+      name: node.data.name,
+      description: node.data.description,
+      tool_type: node.data.toolType,
+      tool_id: node.data.toolId,
+      configuration: node.data.configuration || {},
+      depends_on: dependencyMap[node.id] || [],
+      continue_on_error: node.data.continueOnError || false,
+      thinking_mode: node.data.thinkingMode,
+    },
+  }));
 }
 
+/** `{{ steps.<id>` at the start of a variable reference. */
+const STEP_REFERENCE = /(\{\{\s*steps\.)([^.}\s]+)/g;
+
 /**
- * Convert canvas nodes and edges to API workflow steps
+ * Name steps by their server id instead of their canvas node id, in
+ * `depends_on` and in every variable reference. The engine knows no other id.
  */
-export function serializeWorkflow(
-  nodes: Node[],
-  edges: Edge[]
-): WorkflowStepCreate[] {
-  return serializeWorkflowSteps(nodes, edges).map((s) => s.step);
+export function withServerIds(
+  step: WorkflowStepCreate,
+  serverIdOf: (nodeId: string) => string
+): WorkflowStepCreate {
+  const rewrite = (value: unknown): unknown => {
+    if (typeof value === 'string') {
+      return value.replace(STEP_REFERENCE, (_match, prefix: string, id: string) => prefix + serverIdOf(id));
+    }
+    if (Array.isArray(value)) return value.map(rewrite);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, rewrite(v)]));
+    }
+    return value;
+  };
+
+  return {
+    ...step,
+    configuration: rewrite(step.configuration) as Record<string, unknown>,
+    depends_on: (step.depends_on ?? []).map(serverIdOf),
+  };
 }
 
 /**
@@ -127,12 +112,12 @@ function buildDependencyMap(edges: Edge[]): Record<string, string[]> {
 /**
  * Topological sort of nodes based on dependencies
  */
-function topologicalSort(
-  nodes: Node[],
+function topologicalSort<T extends Node>(
+  nodes: T[],
   dependencyMap: Record<string, string[]>
-): Node[] {
+): T[] {
   const visited = new Set<string>();
-  const result: Node[] = [];
+  const result: T[] = [];
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
 
   function visit(nodeId: string) {
@@ -222,68 +207,52 @@ export function deserializeWorkflow(
   }
 
   // Convert steps to nodes
-  const stepMap = new Map<string, Node>();
   const VERTICAL_SPACING = 150;
   const HORIZONTAL_SPACING = 300;
 
   steps.forEach((step, index) => {
-    const isConditional =
-      step.tool_id === 'logic.conditional' || step.tool_type === 'workflow';
-
-    const node: Node = {
+    const node: Node<WorkflowStepNodeData> = {
       id: step.id,
-      type: isConditional ? 'conditionalNode' : 'stepNode',
+      type: 'stepNode',
       position: {
         x: 250 + (index % 3) * HORIZONTAL_SPACING,
         y: 200 + Math.floor(index / 3) * VERTICAL_SPACING,
       },
-      data: isConditional
-        ? ({
-            stepId: step.id,
-            name: step.name,
-            condition: step.configuration?.condition || {
-              field: '',
-              operator: 'equals',
-              value: '',
-            },
-          } as ConditionalNodeData)
-        : ({
-            stepId: step.id,
-            name: step.name,
-            description: step.description,
-            toolType: step.tool_type,
-            toolId: step.tool_id,
-            toolName: step.name,
-            toolCategory: getCategoryFromToolId(step.tool_id),
-            configuration: step.configuration || {},
-            continueOnError: step.continue_on_error,
-            thinkingMode: step.thinking_mode,
-          } as WorkflowStepNodeData),
+      data: {
+        stepId: step.id,
+        name: step.name,
+        description: step.description,
+        toolType: step.tool_type,
+        toolId: step.tool_id,
+        toolName: step.name,
+        toolCategory: getCategoryFromToolId(step.tool_id),
+        configuration: step.configuration || {},
+        continueOnError: step.continue_on_error,
+        thinkingMode: step.thinking_mode,
+      },
     };
 
     nodes.push(node);
-    stepMap.set(step.id, node);
   });
 
-  // Create edges from depends_on
+  // Create edges from depends_on. Older saves wrote the canvas ids of the start
+  // box, triggers and unsaved steps there; an id that is no step means nothing.
+  const stepIds = new Set(steps.map((s) => s.id));
+  const rootSteps: WorkflowStep[] = [];
   steps.forEach((step) => {
-    if (step.depends_on && step.depends_on.length > 0) {
-      step.depends_on.forEach((depId) => {
-        edges.push({
-          id: `${depId}-${step.id}`,
-          source: depId,
-          target: step.id,
-          type: 'workflowEdge',
-        });
+    const dependencies = (step.depends_on ?? []).filter((id) => stepIds.has(id));
+    if (dependencies.length === 0) rootSteps.push(step);
+    dependencies.forEach((depId) => {
+      edges.push({
+        id: `${depId}-${step.id}`,
+        source: depId,
+        target: step.id,
+        type: 'workflowEdge',
       });
-    }
+    });
   });
 
   // Connect all trigger nodes to root steps (steps with no dependencies)
-  const rootSteps = steps.filter(
-    (s) => !s.depends_on || s.depends_on.length === 0
-  );
-
   triggerNodeIds.forEach((triggerNodeId) => {
     rootSteps.forEach((step) => {
       edges.push({
@@ -412,9 +381,7 @@ export function validateWorkflow(
   const errors: ValidationError[] = [];
 
   // Check for at least one step
-  const stepNodes = nodes.filter(
-    (n) => n.type === 'stepNode' || n.type === 'conditionalNode'
-  );
+  const stepNodes = nodes.filter((n) => n.type === 'stepNode');
   if (stepNodes.length === 0) {
     errors.push({ message: 'Workflow must have at least one step' });
   }
@@ -437,22 +404,20 @@ export function validateWorkflow(
 
   // Check for required configuration in step nodes
   stepNodes.forEach((node) => {
-    if (node.type === 'stepNode') {
-      const data = node.data as WorkflowStepNodeData;
-      if (!data.name) {
-        errors.push({
-          nodeId: node.id,
-          field: 'name',
-          message: 'Step name is required',
-        });
-      }
-      if (!data.toolId) {
-        errors.push({
-          nodeId: node.id,
-          field: 'toolId',
-          message: 'Tool selection is required',
-        });
-      }
+    const data = node.data as WorkflowStepNodeData;
+    if (!data.name) {
+      errors.push({
+        nodeId: node.id,
+        field: 'name',
+        message: 'Step name is required',
+      });
+    }
+    if (!data.toolId) {
+      errors.push({
+        nodeId: node.id,
+        field: 'toolId',
+        message: 'Tool selection is required',
+      });
     }
   });
 

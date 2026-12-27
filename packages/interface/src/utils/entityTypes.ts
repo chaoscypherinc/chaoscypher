@@ -25,11 +25,18 @@ export function typeLabel(coreType: string | null | undefined, subtype?: string)
   return subtype ? `${core} · ${cleanTypeName(subtype)}` : core;
 }
 
-/** `{entity_subtype: icon}` of every pack subtype that has its own icon (the first pack wins). */
-export function subtypeIcons(domains: ExtractionDomain[] | undefined): Map<string, string> {
+/**
+ * `{entity_subtype: icon}` of the subtypes with their own icon in a source's
+ * own packs, the first pack winning. Packs share subtype keys (`author` is in
+ * two) with different icons, so a pack the source does not use has no say.
+ */
+export function subtypeIcons(
+  domains: ExtractionDomain[] | undefined,
+  packs: string[] | null,
+): Map<string, string> {
   const out = new Map<string, string>();
-  for (const domain of domains ?? []) {
-    for (const sub of domain.subtypes ?? []) {
+  for (const pack of packs ?? []) {
+    for (const sub of domains?.find((d) => d.name === pack)?.subtypes ?? []) {
       if (sub.icon && !out.has(sub.key)) out.set(sub.key, sub.icon);
     }
   }

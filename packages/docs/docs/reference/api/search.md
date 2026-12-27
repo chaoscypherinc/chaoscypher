@@ -39,8 +39,8 @@ Run a search query using keyword, semantic, or hybrid strategies.
 | Type       | Description                                              |
 |------------|----------------------------------------------------------|
 | `keyword`  | Full-text keyword search against the FTS index           |
-| `semantic` | Vector similarity search using embeddings                |
-| `hybrid`   | Runs a keyword arm over nodes and over chunks and a semantic arm, and fuses their rankings by reciprocal rank (rank, not score, is merged; a result ranked first in every arm scores 1.0, so `score` is a fused rank score, not a BM25 or cosine value). Semantic matches below the minimum similarity (default 0.55) are dropped. Very short queries (under 3 characters) or a search error fall back to keyword-only. |
+| `semantic` | Vector similarity search using embeddings. With vector search off (`search.enable_vector_search: false`) it answers `409 Conflict` (code `INVALID_STATE`) |
+| `hybrid`   | Runs a keyword arm over nodes and over chunks and a semantic arm, and fuses their rankings by reciprocal rank (rank, not score, is merged; a result ranked first in every arm scores 1.0, so `score` is a fused rank score, not a BM25 or cosine value). Semantic matches below the minimum similarity (default 0.55) are dropped. Very short queries (under 3 characters), a search error or vector search switched off fall back to keyword-only. |
 
 :::note[Limit behavior]
 
@@ -238,7 +238,7 @@ POST /api/v1/search/indexes
 
 Rebuilds search indexes from all graph nodes and document chunks. Auto-detects whether embeddings need regeneration based on the current embedding model configuration.
 
-- **Fast rebuild (FTS-only):** When embeddings are current, only the fulltext index is rebuilt. Returns `200 OK` immediately.
+- **Fast rebuild (FTS-only):** When embeddings are current, the indexes are rebuilt from the stored embeddings. Returns `200 OK` when the rebuild is done, or `409 Conflict` when one is already running. A rebuild finishes even if the client disconnects.
 - **Full rebuild (with re-embedding):** When the embedding model or dimensions have changed, queues a background job to regenerate all embeddings. Returns `202 Accepted` with a task ID.
 
 ### Use Cases
@@ -342,11 +342,14 @@ curl -X POST "http://localhost/api/v1/search/embeddings"
   "success": true,
   "total_nodes": 1500,
   "processed_count": 300,
-  "message": "Generated embeddings for 300 nodes"
+  "message": "Generated embeddings for 300 nodes",
+  "skipped": []
 }
 ```
 
-If some nodes fail, the failure count is appended to the message, e.g. `"Generated embeddings for 295 nodes (5 failed)"`.
+If some nodes fail, the failure count is appended to the message, e.g. `"Generated embeddings for 295 nodes (5 failed)"`. A node whose text is longer than the embedding model may read is skipped: it is listed under `skipped` with the reason, and the others are embedded.
+
+`409 Conflict` (code `INVALID_STATE`) when nodes need an embedding and vector search is off (`search.enable_vector_search: false`).
 
 #### GenerateEmbeddingsResponse
 
@@ -356,3 +359,4 @@ If some nodes fail, the failure count is appended to the message, e.g. `"Generat
 | `total_nodes`     | int    | Total nodes in the graph                             |
 | `processed_count` | int    | Number of nodes that received a new embedding         |
 | `message`         | string | Human-readable status message                         |
+| `skipped`         | array  | Nodes whose text is too long for the model: `node_id`, `label`, `characters`, `reason` |

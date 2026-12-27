@@ -28,6 +28,17 @@ export interface RunningExecution {
   started_at: string;
 }
 
+/** LLM queue and cost stats (from /api/v1/llm/stats, and the `llm` part of /system/dashboard). */
+export interface LlmStats {
+  total_queued: number;
+  total_cost_usd: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_tokens: number;
+  estimated_completion_times_human?: { llm: string; operations: string };
+  semaphore_stats?: SemaphoreStats;
+}
+
 /** Real-time workflow runtime status (from /api/v1/workflows/stats). */
 export interface WorkflowRuntimeStats {
   currently_running: number;

@@ -34,6 +34,19 @@ and so do the ``graph_advantage`` questions (``BOARD_BANDS``): the chat
 column counts the five original bands only, so published chat scores do
 not move when a run covers the retrieval comparison's band.
 
+Probe rows are shown on their stored verdicts, so they must be one
+measurement as they stand: rows graded by different probe scorers, that
+answered different prompts or passages, or whose answers a different output
+guard could stop, are refused across both probe suites
+(:func:`check_probe_rows`; ``--allow-mixed-probes`` lifts it with a warning,
+and ``--allow-mixed``, which is about chat rows, does not). The probe suites
+record all four (``scorer_versions``, ``probe_prompts``, ``probe_guards``, ``fixtures``).
+Rows that did not all ask Ollama for one known batch size are named in a
+warning (:func:`batch_size_note`), not refused.
+Harness rows of another measurement than the local rows stay, marked
+``probes_apart`` and without an Overall. A row answered from the response
+cache keeps its verdicts and shows no speed.
+
 Chat rows carry the retrieval rung they were answered under
 (``extras["retrieval"]``; a baseline's dataset id ends ``__retrieval_<mode>``).
 Only ``graphrag`` rows feed the chat column. A model with rows under all
@@ -107,10 +120,11 @@ import argparse
 import functools
 import hashlib
 import json
+import random
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 from typing import Any
 
 import numpy as np
@@ -123,10 +137,15 @@ from chaoscypher_core.benchmark.chat_run import lever_signature
 from chaoscypher_core.benchmark.queries import BOARD_BANDS, KINDS
 from chaoscypher_core.benchmark.results import (
     RUNG_SPECIFIC_FIELDS,
+    UNRECORDED_PROBE_GUARD,
+    UNRECORDED_PROBE_PROMPT,
     comparability_findings,
     context_overflows,
+    probe_comparability,
+    probe_comparability_findings,
     row_active_latency_ms,
     row_corpus_id,
+    row_model_build,
     row_problems,
     row_retrieval_mode,
     row_timed_out,
@@ -134,12 +153,15 @@ from chaoscypher_core.benchmark.results import (
 from chaoscypher_core.benchmark.retrieval import DEFAULT_RETRIEVAL_MODE, RETRIEVAL_MODES
 from chaoscypher_core.benchmark.reviews import Review, expected, load_reviews, review_key
 from chaoscypher_core.benchmark.scorers.chat_probes import ChatProbeScorer, holds_an_answer_term
+from chaoscypher_core.benchmark.scorers.probes import PROBE_SCORER_VERSION
 from chaoscypher_core.benchmark.types import RawOutput
 
 
 SUITES = {"native": lambda section: section != "H", "carrier": lambda section: section == "H"}
 SUITE_NAMES = {"native": "isolated", "carrier": "in chunks", "chat": "chat"}
 VRAM_HEADROOM_GB = 4
+# A probe is two model calls of hundreds of tokens; an answer under this came from the cache.
+CACHED_PROBE_MS = 150
 # The one place the leaderboard's blended scores are defined; the page, the
 # homepage teaser and the interface pickers all read the numbers this writes.
 # Extraction: in chunks counts twice (it is what transfers to real data),
@@ -153,6 +175,9 @@ OVERALL_WEIGHTS = {"extraction": 0.6, "chat": 0.4}
 BOOTSTRAP_DRAWS = 2000
 BOOTSTRAP_SEED = 0
 INTERVAL = 0.90
+# Tasks drawn again for the gap between two rows (:func:`overall_gap`).
+GAP_DRAWS = 4000
+GAP_SEED = 1
 # The comparison's worked examples: how many, and lines of context kept
 # around a line that holds an answer term.
 EXAMPLE_COUNT = 3
@@ -325,6 +350,68 @@ def _intervals(model: dict[str, Any]) -> dict[str, list[float] | None]:
     }
 
 
+def suite_weights(score_weights: dict[str, dict[str, float]]) -> dict[str, float]:
+    """What a point of each suite is worth in Overall."""
+    extraction = score_weights["overall"]["extraction"]
+    weights = {suite: extraction * w for suite, w in score_weights["extraction"].items()}
+    return weights | {"chat": score_weights["overall"]["chat"]}
+
+
+def overall_gap(
+    a: dict[str, Any], b: dict[str, Any], weights: dict[str, float], draws: int = GAP_DRAWS
+) -> tuple[float, float, float]:
+    """``a``'s Overall minus ``b``'s, and the ends of its 90% interval over redrawn tasks.
+
+    A draw takes the same tasks for both rows (a paired bootstrap). An interval that holds 0
+    says neither row is ahead. It covers another choice of tasks, not another run.
+    """
+    rng = random.Random(GAP_SEED)  # noqa: S311 - a bootstrap, not a secret
+    drawn = [0.0] * draws
+    point = 0.0
+    for suite, weight in weights.items():
+        ours, theirs = a[suite]["verdicts"], b[suite]["verdicts"]
+        if ours.keys() != theirs.keys():
+            msg = f"{a['id']} and {b['id']} did not answer the same {suite} tasks"
+            raise ValueError(msg)
+        differences = [ours[task] - theirs[task] for task in sorted(ours)]
+        share = 100 * weight / len(differences)
+        point += share * sum(differences)
+        for i in range(draws):
+            drawn[i] += share * sum(rng.choices(differences, k=len(differences)))
+    drawn.sort()
+    return point, drawn[int(0.05 * draws)], drawn[int(0.95 * draws)]
+
+
+def mark_level_with_top(models: list[dict[str, Any]]) -> None:
+    """Set ``level_with_top`` on the best local row and on every one whose gap to it holds 0.
+
+    Nothing is set when no other row is level. A row that did not answer the same tasks as the
+    best one (a chat run that timed out) cannot be compared and is never marked.
+    """
+    ranked = sorted(
+        (m for m in models if not m["harness"] and m["scores"]["overall"] is not None),
+        key=lambda m: -m["scores"]["overall"],
+    )
+    if not ranked:
+        return
+    top = ranked[0]
+    weights = suite_weights({"extraction": EXTRACTION_WEIGHTS, "overall": OVERALL_WEIGHTS})
+    level = []
+    for row in ranked[1:]:
+        if any(
+            not row[suite].get("verdicts")
+            or row[suite]["verdicts"].keys() != (top[suite].get("verdicts") or {}).keys()
+            for suite in weights
+        ):
+            continue
+        _, low, high = overall_gap(top, row, weights)
+        if low <= 0 <= high:
+            level.append(row)
+    if level:
+        for row in (top, *level):
+            row["level_with_top"] = True
+
+
 def _run_meta(row: Any) -> dict[str, Any]:
     """The harness run's own record on a row (sessions, refusals), or empty."""
     meta = (row.extras or {}).get("run")
@@ -384,6 +471,46 @@ def _suite_rows(paths: list[Path] | None, keep: Any) -> dict[str, dict[str, Any]
     return {mid: _pool_probe_runs(items) for mid, items in runs.items()}
 
 
+def _from_cache(row: Any) -> bool:
+    """Whether most of a pinned probe row's answers came from the response cache.
+
+    The replies are the model's own, so the verdicts stand, but the time is
+    the cache's: no model answers a probe in :data:`CACHED_PROBE_MS`.
+    """
+    records = [] if row.harness else (row.extras or {}).get("probes") or []
+    fast = sum((r.get("latency_ms") or 0) < CACHED_PROBE_MS for r in records)
+    return bool(records) and fast * 2 > len(records)
+
+
+def _run_numbers(row: Any, ids: set[str]) -> dict[str, Any]:
+    """One row's median and total time, output tokens, cut-off and stopped counts, over one suite's probes.
+
+    From the row's per-probe records: a ``probes-all`` row holds both suites,
+    and its own totals would count the whole run against each. A harness row,
+    or one without a record of every probe, has only its totals.
+    """
+    records = [r for r in (row.extras or {}).get("probes") or [] if r.get("id") in ids]
+    if row.harness or len(records) < len(ids) or any("latency_ms" not in r for r in records):
+        numbers = {
+            "p50_ms": row.latency_ms_per_chunk_p50,
+            # the model's time, not the harness's retry backoff (audit wave 5)
+            "minutes": row_active_latency_ms(row) / 60000,
+            "output_tokens": row.output_tokens,
+            "truncated": row.chunks_truncated,
+            "aborted": row.chunks_aborted_by_loop,
+        }
+    else:
+        times = [r["latency_ms"] for r in records]
+        numbers = {
+            "p50_ms": int(median(times)),
+            "minutes": sum(times) / 60000,
+            "output_tokens": sum(r.get("output_tokens") or 0 for r in records),
+            "truncated": sum(r.get("finish_reason") == "length" for r in records),
+            "aborted": sum(bool(r.get("aborted_by_loop")) for r in records),
+        }
+    return numbers | ({"p50_ms": 0, "minutes": None} if _from_cache(row) else {})
+
+
 def _pool_probe_runs(items: list[tuple[Any, dict[str, bool]]]) -> dict[str, Any]:
     """Pool one model's probe rows: per-task fractions, means of the run-level numbers."""
     samples: dict[str, list[bool]] = {}
@@ -394,19 +521,19 @@ def _pool_probe_runs(items: list[tuple[Any, dict[str, bool]]]) -> dict[str, Any]
     latest = max(rows, key=lambda r: r.timestamp)
     fractions = _fractions(samples)
     n_runs = max(len(v) for v in samples.values())
-    newest_first = sorted(rows, key=lambda r: r.timestamp, reverse=True)
+    newest_first = sorted(items, key=lambda i: i[0].timestamp, reverse=True)
+    numbers = [_run_numbers(row, set(verdicts)) for row, verdicts in newest_first]
+    timed = [n["minutes"] for n in numbers if n["minutes"] is not None]
     return {
         "passed": _passed(fractions, n_runs),
         "total": len(samples),
         "runs": n_runs,
-        "p50_ms": next(
-            (r.latency_ms_per_chunk_p50 for r in newest_first if r.latency_ms_per_chunk_p50), 0
-        ),
-        # the model's time, not the harness's retry backoff (audit wave 5)
-        "minutes": round(mean(row_active_latency_ms(r) for r in rows) / 60000, 1),
-        "output_tokens": int(mean(r.output_tokens for r in rows)),
-        "truncated": max(r.chunks_truncated for r in rows),
-        "aborted": max(r.chunks_aborted_by_loop for r in rows),
+        "p50_ms": next((n["p50_ms"] for n in numbers if n["p50_ms"]), 0),
+        # null when every run was answered from the cache (_from_cache)
+        "minutes": round(mean(timed), 1) if timed else None,
+        "output_tokens": int(mean(n["output_tokens"] for n in numbers)),
+        "truncated": max(n["truncated"] for n in numbers),
+        "aborted": max(n["aborted"] for n in numbers),
         "thinking_honoured": latest.thinking_honoured,
         "pins_applied": all(r.pins_applied for r in rows),
         "harness": latest.harness,
@@ -418,9 +545,141 @@ def _pool_probe_runs(items: list[tuple[Any, dict[str, bool]]]) -> dict[str, Any]
         "extra_sessions": sum(_sessions(r, set(v))[0] for r, v in items),
         "retried_tasks": sum(_sessions(r, set(v))[1] for r, v in items),
         "verdicts": fractions,
+        # internal: what the suite was graded and prompted with (moved to the suite's own block)
+        "_comparability": [probe_comparability(r) for r in rows],
         # internal: the newest run's time, for the board's last_run (stripped from the page)
         "_last_run": latest.timestamp,
     }
+
+
+def check_probe_rows(paths: dict[str, list[Path] | None], *, allow_mixed: bool) -> list[str]:
+    """Refuse probe rows that are not one measurement: another scorer, prompt, output guard or fixture.
+
+    Both probe suites together (``suite name -> files``), since the extraction
+    score blends them. The rule is the rendered leaderboard's
+    (:func:`~chaoscypher_core.benchmark.results.probe_comparability_findings`),
+    over the rows the board shows (:data:`SUITES`). Returns the findings
+    ``allow_mixed`` lifted, as warnings.
+
+    The local rows must be one measurement, and so must the harness rows (a
+    client's model on its own settings). The two groups may differ: harness
+    rows of another measurement stay on the board marked and unranked
+    (:func:`_mark_apart`), so a new local campaign neither drops them nor
+    passes their scores off as comparable.
+
+    Raises:
+        SystemExit: Naming what differs and the models on each side.
+    """
+    rows = [
+        row
+        for name, files in paths.items()
+        for path in files or []
+        for row in load_results(path)
+        if row.success
+        and any(SUITES[name](v.get("section")) for v in row.metrics.get("verdicts", []))
+    ]
+    findings = [
+        finding
+        for group in ([r for r in rows if not r.harness], [r for r in rows if r.harness])
+        for finding in probe_comparability_findings(group)
+    ]
+    if not findings:
+        return []
+    finding = f"probes: mixes {'; '.join(findings)}"
+    if not allow_mixed:
+        msg = f"{finding}; export one measurement, or pass --allow-mixed-probes"
+        raise SystemExit(msg)
+    return [finding]
+
+
+UNKNOWN_BATCH = "unknown"
+"""The batch size of a probe row that asked Ollama for none: Ollama picked one, the row cannot say which."""
+
+
+def probe_batch_sizes(paths: dict[str, list[Path] | None]) -> dict[str, list[str]]:
+    """The Ollama probe rows' models by the batch size each row asked for, over the rows shown.
+
+    A size counts only when the request carried it (``options_sent``): up to 0.8
+    a requested ``num_batch`` was dropped. A model with runs at two sizes is under both.
+    """
+    sizes: dict[str, set[str]] = {}
+    for name, files in paths.items():
+        for row in (r for path in files or [] for r in load_results(path)):
+            if (
+                not row.success
+                or row.harness
+                or not row.model_id.startswith("ollama/")
+                or not any(SUITES[name](v.get("section")) for v in row.metrics.get("verdicts", []))
+            ):
+                continue
+            build = row_model_build(row) or {}
+            sent = (build.get("options_sent") or {}).get("num_batch")
+            size = str(build.get("num_batch")) if sent else UNKNOWN_BATCH
+            sizes.setdefault(size, set()).add(row.model_label)
+    return {size: sorted(labels) for size, labels in sorted(sizes.items())}
+
+
+def batch_size_note(sizes: dict[str, list[str]]) -> str | None:
+    """What to say of probe rows that did not all ask for one known batch size; None when they did.
+
+    A note, not a refusal: the rows archived before the size was asked for stay usable.
+    """
+    if not sizes or (len(sizes) == 1 and UNKNOWN_BATCH not in sizes):
+        return None
+    listed = "; ".join(f"{size}: {', '.join(labels)}" for size, labels in sizes.items())
+    return (
+        "the probe rows did not all ask Ollama for one known batch size, and the size alone can "
+        f"move a score by points (Mistral Small 3.2 24B: 7). By size asked for: {listed}"
+    )
+
+
+def _mark_apart(suites: dict[str, dict[str, dict[str, Any]]]) -> set[str]:
+    """The harness models whose probe rows are another measurement than the local rows'.
+
+    Another probe scorer, prompt, output guard or fixture (:func:`~chaoscypher_core.benchmark.results.probe_comparability`)
+    than every local row on the board. Empty when no local model ran a probe.
+    """
+
+    def measured(harness: bool) -> dict[str, set[tuple[str, ...]]]:
+        seen: dict[str, set[tuple[str, ...]]] = {}
+        for rows in suites.values():
+            for mid, row in rows.items():
+                if bool(row["harness"]) is harness:
+                    seen.setdefault(mid, set()).update(
+                        tuple(c.values()) for c in row["_comparability"]
+                    )
+        return seen
+
+    local = set().union(*measured(harness=False).values())
+    return {mid for mid, how in measured(harness=True).items() if local and not how <= local}
+
+
+def probe_scorer_note(suites: dict[str, Any]) -> str | None:
+    """Why the board's probe columns are not what this checkout would measure; None when they are.
+
+    A note, not a :func:`check_board` problem: a rebuild cannot fix it (the
+    stored replies answered the old prompt, and end where the old output guard
+    stopped them), only a new probe run can.
+    """
+
+    def recorded(key: str, before: str) -> set[str]:
+        return {str(v) for name in SUITES for v in (suites.get(name) or {}).get(key) or [before]}
+
+    versions = recorded("scorer_versions", "v1")
+    prompts = recorded("probe_prompts", UNRECORDED_PROBE_PROMPT)
+    guards = recorded("probe_guards", UNRECORDED_PROBE_GUARD)
+    if (
+        versions == {f"v{PROBE_SCORER_VERSION}"}
+        and UNRECORDED_PROBE_PROMPT not in prompts
+        and UNRECORDED_PROBE_GUARD not in guards
+    ):
+        return None
+    return (
+        f"the probe columns: scorer {', '.join(sorted(versions))} (this checkout's is "
+        f"v{PROBE_SCORER_VERSION}), prompt {', '.join(sorted(prompts))}, output guard "
+        f"{', '.join(sorted(guards))}. A probe run of today "
+        "does not compare with them, and only new runs of every model update them"
+    )
 
 
 @functools.cache
@@ -443,6 +702,7 @@ ChatRun = tuple[Any, list[dict[str, Any]], bool]
 OVERRIDE_FLAGS = (
     "--allow-unpinned",
     "--allow-mixed",
+    "--allow-mixed-probes",
     "--allow-oracle",
     "--include-errored",
     "--drop-errored-models",
@@ -1754,7 +2014,15 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--allow-mixed",
         action="store_true",
-        help="Accept a rung whose rows are not one measurement (graphs, builds, decoding, files, ...)",
+        help=(
+            "Accept a rung whose rows are not one measurement (graphs, builds, decoding, files, "
+            "...)"
+        ),
+    )
+    ap.add_argument(
+        "--allow-mixed-probes",
+        action="store_true",
+        help="Accept probe rows graded by different scorers or sent different prompts or passages",
     )
     ap.add_argument(
         "--allow-oracle",
@@ -1819,7 +2087,11 @@ def main() -> None:
     """Write the leaderboard data file, or with ``--check`` judge a committed one (exit 1 when stale)."""
     args = _parse_args()
     if args.check is not None:
-        problems = check_board(json.loads(args.check.read_text(encoding="utf-8")))
+        board = json.loads(args.check.read_text(encoding="utf-8"))
+        note = probe_scorer_note(board.get("suites") or {})
+        if note:
+            print(f"NOTE {note}")
+        problems = check_board(board)
         for problem in problems:
             print(f"STALE {args.check}: {problem}", file=sys.stderr)
         if problems:
@@ -1844,13 +2116,17 @@ def main() -> None:
         drop_timed_out=args.drop_timed_out_models,
         dropped=dropped,
     )
-    lifted = [
+    probe_files = {name: getattr(args, name) for name in SUITES}
+    lifted = check_probe_rows(probe_files, allow_mixed=args.allow_mixed_probes) + [
         finding
         for corpus, runs in by_corpus.items()
         for finding in _check_corpus(corpus, runs, args)
     ]
     for warning in lifted:
         print(f"WARNING {warning}")
+    batch_note = batch_size_note(probe_batch_sizes(probe_files))
+    if batch_note:
+        print(f"WARNING {batch_note}")
     reviews = _review_overlays(args.reviews, by_corpus)
     by_corpus = _board_order({corpus: score_board(runs) for corpus, runs in by_corpus.items()})
     for corpus, runs in by_corpus.items():
@@ -1862,10 +2138,24 @@ def main() -> None:
     # The suite size is what the runs attempted, not what the fixture holds
     # today: the page header must match the rows it labels. A row short of it
     # (a model not yet run on probes added later) says so in its notes.
+    # What the suite was graded and prompted with is the ranked rows'; a harness row
+    # of another measurement says so itself (probes_apart).
+    apart = _mark_apart(suites)
     suite_meta = {
         name: {
             "total": max((r["total"] for r in rows.values()), default=0),
             "fixture_total": sum(1 for p in dataset.probes if SUITES[name](p.section)),
+        }
+        | {
+            field: sorted(
+                {c[key] for mid, r in rows.items() if mid not in apart for c in r["_comparability"]}
+            )
+            for field, key in (
+                ("scorer_versions", "scorer_version"),
+                ("probe_prompts", "probe_prompt"),
+                ("probe_guards", "probe_guard"),
+                ("fixtures", "fixture"),
+            )
         }
         for name, rows in suites.items()
     }
@@ -1925,6 +2215,9 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
     print(f"wrote {args.out}: {len(models)} models, {len(probes)} probes")
+    note = probe_scorer_note(suite_meta) if any(suites.values()) else None
+    if note:
+        print(f"NOTE {note}")
     if args.interface_out:
         slim = {
             "generated": payload["generated"],
@@ -1964,6 +2257,7 @@ class _Board:
         this corpus's chat object.
         """
         registry, suites, suite_meta = self.registry, self.suites, self.suite_meta
+        apart = _mark_apart(suites)
         ids = sorted({mid for rows in (*suites.values(), chat) for mid in rows})
         models = []
         for mid in ids:
@@ -2019,10 +2313,19 @@ class _Board:
             model["app_versions"] = sorted(
                 {v for m in measured for v in m.get("app_versions") or []}
             )
+            if mid in apart:
+                model["probes_apart"] = True
             models.append(model)
         for model in models:
             model["notes"] = _notes(model, suite_meta)
             model["scores"] = _scores(model)
+            fullest = suite_meta | ({"chat": chat_suite} if chat_suite else {})
+            if model.get("probes_apart") or any(_ran_short(model, k, fullest) for k in fullest):
+                # Part of a suite never ranks against whole ones, nor does another
+                # measurement of the probes, so no Overall.
+                # The scores of the suites stay; the page shows the count beside them.
+                model["scores"] |= {"overall": None, "overall_ci90": None}
+        mark_level_with_top(models)
         return models
 
 
@@ -2559,6 +2862,12 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
+def _ran_short(model: dict[str, Any], key: str, suite_meta: dict[str, dict[str, Any]]) -> bool:
+    """Whether the row covers less of a suite than the board's fullest row (a timed-out chat has no total)."""
+    total = (model.get(key) or {}).get("total")
+    return total is not None and total < suite_meta[key]["total"]
+
+
 def _notes(model: dict[str, Any], suite_meta: dict[str, dict[str, Any]]) -> list[str]:
     """Repeats, short runs, completion problems and extra sessions worth a flag, worded once for every surface."""
     notes: list[str] = []
@@ -2568,18 +2877,25 @@ def _notes(model: dict[str, Any], suite_meta: dict[str, dict[str, Any]]) -> list
     if not model["pins_applied"]:
         # No temperature/seed/thinking pins: the client ran on its own settings.
         notes.append("pins not applied")
+    if model.get("probes_apart"):
+        notes.append(
+            "probes: an older prompt or scorer; those scores tend to run higher and cannot be "
+            "put beside the local rows"
+        )
+    if any((model.get(key) or {"minutes": 0})["minutes"] is None for key in SUITES):
+        notes.append("speed not measured: the answers came from the cache of an earlier run")
     for key in ("native", "carrier"):
         s, name = model.get(key), SUITE_NAMES[key]
         if not s:
             continue
         if s["runs"] > 1:
             notes.append(f"{name}: mean of {s['runs']} runs")
-        if s["total"] < suite_meta[key]["total"]:
+        if _ran_short(model, key, suite_meta):
             notes.append(f"{name}: {s['total']} of {suite_meta[key]['total']} probes run")
         if s["truncated"]:
             notes.append(f"{s['truncated']} cut off {name}")
         if s["aborted"]:
-            notes.append(f"{s['aborted']} looped {name}")
+            notes.append(f"{s['aborted']} stopped by the output guard {name}")
         if s["thinking_honoured"] is False and "thought despite think=off" not in notes:
             notes.append("thought despite think=off")
     chat = model.get("chat")

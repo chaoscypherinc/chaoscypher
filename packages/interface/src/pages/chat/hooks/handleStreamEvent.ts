@@ -16,6 +16,7 @@ import type {
   ContextInfo,
   ChatError,
   PendingToolApproval,
+  StreamingTiming,
 } from '../../../types';
 import type { ExtendedChatMessage } from '../types';
 import { logger } from '../../../utils/logger';
@@ -63,8 +64,8 @@ export interface StreamAccumulator {
   allCachedToolCalls: unknown[];
   iterationContents: string[];
   currentPhaseContent: string;
-  streamingTiming: Record<string, unknown>;
-  toolTimings: Array<{ name: string; duration_ms: number; tool_call_id?: string }>;
+  /** Timings known so far; the `done` event brings the final ones. */
+  streamingTiming: StreamingTiming;
   isDone: boolean;
 }
 
@@ -91,7 +92,7 @@ export interface EventDispatchers {
   setIsStreamingActive: React.Dispatch<React.SetStateAction<boolean>>;
   setContextInfo: React.Dispatch<React.SetStateAction<ContextInfo | null>>;
   setError: React.Dispatch<React.SetStateAction<ChatError | null>>;
-  setPendingApproval: React.Dispatch<React.SetStateAction<PendingToolApproval | null>>;
+  setPendingApprovals: React.Dispatch<React.SetStateAction<PendingToolApproval[]>>;
 }
 
 /**
@@ -110,7 +111,6 @@ export function createAccumulator(): StreamAccumulator {
     iterationContents: [],
     currentPhaseContent: '',
     streamingTiming: {},
-    toolTimings: [],
     isDone: false,
   };
 }
@@ -140,7 +140,7 @@ export function handleStreamEvent(
     setIsStreamingActive,
     setContextInfo,
     setError,
-    setPendingApproval,
+    setPendingApprovals,
   } = dispatchers;
   const now = Date.now();
 
@@ -237,15 +237,24 @@ export function handleStreamEvent(
     // ----- tool result -----
     case 'tool_result': {
       if (data.duration_ms) {
-        acc.toolTimings.push({
-          name: data.tool as string,
-          duration_ms: data.duration_ms as number,
-          tool_call_id: data.tool_call_id as string | undefined,
-        });
+        acc.streamingTiming = {
+          ...acc.streamingTiming,
+          tool_calls: [
+            ...(acc.streamingTiming.tool_calls ?? []),
+            {
+              duration_ms: data.duration_ms as number,
+              tool_call_id: data.tool_call_id as string | undefined,
+            },
+          ],
+        };
       }
       setMessages((prev) => updateAssistant(
         prev,
-        (msg) => ({ ...msg, running_tool: undefined }),
+        (msg) => ({
+          ...msg,
+          running_tool: undefined,
+          extra_metadata: { ...msg.extra_metadata, streaming_timing: acc.streamingTiming },
+        }),
       ));
       const toolResultMessage: ChatMessage = {
         role: 'tool',
@@ -279,40 +288,45 @@ export function handleStreamEvent(
     case 'tool_approval_required': {
       const pending: PendingToolApproval = {
         chat_id: chatId,
-        tool_call_id: (data.tool_call_id as string) || '',
+        approval_id: (data.approval_id as string) || '',
         tool_name: (data.tool_name as string) || '(unknown tool)',
         arguments: (data.arguments as Record<string, unknown>) || {},
         iteration: typeof data.iteration === 'number' ? (data.iteration as number) : 0,
         received_at: new Date().toISOString(),
       };
-      if (!pending.tool_call_id) {
-        logger.error('tool_approval_required event missing tool_call_id', data);
+      if (!pending.approval_id) {
+        logger.error('tool_approval_required event missing approval_id', data);
         return now;
       }
-      setPendingApproval(pending);
+      setPendingApprovals((prev) =>
+        prev.some((one) => one.approval_id === pending.approval_id) ? prev : [...prev, pending],
+      );
       return now;
     }
 
     // ----- tool rejected -----
-    // Backend learned the user rejected (or the 5-min wait timed out).
+    // The user rejected, nobody answered in time, or the call could not be
+    // read or was cut off (refused without a question, so with no approval id).
     // Render a visible tool-result-style bubble so the rejection isn't
     // silently dropped. The LLM has received a synthetic "tool rejected"
     // response and will continue the turn on its own.
     case 'tool_rejected': {
       const toolCallId = data.tool_call_id as string | undefined;
       const toolName = (data.tool_name as string) || '(unknown tool)';
-      const decision = (data.decision as 'reject' | 'timeout') || 'reject';
+      const decision = (data.decision as 'reject' | 'timeout' | 'invalid_arguments' | 'cut_off') || 'reject';
 
-      // Clear any pending approval for this tool call (in case the event
+      // Clear the pending approval of this question (in case the event
       // arrives before the dialog was dismissed — e.g. a timeout).
-      setPendingApproval((prev) =>
-        prev && prev.tool_call_id === toolCallId ? null : prev,
-      );
+      setPendingApprovals((prev) => prev.filter((one) => one.approval_id !== data.approval_id));
 
-      const rejectionNote =
-        decision === 'timeout'
-          ? 'Tool call timed out waiting for approval.'
-          : 'Tool call rejected by user.';
+      const rejectionNote = {
+        reject: 'Tool call rejected by user.',
+        timeout: 'Tool call timed out waiting for approval.',
+        invalid_arguments: (data.tool_name as string | undefined)?.trim()
+          ? 'Tool call refused: its arguments were not valid JSON.'
+          : 'Tool call refused: it named no tool.',
+        cut_off: 'Tool call refused: the model ran out of room while writing it.',
+      }[decision];
 
       const rejectedResultMessage: ChatMessage = {
         role: 'tool',
@@ -352,6 +366,8 @@ export function handleStreamEvent(
     case 'done':
       if (!acc.isDone) {
         acc.isDone = true;
+        // The turn is over: nothing waits for a decision any more.
+        setPendingApprovals([]);
         const hadContent = handleDoneEvent(data, acc, setMessages, setLoading, setIsStreamingActive);
         // Fire-and-forget lifecycle actions (title generation, list refresh)
         doneCallbacks.onDone(chatId, wasNewChat, hadContent);
@@ -365,6 +381,7 @@ export function handleStreamEvent(
         code: (data.error_code as string) || 'UNKNOWN_ERROR',
         details: (data.error_details as ChatError['details']) || {},
       });
+      setPendingApprovals([]);
       setLoading(false);
       setIsStreamingActive(false);
       return 0;

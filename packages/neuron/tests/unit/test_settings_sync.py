@@ -14,8 +14,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chaoscypher_core.testing.waiting import until
 from chaoscypher_neuron.settings_sync import (
     _apply_logging_level,
+    listen_for_settings_changes,
     reload_llm_provider,
 )
 
@@ -23,6 +25,15 @@ from chaoscypher_neuron.settings_sync import (
 # ============================================================================
 # Helpers
 # ============================================================================
+
+
+async def _listen_to_the_end(ctx, valkey: MagicMock) -> None:
+    """Run the listener until it has read every message and closed ``valkey``, then stop it."""
+    task = asyncio.create_task(listen_for_settings_changes(ctx))
+    await until(lambda: valkey.aclose.await_count > 0)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 def _make_worker_context(**overrides):
@@ -118,6 +129,64 @@ class TestReloadLlmProvider:
         assert ctx["llm_service"] is mock_new_service
 
     @pytest.mark.asyncio
+    async def test_a_changed_embedding_model_replaces_the_workers_embedder(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The worker's one embedder was never cleared: it embedded with the old model till a restart.
+
+        And it is cleared before the handlers are registered again, since they take it then.
+        """
+        from chaoscypher_core.repo_factories import embedding_factory
+        from chaoscypher_core.settings import EngineSettings
+
+        old = EngineSettings()
+        old.embedding.model = "old"
+        new = old.model_copy(deep=True)
+        new.embedding.model = "new"
+        embedder = MagicMock()
+        monkeypatch.setattr(embedding_factory, "_embedding_service", embedder)
+        monkeypatch.setattr(
+            embedding_factory, "_built_from", embedding_factory.provider_inputs(old)
+        )
+        at_setup: list[object] = []
+
+        with _patch_reload_deps() as patches:
+            patches["ops_setup"].side_effect = lambda _ctx: at_setup.append(
+                embedding_factory._embedding_service
+            )
+            patches["build"].return_value = old.model_copy(deep=True)
+            assert await reload_llm_provider(_make_worker_context()) is True
+            patches["build"].return_value = new
+            assert await reload_llm_provider(_make_worker_context()) is True
+
+        # Untouched by the save that left the embedder alone, gone after the one that did not.
+        assert at_setup == [embedder, None]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fails", ["llm_setup", "ops_setup"])
+    async def test_a_failed_reload_puts_the_embedder_back(
+        self, monkeypatch: pytest.MonkeyPatch, fails: str
+    ) -> None:
+        """The old handlers hold it: a second one, built from the new settings, would embed beside it."""
+        from chaoscypher_core.repo_factories import embedding_factory
+        from chaoscypher_core.settings import EngineSettings
+
+        old = EngineSettings()
+        new = old.model_copy(deep=True)
+        new.embedding.model = "new"
+        embedder = MagicMock()
+        built_from = embedding_factory.provider_inputs(old)
+        monkeypatch.setattr(embedding_factory, "_embedding_service", embedder)
+        monkeypatch.setattr(embedding_factory, "_built_from", built_from)
+
+        with _patch_reload_deps() as patches:
+            patches["build"].return_value = new
+            patches[fails].side_effect = RuntimeError("handlers")
+            assert await reload_llm_provider(_make_worker_context()) is False
+
+        assert embedding_factory.embedding_service_state() == (embedder, built_from)
+
+    @pytest.mark.asyncio
     async def test_the_handlers_re_register_with_the_fresh_graphrag_settings(self) -> None:
         """A graphrag change on disk reaches the re-registered handlers (the chat reads ctx["settings"]).
 
@@ -144,6 +213,26 @@ class TestReloadLlmProvider:
 
         assert seen == [True]
         assert ctx["settings"] is fresh
+
+    @pytest.mark.asyncio
+    async def test_vector_search_turned_off_drops_the_shared_embedder(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Chat and extraction embed with it: the old one would ignore the switch turned off."""
+        from chaoscypher_core.repo_factories import embedding_factory
+        from chaoscypher_core.settings import EngineSettings
+
+        on = EngineSettings()
+        off = on.model_copy(deep=True)
+        off.search.enable_vector_search = False
+        monkeypatch.setattr(embedding_factory, "_embedding_service", MagicMock())
+        monkeypatch.setattr(embedding_factory, "_built_from", embedding_factory.provider_inputs(on))
+
+        with _patch_reload_deps() as patches:
+            patches["build"].return_value = off
+            assert await reload_llm_provider(_make_worker_context()) is True
+
+        assert embedding_factory._embedding_service is None
 
     @pytest.mark.asyncio
     async def test_reload_skips_when_no_config_manager(self) -> None:
@@ -292,8 +381,6 @@ class TestListenForSettingsChanges:
     @pytest.mark.asyncio
     async def test_listener_exits_when_no_queue_client(self) -> None:
         """listen_for_settings_changes returns immediately if queue client is None."""
-        from chaoscypher_neuron.settings_sync import listen_for_settings_changes
-
         ctx = _make_worker_context()
 
         with patch("chaoscypher_neuron.settings_sync.queue_client") as mock_qc:
@@ -303,8 +390,6 @@ class TestListenForSettingsChanges:
     @pytest.mark.asyncio
     async def test_listener_exits_when_no_settings(self) -> None:
         """listen_for_settings_changes returns if settings are not in context."""
-        from chaoscypher_neuron.settings_sync import listen_for_settings_changes
-
         ctx = _make_worker_context()
         ctx["settings"] = None  # type: ignore[assignment]
 
@@ -375,8 +460,6 @@ class TestMessageVersioning:
     @pytest.mark.asyncio
     async def test_subscriber_parses_v1_logging_level(self) -> None:
         """Subscriber correctly handles a v1:logging_level:<level> message."""
-        from chaoscypher_neuron.settings_sync import listen_for_settings_changes
-
         ctx = _make_worker_context()
 
         # Two messages: a v1 logging_level, then cancel
@@ -415,12 +498,7 @@ class TestMessageVersioning:
             ):
                 mock_qc.client = MagicMock()
 
-                # The listener loops forever; we cancel it after one iteration
-                task = asyncio.create_task(listen_for_settings_changes(ctx))
-                await asyncio.sleep(0.05)
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await _listen_to_the_end(ctx, mock_valkey_instance)
 
             # Level was changed to DEBUG — subscriber parsed v1: payload correctly
             assert root.level == logging.DEBUG
@@ -436,8 +514,6 @@ class TestMessageVersioning:
     )
     async def test_subscriber_parses_v1_llm_settings_updated(self, message: bytes) -> None:
         """Subscriber reloads for a settings change: llm, and a graphrag or cache section change."""
-        from chaoscypher_neuron.settings_sync import listen_for_settings_changes
-
         ctx = _make_worker_context()
 
         messages = [
@@ -470,19 +546,13 @@ class TestMessageVersioning:
         ):
             mock_qc.client = MagicMock()
 
-            task = asyncio.create_task(listen_for_settings_changes(ctx))
-            await asyncio.sleep(0.05)
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await _listen_to_the_end(ctx, mock_valkey_instance)
 
         mock_reload.assert_called_once_with(ctx)
 
     @pytest.mark.asyncio
     async def test_subscriber_skips_unknown_version(self) -> None:
         """Subscriber logs a warning and skips messages without a v1: prefix."""
-        from chaoscypher_neuron.settings_sync import listen_for_settings_changes
-
         ctx = _make_worker_context()
 
         messages = [
@@ -523,11 +593,7 @@ class TestMessageVersioning:
             ):
                 mock_qc.client = MagicMock()
 
-                task = asyncio.create_task(listen_for_settings_changes(ctx))
-                await asyncio.sleep(0.05)
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await _listen_to_the_end(ctx, mock_valkey_instance)
 
             # Level must NOT have changed — bare message was skipped
             assert root.level == logging.WARNING
@@ -548,8 +614,6 @@ class TestVersionReconciliation:
     @pytest.mark.asyncio
     async def test_subscriber_catches_up_when_known_version_behind(self) -> None:
         """On connect, if live version > known version, subscriber reloads settings."""
-        from chaoscypher_neuron.settings_sync import listen_for_settings_changes
-
         ctx = _make_worker_context()
 
         # Only a subscribe confirmation — no real messages, task will be cancelled.
@@ -584,11 +648,7 @@ class TestVersionReconciliation:
 
             # Inject a known_version of 3 so we're behind live=5.
             with patch("chaoscypher_neuron.settings_sync._known_version", 3):
-                task = asyncio.create_task(listen_for_settings_changes(ctx))
-                await asyncio.sleep(0.05)
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await _listen_to_the_end(ctx, mock_valkey_instance)
 
         # Should have triggered a reload because live (5) > known (3).
         mock_reload.assert_called_once_with(ctx)
@@ -596,8 +656,6 @@ class TestVersionReconciliation:
     @pytest.mark.asyncio
     async def test_subscriber_no_catchup_when_at_latest(self) -> None:
         """If known_version == live version, no reload on connect."""
-        from chaoscypher_neuron.settings_sync import listen_for_settings_changes
-
         ctx = _make_worker_context()
 
         messages = [{"type": "subscribe", "data": 1}]
@@ -630,19 +688,13 @@ class TestVersionReconciliation:
             mock_qc.client = MagicMock()
 
             with patch("chaoscypher_neuron.settings_sync._known_version", 5):
-                task = asyncio.create_task(listen_for_settings_changes(ctx))
-                await asyncio.sleep(0.05)
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await _listen_to_the_end(ctx, mock_valkey_instance)
 
         mock_reload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_subscriber_no_catchup_when_version_missing(self) -> None:
         """First-time connect with no version key (GET returns None) treats live=0; no reload."""
-        from chaoscypher_neuron.settings_sync import listen_for_settings_changes
-
         ctx = _make_worker_context()
 
         messages = [{"type": "subscribe", "data": 1}]
@@ -676,11 +728,7 @@ class TestVersionReconciliation:
 
             # known_version=0, live=0 (missing key) — no catchup needed.
             with patch("chaoscypher_neuron.settings_sync._known_version", 0):
-                task = asyncio.create_task(listen_for_settings_changes(ctx))
-                await asyncio.sleep(0.05)
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await _listen_to_the_end(ctx, mock_valkey_instance)
 
         mock_reload.assert_not_called()
 

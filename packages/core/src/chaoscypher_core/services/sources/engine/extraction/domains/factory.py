@@ -59,7 +59,7 @@ def _cache_key(settings: EngineSettings | None, database_name: str) -> tuple[str
 
 
 def get_domain_registry(
-    settings: EngineSettings | None = None,
+    settings: EngineSettings | None,
     database_name: str = "default",
 ) -> DomainRegistry:
     """Get cached domain registry.
@@ -68,7 +68,10 @@ def get_domain_registry(
     for the same (data_dir, database_name) combination.
 
     Args:
-        settings: Application settings. If None, uses default key.
+        settings: Engine settings: their data directory holds the user's own
+            packs. None is the built-in packs alone; it has to be said, because
+            a lookup that forgot the settings scored a user's pack by the
+            general rules and showed no icon for it.
         database_name: Database name for per-database domain lookup.
 
     Returns:

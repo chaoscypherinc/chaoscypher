@@ -33,11 +33,11 @@ import {
 } from '@mui/material';
 import { ghostButtonSx, ghostCancelBtnSx, ghostDialogPaperSx } from '../../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../../theme/palette';
-import { PackSelect } from '../../../components/upload/PackSelect';
+import { PackSelect } from '../../../components/upload/LazyPackSelect';
 import { packsLabel, proposedPacks } from '../../../utils/packs';
 import { ExtractionOptions } from '../../../components/upload/ExtractionOptions';
 import type { ExtractionDomain, ConfirmExtractionOptions } from '../../../services/api/sourceProcessing';
-import type { UnifiedSource } from '../../../types';
+import type { AnalysisDepth, UnifiedSource } from '../../../types';
 
 interface ConfirmExtractionDialogProps {
   open: boolean;
@@ -94,7 +94,7 @@ export function ConfirmExtractionDialog({
     if (seedKey) setSelectedPacks(proposed);
   }
   // Options: undefined until the user changes one here (then it is sent).
-  const [analysisDepth, setAnalysisDepth] = useState<'quick' | 'full' | undefined>();
+  const [analysisDepth, setAnalysisDepth] = useState<AnalysisDepth | undefined>();
   const [filteringMode, setFilteringMode] = useState<string | undefined>();
   const [contentFiltering, setContentFiltering] = useState<boolean | undefined>();
 

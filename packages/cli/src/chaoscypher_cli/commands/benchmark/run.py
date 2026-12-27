@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -35,9 +37,11 @@ from typing import TYPE_CHECKING, Any
 import click
 from rich.console import Console
 
+from chaoscypher_cli.benchmark.chat_dataset import JUDGE_CALLS_PER_QUESTION
 from chaoscypher_cli.benchmark.config import DEFAULT_CONFIG_NAME, load_config
 from chaoscypher_cli.benchmark.discovery import (
     load_dataset_bundle,
+    load_probe_dataset,
     user_benchmark_root,
 )
 from chaoscypher_cli.benchmark.leaderboard import render_leaderboard
@@ -49,7 +53,9 @@ from chaoscypher_cli.utils.console import print_caught_error
 
 if TYPE_CHECKING:
     from chaoscypher_cli.benchmark.config import BenchmarkConfig
+    from chaoscypher_cli.benchmark.dataset import BenchmarkDataset
     from chaoscypher_cli.benchmark.discovery import DatasetBundle
+    from chaoscypher_cli.benchmark.probe_dataset import ProbeDataset
     from chaoscypher_cli.benchmark.results import BenchmarkResult
 
 
@@ -144,7 +150,8 @@ if TYPE_CHECKING:
     metavar="NAME",
     help=(
         "Key the extractor's calls on the build this installed pack's manifest records "
-        "(model_build), so the replay asks no server for a digest; implies --replay. Repeatable."
+        "(model_build), so the replay asks no server for a digest, and on the batch size it "
+        "records, or none for an older pack; implies --replay. Repeatable."
     ),
 )
 def run(
@@ -188,16 +195,28 @@ def run(
     out_dir = out if out is not None else (user_benchmark_root() / "results")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Resolve dataset bundles by id (built-in + user overlay, user wins).
+    # One file per run: two runs over one --out must not write each other's rows. The
+    # ending is the one the comparison tools skip as unfinished.
+    started = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H%M%SZ")
+    partial_path = out_dir / f"{started}-{os.getpid()}-partial.json"
+
+    is_full_mode = bool(cfg.embedders or cfg.chats)
+
+    # Resolve the datasets by id (built-in + user overlay, user wins). Probes have no corpus,
+    # so only an extractors-only config runs them: the embedding and chat stages need one.
     try:
-        bundles = [load_dataset_bundle(did) for did in cfg.dataset_ids]
+        probes = {
+            did: found
+            for did in cfg.dataset_ids
+            if not is_full_mode and (found := load_probe_dataset(did)) is not None
+        }
+        bundles = [load_dataset_bundle(did) for did in cfg.dataset_ids if did not in probes]
     except FileNotFoundError as exc:
         print_caught_error(exc, label=None, console=console)
         raise click.Abort from exc
     except (ValueError, TypeError) as exc:
         # A malformed manifest, or a dataset kind the bundle loader does not
-        # accept as a primary dataset (e.g. `probes`), used to escape as a
-        # raw traceback.
+        # accept as a primary dataset, used to escape as a raw traceback.
         print_caught_error(exc, label="Bad dataset", console=console)
         raise click.Abort from exc
 
@@ -211,8 +230,8 @@ def run(
             )
             raise click.Abort
         bundles = [b for b in bundles if b.id == dataset_id]
+        probes = {did: found for did, found in probes.items() if did == dataset_id}
 
-    is_full_mode = bool(cfg.embedders or cfg.chats)
     if chat_seed is not None and not cfg.chats:
         # nothing would decode with it: the row's seed would not be the flag's
         console.print(f"[red]--chat-seed:[/red] config '{config_name}' has no chat stage to seed")
@@ -237,16 +256,16 @@ def run(
         )
         raise click.Abort
 
+    run_cfg = _local_models_only(cfg) if local_only else cfg
+
     # --estimate: print stage-by-stage call count and exit. Runs AFTER the
     # registry-coverage gate so `--estimate` validates what the docs say it
     # validates (a model missing a price entry fails here, not mid-run).
     if estimate:
-        _print_estimate(cfg, bundles)
+        _print_estimate(run_cfg, bundles, list(probes.values()))
         return
 
     if is_full_mode:
-        from dataclasses import replace
-
         from chaoscypher_cli.benchmark.graph_cache import (
             GraphCacheMismatchError,
             GraphCacheMissError,
@@ -254,7 +273,6 @@ def run(
             default_workspace,
             resolution_for,
         )
-        from chaoscypher_cli.benchmark.models import _LOCAL_PROVIDERS
         from chaoscypher_cli.benchmark.orchestrator import default_wiring, run_full_benchmark
         from chaoscypher_core.app_config import get_settings
 
@@ -270,38 +288,21 @@ def run(
         if rebuild_graphs:
             wiring.cache.clear()
 
-        if local_only:
-            filtered_judge = (
-                cfg.judge
-                if (cfg.judge is not None and cfg.judge.provider in _LOCAL_PROVIDERS)
-                else None
-            )
-            filtered_cfg = replace(
-                cfg,
-                extractors=filter_models(cfg.extractors or [], local_only=True) or None,
-                embedders=filter_models(cfg.embedders or [], local_only=True) or None,
-                chats=filter_models(cfg.chats or [], local_only=True) or None,
-                judge=filtered_judge,
-            )
-        else:
-            filtered_cfg = cfg
-
         # Apply the --seed / --temperature CLI overrides in full mode too —
         # the orchestrator reads config.seed / config.temperature, so leaving
         # the raw config values here silently ignored both flags.
         filtered_cfg = replace(
-            filtered_cfg,
+            run_cfg,
             seed=effective_seed,
             temperature=effective_temp,
-            chat_seed=chat_seed if chat_seed is not None else filtered_cfg.chat_seed,
+            chat_seed=chat_seed if chat_seed is not None else run_cfg.chat_seed,
         )
 
         landed_full: list[BenchmarkResult] = []
-        partial_full = out_dir / "partial.json"
 
         def _persist_full(row: BenchmarkResult) -> None:
             landed_full.append(row)
-            dump_results(landed_full, partial_full)
+            dump_results(landed_full, partial_path)
 
         try:
             with replay_context:
@@ -318,7 +319,7 @@ def run(
         except (GraphCacheMissError, GraphCacheMismatchError) as exc:
             print_caught_error(exc, label="Graph cache", console=console)
             raise click.Abort from exc
-        partial_full.unlink(missing_ok=True)
+        partial_path.unlink(missing_ok=True)
     else:
         # Extractors-only path: existing run_benchmark + per-bundle ExtractionDataset.
         if reuse_graph or rebuild_graphs:
@@ -329,7 +330,7 @@ def run(
                 f"(embedders or chats); '{config_name}' runs extractors only."
             )
             raise click.Abort
-        models = filter_models(cfg.extractors or [], local_only=local_only)
+        models = run_cfg.extractors or []
         if not models:
             console.print(
                 "[red]No models to run[/red] "
@@ -338,10 +339,11 @@ def run(
             )
             raise click.Abort
 
-        datasets = [b.extraction_dataset for b in bundles]
+        corpora = [b.extraction_dataset for b in bundles]
         if keep_db:
-            for ds in datasets:
-                ds.keep_db = True
+            for corpus in corpora:
+                corpus.keep_db = True
+        datasets: list[BenchmarkDataset] = [*corpora, *probes.values()]
 
         console.print(
             f"[cyan]Running[/cyan] config '{config_name}': "
@@ -350,7 +352,6 @@ def run(
         )
 
         landed: list[BenchmarkResult] = []
-        partial_path = out_dir / "partial.json"
 
         def _persist(row: BenchmarkResult) -> None:
             landed.append(row)
@@ -396,18 +397,19 @@ def _replay_context(
     """The context the run executes in: :func:`~chaoscypher_cli.benchmark.orchestrator.replaying` under ``--replay``.
 
     ``--replay-pack`` names installed packs (``<data_dir>/benchmark/reference``)
-    whose manifest ``model_build`` pins the extractor's build. Checked before
+    whose manifest pins the extractor's build and the batch size of its answers. Checked before
     anything runs.
 
     Raises:
         click.Abort: When a named pack is missing, ships no LLM store, two packs
-            disagree on one extractor's build, or a cache is off.
+            disagree on one extractor's build or batch size, or a cache is off.
     """
     if not (replay or pack_names):
         return contextlib.nullcontext()
     from chaoscypher_cli.benchmark.orchestrator import (
         check_replayable,
         replay_builds,
+        replay_num_batches,
         replaying,
     )
     from chaoscypher_core.app_config import get_settings
@@ -418,17 +420,32 @@ def _replay_context(
     try:
         packs = [load_pack(settings.paths.data_dir, name) for name in pack_names]
         builds = replay_builds(packs)
+        num_batches = replay_num_batches(packs)
         check_replayable(settings)
     except (ReferencePackError, ValidationError) as exc:
         print_caught_error(exc, label="--replay", console=console)
         raise click.Abort from exc
     for (provider, model), build in builds.items():
         console.print(f"Replaying {provider}/{model} as {build}")
-    return replaying(settings, builds)
+    return replaying(settings, builds, num_batches)
 
 
-def _print_estimate(cfg: BenchmarkConfig, bundles: list[DatasetBundle]) -> None:
-    """Print a stage-by-stage LLM call count estimate and return."""
+def _local_models_only(cfg: BenchmarkConfig) -> BenchmarkConfig:
+    """The config without its commercial models (``--local-only``), the judge included."""
+    judges = filter_models([cfg.judge] if cfg.judge else [], local_only=True)
+    return replace(
+        cfg,
+        extractors=filter_models(cfg.extractors or [], local_only=True) or None,
+        embedders=filter_models(cfg.embedders or [], local_only=True) or None,
+        chats=filter_models(cfg.chats or [], local_only=True) or None,
+        judge=judges[0] if judges else None,
+    )
+
+
+def _print_estimate(
+    cfg: BenchmarkConfig, bundles: list[DatasetBundle], probes: list[ProbeDataset]
+) -> None:
+    """Print a stage-by-stage LLM call count estimate for the models that would run."""
     n_ext = len(cfg.extractors or [])
     n_emb = len(cfg.embedders or [])
     n_chat = len(cfg.chats or [])
@@ -437,18 +454,24 @@ def _print_estimate(cfg: BenchmarkConfig, bundles: list[DatasetBundle]) -> None:
         sum(1 for q in b.queries.queries if q.band != "out_of_scope") for b in bundles if b.queries
     )
 
-    click.echo(f"Datasets: {len(bundles)}")
-    click.echo(f"Stage 1 (extraction): {n_ext * len(bundles)} extraction runs")
-    if n_emb:
+    n_datasets = len(bundles) + len(probes)
+    # Every stage runs on every dataset; the query counts are sums over the datasets already.
+    over = f"over {n_datasets} dataset{'' if n_datasets == 1 else 's'}"
+    click.echo(f"Datasets: {n_datasets}")
+    click.echo(f"Stage 1 (extraction): {n_ext * n_datasets} extraction runs")
+    for ds in probes:
+        click.echo(f"  {ds.id}: {n_ext} extractors x {len(ds.probes)} probes")
+    if n_emb and not cfg.retrieval_pins:  # pinned retrieval embeds nothing
         click.echo(
             f"Stage 2 (embedding): {n_ext * n_emb} (extractor, embedder) pairs "
-            f"x ~150 entity embeds + {queries_in_scope} query embeds"
+            f"x (~{150 * n_datasets} entity embeds + {queries_in_scope} query embeds) {over}"
         )
     if n_chat:
         chat_calls = n_ext * n_emb * n_chat * total_queries
+        judge_calls = chat_calls * JUDGE_CALLS_PER_QUESTION if cfg.judge else 0
         click.echo(
-            f"Stage 3 (chat): {n_ext * n_emb * n_chat} triples x {total_queries} queries "
-            f"= {chat_calls} chat completions + {chat_calls} judge calls"
+            f"Stage 3 (chat): {n_ext * n_emb * n_chat} triples x {total_queries} queries {over} "
+            f"= {chat_calls} chat completions + {judge_calls} judge calls"
         )
     click.echo("")
     click.echo("Cost estimate is approximate; commercial models contribute.")

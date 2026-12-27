@@ -42,8 +42,8 @@ ENV UV_LINK_MODE=copy
 ENV UV_FROZEN=1
 
 # Install uv (used for both lockfile-driven sync and `uv run` invocations from
-# the Makefile inside the container).
-RUN pip install uv
+# the Makefile inside the container). The version the workflows and images name.
+RUN pip install uv==0.12.21
 
 # Copy workspace manifests + lockfile. uv sync needs all four members'
 # pyproject.toml + the root workspace config + uv.lock to do a frozen sync.

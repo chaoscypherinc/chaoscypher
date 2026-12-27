@@ -16,11 +16,20 @@ cannot drift from the real model. These tests assert:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
-from chaoscypher_core.app_config import LocalAuthSettings, Settings
+from chaoscypher_core.app_config import (
+    LocalAuthSettings,
+    Settings,
+    mask_settings_dict,
+    strip_masked_values,
+)
+from chaoscypher_core.app_config.manager import ConfigManager
 from chaoscypher_cortex.features.settings.models import SettingsUpdateRequest
+from chaoscypher_cortex.features.settings.service import SettingsService
 
 
 def test_rejects_unknown_top_level_key() -> None:
@@ -72,7 +81,7 @@ def test_accepts_full_settings_round_trip() -> None:
     Security-protected keys (see below) are silently stripped, not 422'd,
     so the full-object save keeps working.
     """
-    protected = {"dev_mode"}
+    protected = {"dev_mode", "tls", "paths"}
     full_dump = Settings().model_dump()
     req = SettingsUpdateRequest.model_validate(full_dump)
     dumped = req.model_dump(exclude_none=True, exclude_unset=True)
@@ -107,6 +116,22 @@ def test_local_auth_secret_fields_are_stripped() -> None:
     )
     dumped = req.model_dump(exclude_none=True, exclude_unset=True)
     assert dumped == {"local_auth": {"cookie_secure": True}}
+
+
+def test_a_save_does_not_touch_whose_hub_sign_in_it_is() -> None:
+    """The page sends the whole object back, maybe from before the sign-in."""
+    req = SettingsUpdateRequest.model_validate(
+        {
+            "lexicon": {
+                "timeout": 61,
+                "username": "somebody",
+                "refresh_token": "made-up",
+                "expires_at": "2030-01-01",
+                "signed_in_hub": "https://other.example",
+            }
+        }
+    )
+    assert req.model_dump(exclude_none=True, exclude_unset=True) == {"lexicon": {"timeout": 61}}
 
 
 def _local_auth_plumbing_fields() -> list[str]:
@@ -155,3 +180,73 @@ def test_current_database_legitimate_names_accepted(good_name: str) -> None:
     """Every name create_database would accept passes the DTO check."""
     req = SettingsUpdateRequest.model_validate({"current_database": good_name})
     assert req.model_dump()["current_database"] == good_name
+
+
+def _file_locations() -> list[str]:
+    """Every setting that says where a file or folder is, as ``section.field``.
+
+    Derived from the settings model: a new path setting joins the list by its type or
+    its name and fails the test below until the PATCH drops it.
+    """
+    suffixes = ("_dir", "_path", "_subdir", "_filename", "_conf")
+    not_a_location = {"lexicon.api_path"}  # the path of a web address
+    found = []
+    for section, info in Settings.model_fields.items():
+        fields = getattr(info.annotation, "model_fields", {})
+        for name, field in fields.items():
+            if name == "dir" or name.endswith(suffixes) or "Path" in str(field.annotation):
+                found.append(f"{section}.{name}")
+    return sorted(set(found) - not_a_location)
+
+
+@pytest.mark.parametrize("location", _file_locations())
+def test_no_file_location_can_be_changed(location: str) -> None:
+    """A location is the deployment's: through the PATCH it would be an arbitrary write.
+
+    ``tls`` was one: ``POST /settings/tls/custom`` wrote the certificate where the
+    setting said, and ``DELETE /settings/tls`` removed what was there.
+    """
+    section, _, field = location.partition(".")
+    body = {section: {field: "/evil"}} if field else {section: "/evil"}
+    dumped = SettingsUpdateRequest.model_validate(body).model_dump(exclude_unset=True)
+    assert "/evil" not in str(dumped)
+
+
+def _warned(sent: dict[str, object]) -> list[str]:
+    """The settings the answer names as left alone."""
+    service = SettingsService.__new__(SettingsService)
+    ignored = SettingsUpdateRequest.model_validate(sent).ignored
+    return [w.field for w in service.get_ignored_warnings(ignored, Settings())]
+
+
+def test_a_protected_setting_sent_with_another_value_is_named() -> None:
+    sent = {
+        "dev_mode": not Settings().dev_mode,
+        "tls": {"cert_dir": "/srv/other"},
+        "backup": {"backup_dir": "/srv/other", "enabled": True},
+        "local_auth": {"edge_auth_token": "made-up"},
+    }
+    assert _warned(sent) == [
+        "dev_mode",
+        "tls.cert_dir",
+        "local_auth.edge_auth_token",
+        "backup.backup_dir",
+    ]
+
+
+def test_saving_all_settings_back_names_nothing() -> None:
+    """The app does so on every save; its answer is the masked JSON."""
+    assert _warned(mask_settings_dict(Settings().model_dump(mode="json"))) == []
+
+
+def test_null_for_one_entry_of_a_map_reaches_the_save(tmp_path: Path) -> None:
+    """Null removes the entry, so the request must not drop it on the way."""
+    manager = ConfigManager(tmp_path / "settings.yaml")
+    manager.update_settings({"llm": {"openai_default_headers": {"X-Old": "a", "X-Kept": "b"}}})
+
+    req = SettingsUpdateRequest.model_validate({"llm": {"openai_default_headers": {"X-Old": None}}})
+    update = req.model_dump(exclude_none=True, exclude_unset=True)
+    strip_masked_values(update)
+
+    saved = manager.update_settings(update)
+    assert list(saved.llm.openai_default_headers) == ["X-Kept"]

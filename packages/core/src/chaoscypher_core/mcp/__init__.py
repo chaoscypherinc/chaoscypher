@@ -8,28 +8,67 @@ document processing, and a server factory for stdio and Streamable HTTP
 transports.
 """
 
-# Benchmark bridge
-from chaoscypher_core.mcp.benchmark import BenchmarkBridge
+from typing import TYPE_CHECKING
 
-# Bridge
-from chaoscypher_core.mcp.bridge import BridgeResult, MCPToolBridge
+from chaoscypher_core.utils.first_use import names_on_first_use
 
-# Extraction orchestrator
-from chaoscypher_core.mcp.extraction import ExtractionOrchestrator
 
-# Document processor
-from chaoscypher_core.mcp.processor import (
-    CompletedFile,
-    DocumentProcessor,
-    ProcessingStatus,
-    QueuedFile,
-)
+if TYPE_CHECKING:
+    # Benchmark bridge
+    from chaoscypher_core.mcp.benchmark import BenchmarkBridge
 
-# Server factory
-from chaoscypher_core.mcp.server import create_mcp_server
+    # Bridge
+    from chaoscypher_core.mcp.bridge import BridgeResult, MCPToolBridge
 
-# Tool definitions
-from chaoscypher_core.mcp.tools import TOOL_DEFINITIONS, TOOL_PROFILES, ToolDefinition, get_tools
+    # Extraction orchestrator
+    from chaoscypher_core.mcp.extraction import ExtractionOrchestrator
+
+    # Document processor
+    from chaoscypher_core.mcp.processor import (
+        CompletedFile,
+        DocumentProcessor,
+        ProcessingStatus,
+        QueuedFile,
+    )
+
+    # Server factory
+    from chaoscypher_core.mcp.server import create_mcp_server
+
+    # Tool definitions
+    from chaoscypher_core.mcp.tools import (
+        TOOL_DEFINITIONS,
+        TOOL_PROFILES,
+        ToolDefinition,
+        get_tools,
+    )
+
+
+if not TYPE_CHECKING:  # the type checker reads the imports above, and knows a wrong name
+    __getattr__, __dir__ = names_on_first_use(
+        __name__,
+        {
+            "benchmark": ("BenchmarkBridge",),
+            "bridge": (
+                "BridgeResult",
+                "MCPToolBridge",
+            ),
+            "extraction": ("ExtractionOrchestrator",),
+            "processor": (
+                "CompletedFile",
+                "DocumentProcessor",
+                "ProcessingStatus",
+                "QueuedFile",
+            ),
+            "server": ("create_mcp_server",),
+            "tools": (
+                "TOOL_DEFINITIONS",
+                "TOOL_PROFILES",
+                "ToolDefinition",
+                "get_tools",
+            ),
+        },
+        at_start=False,  # a server imports it before it serves
+    )
 
 
 __all__ = [

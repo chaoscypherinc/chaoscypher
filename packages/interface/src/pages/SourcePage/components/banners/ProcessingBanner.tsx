@@ -21,7 +21,7 @@ interface ProcessingBannerProps {
 /**
  * Progress banner shown during any `isSourceProcessing` state that is
  * NOT `mcp_extracting` (which has its own banner). Shows status
- * description, chunk progress bar, and per-chunk timing when
+ * description, chunk progress bar, and the chunk being read when
  * extraction progress data is available.
  */
 export function ProcessingBanner({ source, extractionProgress }: ProcessingBannerProps) {
@@ -37,36 +37,17 @@ export function ProcessingBanner({ source, extractionProgress }: ProcessingBanne
             <Box sx={{ mt: 1 }}>
               <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 0.5 }}>
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                  Chunks: {extractionProgress.completed_chunks} / {extractionProgress.total_chunks}
+                  Chunks: {extractionProgress.completed_chunks ?? 0} / {extractionProgress.total_chunks ?? 0}
                 </Typography>
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                  {Math.round(extractionProgress.progress_percent)}%
+                  {Math.round(extractionProgress.progress_percent ?? 0)}%
                 </Typography>
               </Box>
               <LinearProgress
                 variant="determinate"
-                value={extractionProgress.progress_percent}
+                value={extractionProgress.progress_percent ?? 0}
                 sx={{ height: 6, borderRadius: 1 }}
               />
-              {extractionProgress.timing && (
-                <Box sx={{ display: 'flex', gap: 3, mt: 1 }}>
-                  {extractionProgress.timing.elapsed_seconds != null && (
-                    <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                      Elapsed: {formatDuration(extractionProgress.timing.elapsed_seconds)}
-                    </Typography>
-                  )}
-                  {extractionProgress.timing.avg_chunk_time_seconds != null && (
-                    <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                      Avg/chunk: {formatDuration(extractionProgress.timing.avg_chunk_time_seconds)}
-                    </Typography>
-                  )}
-                  {extractionProgress.timing.estimated_remaining_seconds != null && (
-                    <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                      Remaining: ~{formatDuration(extractionProgress.timing.estimated_remaining_seconds)}
-                    </Typography>
-                  )}
-                </Box>
-              )}
               {extractionProgress.current_chunk && (
                 <Box sx={{ display: 'flex', gap: 3, mt: 0.5 }}>
                   <Typography variant="caption" sx={{ color: 'text.secondary' }}>

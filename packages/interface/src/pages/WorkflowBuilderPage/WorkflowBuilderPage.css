@@ -51,15 +51,6 @@
   right: -6px;
 }
 
-/* Conditional handles (true/false branches) */
-.react-flow__handle.handle-true {
-  background-color: var(--wf-success, #4caf50);
-}
-
-.react-flow__handle.handle-false {
-  background-color: var(--wf-error, #f44336);
-}
-
 /* Edge styling */
 .react-flow__edge-path {
   stroke-width: 2;

@@ -20,12 +20,11 @@ import sys
 from typing import TYPE_CHECKING
 
 import click
-from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
 from chaoscypher_cli.context import get_database_name
-from chaoscypher_cli.utils.console import print_caught_error
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error
 from chaoscypher_cli.utils.migrations import confirm_pending_migrations
 
 
@@ -33,7 +32,7 @@ if TYPE_CHECKING:
     from chaoscypher_core.database.migrations.upgrade import PendingMigration
 
 
-console = Console()
+console = CommandConsole()
 
 
 def _resolve_database(database: str | None) -> str:
@@ -191,6 +190,7 @@ def rollback(database: str | None, yes: bool) -> None:
 
     Only valid when an upgrade was blocked (``last_backup`` is set in
     the upgrade-state row). All work done since the backup will be lost.
+    The database then waits for the older version, or for `db migrate apply`.
     """
     svc = _service(database)
     pending = svc.pending()
@@ -212,6 +212,9 @@ def rollback(database: str | None, yes: bool) -> None:
 
     console.print(f"[green]Restored from:[/green] {result.restored_from}")
     console.print(f"Revision after restore: [bold]{result.revision}[/bold]")
+    state = svc.pending()
+    if state.put_back:
+        console.print(f"[yellow]{state.message}[/yellow]")
 
 
 __all__ = ["migrate"]

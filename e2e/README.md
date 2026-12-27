@@ -29,7 +29,7 @@ per-package unit + integration tests, see `CONTRIBUTING.md`.
 | `make e2e-browser`                    | Playwright UI tests                    | Docker + browser binaries   |
 | `make e2e`                            | CLI + Docker fresh + Docker resume     | Docker                      |
 | `uv run pytest e2e/cli/ -v`           | CLI tests directly                     | no Docker                   |
-| `make test-all`                       | Per-package tests + e2e                | Docker                      |
+| `make test-all`                       | Per-package tests + e2e                | a running e2e stack (`make e2e-fresh` leaves one up on `localhost:8888`) + browser binaries |
 | `make test`                           | Per-package tests only (excludes e2e)  | no Docker                   |
 
 ## Markers
@@ -38,7 +38,9 @@ per-package unit + integration tests, see `CONTRIBUTING.md`.
 - `api`, `browser`, `cli`, `migrations` — finer-grained selection (one per
   tier).
 - `fresh`, `resume` — phase markers for the API subset.
-- `requires_llm` — auto-skips when the running stack has no verified LLM.
+- `requires_llm` — auto-skips when the running stack has no verified LLM. Put
+  it on each API test that uploads a source; `E2E_REQUIRE_LLM=1` turns the
+  skip into a failure.
 
 `e2e`, `api`, `browser`, `cli`, `fresh`, and `resume` are registered in the
 root `pyproject.toml` `[tool.pytest.ini_options]` section; `requires_llm`

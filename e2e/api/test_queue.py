@@ -14,8 +14,10 @@ class TestQueue:
         resp = client.get("/api/v1/queue/health")
         assert resp.status_code == 200
         data = resp.json()
-        # Response uses 'status' or 'healthy' key depending on version
-        assert "status" in data or "healthy" in data
+        # QueueHealthResponse: status is "healthy" or "unavailable"; there is
+        # no top-level "healthy" key.
+        assert data["status"] in ("healthy", "unavailable")
+        assert isinstance(data["connected"], bool)
 
     def test_queue_stats(self, client: httpx.Client) -> None:
         """Queue stats returns queue information."""

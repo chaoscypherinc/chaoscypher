@@ -7,7 +7,12 @@ import type {
   LexiconAuthStatus,
   LexiconDeviceCodeResponse,
 } from '../types/lexicon';
+import { isApiError } from '../services/api/client';
+import { getApiErrorMessage } from '../utils/errors';
 import { logger } from '../utils/logger';
+
+/** A hub that fails this often in a row while we wait for the sign-in is given up on. */
+const MAX_POLL_FAILURES = 3;
 
 interface UseLexiconAuthReturn {
   authStatus: LexiconAuthStatus | null;
@@ -35,7 +40,8 @@ export function useLexiconAuth(): UseLexiconAuthReturn {
       setLoading(true);
       const status = await lexiconApi.getAuthStatus();
       setAuthStatus(status);
-      setError(null);
+      // Why a stored sign-in is not sent to the hub, if it is not.
+      setError(status.note ?? null);
     } catch (err) {
       setError('Failed to check authentication status');
       logger.error('Auth status error:', err);
@@ -70,6 +76,12 @@ export function useLexiconAuth(): UseLexiconAuthReturn {
 
       // Start polling automatically
       const pollInterval = response.interval * 1000;
+      let failures = 0;
+      const stop = () => {
+        pollingActiveRef.current = false;
+        setPolling(false);
+        setDeviceCode(null);
+      };
       const pollUntilSuccess = async () => {
         try {
           const pollResponse = await lexiconApi.pollDeviceToken({
@@ -77,31 +89,34 @@ export function useLexiconAuth(): UseLexiconAuthReturn {
           });
 
           if (pollResponse.success) {
-            pollingActiveRef.current = false;
-            setPolling(false);
-            setDeviceCode(null);
+            stop();
             await refreshStatus();
+            // A token from an environment variable of the server stays in use.
+            if (pollResponse.note) setError(pollResponse.note);
             return;
           }
+          failures = 0;
 
           // Continue polling (use ref to avoid stale closure)
           if (pollingActiveRef.current) {
             pollingRef.current = setTimeout(pollUntilSuccess, pollInterval);
           }
         } catch (err: unknown) {
-          // Check if it's an expected "pending" error
-          const status = err instanceof Object && 'response' in err
-            ? (err as { response?: { status?: number } }).response?.status
-            : undefined;
-          if (status === 408) {
-            // Device code expired
-            pollingActiveRef.current = false;
-            setPolling(false);
-            setDeviceCode(null);
-            setError('Authorization expired. Please try again.');
+          if (!pollingActiveRef.current) return;
+          // "Not yet" is no error. A refusal (4xx) will not change, other failures may.
+          const status = isApiError(err) ? err.status ?? 0 : 0;
+          const refused = status >= 400 && status < 500 && status !== 429;
+          failures += status === 429 ? 0 : 1;
+          if (refused || failures >= MAX_POLL_FAILURES) {
+            stop();
+            setError(
+              status === 408
+                ? 'Authorization expired. Please try again.'
+                : getApiErrorMessage(err),
+            );
             return;
           }
-          // Continue polling on other errors (use ref to avoid stale closure)
+          // Continue polling (use ref to avoid stale closure)
           if (pollingActiveRef.current) {
             pollingRef.current = setTimeout(pollUntilSuccess, pollInterval);
           }
@@ -110,7 +125,7 @@ export function useLexiconAuth(): UseLexiconAuthReturn {
 
       pollingRef.current = setTimeout(pollUntilSuccess, pollInterval);
     } catch (err) {
-      setError('Failed to start authentication');
+      setError(isApiError(err) ? getApiErrorMessage(err) : 'Failed to start authentication');
       logger.error('Device auth error:', err);
     }
   }, [refreshStatus]);
@@ -118,8 +133,10 @@ export function useLexiconAuth(): UseLexiconAuthReturn {
   const logout = useCallback(async () => {
     try {
       setLoading(true);
-      await lexiconApi.logout();
+      const answer = await lexiconApi.logout();
       await refreshStatus();
+      // An environment variable of the server can still set a token.
+      if (!answer.success) setError(answer.message);
     } catch (err) {
       setError('Failed to logout');
       logger.error('Logout error:', err);

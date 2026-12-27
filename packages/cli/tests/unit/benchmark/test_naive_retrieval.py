@@ -188,11 +188,11 @@ def test_a_non_ollama_embedder_is_refused_without_a_fake() -> None:
 
 
 def test_the_naive_rung_embeds_on_the_embedding_host_not_the_chat_one() -> None:
-    """``embedding.api_base`` places the embedder for every rung (2026-10-03: naive used the chat host)."""
+    """``embedding.ollama_api_base`` places the embedder for every rung (2026-10-03: naive used the chat host)."""
     from chaoscypher_cli.benchmark.naive_retrieval import _ollama_embedder
     from chaoscypher_core.settings import EmbeddingSettings
 
-    settings = EngineSettings(embedding=EmbeddingSettings(api_base="http://embedder:11434"))
+    settings = EngineSettings(embedding=EmbeddingSettings(ollama_api_base="http://embedder:11434"))
     adapter = _ollama_embedder("ollama/qwen3-embedding:4b", settings)
     assert adapter.base_url == "http://embedder:11434"
     assert _ollama_embedder("ollama/qwen3-embedding:4b", EngineSettings()).base_url == (
@@ -370,3 +370,24 @@ async def test_a_decomposed_question_retrieves_what_the_composed_one_does(tmp_pa
     nfc = await retrieve(composed)
     nfd = await retrieve(decomposed)
     assert [c["chunk_id"] for c in nfd] == [c["chunk_id"] for c in nfc]
+
+
+def test_ready_names_the_embedders_build_and_an_older_ready_is_still_served(
+    tmp_path: Path,
+) -> None:
+    """The weights behind a model id can change; rebuilding an unrecorded index would stale its pins."""
+    from chaoscypher_cli.benchmark.naive_retrieval import _ready, recorded_index_build
+
+    marker = {"embedder": "ollama/e", "corpus_id": "c"}
+
+    def ready(recorded: dict[str, str], wanted: dict[str, str]) -> bool:
+        (tmp_path / READY_FILE).write_text(json.dumps(recorded), encoding="utf-8")
+        return _ready(tmp_path, wanted)
+
+    assert ready({**marker, "embedder_build": "a"}, {**marker, "embedder_build": "a"})
+    assert not ready({**marker, "embedder_build": "a"}, {**marker, "embedder_build": "b"})
+    assert ready(marker, {**marker, "embedder_build": "a"})
+    assert recorded_index_build(tmp_path) is None  # an index that names no build says so
+    assert ready({**marker, "embedder_build": "a"}, marker)
+    assert recorded_index_build(tmp_path) == "a"
+    assert not ready({**marker, "corpus_id": "d"}, marker)

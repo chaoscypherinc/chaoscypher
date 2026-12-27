@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { renderHook, act, waitFor } from '@testing-library/react';
+import { createElement, type ReactNode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { renderHook as renderHookBare, act, waitFor } from '@testing-library/react';
 import type {
   OllamaModelsListResponse,
   OllamaModelShowResponse,
@@ -42,6 +44,16 @@ const mockPullOllamaModel = settingsApi.pullOllamaModel as ReturnType<typeof vi.
 const mockRemoveOllamaModel = settingsApi.removeOllamaModel as ReturnType<typeof vi.fn>;
 const mockShowOllamaModel = settingsApi.showOllamaModel as ReturnType<typeof vi.fn>;
 const mockLoggerError = logger.error as ReturnType<typeof vi.fn>;
+
+let queryClient: QueryClient;
+
+/** Render under a query client of the test's own. */
+function renderHook<T>(callback: () => T) {
+  return renderHookBare(callback, {
+    wrapper: ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children),
+  });
+}
 
 function makeModelsResponse(modelNames: string[] = ['llama3', 'mistral']): OllamaModelsListResponse {
   return {
@@ -92,6 +104,7 @@ function makeSseResponse(lines: string[]): Response {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   // Default: list returns empty instances
   mockListOllamaModels.mockResolvedValue({ instances: [] });
 });
@@ -198,16 +211,57 @@ describe('useOllamaModels', () => {
       });
     });
 
-    it('logs error and keeps loading=false when listOllamaModels rejects', async () => {
-      const err = new Error('network error');
-      mockListOllamaModels.mockRejectedValue(err);
+    it('says why the list could not be loaded, and calls no model missing', async () => {
+      mockListOllamaModels.mockRejectedValue(new Error('network error'));
 
       const { result } = renderHook(() => useOllamaModels());
 
-      await waitFor(() => {
-        expect(mockLoggerError).toHaveBeenCalledWith('Failed to load Ollama models:', err);
-        expect(result.current.loading).toBe(false);
+      await waitFor(() => expect(result.current.error).toContain('network error'));
+      expect(result.current.loading).toBe(false);
+      expect(result.current.isMissing('llama3')).toBe(false);
+    });
+
+    it('names an Ollama it cannot reach, and calls no model missing', async () => {
+      const response = makeModelsResponse(['llama3']);
+      const [first] = response.instances;
+      response.instances.push({
+        ...first, instance_id: 'inst-2', base_url: 'http://gpu:11434', healthy: false, models: [],
       });
+      mockListOllamaModels.mockResolvedValue(response);
+
+      const { result } = renderHook(() => useOllamaModels());
+
+      await waitFor(() => expect(result.current.error).toContain('http://gpu:11434'));
+      expect(result.current.error).not.toContain('localhost');
+      expect(result.current.installedModels.has('llama3')).toBe(true);
+      expect(result.current.isMissing('mistral')).toBe(false);
+    });
+
+    it('calls a model missing once every Ollama has answered, even with no models at all', async () => {
+      mockListOllamaModels.mockResolvedValue(makeModelsResponse([]));
+
+      const { result } = renderHook(() => useOllamaModels());
+
+      expect(result.current.isMissing('llama3')).toBe(false); // still loading
+      await waitFor(() => expect(result.current.isMissing('llama3')).toBe(true));
+      expect(result.current.isMissing('')).toBe(false);
+      expect(result.current.error).toBeNull();
+    });
+
+    it('reads the list again when the saved settings change', async () => {
+      mockListOllamaModels
+        .mockResolvedValueOnce(makeModelsResponse(['on-the-old-host']))
+        .mockResolvedValue(makeModelsResponse(['on-the-new-host']));
+
+      const { result } = renderHook(() => useOllamaModels());
+      await waitFor(() => expect(result.current.installedModels.has('on-the-old-host')).toBe(true));
+
+      // What saving or resetting the settings does (useSettingsActions).
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['settings'] });
+      });
+
+      await waitFor(() => expect([...result.current.installedModels]).toEqual(['on-the-new-host']));
     });
 
     it('modelsData stays null after a failed initial fetch', async () => {
@@ -241,7 +295,7 @@ describe('useOllamaModels', () => {
         await result.current.refresh();
       });
 
-      expect(result.current.modelsData).toEqual(second);
+      await waitFor(() => expect(result.current.modelsData).toEqual(second));
       expect(mockListOllamaModels).toHaveBeenCalledTimes(2);
     });
   });

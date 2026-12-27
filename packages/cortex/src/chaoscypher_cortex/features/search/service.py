@@ -8,10 +8,14 @@ Backend wrapper for engine SearchService (VSA compliance).
 Delegates all search logic to engine, converts responses to Pydantic models.
 """
 
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_core.adapters.embedding import require_embedding_provider
+from chaoscypher_core.services.embedding_skips import SkippedText, skipped_note
+from chaoscypher_core.services.graph.memory.node_vectors import embed_node_texts
 from chaoscypher_core.services.search.engine.search import (
     SearchService as EngineSearchService,
 )
@@ -23,18 +27,31 @@ from chaoscypher_cortex.features.search.models import (
     SearchResponse,
     SearchResult,
     SearchStatistics,
+    SkippedEmbedding,
 )
 
 
 if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite.repos import GraphRepository, SearchRepository
     from chaoscypher_core.app_config import Settings
+    from chaoscypher_core.ports.embedding import EmbeddingProviderProtocol
 
 logger = structlog.get_logger(__name__)
 
 # Nodes per embedding wave when no Settings are wired (mirrors the default of
 # ``BatchingSettings.embedding_batch_size``, which drives it when they are).
 _DEFAULT_EMBED_WAVE_SIZE = 512
+
+
+def _embed_with(provider: EmbeddingProviderProtocol) -> Callable[[str], Awaitable[list[float]]]:
+    """The callback the engine's search embeds a query with."""
+
+    async def embed(text: str) -> list[float]:
+        """Embed the query string and return the raw vector."""
+        result = await provider.embed(text)
+        return result.embedding
+
+    return embed
 
 
 class SearchService:
@@ -161,6 +178,8 @@ class SearchService:
 
         Raises:
             ValueError: If ``search_type`` is not a supported value.
+            VectorSearchOff: For ``"semantic"`` with vector search off
+                (``"hybrid"`` then runs its keyword arm alone).
         """
         if search_type == "keyword":
             return self.keyword_search(query, limit=limit)
@@ -170,14 +189,10 @@ class SearchService:
 
             embedding_service = get_embedding_service()
 
-            async def embedding_callback(text: str) -> list[float]:
-                """Embed the query string and return the raw vector."""
-                result = await embedding_service.embed(text)
-                return result.embedding
-
             if search_type == "semantic":
+                provider = require_embedding_provider(embedding_service, "Semantic search")
                 return await self.semantic_search(
-                    query, limit=limit, embedding_provider_callback=embedding_callback
+                    query, limit=limit, embedding_provider_callback=_embed_with(provider)
                 )
 
             if self.settings is None:
@@ -187,7 +202,9 @@ class SearchService:
             return await self.hybrid_search(
                 query,
                 limit=limit,
-                embedding_provider_callback=embedding_callback,
+                embedding_provider_callback=(
+                    _embed_with(embedding_service) if embedding_service is not None else None
+                ),
                 min_similarity=min_similarity,
             )
 
@@ -325,6 +342,9 @@ class SearchService:
         Returns:
             GenerateEmbeddingsResponse with processing stats
 
+        Raises:
+            VectorSearchOff: Nodes need embeddings and vector search is off.
+
         Note:
             Generates embeddings directly using the embedding provider, without
             requiring the trigger service. Updates nodes and search index in place.
@@ -353,7 +373,9 @@ class SearchService:
         # Generate embeddings directly using EmbeddingService
         from chaoscypher_core.repo_factories import get_embedding_service
 
-        embedding_service = get_embedding_service()
+        embedding_service = require_embedding_provider(
+            get_embedding_service(), "Generating embeddings"
+        )
 
         # Batch the run instead of one provider round trip + one write per node,
         # but slice it into waves so a failure is survivable: `batch_embed` fails
@@ -369,10 +391,11 @@ class SearchService:
 
         processed_count = 0
         failed_count = 0
+        skipped: list[SkippedText] = []
         for start in range(0, len(nodes_without_embeddings), wave_size):
             wave = nodes_without_embeddings[start : start + wave_size]
             wave_processed, wave_failed = await self._embed_and_persist_wave(
-                wave, embedding_service
+                wave, embedding_service, skipped
             )
             processed_count += wave_processed
             failed_count += wave_failed
@@ -381,22 +404,29 @@ class SearchService:
             "search_embedding_generation_completed",
             processed_count=processed_count,
             failed_count=failed_count,
+            skipped_count=len(skipped),
             total_needing_embeddings=len(nodes_without_embeddings),
         )
 
         message = f"Generated embeddings for {processed_count} nodes"
         if failed_count > 0:
             message += f" ({failed_count} failed)"
+        if skipped:
+            message += f". {skipped_note(skipped)}. Search finds them by their words only"
 
         return GenerateEmbeddingsResponse(
             success=True,
             total_nodes=total_nodes,
             processed_count=processed_count,
             message=message,
+            skipped=[
+                SkippedEmbedding(node_id=s.id, label=s.name, characters=s.chars, reason=s.reason)
+                for s in skipped
+            ],
         )
 
     async def _embed_and_persist_wave(
-        self, nodes: list[Any], embedding_service: Any
+        self, nodes: list[Any], embedding_service: Any, skipped: list[SkippedText]
     ) -> tuple[int, int]:
         """Embed one wave of nodes and persist it; returns (processed, failed).
 
@@ -405,24 +435,23 @@ class SearchService:
         ``index_nodes_batch`` — the shape the import path uses in
         ``_reembed_nodes``.
 
-        Failure granularity is the wave, not the node: the embedding port is
-        all-or-nothing (``batch_embed`` raises on the first bad text rather
-        than returning an empty vector for it — every shipped provider,
-        ollama/openai/gemini/local, works this way), so the port's documented
-        "empty list for failures" shape in ``embeddings`` is defensive only.
+        A node whose text is longer than the model may read goes into ``skipped``,
+        counted neither way, and the others are embedded. Any other failure costs the
+        wave, not the node: ``batch_embed`` is all or nothing.
         Losing one wave is why the caller waves at all: earlier waves are
         already committed, so a transient provider error costs this slice and
         a repeated call resumes from it.
         """
-        texts = [self._node_to_embedding_text(node) for node in nodes]
+        before = len(skipped)
         try:
-            batch_result = await embedding_service.batch_embed(texts)
-            embeddings = batch_result.embeddings
+            embeddings = await embed_node_texts(
+                self.graph_repository, nodes, embedding_service, skipped=skipped
+            )
         except Exception as e:
             # Reported, not raised, so the caller still gets the counts.
             logger.exception(
                 "search_embedding_batch_failed",
-                node_count=len(texts),
+                node_count=len(nodes),
                 error_type=type(e).__name__,
                 error_message=str(e),
             )
@@ -437,9 +466,13 @@ class SearchService:
                 returned=len(embeddings),
             )
 
+        too_long = {row.id for row in skipped[before:]}
+        wanted = len(nodes) - len(too_long)
         updates: dict[str, list[float]] = {}
         embedded_nodes: list[Any] = []
         for node, embedding in zip(nodes, embeddings, strict=False):
+            if node.id in too_long:
+                continue
             if not embedding:
                 logger.warning(
                     "search_embedding_empty_result",
@@ -452,7 +485,7 @@ class SearchService:
             embedded_nodes.append(node)
 
         if not updates:
-            return 0, len(nodes)
+            return 0, wanted
 
         try:
             # One txn, not N SELECT+UPDATE+COMMIT round trips. The return is the
@@ -466,7 +499,7 @@ class SearchService:
                 error_type=type(e).__name__,
                 error_message=str(e),
             )
-            return 0, len(nodes)
+            return 0, wanted
 
         confirmed = embedded_nodes
         if changed != len(updates):
@@ -496,23 +529,4 @@ class SearchService:
             # already durably persisted above.
             self.search_repository.index_nodes_batch(confirmed)
 
-        return changed, len(nodes) - changed
-
-    def _node_to_embedding_text(self, node: Any) -> str:
-        """Convert node to text suitable for embeddings.
-
-        Args:
-            node: Node object with label and properties
-
-        Returns:
-            Text representation of the node
-
-        """
-        parts = [f"Label: {node.label}"]
-
-        # Add properties
-        for key, value in (node.properties or {}).items():
-            if key not in ["embedding", "id", "created_at", "updated_at"] and value is not None:
-                parts.append(f"{key}: {value}")
-
-        return " | ".join(parts)
+        return changed, wanted - changed

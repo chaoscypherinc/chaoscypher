@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { Box, Typography } from '@mui/material';
-import type { ExtractionTaskStats, Source } from '../../../../../types';
+import type { ExtractionTaskStats, QualityCounterKey, Source } from '../../../../../types';
 
 interface ExtractionCountersProps {
   source: Source;
@@ -45,22 +45,7 @@ function fmtN(n: number): string {
  * only when their counters are non-zero.
  */
 export function ExtractionCounters({ source, stats }: ExtractionCountersProps) {
-  // reason: quality_metrics is loosely typed in the generated client; cast through unknown
-  // to surface the funnel-specific counters without polluting the shared Source type.
-  const qm =
-    (source.quality_metrics as unknown as {
-      llm_chunks_failed_permanent?: number;
-      llm_chunks_truncated?: number;
-      llm_chunks_aborted_by_loop?: number;
-      llm_chunks_timed_out?: number;
-      llm_chunks_zero_yield?: number;
-      llm_chunks_rescued_by_fallback?: number;
-      parser_lines_dropped?: number;
-      chunks_rerun_total?: number;
-      relationships_dropped_type_unmatched?: number;
-      relationships_type_fuzzy_matched?: number;
-      relationships_type_fell_through?: number;
-    } | undefined) ?? {};
+  const qm: Partial<Record<QualityCounterKey, number>> = source.quality_metrics ?? {};
   const failedPerm = qm.llm_chunks_failed_permanent ?? 0;
   const retried = stats?.total_retries ?? 0;
   const avgMs = stats?.avg_duration_ms ?? 0;

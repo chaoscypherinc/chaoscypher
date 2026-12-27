@@ -14,6 +14,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
+from chaoscypher_core.ports.transactional import TransactionalAdapterProtocol
+
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -53,6 +55,7 @@ class SitePageRecord(TypedDict):
     title: str | None
     status: str
     error_stage: str | None
+    error_message: str | None
     auto_analyze: bool
     content_hash: str | None
     filepath: str
@@ -69,7 +72,7 @@ class SitePageCount(TypedDict):
     count: int
 
 
-class SiteStorageProtocol(Protocol):
+class SiteStorageProtocol(TransactionalAdapterProtocol, Protocol):
     """Sites and the pages that name them."""
 
     def create_site(
@@ -134,8 +137,13 @@ class SiteStorageProtocol(Protocol):
         payload: bytes,
         content_hash: str,
         title: str,
+        suffix: str,
     ) -> None:
-        """Write a page's new content over its staged file and send the row back to PENDING."""
+        """Write a page's new content over its staged file and send the row back to PENDING.
+
+        A ``suffix`` other than the file's writes a file of that extension
+        beside it, which the row then names.
+        """
         ...
 
 

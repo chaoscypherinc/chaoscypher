@@ -16,7 +16,7 @@
  */
 
 import React from 'react';
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -176,6 +176,37 @@ describe('useSourceDetail (TanStack Query)', () => {
     await waitFor(() => expect(result.current.actionError).toMatch(/retry failed/i));
     await expect(result.current.reextractSource()).rejects.toBeTruthy();
     await waitFor(() => expect(result.current.actionError).toMatch(/re-extraction failed/i));
+  });
+
+  it('reclassifyPacks sends the packs and reads the source again', async () => {
+    mockedApiClient.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/sources/s1' ? makeSource() : {} }),
+    );
+    mockedApiClient.post.mockResolvedValue({ data: { source_id: 's1', status: 'extracting' } });
+    const { result } = renderHook(() => useSourceDetail('s1', navigate), { wrapper: wrap });
+    await waitFor(() => expect(result.current.source).not.toBeNull());
+    const before = countGetCalls('/sources/s1');
+
+    await act(() => result.current.reclassifyPacks([]));
+
+    const [url, body] = mockedApiClient.post.mock.calls[0];
+    expect(url).toBe('/sources/s1/reclassify');
+    expect(body).toEqual({ packs: [] });
+    expect(countGetCalls('/sources/s1')).toBeGreaterThan(before);
+    expect(result.current.actionError).toBeNull();
+  });
+
+  it('reclassifyPacks shows a failure and rethrows it, so the dialog stays open', async () => {
+    mockedApiClient.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/sources/s1' ? makeSource() : {} }),
+    );
+    mockedApiClient.post.mockRejectedValue(new Error('no provider'));
+    const { result } = renderHook(() => useSourceDetail('s1', navigate), { wrapper: wrap });
+    await waitFor(() => expect(result.current.source).not.toBeNull());
+
+    await act(() => expect(result.current.reclassifyPacks(['legal'])).rejects.toThrow('no provider'));
+
+    expect(result.current.actionError).toMatch(/^Changing the packs failed: /);
   });
 
   it('toggleEnabled PATCHes the source and updates the cached value', async () => {

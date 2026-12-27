@@ -17,8 +17,6 @@ export interface GraphNodeData {
   content: Record<string, unknown>;
   templateId: string;
   type?: string;
-  /** The pack subtype (`properties.entity_subtype`); the template is the core type's. */
-  subtype?: string;
   tags: string[];
   createdAt: string;
   updatedAt: string;

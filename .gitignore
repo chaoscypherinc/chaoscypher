@@ -70,7 +70,7 @@ __pycache__/
 *.log
 # Guardrail-14 heartbeat logs are repo data on routine/heartbeat, not local
 # logs — without this carve-out `git add` silently no-ops on them (issue #325).
-!internal/metrics/heartbeats/*.log
+!internal/*/heartbeats/*.log
 # Benchmark driver logs archived beside the runs they record are repo data too;
 # the first ones (2026-10-01) were silently left out by `*.log`.
 !internal/*/runs/**/*.log

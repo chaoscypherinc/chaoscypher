@@ -26,17 +26,7 @@ import { POLLING_INTERVALS } from '../constants/config';
 import { apiClient } from '../services/api/client';
 import { logger } from '../utils/logger';
 import { usePolling } from './usePolling';
-import type { QueueStats, SemaphoreStats, WorkflowRuntimeStats } from '../types/queue';
-
-/** LLM queue + cost stats, mirrors the /llm/stats response. */
-export interface DashboardLLMStats {
-  total_queued: number;
-  total_cost_usd: number;
-  total_input_tokens: number;
-  total_output_tokens: number;
-  total_tokens: number;
-  semaphore_stats?: SemaphoreStats;
-}
+import type { LlmStats, QueueStats, WorkflowRuntimeStats } from '../types/queue';
 
 /** Knowledge counts, mirrors the /counts response. */
 export interface DashboardCounts {
@@ -60,7 +50,7 @@ export interface DashboardProcessingStatus {
 /** Full /system/dashboard payload. */
 export interface DashboardData {
   counts: DashboardCounts | null;
-  llm: DashboardLLMStats | null;
+  llm: LlmStats | null;
   queue: QueueStats[];
   workflows: WorkflowRuntimeStats | null;
   processing: DashboardProcessingStatus;
@@ -76,7 +66,7 @@ const DEFAULT_DATA: DashboardData = {
 
 interface DashboardResponseShape {
   counts: DashboardCounts;
-  llm: { data: DashboardLLMStats } | DashboardLLMStats;
+  llm: { data: LlmStats } | LlmStats;
   queue: { queues: QueueStats[] };
   workflows: WorkflowRuntimeStats;
   processing: DashboardProcessingStatus;
@@ -118,8 +108,8 @@ export function useDashboardData(
       // future backend change doesn't surprise the UI.
       const llm =
         payload.llm && 'data' in payload.llm
-          ? (payload.llm as { data: DashboardLLMStats }).data
-          : (payload.llm as DashboardLLMStats);
+          ? (payload.llm as { data: LlmStats }).data
+          : (payload.llm as LlmStats);
       setData({
         counts: payload.counts,
         llm,

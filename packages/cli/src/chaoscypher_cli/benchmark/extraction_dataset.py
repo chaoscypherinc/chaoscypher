@@ -118,18 +118,6 @@ class ExtractionDataset:
         self.packs = normalized_packs(self.packs, where=f"dataset {self.id}")
 
     @property
-    def domain(self) -> str:
-        """The first pack, or ``generic`` for the floor alone: the shim for one-domain callers.
-
-        The identity the graph cache and the pack manifests record is
-        :func:`~chaoscypher_core.benchmark.packs.packs_label` of :attr:`packs`;
-        the extraction itself runs with every pack (``pipeline.run(packs=...)``).
-        """
-        from chaoscypher_core.benchmark.packs import first_domain_name
-
-        return first_domain_name(self.packs)
-
-    @property
     def corpus_text(self) -> str:
         """Read and return the corpus text."""
         return self.corpus_path.read_text(encoding="utf-8")

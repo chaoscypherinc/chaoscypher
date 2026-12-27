@@ -76,7 +76,6 @@ function makeSettings(overrides?: Partial<Settings['llm']>): Settings {
   return {
     app_name: 'Test',
     current_database: 'test.db',
-    data_dir: '/data',
     dark_mode: true,
     auto_enable: false,
     setup_completed: true,
@@ -115,7 +114,6 @@ function makeSettings(overrides?: Partial<Settings['llm']>): Settings {
       provider: 'ollama',
       model: 'nomic-embed-text',
       ollama_instance_id: 'default',
-      max_text_length: 512,
     },
     search: {
       max_search_results: 10,
@@ -704,7 +702,7 @@ describe('useProviderSettings — handleApplyPreset success (no missing models)'
     const { settingsApi, useProviderSettings } = await importDeps();
     const setSettings = vi.fn();
     const initialSettings = makeSettings();
-    const serverSettings = makeSettings({ ollama_chat_model: 'phi3' });
+    const serverSettings = makeSettings({ ollama_chat_model: 'phi3', ollama_quick_preset: '8gb' });
 
     (settingsApi.getCloudModels as Mock).mockResolvedValue(makeCloudModels());
     (settingsApi.listPresets as Mock).mockResolvedValue({ presets: [], count: 0 });
@@ -731,7 +729,7 @@ describe('useProviderSettings — handleApplyPreset success (no missing models)'
     const calledWith = setSettings.mock.calls[0][0] as Settings;
     // Preserves the in-flight ollama_instances from original settings
     expect(calledWith.llm.ollama_instances).toEqual(initialSettings.llm.ollama_instances);
-    // Sets preset id
+    // Shows the preset the server has as selected
     expect(calledWith.llm.ollama_quick_preset).toBe('8gb');
   });
 

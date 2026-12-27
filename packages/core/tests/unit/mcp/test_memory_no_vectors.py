@@ -108,7 +108,7 @@ async def test_a_closed_port_ollama_env_with_vectors_off_never_dials(
 ) -> None:
     s = settings(vectors=False)
     s.embedding.provider = "ollama"
-    s.embedding.api_base = "http://127.0.0.1:9"
+    s.embedding.ollama_api_base = "http://127.0.0.1:9"
     dialled: list[Any] = []
 
     def _no_network(_sock: Any, address: Any) -> Any:

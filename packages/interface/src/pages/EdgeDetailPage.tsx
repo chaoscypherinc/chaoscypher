@@ -9,6 +9,7 @@ import SaveIcon from '@mui/icons-material/Save';
 import CancelIcon from '@mui/icons-material/Cancel';
 import BackIcon from '@mui/icons-material/ArrowBack';
 import DeleteIcon from '@mui/icons-material/Delete';
+import { editsBetween } from '../services/api/edits';
 import { useEdge, useUpdateEdge, useDeleteEdge } from '../services/api/useEdges';
 import { useNode } from '../services/api/useNodes';
 import { useTemplate } from '../services/api/useTemplates';
@@ -33,6 +34,7 @@ import { LoadingState } from '../components/LoadingState';
 import { RELATIONSHIP_SYSTEM_KEYS } from '../utils/propertyKeys';
 import { EdgeFlagNotice } from '../components/EdgeFlagNotice';
 import { formatConfidencePct, confidenceChipColor } from '../utils/confidence';
+import { parseServerTime } from '../utils/formatters';
 
 const CYAN = ChaosCypherPalette.primary;
 
@@ -61,12 +63,15 @@ export default function EdgeDetailPage() {
 
   const [editing, setEditing] = useState(false);
   const [formData, setFormData] = useState<Partial<Edge>>({});
+  // The relationship as it was when editing began: the save sends what differs from it.
+  const [shown, setShown] = useState<Partial<Edge>>({});
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const handleEdit = () => {
     setEditing(true);
     setFormData(relationship || {});
+    setShown(relationship || {});
   };
 
   const handleCancel = () => {
@@ -80,10 +85,7 @@ export default function EdgeDetailPage() {
       setActionError(null);
       await updateEdge.mutateAsync({
         id: edgeId,
-        updates: {
-          label: formData.label,
-          properties: formData.properties,
-        },
+        edits: editsBetween(shown, formData),
       });
       setEditing(false);
     } catch (err) {
@@ -305,13 +307,13 @@ export default function EdgeDetailPage() {
       )}
       <MetadataRow label="Created">
         <Typography variant="body2">
-          {new Date(relationship.created_at).toLocaleString()}
+          {parseServerTime(relationship.created_at).toLocaleString()}
         </Typography>
       </MetadataRow>
       {relationship.updated_at && (
         <MetadataRow label="Updated">
           <Typography variant="body2">
-            {new Date(relationship.updated_at).toLocaleString()}
+            {parseServerTime(relationship.updated_at).toLocaleString()}
           </Typography>
         </MetadataRow>
       )}

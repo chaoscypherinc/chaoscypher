@@ -128,6 +128,8 @@ _STEPS: dict[str, list[Command] | str] = {
     # instruction to run it.
     "docs-build": [
         ("npm ci", DOCS),
+        # Here and not in the typecheck step, which runs without the docs packages.
+        ("npm run typecheck", DOCS),
         ("npm run build", DOCS),
     ],
     # The Python API reference under packages/docs/docs/reference/python/ is
@@ -136,8 +138,10 @@ _STEPS: dict[str, list[Command] | str] = {
     # nothing to catch it. This regenerates into a temp dir and diffs against
     # the committed files, so a stale reference fails CI instead of shipping
     # quietly. `--with griffe` keeps griffe out of the project's own
-    # dependencies while still working on a fresh clone.
+    # dependencies while still working on a fresh clone. The API reference is
+    # written by hand; check_api_docs.py holds its endpoints to the routes.
     "docs-generated": [
+        ("uv run python packages/docs/scripts/check_api_docs.py", None),
         (
             "uv run --with griffe python packages/docs/scripts/generate_api_docs.py --check",
             None,

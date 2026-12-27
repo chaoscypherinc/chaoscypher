@@ -752,16 +752,13 @@ class TestRebuildSearchCommand:
         assert "rebuilt successfully" in result.output
         assert "Sources re-embedded: 3" in result.output
 
-    def test_failure_result_exits_1(self) -> None:
+    def test_a_failed_rebuild_says_so_in_one_line(self) -> None:
         runner = CliRunner()
         ctx = _make_ctx()
         ctx.search_repository.needs_full_reindex = False
 
         mock_search_service = MagicMock()
-        mock_search_service.rebuild_indexes.return_value = {
-            "success": False,
-            "message": "Index build failed",
-        }
+        mock_search_service.rebuild_indexes.side_effect = RuntimeError("disk [full]")
 
         with patch("chaoscypher_cli.commands.source.rebuild_search.get_context", return_value=ctx):
             with patch(
@@ -771,7 +768,8 @@ class TestRebuildSearchCommand:
                 result = runner.invoke(rebuild_search, [])
 
         assert result.exit_code == 1
-        assert "Index build failed" in result.output
+        assert isinstance(result.exception, SystemExit), "a traceback, not a message"
+        assert "old search indexes were kept: disk [full]" in result.output
 
     def test_database_option_forwarded(self) -> None:
         runner = CliRunner()

@@ -12,8 +12,9 @@ extraction (``get_extraction_tasks`` -> ``get_extraction_chunks`` ->
 ``submit_chunk_extraction`` -> ``finalize_extraction``, write mode) and the
 MCP benchmark, in which the calling model answers a benchmark suite -
 the extraction instruction probes or grounded chat (``start_benchmark`` -> ``get_benchmark_task`` ->
-``submit_benchmark_output`` ... -> ``finish_benchmark``, read mode too,
-since it never touches the graph).
+``submit_benchmark_output`` ... -> ``finish_benchmark``, read mode too:
+the user's graph is untouched, but a run writes files under
+``<data_dir>/benchmark/`` and a chat run embeds its pack there).
 """
 
 import json
@@ -38,11 +39,12 @@ from chaoscypher_core.mcp.sites import SITE_TOOLS, handle_site_tool
 from chaoscypher_core.mcp.tools import MEMORY_TOOL_NAMES, ToolDefinition, get_tools
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.operations.importing.confirmation_gate import confirm_extraction
+from chaoscypher_core.operations.sources.url_fetch_handler import page_upload_problem
+from chaoscypher_core.services.sources.engine.extraction.domain_resolver import registered_packs
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     first_domain_name,
     packs_choice,
     proposal_packs,
-    requested_packs,
 )
 from chaoscypher_core.services.sources.labels import (
     apply_source_labels,
@@ -97,6 +99,8 @@ def create_mcp_server(
     *,
     naive_retriever: NaiveRetrieverFactory | None = None,
     linker: MemoryLinker | None = None,
+    processors: list[DocumentProcessor] | None = None,
+    closers: list[Callable[[], Awaitable[None]]] | None = None,
 ) -> Server:
     """Create a configured MCP Server from an Engine instance.
 
@@ -112,6 +116,10 @@ def create_mcp_server(
             out; the caller closes it on shutdown so each gives its claim back.
             None builds one nobody closes (a claim left open goes stale and the
             memory is linked again later).
+        processors: The server adds its upload queues here, for a caller that has to
+            wait for the queued uploads before it closes ``engine``.
+        closers: The server adds here what the caller awaits on shutdown, once no tool
+            call runs: a benchmark chat run holds its reference pack's engine open.
 
     Returns:
         Configured MCP Server ready for transport binding.
@@ -121,6 +129,8 @@ def create_mcp_server(
     mode = settings.mcp.mode
     configured_memory_packs(engine)  # a name that is no pack stops the start, not a memory
     memory_linker = linker or MemoryLinker(engine)
+    processors = [] if processors is None else processors
+    closers = [] if closers is None else closers
 
     # Build optional embedding callback. With vector search off the engine has no embedding
     # provider (embedding_provider_for, the one reader of search.enable_vector_search), and the
@@ -170,9 +180,13 @@ def create_mcp_server(
             completed_history_limit=settings.mcp.completed_history_limit,
         )
 
-    # Benchmark bridge: file-backed, never touches the graph, so it serves
-    # read mode as well as write mode.
+        processors.extend((doc_processor, index_only_processor))
+
+    # Benchmark bridge: never touches the user's graph, so it serves read mode as
+    # well as write mode. It does write files under <data_dir>/benchmark/, and a
+    # chat run calls the embedder to index its copy of the pack there.
     benchmark_bridge = BenchmarkBridge(settings, naive_retriever=naive_retriever)
+    closers.append(benchmark_bridge.aclose)
 
     # Build MCP Server
     server = Server("chaoscypher")
@@ -212,9 +226,6 @@ def create_mcp_server(
             enable_normalization = args.pop("enable_normalization", None)
             skip_duplicates = args.pop("skip_duplicates", False)
             wait = args.pop("wait", True)
-            wait_timeout = args.pop("wait_timeout", 300)
-            content = args.pop("content", None)
-            enable_vision = args.pop("enable_vision", None)
             # auto_confirm=True bypasses the domain-confirmation gate so the
             # source proceeds to extraction without parking. False/absent with
             # an auto domain sets confirmation_required=True on the source row.
@@ -233,9 +244,6 @@ def create_mcp_server(
                 enable_normalization=enable_normalization,
                 skip_duplicates=skip_duplicates,
                 wait=wait,
-                wait_timeout=wait_timeout,
-                content=content,
-                enable_vision=enable_vision,
                 auto_confirm=auto_confirm,
                 pipeline=pipeline,
                 sandbox_dir=settings.paths.mcp_dir,
@@ -249,7 +257,12 @@ def create_mcp_server(
                 name, engine, args, settings, tool_executor, memory_linker
             )
         if name == "wait_for_document":
-            return await _handle_wait_for_document(doc_processor, index_only_processor, args)
+            return await _handle_wait_for_document(
+                doc_processor,
+                index_only_processor,
+                args,
+                default_timeout=settings.mcp.wait_timeout_seconds,
+            )
         if name == "remove_document":
             return await _handle_remove_document(engine, args)
         if name == "confirm_extraction":
@@ -378,7 +391,9 @@ async def _handle_memory_tool(
 ) -> CallToolResult:
     """Dispatch one of :data:`MEMORY_TOOLS` to its handler in ``mcp.memory``."""
     from chaoscypher_core.mcp import memory
+    from chaoscypher_core.mcp.memory_erase import pay_owed
 
+    await pay_owed(engine)
     if name == "remember":
         return await memory.handle_remember(engine, args, settings, linker)
     if name == "recall":
@@ -404,7 +419,7 @@ def _handle_document_status(
     ``awaiting_confirmation`` query (``list_sources_by_statuses``) so parked
     sources are always discoverable — they would otherwise be invisible past
     the page_size=1000 cutoff. Awaiting docs carry the detection recommendation
-    (``detected_domain`` = ranking[0].domain, ``confidence``, ``low_confidence``,
+    (``detected_domain`` = the first proposed pack, ``confidence``, ``low_confidence``,
     ``confirmation_required``, ``file_id``). Read mode lists them but states it
     cannot confirm — confirmation requires a write-capable surface.
     """
@@ -427,8 +442,6 @@ def _handle_document_status(
     )
     for s in awaiting:
         proposal = s.get("detection_proposal") or {}
-        ranking = proposal.get("ranking") or []
-        detected_domain = ranking[0]["domain"] if ranking else proposal.get("detected_domain", "")
         doc: dict[str, Any] = {
             "id": s["id"],
             "file_id": s["id"],
@@ -436,7 +449,7 @@ def _handle_document_status(
             "status": s.get("status", ""),
             "stage_progress": s.get("stage_progress", {}),
             "packs": proposal_packs(proposal),
-            "detected_domain": detected_domain,
+            "detected_domain": proposal.get("detected_domain", ""),
             "confidence": proposal.get("confidence"),
             "low_confidence": proposal.get("low_confidence", False),
             "confirmation_required": s.get("confirmation_required", False),
@@ -462,8 +475,8 @@ def _resolve_local_ingest_path(
 ) -> tuple[str, dict[str, Any] | None]:
     """Validate a client-supplied local file path before MCP ingest.
 
-    Rejects hidden/dot files and confines the path to ``sandbox_dir``. Runs
-    for BOTH the inline (wait=True) and queued (wait=False) ingest paths —
+    Rejects hidden files and files in a hidden folder below ``sandbox_dir``, and
+    confines the path to it. Runs for BOTH the inline (wait=True) and queued (wait=False) ingest paths —
     each reads the file raw downstream (engine.add_document →
     Loaders.load_text) — so the guard must sit ahead of the wait split
     rather than inside a single branch.
@@ -481,17 +494,14 @@ def _resolve_local_ingest_path(
         when rejected; the caller serialises ``error`` back to the client.
 
     """
+    from chaoscypher_core.exceptions import NotFoundError
     from chaoscypher_core.utils.safe_paths import (
         PathOutsideSandboxError,
         resolve_within,
     )
 
     if Path(file_path).name.startswith("."):
-        return "", {
-            "success": False,
-            "error_code": "DOTFILE_REJECTED",
-            "error": f"Hidden files are not allowed in MCP ingest: {Path(file_path).name}",
-        }
+        return "", _hidden_path_refusal(Path(file_path).name)
 
     if sandbox_dir is None:
         # No sandbox supplied — fall back to the legacy exists() check so
@@ -501,15 +511,32 @@ def _resolve_local_ingest_path(
             return "", {"success": False, "error": "File not found"}
         return file_path, None
 
+    missing: dict[str, Any] | None = None
     try:
         resolved = resolve_within(sandbox_dir, file_path)
     except PathOutsideSandboxError as e:
-        return "", {
-            "success": False,
-            "error_code": "PATH_OUTSIDE_SANDBOX",
-            "error": f"file_path is outside the sandbox: {e.message}",
-        }
+        return "", {"success": False, "error_code": e.code, "error": e.message}
+    except NotFoundError as e:
+        missing = {"success": False, "error_code": e.code, "error": e.message}
+        resolved = (Path(sandbox_dir) / file_path).resolve()
+    # Every folder below the sandbox too, by the real path: a link's name hides nothing.
+    # The sandbox's own parents may be hidden (a data folder under ~/.local).
+    inside = resolved.relative_to(Path(sandbox_dir).resolve())
+    hidden = next((part for part in inside.parts if part.startswith(".")), None)
+    if hidden is not None:
+        return "", _hidden_path_refusal(hidden)
+    if missing is not None:
+        return "", missing
     return str(resolved), None
+
+
+def _hidden_path_refusal(name: str) -> dict[str, Any]:
+    """The refusal of a hidden file or folder, by its own name (never the whole path)."""
+    return {
+        "success": False,
+        "error_code": "DOTFILE_REJECTED",
+        "error": f"Hidden files and folders are not allowed in MCP ingest: {name}",
+    }
 
 
 def _checked_labels(
@@ -547,9 +574,6 @@ async def _handle_add_document(
     enable_normalization: bool | None = None,
     skip_duplicates: bool = False,
     wait: bool = True,
-    wait_timeout: float = 300,
-    content: str | None = None,
-    enable_vision: bool | None = None,
     auto_confirm: bool = False,
     pipeline: Any = None,
     sandbox_dir: Path | None = None,
@@ -568,16 +592,13 @@ async def _handle_add_document(
 
     Args:
         processor: DocumentProcessor instance (None in read mode).
-        args: Tool call arguments (must include ``file_path`` or ``content``).
+        args: Tool call arguments (must include ``file_path``).
         extraction_depth: Entity extraction depth.
         forced_domain: One pack to force (``domain``, the single-name form of
             ``packs``; ``generic`` the floor alone, ``__auto__`` detects).
         enable_normalization: Whether to normalise text.
         skip_duplicates: Skip if content hash already exists.
-        wait: Call pipeline inline and return when done.
-        wait_timeout: Wait timeout in seconds (fire-and-forget branch).
-        content: Inline content bytes (bypasses file path).
-        enable_vision: Optional vision pipeline toggle.
+        wait: Call pipeline inline and return when done, however long it takes.
         auto_confirm: When True the domain-confirmation gate is bypassed
             (``confirmation_required=False`` on the source row). When False
             (default) an auto-detected domain parks the source as
@@ -606,7 +627,8 @@ async def _handle_add_document(
 
     """
     try:
-        forced_domain = packs_choice(requested_packs(packs, forced_domain))
+        settings = engine.settings if engine is not None else None
+        forced_domain = packs_choice(registered_packs(packs, forced_domain, settings=settings))
     except ValueError as exc:
         invalid = {"success": False, "error_code": "INVALID_PACKS", "error": str(exc)}
         return [TextContent(type="text", text=json.dumps(invalid, default=str))]
@@ -620,10 +642,10 @@ async def _handle_add_document(
         }
     else:
         file_path = args.get("file_path", "")
-        if not file_path and not content:
-            result = {"success": False, "error": "file_path or content is required"}
+        if not file_path:
+            result = {"success": False, "error": "file_path is required"}
         else:
-            is_url = file_path.startswith(("http://", "https://")) if file_path else False
+            is_url = file_path.startswith(("http://", "https://"))
 
             # Confine local-file ingests to the sandbox BEFORE the path
             # reaches either the inline pipeline (wait=True) or the processor
@@ -633,16 +655,7 @@ async def _handle_add_document(
             # bypass. resolve_within is idempotent, so the index-only
             # pipeline's own resolve_within of the (now absolute) path is a
             # safe defense-in-depth no-op.
-            #
-            # The guard is deliberately NOT conditional on ``content``. The
-            # tool schema claims that supplying ``content`` means the file is
-            # never loaded, but nothing implements that: neither the inline
-            # pipeline call below nor the processor's pipeline_callback
-            # forwards ``content``, so ``file_path`` is read from disk on
-            # every path. Skipping the guard when ``content`` was supplied
-            # therefore handed a caller an unsandboxed arbitrary-file read —
-            # and a caller supplying both is exactly the attack.
-            if not is_url and file_path:
+            if not is_url:
                 file_path, guard_error = _resolve_local_ingest_path(file_path, sandbox_dir)
                 if guard_error is not None:
                     return [TextContent(type="text", text=json.dumps(guard_error, default=str))]
@@ -657,7 +670,7 @@ async def _handle_add_document(
                 file_id = generate_id()
                 try:
                     result = await pipeline(
-                        file_path=file_path or "",
+                        file_path=file_path,
                         file_id=file_id,
                         extraction_depth=extraction_depth,
                         forced_domain=forced_domain,
@@ -683,12 +696,6 @@ async def _handle_add_document(
                         )
                         if row and row.get("status") == SourceStatus.AWAITING_CONFIRMATION:
                             proposal = row.get("detection_proposal") or {}
-                            ranking = proposal.get("ranking") or []
-                            detected_domain = (
-                                ranking[0]["domain"]
-                                if ranking
-                                else proposal.get("detected_domain", "")
-                            )
                             proposed = proposal_packs(proposal)
                             result = {
                                 "success": True,
@@ -696,7 +703,7 @@ async def _handle_add_document(
                                 "file_id": file_id,
                                 "status": SourceStatus.AWAITING_CONFIRMATION,
                                 "packs": proposed,
-                                "detected_domain": detected_domain,
+                                "detected_domain": proposal.get("detected_domain", ""),
                                 "confidence": proposal.get("confidence"),
                                 "low_confidence": proposal.get("low_confidence", False),
                                 "tags": result.get("tags", []),
@@ -739,14 +746,12 @@ async def _handle_add_document(
             else:
                 # Fire-and-forget via processor queue
                 result = await processor.add_document(
-                    file_path or "",
+                    file_path,
                     extraction_depth=extraction_depth,
                     forced_domain=forced_domain,
                     enable_normalization=enable_normalization,
                     skip_duplicates=skip_duplicates,
                     wait=False,
-                    content=content,
-                    enable_vision=enable_vision,
                     auto_confirm=auto_confirm,
                     tags=checked_tags,
                     replace_tags=replace_tags,
@@ -772,6 +777,8 @@ async def _handle_wait_for_document(
     doc_processor: DocumentProcessor | None,
     index_only_processor: DocumentProcessor | None,
     args: dict[str, Any],
+    *,
+    default_timeout: float,
 ) -> list[TextContent]:
     """Handle wait_for_document tool call.
 
@@ -788,13 +795,15 @@ async def _handle_wait_for_document(
         doc_processor: Full pipeline processor (extract_entities=True).
         index_only_processor: Index-only processor (extract_entities=False).
         args: Tool arguments with file_id and optional timeout.
+        default_timeout: Seconds to wait when the call names no timeout
+            (``mcp.wait_timeout_seconds``).
 
     Returns:
         List containing a single TextContent with JSON result.
 
     """
     file_id = args.get("file_id", "")
-    timeout = args.get("timeout", 300)
+    timeout = args.get("timeout", default_timeout)
     if not file_id:
         result: dict[str, Any] = {"success": False, "error": "file_id is required"}
         return [TextContent(type="text", text=json.dumps(result, default=str))]
@@ -845,7 +854,7 @@ async def _handle_remove_document(
         try:
             from chaoscypher_core.mcp.memory import remove_source
 
-            deleted = await remove_source(engine, source_id)
+            deleted, _ = await remove_source(engine, source_id)
             result = {"success": deleted.deleted, "source_id": source_id}
             if not deleted:
                 result["error"] = "Source not found"
@@ -892,7 +901,7 @@ async def _handle_confirm_extraction(
 
     # ``packs`` (a list), or ``domain`` as one element; neither accepts the proposal.
     try:
-        chosen = requested_packs(args.get("packs"), args.get("domain"))
+        chosen = registered_packs(args.get("packs"), args.get("domain"), settings=engine.settings)
     except ValueError as exc:
         result = {"success": False, "error_code": "INVALID_PACKS", "error": str(exc)}
         return [TextContent(type="text", text=json.dumps(result, default=str))]
@@ -1027,7 +1036,8 @@ async def _fetch_url_source(engine: Engine, url: str) -> dict[str, Any]:
 
     Extracted from the pipeline closure so that callback stays under the
     branch-complexity ceiling. Returns the source-metadata fields the pipeline
-    needs, or ``{"error": ...}`` when the URL returns binary content.
+    needs, or ``{"error": ...}`` when the page did not load, holds too little
+    text, is over the upload cap (``page_upload_problem``), or is binary.
 
     Args:
         engine: Engine (provides settings + the web allowlist/max_bytes).
@@ -1035,8 +1045,7 @@ async def _fetch_url_source(engine: Engine, url: str) -> dict[str, Any]:
 
     Returns:
         Dict with ``text``, ``title``, ``filename``, ``file_type``,
-        ``file_size``, ``resolved_path``, ``source_type`` — or ``{"error": ...}``
-        when the response was binary.
+        ``file_size``, ``resolved_path``, ``source_type`` — or ``{"error": ...}``.
     """
     # W9 (2026-05-08): URL imports use the unified allowlist + max_bytes, which
     # the shared ``fetch_page`` reads from the engine settings. The MCP path
@@ -1051,11 +1060,13 @@ async def _fetch_url_source(engine: Engine, url: str) -> dict[str, Any]:
                 "MCP URL imports require a textual response."
             ),
         }
-    text = page.content if page else ""
+    problem = page_upload_problem(page, url, engine.settings.batching.max_upload_bytes)
+    if problem is not None:
+        return {"error": problem}
     # The stored title and filename: the rule every URL import shares.
     names = page_names(page.title, engine.settings, fallback_title=url)
     return {
-        "text": text,
+        "text": page.content,
         "title": names.title,
         "filename": f"{names.stem}.md",
         "file_type": "md",

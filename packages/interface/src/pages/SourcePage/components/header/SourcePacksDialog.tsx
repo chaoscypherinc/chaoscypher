@@ -19,7 +19,7 @@ import {
   DialogContent,
   DialogTitle,
 } from '@mui/material';
-import { PackSelect } from '../../../../components/upload/PackSelect';
+import { PackSelect } from '../../../../components/upload/LazyPackSelect';
 import { sourcePacks } from '../../../../utils/packs';
 import { ghostButtonSx, ghostCancelBtnSx, ghostDialogPaperSx } from '../../../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../../../theme/palette';

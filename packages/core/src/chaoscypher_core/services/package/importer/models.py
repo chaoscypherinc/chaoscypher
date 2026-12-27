@@ -46,6 +46,10 @@ class ImportOptions:
     database_name: str = "default"
 
 
+# How many warnings of one repeating kind an import names before it only counts them.
+MAX_NAMED_WARNINGS = 20
+
+
 @dataclass
 class ImportStats:
     """Statistics from an import operation.
@@ -113,6 +117,29 @@ class ImportStats:
     # source; knowledge-only imports (lexicon, CLI) have no source, so the index
     # step works off this explicit id list. See OP_INDEX_IMPORTED_NODES.
     imported_node_ids: list[str] = field(default_factory=list)
+    # How often each repeating kind of warning came up (see ``warn_repeating``).
+    repeated_warnings: dict[str, int] = field(default_factory=dict)
+
+    def warn_repeating(self, kind: str, message: str) -> None:
+        """Add one warning of a kind that can come up once per item in a package.
+
+        Only the first :data:`MAX_NAMED_WARNINGS` of a kind are named;
+        :meth:`close_repeating_warnings` says how many more there were.
+
+        Args:
+            kind: What the items are, as a plural ("dangling edges skipped").
+            message: The warning for this item.
+        """
+        count = self.repeated_warnings.get(kind, 0) + 1
+        self.repeated_warnings[kind] = count
+        if count <= MAX_NAMED_WARNINGS:
+            self.warnings.append(message)
+
+    def close_repeating_warnings(self) -> None:
+        """Add one "and N more" warning for each kind that had unnamed items."""
+        for kind, count in self.repeated_warnings.items():
+            if count > MAX_NAMED_WARNINGS:
+                self.warnings.append(f"... and {count - MAX_NAMED_WARNINGS} more {kind}")
 
     @property
     def is_success(self) -> bool:

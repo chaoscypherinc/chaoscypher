@@ -14,6 +14,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { useSigma } from '@react-sigma/core';
 import type { GraphNodeData, NodeAttributes, EdgeAttributes } from '../types';
 import { isSyntheticNode } from '../types';
+import type { ElementKind } from '../../../types';
 
 interface UseKeyboardShortcutsProps {
   selectedNodeId: string | null;
@@ -26,7 +27,7 @@ interface UseKeyboardShortcutsProps {
 }
 
 interface PendingDelete {
-  type: 'node' | 'edge';
+  type: ElementKind;
   id: string;
   message: string;
 }

@@ -26,7 +26,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { templateApi } from './templates';
-import type { Template } from '../../types';
+import { saveTemplateEdits } from './templateEdits';
+import type { ElementKind, Template } from '../../types';
 
 const TEMPLATES_QUERY_KEY = ['templates'] as const;
 
@@ -34,7 +35,7 @@ function templateQueryKey(templateId: string) {
   return ['template', templateId] as const;
 }
 
-function templatesListQueryKey(templateType?: 'node' | 'edge') {
+function templatesListQueryKey(templateType?: ElementKind) {
   return templateType
     ? ([...TEMPLATES_QUERY_KEY, 'list', templateType] as const)
     : ([...TEMPLATES_QUERY_KEY, 'list'] as const);
@@ -52,7 +53,7 @@ interface UseTemplatesOptions {
  * `enabled` option lets modal callers defer the fetch until they open.
  */
 export function useTemplates(
-  templateType?: 'node' | 'edge',
+  templateType?: ElementKind,
   options?: UseTemplatesOptions,
 ) {
   return useQuery<Template[]>({
@@ -72,8 +73,8 @@ export function useTemplate(templateId: string | null | undefined) {
 
 export function useUpdateTemplate() {
   const qc = useQueryClient();
-  return useMutation<Template, Error, { id: string; updates: Partial<Template> }>({
-    mutationFn: ({ id, updates }) => templateApi.update(id, updates),
+  return useMutation<Template, Error, { shown: Template; edited: Partial<Template> }>({
+    mutationFn: ({ shown, edited }) => saveTemplateEdits(shown, edited),
     onSuccess: (data) => {
       void qc.invalidateQueries({ queryKey: templateQueryKey(data.id) });
       void qc.invalidateQueries({ queryKey: TEMPLATES_QUERY_KEY });

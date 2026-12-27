@@ -7,18 +7,57 @@ Every check is a pure function of one probe record. A probe passes only if
 every one of its checks passes. The headline is the tier-weighted pass rate
 (easy 1, medium 2, hard 3): tiers are ordinal difficulty, not a trade-off,
 so a weighted sum is defensible where a quality/speed composite was not.
+
+What is graded is what the model wrote and the product keeps. An entity the
+pipeline doubts (a low plausibility score, a type it cannot place, a sentence
+that does not name it, an excluded name) is kept with a flag, and counts like
+any other: the model wrote it. What the pipeline itself wrote on an entity
+(those flags, the notes beside them, the subtype it filed the type under) is
+read by no check (:func:`_app_written`). An entity that carries nothing (no
+description) and that a filter drops is not in the product's graph, and the
+checks on entities do not see it. Where the instruction is about the writing
+itself, what the pipeline removes or moves still counts: the types written
+(:func:`_written_types`), the aliases written (:func:`_written_aliases`), and
+the property keys and relationships written twice (:func:`_written_lines`).
+
+Scorer versions (:data:`PROBE_SCORER_VERSION`):
+
+- 1: read every property on the entity, the pipeline's own included. Until
+  the pipeline kept doubted entities (0.5.0 and before) they were deleted
+  before grading, so those rows never paid for them; after it, the flags
+  counted against the model as properties it never wrote.
+- 2 (2026-12-23): as above; and ``types_within`` reads the types the model
+  wrote, not the ones the pipeline corrected them to or the entities it
+  dropped for having none of the probe's types; and a name matches the text
+  whichever apostrophe either prints. No published row carries it.
+- 3 (2026-12-23): as above; and the alias checks read every alias the model
+  wrote, a repeated ``P|`` key or ``R|`` line is counted in the raw reply
+  (the pipeline keeps one of each, so a repeat never reached the check), and
+  ``no_entity_matching`` can read the name alone, or whole. The checks of C1, C3, C7,
+  C8, E4 and E7 follow the prompt's own rules: a person known only by a role
+  is an entity, a description of one individual is an alias, and every
+  property the text states is asked for.
+
+The version covers the scorer and the checks the probe files list. A passage
+is the fixture's version (``manifest.yaml``).
+
+A v1 row is brought up only by a reparse of its raw replies
+(``scripts/benchmark/rescore_probes.py --reparse``): its saved entities lack
+what the old pipeline deleted. The prompt it answered stays the old one
+(``results.probe_comparability``), so it still does not compare with a new row.
 """
 
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from typing import Any, ClassVar
 
 from chaoscypher_core.benchmark.types import RawOutput, ScoreResult
 
 
-PROBE_SCORER_VERSION = 1
+PROBE_SCORER_VERSION = 3
 TIER_WEIGHTS: dict[str, int] = {"easy": 1, "medium": 2, "hard": 3}
 
 Check = Callable[[dict[str, Any], dict[str, Any]], tuple[bool, str]]
@@ -121,20 +160,129 @@ def _names(entity: dict[str, Any]) -> list[str]:
         out.extend(str(a) for a in aliases)
     elif isinstance(aliases, str):
         out.extend(a.strip() for a in aliases.split(";"))
-    return [fold(n) for n in out if n]
+    return [_straight(fold(n)) for n in out if n]
+
+
+def _straight(s: str) -> str:
+    """``s`` with typographic apostrophes straight: a name is the same name in either.
+
+    Until scorer v2 "St. Natalia's day" was an invention in a text that
+    prints it with U+2019. Here and not in :func:`fold`, which the chat
+    scorer shares and its recipe pins.
+    """
+    return s.replace("\u2019", "'")
 
 
 def _matches(entity: dict[str, Any], needles: list[str]) -> bool:
     """True if any needle is a substring of any of the entity's names or aliases (accent-folded)."""
     hay = _names(entity)
-    return any(any(fold(n) in h for h in hay) for n in needles)
+    return any(any(_straight(fold(n)) in h for h in hay) for n in needles)
+
+
+def _written_aliases(entity: dict[str, Any]) -> list[str]:
+    """Every alias the model wrote on ``entity``, as written.
+
+    The pipeline sorts them into ``aliases`` (proper names), ``descriptors``
+    (lowercase or possessive phrases) and ``rejected_aliases`` (null markers,
+    brackets): "his men" and "n/a" never stay in the first list, so a check on
+    it alone cannot see them.
+    """
+    return [
+        str(alias)
+        for field in ("aliases", "descriptors", "rejected_aliases")
+        for alias in entity.get(field) or []
+    ]
+
+
+def _app_written(entity: dict[str, Any], props: dict[str, Any]) -> set[str]:
+    """The property keys the pipeline wrote on ``entity``, not the model.
+
+    Each doubt flag that is set (``True`` exactly, ``name_identity.pipeline_flag``;
+    a model's ``P|`` value is always text) with the note written beside it, the
+    pipeline's other markers, and the subtype the type rescue filed a retyped
+    entity under. A model's own property that happens to share a key
+    (``plausibility``, ``written_type``) stays the model's. The two markers
+    the pipeline writes as text (``alias_crossed_known``,
+    ``referent_unevidenced``) need a source's known entities, which a
+    single-passage probe never has, so text there is the model's too.
+    """
+    from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
+        PIPELINE_WRITTEN_KEYS,
+        pipeline_flag,
+    )
+    from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import (
+        SUBTYPE_PROPERTY,
+    )
+
+    notes = _flag_notes()
+    note_keys = set(notes.values())
+    written: set[str] = set()
+    for key in PIPELINE_WRITTEN_KEYS - note_keys:
+        if pipeline_flag(props, key):
+            written |= {key, notes[key]} if key in notes else {key}
+    if entity.get("type_rescued_from") is not None:
+        written.add(SUBTYPE_PROPERTY)
+    return written
+
+
+def _flag_notes() -> dict[str, str]:
+    """Each per-chunk entity flag and the property the pipeline writes beside it."""
+    from chaoscypher_core.services.sources.engine.deduplication import name_identity as ni
+
+    return {
+        ni.LOW_PLAUSIBILITY_KEY: ni.PLAUSIBILITY_SCORE_KEY,
+        ni.UNPLACED_TYPE_KEY: ni.WRITTEN_TYPE_KEY,
+        ni.UNEVIDENCED_KEY: ni.EVIDENCE_REASON_KEY,
+        ni.EXCLUDED_NAME_KEY: ni.EXCLUDED_BY_KEY,
+    }
+
+
+def _written_types(rec: dict[str, Any]) -> list[str]:
+    """Every entity type the model wrote, from its raw reply.
+
+    The record's entities are not enough: the pipeline retypes an entity, and
+    under a probe's own type list drops one it cannot type at all, so they
+    hold listed types whatever the model wrote. A record without a raw reply
+    is read from its entities, the type before any retyping.
+    """
+    raw = str(rec.get("raw_llm_response") or "")
+    if raw:
+        from chaoscypher_core.services.sources.engine.extraction.utils.line_parser import (
+            parse_extraction_output,
+        )
+
+        entities, _rels, _props = parse_extraction_output(raw)
+        return [str(e.get("type") or "") for e in entities]
+    return [
+        str(e.get("type_rescued_from") or e.get("type") or "") for e in rec.get("entities") or []
+    ]
+
+
+def _written_lines(rec: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """The ``P|`` and ``R|`` lines of the raw reply, every repeat kept; None without a reply.
+
+    The pipeline keeps the first of a repeated property key and skips a
+    repeated relationship line, so the record's entities and relationships
+    never show a repeat. ``R|`` indices are the model's own, which is all a
+    count of repeats needs.
+    """
+    raw = str(rec.get("raw_llm_response") or "")
+    if not raw:
+        return None
+    from chaoscypher_core.services.sources.engine.extraction.utils.line_parser import (
+        parse_extraction_output,
+    )
+
+    _entities, relationships, properties = parse_extraction_output(raw, skip_loop_detection=True)
+    return properties, relationships
 
 
 def _properties(entity: dict[str, Any]) -> list[tuple[str, Any]]:
-    """Return (key, value) pairs however the pipeline attached them."""
+    """Return the (key, value) pairs the model wrote, however the pipeline attached them."""
     props = entity.get("properties")
     if isinstance(props, dict):
-        return list(props.items())
+        app = _app_written(entity, props)
+        return [(k, v) for k, v in props.items() if k not in app]
     if isinstance(props, list):
         return [(str(p.get("key", "")), p.get("value")) for p in props if isinstance(p, dict)]
     return []
@@ -179,10 +327,39 @@ def entity_count_matching(rec: dict[str, Any], args: dict[str, Any]) -> tuple[bo
     return ok, f"matching {needles}={n} (min={lo}, max={hi})"
 
 
+_LEADING_ARTICLE = re.compile(r"^(?:the|an?)\s+")
+
+
+def _wanted(args: dict[str, Any]) -> list[str]:
+    """The names an alias check is about: ``names`` (any form of one individual) or ``name``."""
+    return [str(n) for n in args.get("names") or [args.get("name")] if n]
+
+
 def no_entity_matching(rec: dict[str, Any], args: dict[str, Any]) -> tuple[bool, str]:
-    """No emitted entity's name or aliases match any of the forbidden ``names``."""
+    """No emitted entity's name or aliases match any of the forbidden ``names``.
+
+    ``field: name`` reads the name alone, for a word that is wrong as an
+    entity and right as an alias ("her brother" on Nikolai). ``field:
+    whole_name`` forbids only the name that is the word, a leading article
+    aside, for a word that also ends real names ("The house", not "Countess
+    Rostóva's big house").
+    """
     needles = [str(n) for n in args.get("names", [])]
-    hits = [e.get("name") for e in rec.get("entities") or [] if _matches(e, needles)]
+    field = args.get("field", "any")
+    entities = rec.get("entities") or []
+    if field == "whole_name":
+        words = {_straight(fold(n)) for n in needles}
+        hits = [
+            e.get("name")
+            for e in entities
+            if _LEADING_ARTICLE.sub("", _straight(fold(str(e.get("name") or ""))).strip()) in words
+        ]
+    elif field in ("any", "name"):
+        read = [{"name": e.get("name")} for e in entities] if field == "name" else entities
+        hits = [e.get("name") for e in read if _matches(e, needles)]
+    else:
+        msg = f"no_entity_matching: field must be any, name or whole_name, got {field!r}"
+        raise ValueError(msg)
     return not hits, f"forbidden present={hits}"
 
 
@@ -197,7 +374,20 @@ def entities_present(rec: dict[str, Any], args: dict[str, Any]) -> tuple[bool, s
 
 
 def property_key_unique_per_entity(rec: dict[str, Any], _: dict[str, Any]) -> tuple[bool, str]:
-    """No entity carries the same property key twice (case-insensitive)."""
+    """No entity was given the same property key twice (case-insensitive), read from the raw reply.
+
+    A repeat is two ``P|`` lines with one key, one index and one entity line
+    above them. Where the index and the position disagree the model numbered a
+    line wrongly, which is not this check's fault to find.
+    """
+    lines = _written_lines(rec)
+    if lines is not None:
+        written = Counter(
+            (p.get("entity_index"), p.get("_proximity_entity_index"), str(p.get("key")).lower())
+            for p in lines[0]
+        )
+        repeated = sorted({key for (_i, _near, key), n in written.items() if n > 1})
+        return not repeated, f"property keys repeated on one entity={repeated}"
     dupes: list[str] = []
     for e in rec.get("entities") or []:
         keys = [k.lower() for k, _v in _properties(e)]
@@ -264,13 +454,15 @@ def no_duplicate_relationships(rec: dict[str, Any], args: dict[str, Any]) -> tup
 
     Calibration 2026-09-23: a per-pair cap counted legitimate variety as spam -
     the prompt rewards specific types, so eight distinct relationships between
-    one couple is correct. Spam is the *same* relationship restated.
+    one couple is correct. Spam is the *same* relationship restated. Counted in
+    the raw reply (:func:`_written_lines`).
     """
     hi = int(args.get("max", 1))
-    counts: dict[tuple[str, str, str], int] = {}
-    for r in rec.get("relationships") or []:
-        key = (*_pair(r), str(r.get("type", "")).lower())
-        counts[key] = counts.get(key, 0) + 1
+    lines = _written_lines(rec)
+    counts = Counter(
+        (*_pair(r), str(r.get("type", "")).lower())
+        for r in (lines[1] if lines is not None else rec.get("relationships") or [])
+    )
     worst = max(counts.values(), default=0)
     return worst <= hi, f"max repeats of one (source,target,type)={worst} (max={hi})"
 
@@ -351,10 +543,11 @@ def _entity_by_index(rec: dict[str, Any], idx: Any) -> dict[str, Any] | None:
 
 def _name_in(text: str, entity: dict[str, Any]) -> bool:
     """Loose containment: any name/alias, or any significant word of the name."""
+    text = _straight(text)
     for n in _names(entity):
         if n and n in text:
             return True
-    words = [w for w in fold(str(entity.get("name", ""))).split() if len(w) >= 4]
+    words = [w for w in _straight(fold(str(entity.get("name", "")))).split() if len(w) >= 4]
     return any(w in text for w in words)
 
 
@@ -487,37 +680,41 @@ def confidence_in_band(rec: dict[str, Any], args: dict[str, Any]) -> tuple[bool,
 
 
 def aliases_include(rec: dict[str, Any], args: dict[str, Any]) -> tuple[bool, str]:
-    """The entity matching ``name`` lists every expected alias (substring, case-insensitive)."""
-    needle = str(args.get("name", ""))
-    want = [str(a).lower() for a in args.get("aliases", [])]
+    """The entity matching ``name`` (or any of ``names``) lists every expected alias, as written.
+
+    A folded substring counts, and so does an expected alias used as the name.
+    """
+    needles = _wanted(args)
+    want = [_straight(fold(str(a))) for a in args.get("aliases", [])]
     for e in rec.get("entities") or []:
-        if _matches(e, [needle]):
-            have = " | ".join(_names(e))
+        if _matches(e, needles):
+            have = " | ".join([*_names(e), *(_straight(fold(a)) for a in _written_aliases(e))])
             missing = [a for a in want if a not in have]
             return not missing, f"{e.get('name')} missing aliases={missing}"
-    return False, f"entity {needle!r} not found"
+    return False, f"entity {needles} not found"
 
 
 def aliases_exclude(rec: dict[str, Any], args: dict[str, Any]) -> tuple[bool, str]:
-    """No entity lists any of the forbidden strings as an alias (roles, groups, null markers)."""
-    forbid = [str(a).lower() for a in args.get("aliases", [])]
+    """No entity was given any of the forbidden strings as an alias (groups, null markers).
+
+    ``name`` (or ``names``) limits it to the entities matching: a group's name
+    is a wrong alias of one man and a right one of the group.
+    """
+    needles = _wanted(args)
+    forbid = [_straight(fold(str(a))) for a in args.get("aliases", [])]
     hits = []
     for e in rec.get("entities") or []:
-        al = [a.lower() for a in (e.get("aliases") or []) if isinstance(a, str)]
+        if needles and not _matches(e, needles):
+            continue
+        al = [_straight(fold(a)) for a in _written_aliases(e)]
         hits += [f"{e.get('name')}:{a}" for a in al if any(f in a for f in forbid)]
     return not hits, f"forbidden aliases={hits[:3]}"
 
 
 def types_within(rec: dict[str, Any], args: dict[str, Any]) -> tuple[bool, str]:
-    """Every emitted entity type is one of the allowed ``types``."""
+    """Every entity type the model wrote is one of the allowed ``types`` (:func:`_written_types`)."""
     allowed = {str(t).lower() for t in args.get("types", [])}
-    bad = sorted(
-        {
-            str(e.get("type"))
-            for e in rec.get("entities") or []
-            if str(e.get("type", "")).lower() not in allowed
-        }
-    )
+    bad = sorted({t for t in _written_types(rec) if t.strip().lower() not in allowed})
     return not bad, f"types outside {sorted(allowed)}={bad}"
 
 

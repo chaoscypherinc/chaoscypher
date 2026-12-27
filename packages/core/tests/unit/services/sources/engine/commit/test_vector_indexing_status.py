@@ -19,14 +19,16 @@ status from ``degraded`` to ``failed``; that path is exercised in
 
 from __future__ import annotations
 
+import base64
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from chaoscypher_core.adapters.sqlite.models import SourceRow
 from chaoscypher_core.models import SourceStatus
-from tests.unit.services.sources.commit_wiring import commit_service_on
+from tests.unit.services.sources.commit_wiring import VECTOR_DIM, commit_service_on
 
 
 if TYPE_CHECKING:
@@ -54,6 +56,26 @@ def _seed_extracted_source(adapter: SqliteAdapter, source_id: str) -> None:
         forced_domain=None,
         detected_domain=None,
     )
+
+
+def _seed_embedded_chunk(
+    adapter: SqliteAdapter, source_id: str, index: int, dim: int = VECTOR_DIM
+) -> str:
+    """One chunk with a stored vector of ``dim`` numbers; its id."""
+    chunk_id = f"{source_id}-c{index}"
+    vector = np.eye(1, dim, index % dim, dtype=np.float32)[0]
+    adapter.create_chunk(
+        {
+            "id": chunk_id,
+            "database_name": adapter.database_name,
+            "source_id": source_id,
+            "chunk_index": index,
+            "content": f"chunk {index}",
+            "status": "indexed",
+            "embedding": base64.b64encode(vector.tobytes()),
+        }
+    )
+    return chunk_id
 
 
 _EMPTY_COMMIT_DATA: dict[str, object] = {
@@ -92,6 +114,51 @@ async def test_commit_marks_indexed_on_success(
     assert row.vector_indexed_at is not None, (
         "vector_indexed_at must be timestamped on indexing success"
     )
+
+
+@pytest.mark.asyncio
+async def test_commit_indexes_every_chunk_past_one_page(
+    adapter_with_default_templates: SqliteAdapter,
+) -> None:
+    """A source with more chunks than one read page gets every vector indexed."""
+    adapter = adapter_with_default_templates
+    source_id = "src_vec_pages"
+    _seed_extracted_source(adapter, source_id)
+    for index in range(3):
+        _seed_embedded_chunk(adapter, source_id, index)
+    service = commit_service_on(adapter)
+    service.settings.batching.chunk_fetch_limit = 2
+
+    await service.commit(
+        file_id=source_id,
+        commit_data=_EMPTY_COMMIT_DATA,
+        file_info={"id": source_id, "database_name": adapter.database_name},
+    )
+
+    assert service.search_repository.count_vectors("chunk") == 3
+
+
+@pytest.mark.asyncio
+async def test_commit_queues_a_chunk_of_another_dimension_with_its_text(
+    adapter_with_default_templates: SqliteAdapter,
+) -> None:
+    """A stored vector the index cannot take is queued for re-embedding, not lost."""
+    adapter = adapter_with_default_templates
+    source_id = "src_vec_dims"
+    _seed_extracted_source(adapter, source_id)
+    _seed_embedded_chunk(adapter, source_id, 0)
+    odd = _seed_embedded_chunk(adapter, source_id, 1, dim=VECTOR_DIM + 1)
+    service = commit_service_on(adapter)
+
+    with patch.object(service.search_repository, "schedule_reindex") as queued:
+        await service.commit(
+            file_id=source_id,
+            commit_data=_EMPTY_COMMIT_DATA,
+            file_info={"id": source_id, "database_name": adapter.database_name},
+        )
+
+    queued.assert_called_once_with(f"chunk:{odd}", "chunk 1", "chunk")
+    assert service.search_repository.count_vectors("chunk") == 1
 
 
 @pytest.mark.asyncio

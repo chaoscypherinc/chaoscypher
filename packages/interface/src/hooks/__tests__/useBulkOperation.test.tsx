@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { describe, it, expect, vi } from 'vitest';
-import { renderHook, act } from '@testing-library/react';
+import { render, renderHook, act, screen } from '@testing-library/react';
 import { installApiClientMock } from '../../test/mocks/apiClient';
 import { useBulkOperation } from '../useBulkOperation';
 
@@ -17,10 +17,49 @@ describe('useBulkOperation', () => {
     expect(result.current.progress.isComplete).toBe(false);
   });
 
-  it('exposes an execute function and a ProgressDialog component', () => {
-    const { result } = renderHook(() => useBulkOperation());
-    expect(typeof result.current.execute).toBe('function');
-    expect(typeof result.current.ProgressDialog).toBe('function');
+  it('updates one dialog through a run, and an earlier run does not close it', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = await import('../../services/api/client');
+      const post = client.apiClient.post as ReturnType<typeof vi.fn>;
+      const done = { data: { success: 1, failed: 0, results: [], errors: [] } };
+      let run: ReturnType<typeof useBulkOperation>['execute'];
+      function Page() {
+        const { execute, progressDialog } = useBulkOperation();
+        run = execute;
+        return progressDialog;
+      }
+      render(<Page />);
+      const operations = [{ operation: 'delete' as const, data: { id: 'n1' } }];
+
+      post.mockResolvedValueOnce(done);
+      await act(async () => {
+        void run('nodes', operations);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const dialog = screen.getByRole('dialog');
+
+      // A second run starts before the first one's 1.5 s closing time is up.
+      let finish: (value: unknown) => void = () => {};
+      post.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+        void run('nodes', operations);
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(screen.getByRole('dialog')).toBe(dialog);
+      expect(dialog).toHaveTextContent('Processing 1-1 of 1');
+
+      await act(async () => {
+        finish(done);
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      // The closing animation.
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('opens the dialog when execute() is called', async () => {

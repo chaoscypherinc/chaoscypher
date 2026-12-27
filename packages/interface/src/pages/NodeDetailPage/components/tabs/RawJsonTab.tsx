@@ -2,25 +2,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { Box, TextField, Typography } from '@mui/material';
-import type { Node } from '../../../../types';
+import type { JsonDraft } from '../../../../hooks/useJsonDraft';
 import { ghostInputSx } from '../../../../theme/ghostStyles';
 
 interface RawJsonTabProps {
-  entity: Node;
   editing: boolean;
-  formData: Partial<Node>;
-  onFormDataChange: (data: Partial<Node>) => void;
+  /** The properties as text. The page holds it, so it outlives a tab change. */
+  json: JsonDraft;
 }
 
 /**
  * "Raw JSON" tab for NodeDetailPage: JSON editor for the properties bag.
  */
-export default function RawJsonTab({
-  entity,
-  editing,
-  formData,
-  onFormDataChange,
-}: RawJsonTabProps) {
+export default function RawJsonTab({ editing, json }: RawJsonTabProps) {
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
       <Typography variant="subtitle2" gutterBottom>
@@ -29,19 +23,10 @@ export default function RawJsonTab({
       <TextField
         multiline
         rows={12}
-        value={
-          editing
-            ? JSON.stringify(formData.properties || {}, null, 2)
-            : JSON.stringify(entity.properties || {}, null, 2)
-        }
-        onChange={(e) => {
-          try {
-            const properties = JSON.parse(e.target.value);
-            onFormDataChange({ ...formData, properties });
-          } catch (_error) {
-            // Invalid JSON, don't update
-          }
-        }}
+        value={json.text}
+        onChange={(e) => json.setText(e.target.value)}
+        error={json.error !== null}
+        helperText={json.error}
         fullWidth
         disabled={!editing}
         placeholder="{}"

@@ -3,12 +3,14 @@
 
 """Tests for the type rescue tiers (the core-type rescue itself: ``test_type_rescue_core``)."""
 
+import pytest
+
 from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import (
     TypeVocabulary,
     _apply_property,
     _is_junk_entity,
     _try_absorb_as_property,
-    _try_remap_type,
+    is_untyped,
     rescue_invalid_entity_types,
 )
 
@@ -198,53 +200,54 @@ class TestTryAbsorbAsProperty:
 # ---------------------------------------------------------------------------
 
 
-class TestTryRemapType:
-    """Tests for _try_remap_type() type remapping."""
+class TestKeywordType:
+    """The keyword tiers alone (``TypeVocabulary.keyword_type``)."""
 
-    def test_remap_via_description_keyword(self):
-        """Entity remapped when description matches a normalization keyword."""
-        entity = {"name": "Battle", "type": "Event", "description": "A military conflict"}
-        rules = {"Plot Element": ["battle", "conflict", "war"]}
-        valid = {"Plot Element"}
+    @pytest.mark.parametrize(
+        ("written", "description", "keywords", "target", "expected"),
+        [
+            # the description writes a keyword
+            (
+                "Event",
+                "A military conflict",
+                ["battle", "conflict"],
+                "Plot Element",
+                "Plot Element",
+            ),
+            # the written type is a keyword, or holds one
+            ("Battle", "", ["battle", "ceremony"], "Event", "Event"),
+            ("Noble Family", "", ["family", "military unit"], "Social Group", "Social Group"),
+            ("Xyzzy", "nothing relevant", ["person"], "Character", None),
+        ],
+    )
+    def test_the_type_a_keyword_names(
+        self, written: str, description: str, keywords: list[str], target: str, expected: str | None
+    ) -> None:
+        vocabulary = TypeVocabulary.from_config(None, types={target}, keywords={target: keywords})
+        assert vocabulary.keyword_type(written, description) == expected
 
-        result = _try_remap_type(entity, "Event", rules, valid)
-        assert result == "Plot Element"
+    def test_a_rule_for_a_type_that_is_not_offered_is_skipped(self) -> None:
+        vocabulary = TypeVocabulary.from_config(
+            None, types={"Character"}, keywords={"NotValid": ["battle", "conflict"]}
+        )
+        assert vocabulary.keyword_type("Conflict", "A battle") is None
 
-    def test_remap_via_type_name_as_keyword(self):
-        """Entity remapped when invalid type name matches a keyword exactly."""
-        entity = {"name": "Austerlitz", "type": "Battle", "description": ""}
-        rules = {"Event": ["battle", "ceremony", "incident"]}
-        valid = {"Event"}
 
-        result = _try_remap_type(entity, "Battle", rules, valid)
-        assert result == "Event"
+@pytest.mark.parametrize("written", [None, "", " ", "UNKNOWN", "Unknown", "unknown"])
+def test_what_states_no_type(written: str | None) -> None:
+    """One reading for the rescue, a merge and the normalizer (each had its own set)."""
+    from chaoscypher_core.services.sources.engine.deduplication import EntityProcessor
+    from chaoscypher_core.services.sources.engine.extraction.utils.type_normalizer import (
+        normalize_entity_types,
+    )
 
-    def test_remap_via_substring_match(self):
-        """Entity remapped when type name is substring of a keyword."""
-        entity = {"name": "Rostov Family", "type": "Noble Family", "description": ""}
-        rules = {"Social Group": ["family", "military unit", "class"]}
-        valid = {"Social Group"}
-
-        result = _try_remap_type(entity, "Noble Family", rules, valid)
-        assert result == "Social Group"
-
-    def test_no_match_returns_none(self):
-        """Returns None when no normalization rule matches."""
-        entity = {"name": "Something", "type": "Xyzzy", "description": "nothing relevant"}
-        rules = {"Character": ["person", "individual"]}
-        valid = {"Character"}
-
-        result = _try_remap_type(entity, "Xyzzy", rules, valid)
-        assert result is None
-
-    def test_skips_rules_for_invalid_target(self):
-        """Rules mapping to types not in valid_types are skipped."""
-        entity = {"name": "Battle", "type": "Conflict", "description": "A battle"}
-        rules = {"NotValid": ["battle", "conflict"]}
-        valid = {"Character"}  # NotValid not in valid set
-
-        result = _try_remap_type(entity, "Conflict", rules, valid)
-        assert result is None
+    assert is_untyped(written)
+    assert not is_untyped("Person")
+    entity = {"name": "Kyiv", "type": written or "", "description": "a city"}
+    assert normalize_entity_types([entity], {"Location": ["city"]})[0]["type"] == "Location"
+    kept = {"name": "Kyiv", "type": written, "confidence": 0.9}
+    stated = {"name": "Kyiv", "type": "Location", "confidence": 0.1}
+    assert EntityProcessor().merge_entities(kept, stated)["type"] == "Location"
 
 
 # ---------------------------------------------------------------------------

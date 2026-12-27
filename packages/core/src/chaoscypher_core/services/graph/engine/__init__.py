@@ -13,11 +13,10 @@ Components:
 - Graph algorithms: Traversal, statistics, algorithms
 
 Example:
-    from chaoscypher_core.services.graph.engine import GraphAnalyticsService, CountsService
-    from chaoscypher_core.services.graph.engine.validator import TemplateValidator
+    from chaoscypher_core.services.graph.engine import GraphAnalyticsService
 
-    analytics = GraphAnalyticsService(graph_repo, database_name)
-    stats = analytics.get_graph_statistics()
+    analytics = GraphAnalyticsService(graph_repository)
+    communities = analytics.detect_communities(nodes, edges)
 
 """
 

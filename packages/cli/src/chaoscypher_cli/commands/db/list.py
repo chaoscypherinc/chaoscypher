@@ -10,12 +10,11 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import click
-from rich.console import Console
 from rich.table import Table
 
 from chaoscypher_cli.context import get_database_name
 from chaoscypher_cli.engine_config import data_dir
-from chaoscypher_cli.utils.console import print_json, print_unwrapped
+from chaoscypher_cli.utils.console import CommandConsole, print_json, print_unwrapped
 from chaoscypher_core.services.package.archive.info import format_size
 
 
@@ -23,7 +22,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-console = Console()
+console = CommandConsole()
 
 
 def get_databases_dir() -> Path:

@@ -154,3 +154,42 @@ async def test_retry_auto_detect_remains_none(monkeypatch: pytest.MonkeyPatch) -
     )
 
     assert captured_file_info["forced_domain"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_status", ["pending", "indexed"])
+async def test_a_retry_from_the_start_drops_the_old_chunk_vectors(
+    monkeypatch: pytest.MonkeyPatch, new_status: str
+) -> None:
+    """A re-index makes new chunks, so the old ones leave the search index; a re-extract keeps them."""
+    queued: list[str] = []
+
+    async def queue(**kwargs: Any) -> dict[str, str]:
+        queued.append(kwargs["file_id"])
+        return {"task_id": "tsk_1", "status": "queued"}
+
+    for name in ("queue_import_indexing", "queue_import_analysis"):
+        monkeypatch.setattr(
+            f"chaoscypher_cortex.features.sources.service.queue_utils.{name}", queue
+        )
+
+    service = SourceService.__new__(SourceService)
+    service.engine_service = MagicMock()
+    service.engine_service.settings.batching.chunk_fetch_limit = 100
+    service.database_name = "default"
+    service.settings = MagicMock()
+    service.storage_adapter = MagicMock()
+    service.storage_adapter.get_chunks_by_source.return_value = ([{"id": "c1"}, {"id": "c2"}], 2)
+    service.graph_repository = None
+    service.search_repository = MagicMock()
+
+    await service._dispatch_retry_task(
+        source_id="src_1", source={"id": "src_1"}, new_status=new_status
+    )
+
+    assert queued == ["src_1"]
+    removed = service.search_repository.remove_embeddings_batch
+    if new_status == "pending":
+        removed.assert_called_once_with(["chunk:c1", "chunk:c2"], "chunk")
+    else:
+        removed.assert_not_called()

@@ -43,7 +43,6 @@ const theme = createTheme({ palette: { mode: 'dark' } });
 export const fakeSettings: Settings = {
   app_name: 'Chaos Cypher Test',
   current_database: 'test-db',
-  data_dir: '/tmp/chaoscypher-test',
   dark_mode: true,
   auto_enable: false,
   setup_completed: true,
@@ -80,7 +79,6 @@ export const fakeSettings: Settings = {
     provider: 'ollama',
     model: '',
     ollama_instance_id: '',
-    max_text_length: 0,
   },
   search: {
     max_search_results: 20,

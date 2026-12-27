@@ -5,6 +5,7 @@ description: Search and download knowledge packages from the Lexicon Hub communi
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 import PreviewBanner from "@site/src/components/PreviewBanner";
 
 <PreviewBanner service="Lexicon Hub" />
@@ -12,6 +13,8 @@ import PreviewBanner from "@site/src/components/PreviewBanner";
 # Discovering Packages
 
 Find and download knowledge packages from the Lexicon Hub community.
+
+<CallingTheApi />
 
 ## Searching
 
@@ -21,7 +24,7 @@ Find and download knowledge packages from the Lexicon Hub community.
 
 1. Navigate to **Lexicon** in the sidebar
 2. Enter a search query — the search covers package names, descriptions, and tags
-3. Use filters to narrow results by type, author, or popularity
+3. Sort the results, for example by downloads or stars
 
 </TabItem>
 <TabItem value="cli" label="CLI">
@@ -50,13 +53,13 @@ chaoscypher lexicon search "science" --limit 5
 
 ```bash
 # Basic search
-curl "http://localhost:8080/api/v1/lexicon/search?query=medical"
+curl "http://localhost/api/v1/lexicon/search?query=medical"
 
 # With filters
-curl "http://localhost:8080/api/v1/lexicon/search?query=finance&sort_by=stars&conformance_class=ccx-core"
+curl "http://localhost/api/v1/lexicon/search?query=finance&sort_by=stars&conformance_class=ccx-core"
 
 # Paginated
-curl "http://localhost:8080/api/v1/lexicon/search?query=science&page=2&limit=10"
+curl "http://localhost/api/v1/lexicon/search?query=science&page=2&limit=10"
 ```
 
 </TabItem>
@@ -80,7 +83,7 @@ The CLI `--sort` flag and the REST API's `sort_by` parameter both accept all of 
 
 The search API's `conformance_class` parameter filters by which parts of the
 CCX spec a package satisfies (e.g. `ccx-core`). What a package *contains*
-(templates, knowledge, workflows, or a combination) is a property of how it
+(templates, knowledge, sources, or a combination) is a property of how it
 was exported and is described by its metadata — it is not a search filter.
 
 ## Viewing Package Details
@@ -129,7 +132,7 @@ chaoscypher lexicon info john/medical-ontology --version 1.2.0
 
 
 ```bash
-curl "http://localhost:8080/api/v1/lexicon/r/john/medical-ontology"
+curl "http://localhost/api/v1/lexicon/r/john/medical-ontology"
 ```
 
 </TabItem>
@@ -149,14 +152,14 @@ chaoscypher pull john/medical-ontology
 # Download specific version
 chaoscypher pull john/medical-ontology --version 1.2.0
 
-# Download and extract
+# Download, and unpack a copy into the current folder to look inside
 chaoscypher pull john/medical-ontology --extract
 
-# Download to a specific directory
+# Download to a directory of your own (lexicon list and remove do not see it)
 chaoscypher pull john/medical-ontology --output ./packages/
 ```
 
-After downloading, import the package into your database:
+`pull` saves the package in the packages directory, where [`lexicon list`](#list-installed) finds it. Import it into your database by its file name, from any folder:
 
 ```bash
 chaoscypher graph package load john-medical-ontology.ccx
@@ -181,7 +184,7 @@ Packages are downloaded through the Lexicon Hub URL directly. Use the search or 
 
 
 ```bash
-# List all installed packages
+# List every package pull and mount have downloaded
 chaoscypher lexicon list
 
 # JSON output for scripting
@@ -208,7 +211,7 @@ chaoscypher lexicon list --all
 # Remove a package (with confirmation)
 chaoscypher lexicon remove john/medical-ontology
 
-# Remove a specific version
+# Remove a specific version (or --all for every one)
 chaoscypher lexicon remove john/medical-ontology --version 1.2.0
 
 # Skip confirmation
@@ -221,6 +224,6 @@ chaoscypher lexicon remove john/medical-ontology --force
 
 :::tip
 
-Removing a package from your local cache does not affect data already imported into your databases. It only removes the cached `.ccx` file.
+Removing a package from your local cache does not affect data already imported into your databases. It only removes the `.ccx` file.
 
 :::

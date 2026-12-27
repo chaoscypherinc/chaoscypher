@@ -12,7 +12,7 @@ repos:
   # Python: Format + Lint (local - fast)
   # ==========================================================================
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.0
+    rev: v0.15.12  # the uv.lock version, as vulture's below (test_repo_tool_guards.py checks both)
     hooks:
       - id: ruff
         name: ruff (lint + fix)
@@ -160,7 +160,8 @@ repos:
         # self-tests now assert the CI *invocation shape* too: deleting the
         # ignore file (or the CI-shape fixtures) is what silently kills
         # CC040/CC041, so those edits must re-run this suite.
-        files: ^(\.semgrepignore|scripts/lint_claude_rules\.py|tools/semgrep/rules/cc-.*\.yml|tools/semgrep/tests/cc-.*\.py|tools/semgrep/ci-shape/.*\.py|packages/core/tests/unit/scripts/.*\.py)$
+        # The same folder holds the tests of the gate scripts, so every scripts/*.py is in scope.
+        files: ^(\.semgrepignore|scripts/.*\.py|tools/semgrep/rules/cc-.*\.yml|tools/semgrep/tests/cc-.*\.py|tools/semgrep/ci-shape/.*\.py|packages/core/tests/unit/scripts/.*\.py)$
         pass_filenames: false
 
   # ==========================================================================
@@ -174,22 +175,15 @@ repos:
         name: no private docs refs in shipped code
         entry: uv run python scripts/check_no_internal_refs.py
         language: system
-        files: >-
-          (?x)^(
-            (packages|e2e|scripts|tools|\.github)/.*\.(py|ts|tsx|js|jsx|md|mdx|ya?ml|json|sh|toml)$
-            |(README|CLAUDE|CONTRIBUTING|SECURITY|CLA|CHANGELOG)\.md$
-            |Makefile$
-            |pyproject\.toml$
-            |\.(pre-commit-config|gitleaks)\.(ya?ml|toml)$
-            |\.dockerignore$
-          )
+        # Everything outside the private tree ships, so every other file is in scope.
+        exclude: ^internal/
         pass_filenames: false
 
       - id: check-spdx-headers
         name: SPDX license headers on shipped source
         entry: uv run python scripts/check_spdx_headers.py
         language: system
-        files: ^packages/(core|cortex|neuron|cli)/src/.*\.py$|^packages/interface/src/.*\.(ts|tsx)$
+        files: ^packages/(core|cortex|neuron|cli)/src/.*\.py$|^packages/interface/src/.*\.(ts|tsx)$|^(scripts|tools|e2e)/.*\.py$
         pass_filenames: false
 
   # ==========================================================================

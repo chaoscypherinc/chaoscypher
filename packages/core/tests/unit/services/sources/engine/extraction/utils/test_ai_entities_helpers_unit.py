@@ -290,16 +290,15 @@ class TestStreamLoopDetector:
         det = self._detector()
         assert det.check_line("plain text line", 10) is False
 
-    def test_entity_count_cap_aborts(self) -> None:
-        det = self._detector()
-        det._max_entity_count = 3
+    def test_one_entity_again_and_again_stops_at_the_limit(self) -> None:
+        det = self._detector(loop_max_entity_count=10)
         line = "E|Foo|Person|||S1|desc"
         aborted_at = None
-        for i in range(1, 10):
+        for i in range(1, 30):
             if det.check_line(line, len(line)):
                 aborted_at = i
                 break
-        assert aborted_at == 3
+        assert aborted_at == 10
         assert det.aborted is True
 
     def test_relationship_ignored_without_entities(self) -> None:
@@ -310,33 +309,7 @@ class TestStreamLoopDetector:
         # relationship_count stays 0 because the branch was skipped.
         assert det.relationship_count == 0
 
-    def test_out_of_bounds_streak_aborts(self) -> None:
-        det = self._detector(loop_max_out_of_bounds=3)
-        det.entity_count = 2  # indices >= 2 are out of bounds
-        aborted = False
-        for _ in range(5):
-            aborted = det.check_line("R|9|9|REL", 20)
-            if aborted:
-                break
-        assert aborted is True
-        assert det.aborted is True
-
-    def test_relationship_count_cap_aborts(self) -> None:
-        # entity cap small → relationship cap = entity_cap * multiplier.
-        det = self._detector()
-        det.entity_count = 5
-        det._max_relationship_count = 3
-        aborted_at = None
-        # Use valid in-bounds varying pairs so only the count cap can fire.
-        for i in range(1, 10):
-            src, tgt = (i % 5), ((i + 1) % 5)
-            if det.check_line(f"R|{src}|{tgt}|T{i}", 20):
-                aborted_at = i
-                break
-        assert aborted_at == 3
-        assert det.aborted is True
-
-    def test_repeating_property_key_aborts(self) -> None:
+    def test_one_property_line_again_and_again_stops_at_the_limit(self) -> None:
         det = self._detector(loop_max_property_repeat=3)
         line = "P|0|color|red"
         aborted_at = None
@@ -344,19 +317,19 @@ class TestStreamLoopDetector:
             if det.check_line(line, len(line)):
                 aborted_at = i
                 break
-        assert aborted_at == 3
+        assert aborted_at == 4  # the third time it is written again
         assert det.aborted is True
 
-    def test_same_pair_cap_aborts(self) -> None:
+    def test_one_line_again_and_again_stops_at_the_pair_limit(self) -> None:
         det = self._detector(loop_max_same_pair=3)
-        det.entity_count = 10  # in-bounds so OOB doesn't interfere
+        det.entity_count = 10  # both entities exist
         line = "R|0|1|REL"
         aborted_at = None
         for i in range(1, 10):
             if det.check_line(line, len(line)):
                 aborted_at = i
                 break
-        assert aborted_at == 3
+        assert aborted_at == 4  # the third time it is written again
         assert det.aborted is True
 
     def test_malformed_relationship_line_ignored(self) -> None:

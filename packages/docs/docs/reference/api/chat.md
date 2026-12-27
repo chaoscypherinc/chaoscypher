@@ -368,7 +368,7 @@ Adds a message to an existing chat.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `role` | string | Yes | Message role (e.g. `user`, `assistant`, `system`) |
+| `role` | string | Yes | Message role (e.g. `user`, `assistant`, `system`). The model reads a stored `system` message as a marked note, not as an instruction |
 | `content` | string | Yes | Message content |
 | `extra_metadata` | object | No | Additional metadata to attach to the message |
 
@@ -472,12 +472,12 @@ Resolves a pending tool-call approval. When the AI requests a tool that requires
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `tool_call_id` | string | Yes | LLM-assigned `tool_call_id` from the `tool_approval_required` SSE event |
+| `approval_id` | string | Yes | The `approval_id` of the `tool_approval_required` SSE event being answered. Each question has its own; the event's `tool_call_id` is the model's and can repeat |
 | `decision` | string | Yes | User's decision: `"approve"` or `"reject"` |
 
 ```json
 {
-  "tool_call_id": "call_abc123",
+  "approval_id": "call_abc123",
   "decision": "approve"
 }
 ```
@@ -486,14 +486,14 @@ Resolves a pending tool-call approval. When the AI requests a tool that requires
 
 **Status:** `204 No Content`
 
-No response body on success. Returns `404 Not Found` if no pending approval matches the given `tool_call_id` for that chat.
+No response body on success. Returns `404 Not Found` if no pending approval matches the given `approval_id` for that chat.
 
 #### curl Example
 
 ```bash
 curl -s -X POST http://localhost/api/v1/chats/abc123def456/tool_decision \
   -H "Content-Type: application/json" \
-  -d '{"tool_call_id": "call_abc123", "decision": "approve"}'
+  -d '{"approval_id": "call_abc123", "decision": "approve"}'
 ```
 
 ---
@@ -559,7 +559,7 @@ Re-runs the chat's last turn after a worker failure **without adding a new user 
 }
 ```
 
-Returns `404 Not Found` for an unknown chat, and `409 Conflict` when a turn is already in progress or the history contains no user message to answer. Like `/send`, this endpoint runs the LLM-readiness gate: `409 LLM_NOT_VERIFIED` when the configured provider has not been verified (Settings → LLM → Test), or `409 EXTRACTION_MODEL_MISSING` when configured Ollama model(s) are not pulled (`details.missing_models` lists them).
+Returns `404 Not Found` for an unknown chat, and `409 Conflict` when a turn is already in progress, the history contains no user message to answer, or the last question already has an answer (use [Regenerate](#regenerate-the-last-answer) for a new one). `503 CHAT_NOT_QUEUED` means the queue did not take the turn: the chat's status becomes `error` and you can retry again. Like `/send`, this endpoint runs the LLM-readiness gate: `409 LLM_NOT_VERIFIED` when the configured provider has not been verified (Settings → LLM → Test), or `409 EXTRACTION_MODEL_MISSING` when configured Ollama model(s) are not pulled (`details.missing_models` lists them).
 
 #### curl Example
 
@@ -575,7 +575,7 @@ curl -s -X POST http://localhost/api/v1/chats/abc123def456/retry
 POST /api/v1/chats/{chat_id}/regenerate
 ```
 
-Drops everything after the last user message (the old answer and its tool results) and re-runs the turn from the remaining history. Returns `202` with the new task id; `404` for an unknown chat; `409` when a turn is already processing or there is no user message to answer. Like `/send`, this endpoint runs the LLM-readiness gate: `409 LLM_NOT_VERIFIED` when the configured provider has not been verified, or `409 EXTRACTION_MODEL_MISSING` when configured Ollama model(s) are not pulled (`details.missing_models` lists them).
+Drops everything after the last user message (the old answer and its tool results) and re-runs the turn from the remaining history. Returns `202` with the new task id; `404` for an unknown chat; `409` when a turn is already processing or there is no user message to answer; `503 CHAT_NOT_QUEUED` when the queue did not take the turn (the old answer is gone by then: use [Retry](#retry-a-failed-turn)). Like `/send`, this endpoint runs the LLM-readiness gate: `409 LLM_NOT_VERIFIED` when the configured provider has not been verified, or `409 EXTRACTION_MODEL_MISSING` when configured Ollama model(s) are not pulled (`details.missing_models` lists them).
 
 ```bash
 curl -s -X POST http://localhost/api/v1/chats/abc123def456/regenerate
@@ -761,6 +761,8 @@ Saves the user message, sets the chat status to `processing`, and enqueues the A
 | `404` | `NOT_FOUND` | Unknown chat |
 | `409` | `LLM_NOT_VERIFIED` | The configured LLM provider has not been verified — open Settings → LLM and click Test, then retry |
 | `409` | `EXTRACTION_MODEL_MISSING` | Configured Ollama model(s) are not pulled; `details.missing_models` lists them |
+| `429` | `QUEUE_FULL` | The queue is at its limit. The message is stored and the chat's status becomes `error`: use [Retry](#retry-a-failed-turn), do not send it again |
+| `503` | `CHAT_NOT_QUEUED` | The queue is unreachable. The message is stored and the chat's status becomes `error`: use [Retry](#retry-a-failed-turn), do not send it again |
 
 #### curl Example
 
@@ -810,8 +812,8 @@ Opens a reconnectable Server-Sent Events stream that delivers processing events 
 | `tool_start` | Tool execution started |
 | `tool_result` | Tool execution completed (includes `duration_ms`) |
 | `tool_approval_required` | A tool call is paused awaiting the user's decision (see [Tool Approval](#tool-approval)) |
-| `tool_rejected` | A gated tool call was denied (rejection or timeout) |
-| `warning` | Non-fatal notice (`kind`: `output_truncated`, `context_overflow`, `spend_cap`, `cancelled`, ...) |
+| `tool_rejected` | A tool call was not run. `decision` is `reject`, `timeout`, `invalid_arguments` (its arguments were not valid JSON, or it named no tool) or `cut_off` (the answer reached its output limit, so the call may be incomplete). The last two are refused without a question, so their `approval_id` is null |
+| `warning` | Non-fatal notice (`kind`: `output_truncated`, `context_overflow`, `spend_cap`, `spend_unchecked`, `cancelled`, ...) |
 | `done` | Processing finished (final content, citations, entity references, validation). `status` is `"completed"` normally, `"cancelled"` when the user [stopped the turn](#stop-an-in-flight-response) — the partial answer is persisted either way |
 | `error` | Processing failed or stream error |
 

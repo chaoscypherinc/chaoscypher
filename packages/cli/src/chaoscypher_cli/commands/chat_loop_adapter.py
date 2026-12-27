@@ -18,11 +18,28 @@ as the web worker; these adapters supply the console-specific transports:
 
 import asyncio
 import contextlib
+from collections.abc import Iterable
 from typing import Any
 
 from rich.prompt import Confirm
+from rich.text import Text
 
-from chaoscypher_cli.utils.console import print_error
+from chaoscypher_cli.utils.console import (
+    print_error,
+    visible_json,
+    visible_text,
+    without_controls,
+)
+
+
+def _tool_name(name: Any) -> str:
+    """The tool name the model wrote, as a person can read it; ``?`` when it wrote none."""
+    return visible_text(str(name or "?"))
+
+
+def _whole_call(name: Any, arguments: Any) -> str:
+    """The call as it runs: every argument, uncut, with nothing hidden."""
+    return f"{_tool_name(name)}({visible_json(arguments or {})})"
 
 
 class CliMessageBuilder:
@@ -53,17 +70,29 @@ class RichConsoleSink:
     live ``messages`` list).
     """
 
-    def __init__(self, console: Any, messages: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        console: Any,
+        messages: list[dict[str, Any]],
+        mutating_tools: Iterable[str] = (),
+    ) -> None:
         """Bind the sink to the console and the turn's live message history.
 
         Args:
             console: The CLI's rich Console.
             messages: The turn's mutable message list (tool results are
                 appended by the loop; used to rebuild citation data).
+            mutating_tools: The ``chat.mutating_tools`` setting. A call to one of
+                them is shown whole, and to a built-in one that was taken off
+                the setting too: off the list it runs without a question.
 
         """
+        from chaoscypher_core.settings import ChatSettings
+
         self._console = console
         self._messages = messages
+        self._shown_whole = {*ChatSettings().mutating_tools, *mutating_tools}
+        self._asked = False
         self._writer: Any = None
         self.streamed_any = False
 
@@ -92,8 +121,6 @@ class RichConsoleSink:
 
     def _render(self, event_type: str, payload: dict[str, Any]) -> None:
         """Dispatch one event to its console treatment (unknown types ignored)."""
-        from chaoscypher_cli.commands.chat import _summarize_args
-
         if event_type == "content":
             delta = payload.get("delta", "")
             if delta:
@@ -103,28 +130,35 @@ class RichConsoleSink:
             # Tool phase begins: flush the streamed text line.
             self._close_writer(newline=True)
         elif event_type == "tool_start":
-            args = payload.get("arguments") or {}
-            self._console.print(
-                f"  [dim]→ {payload.get('tool', '?')}({_summarize_args(args)})[/dim]"
-            )
+            call = self._started_call(payload.get("tool"), payload.get("arguments") or {})
+            self._asked = False
+            self._console.print(Text(f"  → {call}", style="dim"), soft_wrap=True)
         elif event_type == "tool_approval_required":
-            args = payload.get("arguments") or {}
+            # PromptApprovalBroker prints the call: it can refuse one it could not show.
+            self._asked = True
             self._close_writer(newline=True)
-            self._console.print(
-                f"  [yellow]Approval required:[/yellow] "
-                f"{payload.get('tool_name', '?')}({_summarize_args(args)})"
-            )
         elif event_type == "tool_rejected":
-            self._console.print(
-                f"  [dim]✗ {payload.get('tool_name', '?')} denied "
-                f"({payload.get('decision', 'reject')})[/dim]"
-            )
+            self._asked = False
+            name = _tool_name(payload.get("tool_name"))
+            decision = visible_text(str(payload.get("decision") or "reject"))
+            self._console.print(Text(f"  ✗ {name} denied ({decision})", style="dim"))
         elif event_type == "warning":
             self._close_writer(newline=True)
-            self._console.print(f"[yellow]Warning:[/yellow] {payload.get('message', '')}")
+            message = without_controls(str(payload.get("message") or ""))
+            self._console.print(Text.assemble(("Warning:", "yellow"), " ", message))
         elif event_type == "error":
             self._close_writer(newline=True)
             print_error(str(payload.get("error", "Unknown error")), console=self._console)
+
+    def _started_call(self, name: Any, arguments: dict[str, Any]) -> str:
+        """A call that runs now: whole when it changes the graph and no question showed it."""
+        from chaoscypher_cli.commands.chat import _summarize_args
+
+        if name in self._shown_whole and not self._asked:
+            return _whole_call(name, arguments)
+        summary, shortened = _summarize_args(arguments)
+        mark = " [shortened]" if shortened else ""
+        return f"{_tool_name(name)}({visible_text(summary)}){mark}"
 
     def finish(self) -> None:
         """Close any open writer at the end of the turn (final newline)."""
@@ -142,26 +176,36 @@ class PromptApprovalBroker:
 
         """
         self._console = console
-        self._pending: dict[str, str] = {}
+        self._pending: dict[str, tuple[Any, Any]] = {}
 
     async def request(
         self,
         chat_id: str,
-        tool_call_id: str,
+        approval_id: str,
         tool_name: str,
         arguments: dict[str, Any],
         iteration: int,
     ) -> None:
-        """Remember the tool name for the upcoming prompt."""
-        self._pending[tool_call_id] = tool_name
+        """Remember the call for the upcoming prompt."""
+        self._pending[approval_id] = (tool_name, arguments)
 
-    async def wait(self, chat_id: str, tool_call_id: str, timeout_s: float) -> str:
-        """Prompt y/N; anything but an explicit yes denies (fail-closed)."""
-        tool_name = self._pending.pop(tool_call_id, "this tool")
+    async def wait(self, chat_id: str, approval_id: str, timeout_s: float) -> str:
+        """Show the whole call, then prompt y/N; anything but an explicit yes denies.
+
+        So does a call nobody asked about, and one that could not be shown.
+        """
+        call = self._pending.pop(approval_id, None)
+        if call is None:
+            return "reject"
         try:
+            # Text and soft_wrap: no markup, no emoji codes, nothing cut at the console's width.
+            self._console.print(
+                Text.assemble("  ", ("Approval required:", "yellow"), " ", _whole_call(*call)),
+                soft_wrap=True,
+            )
             approved = await asyncio.to_thread(
                 Confirm.ask,
-                f"  Allow [bold]{tool_name}[/bold] to run?",
+                Text.assemble("  Allow ", (_tool_name(call[0]), "bold"), " to run?"),
                 console=self._console,
                 default=False,
             )

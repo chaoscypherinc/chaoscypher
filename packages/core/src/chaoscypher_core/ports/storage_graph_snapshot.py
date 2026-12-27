@@ -53,8 +53,12 @@ class SnapshotStalenessInfo(BaseModel):
 class GraphSnapshotStorageProtocol(Protocol):
     """Port for reading and writing pre-computed GraphBreakdown snapshots."""
 
-    def upsert(self, breakdown: GraphBreakdown) -> None:
-        """Insert or replace the snapshot for ``breakdown.database_name``."""
+    def last_delete(self) -> str | None:
+        """The token of the newest memory delete, read before the graph a snapshot is built from."""
+        ...
+
+    def upsert(self, breakdown: GraphBreakdown, *, seen_delete: str | None = None) -> bool:
+        """Insert or replace the snapshot, unless a memory was deleted since ``seen_delete``."""
         ...
 
     def get_current(self, database_name: str) -> GraphBreakdown | None:

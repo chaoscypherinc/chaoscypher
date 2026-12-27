@@ -288,12 +288,13 @@ def test_a_memorys_supersession_is_one_locked_unit(repo: GraphRepository) -> Non
 
 def test_a_merge_on_facts_no_memory_dates_writes_nothing(repo: GraphRepository) -> None:
     """A merge's settle step (``apply._settle_single_valued``) on documents' facts only reads."""
+    from chaoscypher_core.services.graph.memory.supersession import MEMORY_SINGLE_VALUED
     from chaoscypher_core.services.graph.resolution.apply import _settle_single_valued
 
     _fact(repo, "pierre", "located_in", "paris", "doc", "e_paris")
     _fact(repo, "pierre", "located_in", "lyon", "doc", "e_lyon")
     with _statements(repo) as seen, repo.write_locked():
-        _settle_single_valued(repo, "pierre")
+        _settle_single_valued(repo, "pierre", MEMORY_SINGLE_VALUED)
     assert [s for s, _ in seen if not s.startswith(("SELECT", "BEGIN"))] == []
     for eid in ("e_paris", "e_lyon"):
         edge = repo.get_edge(eid)

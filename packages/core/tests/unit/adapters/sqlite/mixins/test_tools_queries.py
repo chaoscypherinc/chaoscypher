@@ -18,7 +18,7 @@ from sqlmodel import SQLModel
 
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import get_engine
-from chaoscypher_core.adapters.sqlite.models import SystemTool
+from chaoscypher_core.adapters.sqlite.models import SystemTool, UserTool
 from chaoscypher_core.exceptions import NotFoundError
 
 
@@ -345,3 +345,36 @@ def test_list_tool_statistics(adapter: SqliteAdapter) -> None:
 
 def test_list_tool_statistics_empty(adapter: SqliteAdapter) -> None:
     assert adapter.list_tool_statistics() == []
+
+
+def test_list_user_tools_returns_every_column(adapter: SqliteAdapter) -> None:
+    """The Tools page fills its edit form from the list and writes ``configuration`` back.
+
+    The query left ``configuration`` out, so renaming a tool saved ``{}``.
+    """
+    _seed_system_tool(adapter)
+    adapter.create_user_tool(
+        {
+            "id": "u1",
+            "database_name": "test",
+            "name": "Mine",
+            "system_tool_id": "sys-1",
+            "configuration": {"model": "x"},
+        }
+    )
+    adapter.session.expunge_all()
+
+    (listed,) = adapter.list_user_tools("test")
+
+    assert listed["configuration"] == {"model": "x"}
+    assert set(listed) == set(UserTool.model_fields)
+
+
+def test_list_system_tools_leaves_out_only_the_schemas(adapter: SqliteAdapter) -> None:
+    """``icon`` was missing, so every system tool showed the fallback icon."""
+    _seed_system_tool(adapter)
+    adapter.session.expunge_all()
+
+    (listed,) = adapter.list_system_tools()
+
+    assert set(SystemTool.model_fields) - set(listed) == {"input_schema", "output_schema"}

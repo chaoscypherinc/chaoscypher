@@ -7,6 +7,8 @@ import Graph from 'graphology';
 import type { SigmaNodeEventPayload } from 'sigma/types';
 import type { NodeAttributes, EdgeAttributes, GraphNodeData } from '../../types';
 import { unresolvedBucketId } from '../../types';
+import { graphApi } from '../../../../services/api/graph';
+import { useSourceGroups } from '../useSourceGroups';
 import { useUnresolvedBucket } from '../useUnresolvedBucket';
 import { useFocusNode } from '../useFocusNode';
 import { useNodeDoubleClick } from '../useNodeDoubleClick';
@@ -18,6 +20,7 @@ const UNRESOLVED_BUCKET_ID = unresolvedBucketId(null);
 type Handler = (payload: unknown) => void;
 const holder = vi.hoisted(() => ({ sigma: null as unknown }));
 vi.mock('@react-sigma/core', () => ({ useSigma: () => holder.sigma }));
+vi.mock('../../../../services/api/graph', () => ({ graphApi: { fetchSourceGroups: vi.fn() } }));
 
 function makeFakeSigma(graph: Graph<NodeAttributes, EdgeAttributes>) {
   const handlers = new Map<string, Handler>();
@@ -54,8 +57,9 @@ function renderCanvas(graph: Graph<NodeAttributes, EdgeAttributes>) {
   const onSelect = vi.fn<(nodeId: string, data: GraphNodeData) => void>();
   const noop = () => {};
   const view = renderHook(() => {
-    const bucket = useUnresolvedBucket(graph);
-    const focusNode = useFocusNode({ graph, bucket, onSelect });
+    const groups = useSourceGroups();
+    const bucket = useUnresolvedBucket(graph, groups.collapsedSourceIds);
+    const focusNode = useFocusNode({ graph, bucket, openGroupsOf: groups.openGroupsOf, onSelect });
     const onNodeDoubleClick = useNodeDoubleClick({
       onToggleSourceGroup: noop,
       onToggleUnresolved: bucket.toggle,
@@ -70,7 +74,7 @@ function renderCanvas(graph: Graph<NodeAttributes, EdgeAttributes>) {
       onStageRightClick: noop,
       onNodeDoubleClick,
     });
-    return { bucket, focusNode };
+    return { groups, bucket, focusNode };
   });
   return { sigma, view, onSelect };
 }
@@ -146,5 +150,34 @@ describe('useFocusNode', () => {
     expect(bucket.isExpanded(UNRESOLVED_BUCKET_ID)).toBe(false);
     expect(bucket.hiddenIds.has('s2-node')).toBe(false);
     expect(bucket.hiddenIds.has('s1-node')).toBe(true);
+  });
+
+  it('opens every collapsed document the focused node is in, and no other', async () => {
+    const graph = makeGraph();
+    graph.addNode('other', attrs('other', {}));
+    graph.addNode('s2-orphan', { ...attrs('s2-orphan', { orphan: true }), sourceDocumentId: 's2' });
+    const document = (source_id: string, entity_node_ids: string[]) => ({
+      source_id, title: source_id, source_type: 'pdf', filename: source_id,
+      entity_count: entity_node_ids.length, entity_node_ids,
+    });
+    vi.mocked(graphApi.fetchSourceGroups).mockResolvedValueOnce({
+      groups: [document('s1', ['plain']), document('s2', ['plain', 's2-orphan']), document('s3', ['other'])],
+    });
+    const { view, onSelect } = renderCanvas(graph);
+    await act(() => view.result.current.groups.loadSourceGroups(graph));
+    act(() => view.result.current.groups.collapseAll());
+    expect(view.result.current.groups.collapsedMemberIds.has('plain')).toBe(true);
+
+    act(() => view.result.current.focusNode('plain'));
+
+    expect(view.result.current.groups.collapsedSourceIds).toEqual(new Set(['s3']));
+    expect(view.result.current.groups.collapsedMemberIds.has('plain')).toBe(false);
+    expect(onSelect).toHaveBeenCalledWith('plain', expect.anything());
+
+    // An unresolved node needs both: its document open, and its hub.
+    act(() => view.result.current.groups.collapseAll());
+    act(() => view.result.current.focusNode('s2-orphan'));
+    expect(view.result.current.groups.collapsedMemberIds.has('s2-orphan')).toBe(false);
+    expect(view.result.current.bucket.hiddenIds.has('s2-orphan')).toBe(false);
   });
 });

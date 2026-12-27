@@ -98,6 +98,8 @@ async def handle_build_graph_snapshot(
             this handler was handed. The engine is cached per path, so the
             extra adapter only costs a session.
             """
+            snapshots = GraphSnapshotRepository(engine)
+            seen_delete = snapshots.last_delete()
             build_adapter = SqliteAdapter(db_path=adapter.db_path)
             build_adapter.connect()
             try:
@@ -108,8 +110,7 @@ async def handle_build_graph_snapshot(
                 build_adapter.disconnect()
             if source_ids is not None:
                 return built, False
-            GraphSnapshotRepository(engine).upsert(built)
-            return built, True
+            return built, snapshots.upsert(built, seen_delete=seen_delete)
 
         # ``build()`` is six sequential whole-database aggregates and
         # ``upsert()`` a sync write; awaiting them inline pinned the Neuron

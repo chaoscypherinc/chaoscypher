@@ -30,6 +30,7 @@ import pytest
 
 from chaoscypher_core.constants import QUEUE_OPERATIONS
 from chaoscypher_core.queue.client import QueueClient
+from chaoscypher_core.testing.queue_fakes import serve_pipeline_hgetall
 
 
 # ---------------------------------------------------------------------------
@@ -40,13 +41,16 @@ from chaoscypher_core.queue.client import QueueClient
 def _bare_client() -> QueueClient:
     client = QueueClient.__new__(QueueClient)
     client.client = None
+    client._reconnect_wanted = False
+    client._connect_error = None
+    client._reconnect_task = None
     client._connected = True
     client._enabled = True
     client._max_pending_queue_depth = 10000
     client._operations_result_ttl = 7200
     client._llm_result_ttl = 3600
     client._failed_result_ttl = 14 * 86_400
-    client._cancel_ttl = 300
+    client._worker_timeouts = {}
     client._atomic_complete_sha = None
     client._guarded_status_write_sha = None
     client._guarded_delete_sha = None
@@ -109,6 +113,7 @@ def _make_client() -> tuple[QueueClient, MagicMock, list[dict[str, Any]]]:
     valkey.script_load = AsyncMock(return_value="sha-abc")
     valkey.evalsha = AsyncMock(return_value=b"__ok__")
 
+    serve_pipeline_hgetall(valkey)
     client.client = valkey
     return client, valkey, recorded
 

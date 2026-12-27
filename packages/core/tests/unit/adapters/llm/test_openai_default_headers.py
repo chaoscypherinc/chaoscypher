@@ -13,6 +13,7 @@ setting cannot inject a header line or replace ``Authorization``.
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -23,7 +24,8 @@ from structlog.testing import capture_logs
 from chaoscypher_core.adapters.llm.factory import ProviderFactory
 from chaoscypher_core.adapters.llm.summary import summary_llm_provider
 from chaoscypher_core.app_config import Settings, mask_settings_dict, strip_masked_values
-from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.app_config.manager import _deep_merge
+from chaoscypher_core.exceptions import ConfigError, ValidationError
 from chaoscypher_core.services.diagnostics.collector import bundle_settings
 from chaoscypher_core.settings import EngineSettings, LLMSettings
 
@@ -151,7 +153,7 @@ class TestLoading:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv(_ENV, f"X-Example-Token={_SECRET}")
-        with pytest.raises(ValidationError, match="not valid JSON") as exc:
+        with pytest.raises(ConfigError, match="not valid JSON") as exc:
             Settings.load_from_yaml(tmp_path / "settings.yaml")
         assert _SECRET not in str(exc.value)
 
@@ -202,6 +204,16 @@ class TestMasking:
         }
         strip_masked_values(update)
         assert update["llm"]["openai_default_headers"] == {"X-Example-New": "fresh"}
+
+    def test_an_empty_value_survives_mask_echo_and_save(self) -> None:
+        """The settings page sends the masked section back whole: an empty header must not block it."""
+        stored = Settings(llm=_llm({"X-Empty": "", "X-Example-Token": _SECRET})).model_dump()
+        echoed = strip_masked_values(mask_settings_dict(copy.deepcopy(stored)))
+        saved = Settings.model_validate(_deep_merge(stored, echoed))
+        assert saved.model_dump()["llm"]["openai_default_headers"] == {
+            "X-Empty": "",
+            "X-Example-Token": _SECRET,
+        }
 
 
 # ---------------------------------------------------------------------------

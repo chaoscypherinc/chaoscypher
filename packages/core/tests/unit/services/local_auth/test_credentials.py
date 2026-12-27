@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from chaoscypher_core.services.local_auth import credentials
 from chaoscypher_core.services.local_auth.credentials import CredentialsFile
 from chaoscypher_core.services.local_auth.errors import (
     CorruptCredentialsFile,
@@ -40,7 +41,7 @@ def test_initialize_creates_file_with_user(cred_path: Path) -> None:
     assert data["user"]["username"] == "admin"
     assert data["user"]["password_hash"].startswith("$2b$")
     assert data["api_keys"] == []
-    assert data["session_epoch"] == 1
+    assert data["session_epoch"] > 0
 
 
 def test_initialize_twice_raises_typed_auth_error(cred_path: Path) -> None:
@@ -80,6 +81,23 @@ def test_verify_password_wrong_username(cred_path: Path) -> None:
     creds = CredentialsFile(cred_path)
     creds.initialize("admin", "correct horse")
     assert creds.verify_password("not-admin", "correct horse") is False
+
+
+def test_a_wrong_username_costs_as_much_as_a_wrong_password(
+    cred_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A quick answer told a guesser that the username, not the password, was wrong."""
+    creds = CredentialsFile(cred_path)
+    creds.initialize("admin", "correct horse")
+    checked: list[str] = []
+
+    def _verify(password: str, _hash: str) -> bool:
+        checked.append(password)
+        return True
+
+    monkeypatch.setattr(credentials.bcrypt, "verify", _verify)
+    assert creds.verify_password("not-admin", "guess") is False
+    assert checked == ["guess"]
 
 
 def test_verify_password_before_init_raises(cred_path: Path) -> None:
@@ -132,9 +150,9 @@ def test_change_password_wrong_username_raises(cred_path: Path) -> None:
 def test_change_password_bumps_session_epoch(cred_path: Path) -> None:
     creds = CredentialsFile(cred_path)
     creds.initialize("admin", "pw")
-    assert creds.get_session_epoch() == 1
+    before = creds.get_session_epoch()
     creds.change_password("admin", "pw", "new-pw")
-    assert creds.get_session_epoch() == 2
+    assert creds.get_session_epoch() == before + 1
 
 
 def test_change_username_succeeds(cred_path: Path) -> None:
@@ -148,8 +166,9 @@ def test_change_username_succeeds(cred_path: Path) -> None:
 def test_change_username_bumps_session_epoch(cred_path: Path) -> None:
     creds = CredentialsFile(cred_path)
     creds.initialize("admin", "pw")
+    before = creds.get_session_epoch()
     creds.change_username("admin", "pw", "newname")
-    assert creds.get_session_epoch() == 2
+    assert creds.get_session_epoch() == before + 1
 
 
 def test_atomic_write_no_partial_file(cred_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

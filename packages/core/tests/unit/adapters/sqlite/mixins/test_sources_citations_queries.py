@@ -219,7 +219,7 @@ def test_get_citations_by_source_empty(adapter: SqliteAdapter) -> None:
 
 
 def test_get_source_stats_missing_source(adapter: SqliteAdapter) -> None:
-    stats = adapter.get_source_stats("nonexistent")
+    stats = adapter.get_source_stats("nonexistent", top_cited_entities_limit=10)
     assert stats["total_chunks"] == 0
     assert stats["total_citations"] == 0
     assert stats["entity_count"] == 0
@@ -296,7 +296,7 @@ def test_get_source_stats_full(adapter: SqliteAdapter) -> None:
             )
         )
 
-    stats = adapter.get_source_stats("src-1")
+    stats = adapter.get_source_stats("src-1", top_cited_entities_limit=10)
     assert stats["total_chunks"] == 3
     assert stats["committed_chunks"] == 1
     assert stats["staged_chunks"] == 1

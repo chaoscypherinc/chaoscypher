@@ -6,6 +6,7 @@
 import time
 
 import httpx
+import pytest
 
 
 def poll_source_status(
@@ -34,6 +35,7 @@ def poll_source_status(
 class TestSources:
     """Test source upload, indexing, listing, and deletion."""
 
+    @pytest.mark.requires_llm
     def test_upload_text_file(self, client: httpx.Client, sample_data_dir: str) -> None:
         """Uploading a text file returns 202 with source ID."""
         with open(f"{sample_data_dir}/sample.txt", "rb") as f:
@@ -45,6 +47,7 @@ class TestSources:
         assert resp.status_code == 202, f"Upload failed: {resp.text}"
         assert "id" in resp.json()
 
+    @pytest.mark.requires_llm
     def test_upload_and_poll_indexing(self, client: httpx.Client, sample_data_dir: str) -> None:
         """Uploaded file eventually reaches 'indexed' status."""
         with open(f"{sample_data_dir}/sample.txt", "rb") as f:
@@ -65,6 +68,7 @@ class TestSources:
         assert "data" in data
         assert "pagination" in data
 
+    @pytest.mark.requires_llm
     def test_get_source_detail(self, client: httpx.Client, sample_data_dir: str) -> None:
         """Get source by ID returns full metadata."""
         with open(f"{sample_data_dir}/sample.pdf", "rb") as f:
@@ -79,6 +83,7 @@ class TestSources:
         assert resp.status_code == 200
         assert resp.json()["id"] == source_id
 
+    @pytest.mark.requires_llm
     def test_delete_source(self, client: httpx.Client, sample_data_dir: str) -> None:
         """Deleting a source removes it."""
         with open(f"{sample_data_dir}/sample.txt", "rb") as f:

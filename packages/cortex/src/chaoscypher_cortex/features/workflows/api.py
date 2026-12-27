@@ -51,7 +51,7 @@ from chaoscypher_cortex.shared.api.errors import (
     resource_not_found_error,
     validation_error,
 )
-from chaoscypher_cortex.shared.api.models import TriggerSummaryResponse
+from chaoscypher_cortex.shared.api.models import TriggerResponse
 from chaoscypher_cortex.shared.api.responses import (
     AUTH_ERROR_RESPONSES,
     COMMON_ERROR_RESPONSES,
@@ -273,9 +273,9 @@ async def delete_workflow(
     workflow_service: Annotated[EngineWorkflowService, Depends(get_engine_workflow_service)],
     _: CurrentUsername,
 ) -> Response:
-    """Delete a workflow.
+    """Delete a workflow with its steps, run history and triggers.
 
-    Cannot delete system workflows.
+    A system workflow is refused with a 403.
 
     - Single-user mode: the local operator owns everything.
     """
@@ -646,7 +646,7 @@ async def reorder_workflow_steps(
 
 @router.get(
     "/{workflow_id}/triggers",
-    response_model=list[TriggerSummaryResponse],
+    response_model=list[TriggerResponse],
     responses={
         **COMMON_ERROR_RESPONSES,
         **AUTH_ERROR_RESPONSES,
@@ -662,7 +662,8 @@ async def list_workflow_triggers(
     """List all triggers for a specific workflow.
 
     Returns triggers that are configured to execute this workflow when their
-    event conditions are met.
+    event conditions are met, with their filters and workflow inputs: the
+    builder writes back what it read here.
 
     - Single-user mode: the local operator owns everything.
 

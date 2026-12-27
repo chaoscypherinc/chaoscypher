@@ -160,7 +160,7 @@ def test_restaging_a_page_rewrites_its_file_and_sends_it_back_to_pending(
     digest = hashlib.sha256(payload).hexdigest()
 
     sqlite_adapter.restage_site_page(
-        "p1", DB, payload=payload, content_hash=digest, title="Edited page"
+        "p1", DB, payload=payload, content_hash=digest, title="Edited page", suffix=".md"
     )
 
     source = sqlite_adapter.get_source("p1", DB)

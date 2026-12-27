@@ -52,7 +52,7 @@ def _make_valkey() -> MagicMock:
     valkey.hgetall = AsyncMock(return_value={})
     valkey.hincrby = AsyncMock(return_value=1)
     valkey.zadd = AsyncMock(return_value=1)
-    valkey.zpopmax = AsyncMock(return_value=[])
+    valkey.register_script = MagicMock(return_value=AsyncMock(return_value=None))
     # Pending-ZSET seq counter (queue FIFO tiebreaker, 2026-08-15) — QueueWorker
     # ._retry_task draws a fresh seq per retry re-add.
     valkey.incr = AsyncMock(side_effect=lambda _key, _c=count(1): next(_c))
@@ -216,9 +216,8 @@ async def test_poll_queue_done_callback_retrieves_task_exception(
     """
     import chaoscypher_core.queue.worker as worker_mod
 
-    worker, valkey = _make_worker()
-    valkey.zpopmax = AsyncMock(return_value=[(b"t-boom", 50.0)])
-    valkey.hget = AsyncMock(return_value=None)  # no retry_after
+    worker, _valkey = _make_worker()
+    worker._claim_script = AsyncMock(return_value=b"t-boom")
 
     logged: list[asyncio.Task[Any]] = []
     monkeypatch.setattr(worker_mod, "log_task_exception", logged.append)
@@ -345,6 +344,36 @@ async def test_process_task_cancelled_at_claim_skips_handler() -> None:
     assert status_writes == []
     # finally cleanup still ran: atomic complete + semaphore released.
     qc.complete_task_atomic.assert_awaited_once_with(QUEUE_OPERATIONS, "t-cancelled")
+    assert sem.locked() is False
+
+
+@pytest.mark.asyncio
+async def test_process_task_duplicate_leaves_the_running_tasks_entry() -> None:
+    """A second copy of a running task ends without touching that run's bookkeeping.
+
+    Removing the set entry and the heartbeat made the live run look dead, so
+    the reconciler queued it a third time.
+    """
+    handler = AsyncMock(return_value="should-not-run")
+    qc = MagicMock()
+    qc.set_heartbeat = AsyncMock(return_value=None)
+    qc.refresh_heartbeat = AsyncMock(return_value=None)
+    qc.complete_task_atomic = AsyncMock(return_value=None)
+    qc.guarded_status_write = AsyncMock(return_value="running")
+
+    worker, valkey = _make_worker(
+        handlers={QUEUE_OPERATIONS: {"test_op": handler}}, queue_client=qc
+    )
+    worker._heartbeat_refresh_interval_seconds = 60
+    valkey.hgetall = AsyncMock(return_value={**_task_hash(), b"status": b"running"})
+
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    assert await worker._process_task("t-twice", QUEUE_OPERATIONS, _config(), sem) is None
+
+    handler.assert_not_awaited()
+    qc.complete_task_atomic.assert_not_awaited()
+    valkey.srem.assert_not_called()
     assert sem.locked() is False
 
 
@@ -587,7 +616,7 @@ async def test_execute_handler_reraises_genuine_cancel_after_marking() -> None:
             valkey,
         )
     )
-    await started.wait()
+    await asyncio.wait_for(started.wait(), 5)
     exec_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await exec_task
@@ -670,9 +699,9 @@ async def test_process_task_retry_schedule_failure_is_contained() -> None:
 
 @pytest.mark.asyncio
 async def test_poll_queue_empty_pop_sleeps_and_exits() -> None:
-    """An empty ZPOPMAX releases the slot, sleeps, then the loop exits on _running."""
-    worker, valkey = _make_worker()
-    valkey.zpopmax = AsyncMock(return_value=[])
+    """A claim that finds nothing releases the slot, sleeps, then the loop exits on _running."""
+    worker, _valkey = _make_worker()
+    worker._claim_script = claim = AsyncMock(return_value=None)
 
     # Flip _running to False after the first sleep so the loop exits.
     original_sleep = asyncio.sleep
@@ -691,39 +720,7 @@ async def test_poll_queue_empty_pop_sleeps_and_exits() -> None:
     finally:
         worker_mod.asyncio.sleep = orig
 
-    valkey.zpopmax.assert_awaited()
-
-
-@pytest.mark.asyncio
-async def test_poll_queue_retry_after_not_elapsed_readds() -> None:
-    """A popped task whose retry_after is in the future is re-added and skipped."""
-    import time
-
-    worker, valkey = _make_worker()
-    valkey.zpopmax = AsyncMock(return_value=[(b"t-future", 50.0)])
-    # retry_after far in the future.
-    valkey.hget = AsyncMock(return_value=str(time.time() + 10_000).encode())
-
-    import chaoscypher_core.queue.worker as worker_mod
-
-    async def _sleep_then_stop(_secs: float) -> None:
-        worker._running = False
-
-    worker._running = True
-    orig = worker_mod.asyncio.sleep
-    worker_mod.asyncio.sleep = _sleep_then_stop
-    try:
-        await worker._poll_queue(QUEUE_OPERATIONS, _config())
-    finally:
-        worker_mod.asyncio.sleep = orig
-
-    # Task re-added to pending with its original score; not processed.
-    readd = [
-        c
-        for c in valkey.zadd.call_args_list
-        if c.args and c.args[0] == f"queue:{QUEUE_OPERATIONS}:pending"
-    ]
-    assert readd
+    claim.assert_awaited()
 
 
 @pytest.mark.asyncio
@@ -731,8 +728,7 @@ async def test_poll_queue_spawns_processing_task() -> None:
     """A ready popped task spawns a processing task and registers it as active."""
     handler = AsyncMock(return_value="ok")
     worker, valkey = _make_worker(handlers={QUEUE_OPERATIONS: {"test_op": handler}})
-    valkey.zpopmax = AsyncMock(return_value=[(b"t-ready", 50.0)])
-    valkey.hget = AsyncMock(return_value=None)  # no retry_after
+    worker._claim_script = AsyncMock(return_value=b"t-ready")
     valkey.hgetall = AsyncMock(return_value=_task_hash())
 
     import chaoscypher_core.queue.worker as worker_mod
@@ -766,9 +762,9 @@ async def test_poll_queue_spawns_processing_task() -> None:
 @pytest.mark.asyncio
 async def test_poll_queue_exception_branch_logs_and_delays() -> None:
     """An exception inside the poll body is logged and the loop pauses then exits."""
-    worker, valkey = _make_worker()
-    # zpopmax raises -> exception branch.
-    valkey.zpopmax = AsyncMock(side_effect=RuntimeError("valkey error"))
+    worker, _valkey = _make_worker()
+    # the claim raises -> exception branch.
+    worker._claim_script = claim = AsyncMock(side_effect=RuntimeError("valkey error"))
 
     import chaoscypher_core.queue.worker as worker_mod
 
@@ -783,7 +779,7 @@ async def test_poll_queue_exception_branch_logs_and_delays() -> None:
     finally:
         worker_mod.asyncio.sleep = orig
 
-    valkey.zpopmax.assert_awaited()
+    claim.assert_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -874,9 +870,10 @@ async def test_run_starts_and_stops_cleanly(monkeypatch: pytest.MonkeyPatch) -> 
 
     await worker.run()
 
-    # Health/running keys deleted on shutdown.
-    valkey.delete.assert_any_await(f"queue:{QUEUE_OPERATIONS}:health")
-    valkey.delete.assert_any_await(f"queue:{QUEUE_OPERATIONS}:running")
+    # Only the health key goes on shutdown; the reconciler needs the running set.
+    assert [c.args for c in valkey.delete.await_args_list] == [
+        (f"queue:{QUEUE_OPERATIONS}:health",)
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -92,13 +92,13 @@ def _gated_app() -> FastAPI:
 def upgrade_ready(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
     """Stub the tier-2 upgrade state the gate reads; flip ``ready`` per test."""
     from chaoscypher_core.database import engine
-    from chaoscypher_core.database.migrations import state as state_module
+    from chaoscypher_core.database.migrations import gate
 
     flag = {"ready": False}
     monkeypatch.setattr(engine, "get_db_path", lambda name: f"/unused/{name}/app.db")
     monkeypatch.setattr(
-        state_module,
-        "get_upgrade_state",
+        gate,
+        "serving_state",
         lambda db_path: SimpleNamespace(
             ready=flag["ready"], message="Upgrade pending", blocked_on="0006_tier2"
         ),

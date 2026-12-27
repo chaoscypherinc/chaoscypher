@@ -23,14 +23,14 @@ import sys
 from typing import Any
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.tree import Tree
 
 from chaoscypher_cli import engine_config
-from chaoscypher_cli.utils.console import print_caught_error
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.group()
@@ -41,8 +41,10 @@ def config() -> None:
     <data_dir>/settings.yaml
 
     The location follows CHAOSCYPHER_DATA_DIR (default: the platform user
-    data directory). Individual values can also be overridden at runtime via
-    CHAOSCYPHER_* environment variables, which take precedence over the file.
+    data directory). An environment variable named CHAOSCYPHER_SECTION__KEY,
+    such as CHAOSCYPHER_LLM__CHAT_PROVIDER, takes precedence over the file.
+    CHAOSCYPHER_LLM_PROVIDER and the providers' own variables, such as
+    OPENAI_API_KEY, only apply when the file does not set the value.
 
     The active database is managed separately — use
     `chaoscypher db switch <name>` to change it.
@@ -64,7 +66,7 @@ def _masked_settings_dict() -> dict[str, Any]:
 def _settings_file_footer() -> None:
     """Print the settings.yaml location + exists/defaults status."""
     settings_path = engine_config.settings_yaml_path()
-    console.print(f"\n[dim]Config file: {settings_path}[/dim]")
+    console.print(f"\n[dim]Config file: {escape(str(settings_path))}[/dim]")
     if settings_path.exists():
         console.print("[dim]Status: exists[/dim]")
     else:
@@ -159,16 +161,18 @@ def get_value(key: str) -> None:
         chaoscypher config get llm.chat_provider
         chaoscypher config get paths.data_dir
     """
+    from chaoscypher_core.app_config import is_secret_path
+
     try:
         value = _get_nested_value(_masked_settings_dict(), key)
 
         if value is None:
             # Distinguish "unset secret" from "unknown key": a masked secret
             # path resolves to None too, but those keys are real fields.
-            if _is_known_secret_path(key):
+            if is_secret_path(key):
                 console.print("not set")
                 return
-            console.print(f"[red]Key not found:[/red] {key}")
+            console.print(f"[red]Key not found:[/red] {escape(key)}")
             sys.exit(1)
 
         if isinstance(value, (dict, list)):
@@ -211,26 +215,37 @@ def set_value(key: str, value: str) -> None:
             "(which validates the database exists)."
         )
 
-    from pydantic import ValidationError
+    from chaoscypher_core.app_config import (
+        get_config_manager,
+        is_secret_path,
+        without_retired_keys,
+    )
+    from chaoscypher_core.exceptions import ChaosCypherException
 
-    from chaoscypher_core.app_config import get_config_manager
-    from chaoscypher_core.exceptions import ConfigError
-
-    parsed = _parse_value(value, list_typed=_is_list_typed_field(key))
+    # A secret is text whatever it looks like: a digits-only password is no number.
+    parsed = (
+        value if is_secret_path(key) else _parse_value(value, list_typed=_is_list_typed_field(key))
+    )
     nested: dict[str, Any] = {}
     _set_nested_value(nested, key, parsed)
 
+    # The manager leaves a retired key out without an error; here it is what was asked for.
+    _, retired = without_retired_keys(nested)
+    if retired:
+        message = f"No longer a setting: {', '.join(retired)}. Nothing was saved."
+        raise click.ClickException(message)
+
     try:
         get_config_manager().update_settings(nested)
-    except (ValidationError, ConfigError) as exc:
+    except ChaosCypherException as exc:
         message = f"Invalid setting '{key}':\n{exc}"
         raise click.ClickException(message) from exc
 
     # Never echo a secret back to the terminal/scrollback/CI logs — `config get`
     # masks these same paths, so the write path must not defeat that masking.
-    shown = "configured" if _is_known_secret_path(key) else parsed
-    console.print(f"[green]Set {key} = {shown}[/green]")
-    console.print(f"[dim]Saved to: {engine_config.settings_yaml_path()}[/dim]")
+    shown = "configured" if is_secret_path(key) else parsed
+    console.print(f"[green]Set {escape(key)} = {escape(str(shown))}[/green]")
+    console.print(f"[dim]Saved to: {escape(str(engine_config.settings_yaml_path()))}[/dim]")
 
 
 @config.command("edit")
@@ -246,6 +261,7 @@ def edit_config() -> None:
         chaoscypher config edit
     """
     from chaoscypher_core.app_config import get_config_manager
+    from chaoscypher_core.app_config.stop_window import stop_window_warnings
 
     settings_path = engine_config.settings_yaml_path()
 
@@ -256,13 +272,13 @@ def edit_config() -> None:
         manager = get_config_manager()
         if not settings_path.exists():
             manager.load_settings()
-            console.print(f"[green]Created config file:[/green] {settings_path}")
+            console.print(f"[green]Created config file:[/green] {escape(str(settings_path))}")
 
         editor = os.environ.get("EDITOR", os.environ.get("VISUAL"))
         if not editor:
             editor = "notepad" if sys.platform == "win32" else "nano"
 
-        console.print(f"[dim]Opening {settings_path} with {editor}...[/dim]")
+        console.print(f"[dim]Opening {escape(str(settings_path))} with {escape(editor)}...[/dim]")
         subprocess.run([editor, str(settings_path)], check=True)
 
     except subprocess.CalledProcessError:
@@ -275,11 +291,13 @@ def edit_config() -> None:
     # Surface parse/validation errors introduced by the edit right away.
     try:
         manager.invalidate_cache()
-        manager.load_settings()
+        stop_warnings = stop_window_warnings(manager.load_settings().shutdown)
     except Exception as e:
         print_caught_error(e, label="Saved, but the file no longer parses", console=console)
         sys.exit(1)
 
+    for warning in stop_warnings:
+        console.print(f"[yellow]Warning:[/yellow] {escape(str(warning))}")
     console.print("[green]Configuration saved.[/green]")
 
 
@@ -305,7 +323,8 @@ def show_path() -> None:
 def reset_config(force: bool) -> None:
     """Reset configuration to defaults.
 
-    Removes operator overrides from settings.yaml, restoring code defaults.
+    Removes operator overrides from settings.yaml, restoring code defaults. Who can
+    reach the installation (chaoscypher network-access) stays as it is.
 
     Example:
         chaoscypher config reset
@@ -316,7 +335,7 @@ def reset_config(force: bool) -> None:
     if not force:
         from rich.prompt import Confirm
 
-        if not Confirm.ask(f"Reset {settings_path} to defaults?", default=False):
+        if not Confirm.ask(f"Reset {escape(str(settings_path))} to defaults?", default=False):
             console.print("[yellow]Cancelled.[/yellow]")
             return
 
@@ -332,19 +351,12 @@ def reset_config(force: bool) -> None:
         sys.exit(1)
 
     console.print("[green]Configuration reset to defaults.[/green]")
-    console.print(f"[dim]Settings file: {settings_path}[/dim]")
+    console.print(f"[dim]Settings file: {escape(str(settings_path))}[/dim]")
 
 
 # =============================================================================
 # Helper Functions
 # =============================================================================
-
-
-def _is_known_secret_path(key: str) -> bool:
-    """True if ``key`` is a masked secret field path (resolves to None when unset)."""
-    from chaoscypher_core.app_config import _SECRET_FIELD_PATHS
-
-    return key in _SECRET_FIELD_PATHS
 
 
 def _get_nested_value(data: dict[str, Any], key: str) -> Any:

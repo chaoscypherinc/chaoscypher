@@ -129,15 +129,20 @@ The recommended install path is the all-in-one image published to the GitHub
 Container Registry:
 
 ```bash
-docker run -d --name chaoscypher \
-  -p 80:80 \
-  -p 443:443 \
+docker run -d --name chaoscypher --stop-timeout 60 \
+  -p 127.0.0.1:80:80 \
+  -p 127.0.0.1:443:443 \
+  -e CHAOSCYPHER_PUBLISHED_ON=127.0.0.1 \
   -v chaoscypher-data:/data \
   --add-host=host.docker.internal:host-gateway \
   ghcr.io/chaoscypherinc/chaoscypher:latest
 
 # Then open http://localhost  (443 is published so HTTPS works if you enable TLS)
 ```
+
+Only this computer can reach it. To use it from other computers on your home network, leave out
+`127.0.0.1:` twice and the `-e` line, and tick the box in the setup; see
+[Who can reach it](https://chaoscypher.com/docs/getting-started/installation#who-can-reach-it).
 
 Prefer Compose? Save this as `docker-compose.yml` and run `docker compose up -d`:
 
@@ -148,8 +153,11 @@ services:
     image: ghcr.io/chaoscypherinc/chaoscypher:latest
     container_name: chaoscypher
     ports:
-      - "80:80"
-      - "443:443"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    environment:
+      # Tells the setup where the ports above are published
+      - CHAOSCYPHER_PUBLISHED_ON=127.0.0.1
     volumes:
       - chaoscypher-data:/data
     extra_hosts:
@@ -328,16 +336,17 @@ mapped to a specialized role:
                  │    Hexagonal    │
                  └────────┬────────┘
                           │
-           ┌──────────────┼──────────────┐
-  ┌────────▼────────┐    │    ┌────────▼────────┐
-  │ Neuron LLM      │    │    │ Neuron Ops      │
-  │ (1 concurrent)  │    │    │ (8 concurrent)  │
-  └─────────────────┘    │    └─────────────────┘
-                         │
-                ┌────────▼────────┐
-                │ Storage Adapters│
-                │ SQLite / Files  │
-                └─────────────────┘
+         ┌────────────────▼────────────────┐
+         │         Neuron (worker)         │
+         │  LLM queue: one at a time per   │
+         │    enabled Ollama instance      │
+         │  Operations queue: 8 at a time  │
+         └────────────────┬────────────────┘
+                          │
+                 ┌────────▼────────┐
+                 │ Storage Adapters│
+                 │ SQLite / Files  │
+                 └─────────────────┘
 ```
 
 - **🧠 Core** (`packages/core/`) — framework-agnostic business logic (hexagonal architecture)

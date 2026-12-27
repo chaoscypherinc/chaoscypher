@@ -9,7 +9,7 @@
  */
 
 import { useState, useCallback } from 'react';
-import type { FieldSchema, DataPort } from '../types';
+import type { FieldSchema, DataPort, WorkflowStepNodeData } from '../types';
 import { parseToolInputSchema, parseToolOutputSchema, fieldsToDataPorts } from '../utils/schemaParser';
 import { toolsApi } from '../../../services/api/tools';
 import { logger } from '../../../utils/logger';
@@ -45,6 +45,15 @@ interface UseToolSchemasResult {
 }
 
 /**
+ * The system tool a step runs, or null when it has no system tool schema to
+ * look up: a `workflow` step's toolId is a workflow id and a `user_tool` step's
+ * is a user tool id, and the system tool endpoint answers 404 for both.
+ */
+export function systemToolIdOf(data: WorkflowStepNodeData): string | null {
+  return data.toolType === 'system_tool' && data.toolId ? data.toolId : null;
+}
+
+/**
  * Hook for managing tool schema loading and caching
  */
 export function useToolSchemas(): UseToolSchemasResult {
@@ -52,6 +61,9 @@ export function useToolSchemas(): UseToolSchemasResult {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadingTools, setLoadingTools] = useState<Set<string>>(new Set());
+  // Tools whose lookup failed. The getters run during render and change identity
+  // when a lookup ends, so asking again after a failure would never stop.
+  const [failedTools, setFailedTools] = useState<Set<string>>(new Set());
 
   /**
    * Fetch and cache schema for a single tool
@@ -93,6 +105,7 @@ export function useToolSchemas(): UseToolSchemasResult {
       }));
     } catch (err) {
       logger.error(`Failed to fetch schema for tool ${toolId}:`, err);
+      setFailedTools((prev) => new Set(prev).add(toolId));
       setError(err instanceof Error ? err.message : 'Failed to fetch tool schema');
     } finally {
       setLoadingTools((prev) => {
@@ -104,6 +117,14 @@ export function useToolSchemas(): UseToolSchemasResult {
     }
   }, [cache, loadingTools]);
 
+  /** Background fetch for the getters: once per tool, unless `refreshTool` asks again. */
+  const requestToolSchema = useCallback(
+    (toolId: string): void => {
+      if (!failedTools.has(toolId)) void fetchToolSchema(toolId);
+    },
+    [failedTools, fetchToolSchema]
+  );
+
   /**
    * Get input schema for a tool (triggers fetch if needed)
    */
@@ -111,12 +132,12 @@ export function useToolSchemas(): UseToolSchemasResult {
     (toolId: string): FieldSchema[] => {
       if (!cache[toolId]) {
         // Trigger fetch in background
-        fetchToolSchema(toolId);
+        requestToolSchema(toolId);
         return [];
       }
       return cache[toolId].inputSchema;
     },
-    [cache, fetchToolSchema]
+    [cache, requestToolSchema]
   );
 
   /**
@@ -126,12 +147,12 @@ export function useToolSchemas(): UseToolSchemasResult {
     (toolId: string): FieldSchema[] => {
       if (!cache[toolId]) {
         // Trigger fetch in background
-        fetchToolSchema(toolId);
+        requestToolSchema(toolId);
         return [];
       }
       return cache[toolId].outputSchema;
     },
-    [cache, fetchToolSchema]
+    [cache, requestToolSchema]
   );
 
   /**
@@ -162,7 +183,7 @@ export function useToolSchemas(): UseToolSchemasResult {
   const getRawSchema = useCallback(
     (toolId: string): { input: Record<string, unknown>; output: Record<string, unknown> } | null => {
       if (!cache[toolId]) {
-        fetchToolSchema(toolId);
+        requestToolSchema(toolId);
         return null;
       }
       return {
@@ -170,7 +191,7 @@ export function useToolSchemas(): UseToolSchemasResult {
         output: cache[toolId].rawOutputSchema,
       };
     },
-    [cache, fetchToolSchema]
+    [cache, requestToolSchema]
   );
 
   /**

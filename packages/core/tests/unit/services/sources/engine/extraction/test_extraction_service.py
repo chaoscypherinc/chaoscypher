@@ -29,6 +29,7 @@ from chaoscypher_core.settings import EngineSettings
 def _fake_settings() -> SimpleNamespace:
     """Build minimal settings for the service."""
     return SimpleNamespace(
+        current_database="default",
         source_processing=SimpleNamespace(
             entity_max_description_length=4000,
             entity_deduplication_mode="exact",

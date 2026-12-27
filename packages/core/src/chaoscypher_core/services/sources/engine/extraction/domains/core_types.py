@@ -11,7 +11,8 @@ migrated in place, 2026-10-08) all read these.
 * :data:`CORE_TYPES` — the eight entity types of the floor (``generic.jsonld``).
   Every node's ``entity_type`` is one of them; anything more specific is a
   subtype, carried as ``properties.entity_subtype``.
-* :data:`CORE_LABELS` — the floor's relationship vocabulary. A pack adds labels
+* :data:`CORE_EDGES` — the floor's relationship templates, and :data:`CORE_LABELS`,
+  their names: the floor's relationship vocabulary. A pack adds labels
   the core lacks and never re-declares one of these; ``related_to`` is the
   fallback and is never removed.
 * :data:`FLOOR_LIMITS` — the floor's extraction limits. A pack may raise one,
@@ -27,6 +28,7 @@ migrated in place, 2026-10-08) all read these.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Final
 
 from chaoscypher_core.exceptions import OperationError
@@ -37,22 +39,149 @@ CORE_TYPES: Final[tuple[str, ...]] = (
 )  # fmt: skip
 """The floor's entity types, in the order the floor plugin declares them."""
 
-CORE_LABELS: Final[frozenset[str]] = frozenset({
+_P, _O, _L, _E, _W, _C, _J, _G = CORE_TYPES
+_ALL = list(CORE_TYPES)
+_AGENTS = [_P, _O, _G]
+
+
+@dataclass(frozen=True)
+class CoreEdge:
+    """One core label's floor template: what it states and between which core types."""
+
+    description: str
+    source_types: list[str] = field(default_factory=list)
+    target_types: list[str] = field(default_factory=list)
+    symmetric: bool = False
+    inverse: str | None = None
+    icon: str = "Link"
+    color: str = "#cc7e32"
+    quality_score: int = 20
+    reason: str | None = None
+    """``two_endpoints_only_reason`` when the label is not stated by the universal vocabulary."""
+
+
+# The floor's edge templates (descriptions taken from the plugins that defined the label,
+# generalised over the core types). One source: the converter writes generic.jsonld's
+# edge templates from this table and the conformance test pins the file to it.
+CORE_EDGES: Final[Mapping[str, CoreEdge]] = {
     # family and personal
-    "parent_of", "child_of", "sibling_of", "spouse_of", "related_to", "friend_of", "rival_of",
-    "mentor_of", "student_of",
+    "parent_of": CoreEdge("Person is the parent of another person", [_P], [_P],
+                          inverse="child_of", icon="FamilyRestroom", color="#3281cc", quality_score=25),
+    "child_of": CoreEdge("Person is the child of another person", [_P], [_P],
+                         inverse="parent_of", icon="FamilyRestroom", color="#3281cc", quality_score=25),
+    "sibling_of": CoreEdge("Person is the brother or sister of another person", [_P], [_P],
+                           symmetric=True, icon="People", color="#3281cc", quality_score=25),
+    "spouse_of": CoreEdge("Person is married to another person", [_P], [_P],
+                          symmetric=True, icon="Favorite", color="#3295cc", quality_score=25),
+    # every core type on both ends, declared: strict edge constraints drop a label with none
+    "related_to": CoreEdge("Generic relationship when no specific type applies", _ALL, _ALL,
+                           symmetric=True, icon="Link", color="#cc7e32", quality_score=5),
+    "friend_of": CoreEdge("Person is a friend of another person", [_P], [_P],
+                          symmetric=True, icon="Handshake", color="#32cc8a"),
+    "rival_of": CoreEdge("Person, organization or group is a rival, enemy or competitor of another",
+                         _AGENTS, _AGENTS, symmetric=True, icon="CompareArrows", color="#32ccb2"),
+    "mentor_of": CoreEdge("Person teaches, mentors or guides another person", [_P], [_P],
+                          inverse="student_of", icon="School", color="#53cc32"),
+    "student_of": CoreEdge("Person is a student, pupil, apprentice or disciple of another person",
+                           [_P], [_P], inverse="mentor_of", icon="School", color="#3282cc",
+                           quality_score=25),
     # membership and work
-    "member_of", "leader_of", "employee_of", "founder_of", "owner_of", "part_of",
+    "member_of": CoreEdge("Person, organization or group is a member of an organization or group "
+                          "(a family, household, party, regiment, alliance)", _AGENTS, [_O, _G],
+                          icon="Groups", color="#cc7d32"),
+    "leader_of": CoreEdge("Person leads, heads or rules an organization, group or place",
+                          [_P], [_O, _G, _L], icon="Star", color="#3632cc", quality_score=25),
+    "employee_of": CoreEdge("Person works at or for an organization", [_P], [_O],
+                            icon="Work", color="#32cc43", quality_score=25),
+    "founder_of": CoreEdge("Person, organization or group founded or established an organization, "
+                           "group, place or work", _AGENTS, [_O, _G, _L, _W],
+                           icon="AccountBalance", color="#9b32cc", quality_score=25),
+    "owner_of": CoreEdge("Person, organization or group owns or possesses an object, work, place "
+                         "or organization", _AGENTS, [_J, _W, _L, _O],
+                         icon="Inventory2", color="#ccb932", quality_score=25),
+    "part_of": CoreEdge("Entity is a component or subdivision of another", _ALL, _ALL,
+                        icon="AccountTree", color="#32cc89", quality_score=15),
     # place and time
-    "located_in", "born_in", "died_in", "travelled_to", "occurred_at", "occurred_during",
-    "preceded_by", "followed_by",
+    "located_in": CoreEdge("Entity is located, based, situated, or geographically anchored in a "
+                           "place", _ALL, [_L], icon="Place", color="#32cc66", quality_score=15),
+    "born_in": CoreEdge("Person was born in a place or during a period", [_P], [_L, _E],
+                        icon="Place", color="#32cc55", quality_score=15),
+    "died_in": CoreEdge("Person died in a place or during a period", [_P], [_L, _E],
+                        icon="Place", color="#cc3255", quality_score=15),
+    "travelled_to": CoreEdge("Person, organization or group travelled, journeyed or went to a place",
+                             _AGENTS, [_L], icon="Explore", color="#32a4cc", quality_score=15),
+    "occurred_at": CoreEdge("Event occurred, took place, or unfolded at a location", [_E], [_L],
+                            icon="Place", color="#cc3732", quality_score=15),
+    "occurred_during": CoreEdge("Entity occurred, existed, or unfolded during an event or period",
+                                _ALL, [_E], icon="CalendarMonth", color="#cc5a32",
+                                quality_score=15),
+    "preceded_by": CoreEdge("Entity came after another (the target came first): an event, a work, "
+                            "an office holder", [_P, _O, _G, _E, _W, _C], [_P, _O, _G, _E, _W, _C],
+                            inverse="followed_by", icon="Timeline", color="#b832cc",
+                            quality_score=15),
+    "followed_by": CoreEdge("Entity came before another (the target came next): an event, a work, "
+                            "an office holder", [_P, _O, _G, _E, _W, _C], [_P, _O, _G, _E, _W, _C],
+                            inverse="preceded_by", icon="Timeline", color="#b832cc",
+                            quality_score=15),
     # participation and action
-    "participates_in", "hosts", "attends", "commands", "serves", "allied_with",
-    "opposes", "interacts_with", "influences",
+    "participates_in": CoreEdge("Person, organization or group takes part in an event, battle or "
+                                "ceremony", _AGENTS, [_E], icon="EmojiEvents", color="#cc9132",
+                                quality_score=25),
+    "hosts": CoreEdge("Person, organization, group or place hosts an event (a reception, ball, "
+                      "dinner, meeting or conference)", [_P, _O, _G, _L], [_E],
+                      icon="Celebration", color="#41d67d"),
+    "attends": CoreEdge("Person or group attends an event or an institution", [_P, _G], [_E, _O],
+                        icon="Event", color="#41a6d6"),
+    "commands": CoreEdge("Person or organization gives military or authority orders to a person, "
+                         "unit or group", [_P, _O], [_P, _O, _G], icon="MilitaryTech",
+                         color="#32cc8a"),
+    "serves": CoreEdge("Person, organization or group serves, attends, or works for a person, "
+                       "household, organization or place", _AGENTS, [*_AGENTS, _L], icon="Work",
+                       color="#cc7d32", quality_score=25,
+                       reason=("Replayed on the v3 corpus (audit wave 6) the role words as evidence "
+                               "(valet, steward, footman) add two false edges: a servant named "
+                               "beside someone he does not serve.")),
+    "allied_with": CoreEdge("Person, organization, group or state is allied with another",
+                            [*_AGENTS, _L], [*_AGENTS, _L], symmetric=True, icon="Handshake",
+                            color="#61cc32", quality_score=25),
+    "opposes": CoreEdge("Person, organization or group opposes another, or a policy, idea, law or "
+                        "event", [*_AGENTS, _L], [*_AGENTS, _L, _C, _W, _E], icon="ThumbDown",
+                        color="#8932cc", quality_score=25),
+    "interacts_with": CoreEdge("Entity meets, talks to, deals with or acts on another (use a "
+                               "specific label when one fits)", _ALL, _ALL, symmetric=True,
+                               icon="SyncAlt", color="#bf32cc", quality_score=15),
+    "influences": CoreEdge("Entity influences, affects, or impacts another", _ALL, _ALL,
+                           icon="AutoAwesome", color="#32c7cc", quality_score=25),
     # works and ideas
-    "author_of", "created_by", "about", "references", "mentions", "describes", "belongs_to",
-    "instance_of", "associated_with",
-})  # fmt: skip
+    "author_of": CoreEdge("Person, organization or group wrote, composed or made a work", _AGENTS,
+                          [_W], inverse="created_by", icon="Create", color="#32ccc6",
+                          quality_score=25),
+    "created_by": CoreEdge("Work, object, idea, event or organization was created, authored, "
+                           "founded, or produced by a person, organization or group",
+                           [_W, _J, _C, _E, _O], _AGENTS, inverse="author_of", icon="Create",
+                           color="#32ccad", quality_score=25),
+    "about": CoreEdge("Work is about, or has as its subject, an entity", [_W], _ALL,
+                      icon="Article", color="#3270cc", quality_score=15),
+    "references": CoreEdge("Work or person cites, alludes to, or invokes another entity, work or "
+                           "idea", [_W, _P, _O], _ALL, icon="Link", color="#cacc32",
+                           quality_score=15),
+    "mentions": CoreEdge("Work or document mentions or refers to an entity in passing", [_W], _ALL,
+                         icon="Article", color="#325dcc", quality_score=15),
+    "describes": CoreEdge("Work, person or organization describes or depicts an entity",
+                          [_W, _P, _O], _ALL, icon="Description", color="#3248cc",
+                          quality_score=15),
+    "belongs_to": CoreEdge("Entity belongs to, falls under or is classed in a group, organization, "
+                           "category or topic", _ALL, [_O, _G, _C], icon="Category",
+                           color="#3280cc", quality_score=15),
+    "instance_of": CoreEdge("Entity is an instance, example, exemplar, or member of a category, "
+                            "type, concept, or topic", _ALL, [_C], icon="Category",
+                            color="#afcc32", quality_score=15),
+    "associated_with": CoreEdge("Entity is associated or connected with another (use a specific "
+                                "label when one fits)", _ALL, _ALL, symmetric=True,
+                                icon="People", color="#32cc5b", quality_score=15),
+}  # fmt: skip
+
+CORE_LABELS: Final[frozenset[str]] = frozenset(CORE_EDGES)
 """The floor's relationship labels (canonical form, ``canonical_edge_label``)."""
 
 FLOOR_NAME: Final[str] = "generic"
@@ -448,7 +577,7 @@ def split_qualified_type(written: str | None) -> tuple[str, str] | None:
     left, separator, right = (written or "").partition(SUBTYPE_SEPARATOR)
     if not separator:
         return None
-    core = _CORE_BY_LOWER.get(_key(left))
+    core = _CORE_BY_LOWER.get(name_key(left))
     subtype = subtype_key(right)
     if core is None or not subtype:
         return None
@@ -463,7 +592,7 @@ def _row(key: str, core: str) -> tuple[str, str | None]:
     return core, subtype_key(name)
 
 
-def _key(name: str) -> str:
+def name_key(name: str) -> str:
     """A name as the table keys it: lowercase, ``_`` read as a space (``military_unit``), spaces collapsed."""
     return " ".join(name.replace("_", " ").strip().lower().split())
 
@@ -483,12 +612,12 @@ def core_type_of(name: str, pack: str | Sequence[str] | None = None) -> tuple[st
     rather than guessed: the type rescue decides what to do with a type the
     table does not know.
     """
-    key = _key(name)
+    key = name_key(name)
     if key in _CORE_BY_LOWER:
         return _CORE_BY_LOWER[key], None
     packs = (pack,) if isinstance(pack, str) else tuple(pack or ())
     for each in packs:
-        qualified = _SUBTYPE_OF.get(f"{_key(each)}:{key}")
+        qualified = _SUBTYPE_OF.get(f"{name_key(each)}:{key}")
         if qualified is not None:
             return qualified
     return _SUBTYPE_OF[key]
@@ -508,6 +637,7 @@ def mapping_table() -> CoreTypeMap:
 
 
 __all__ = [
+    "CORE_EDGES",
     "CORE_LABELS",
     "CORE_TYPES",
     "FALLBACK_LABEL",
@@ -516,10 +646,12 @@ __all__ = [
     "NOT_RESCUE_KEYWORDS",
     "PACK_ALIASES",
     "SUBTYPE_SEPARATOR",
+    "CoreEdge",
     "CoreTypeMap",
     "core_type_of",
     "is_core_type",
     "mapping_table",
+    "name_key",
     "qualified_type",
     "split_qualified_type",
     "subtype_key",

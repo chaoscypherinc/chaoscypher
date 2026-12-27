@@ -13,7 +13,7 @@ import { useQueryClient } from '@tanstack/react-query';
 
 import { settingsApi } from '../../services/api/settings';
 import { pageSaveUpdates } from '../../utils/settingsSections';
-import { dataApi } from '../../services/api/data';
+import { dataApi, type ExportOptions } from '../../services/api/data';
 import { databaseApi } from '../../services/api/databases';
 import { useSettings } from '../../contexts/useSettings';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog';
@@ -21,20 +21,11 @@ import { LLM_HEALTH_KEY } from '../../hooks/useLLMHealth';
 
 /** The prefix every settings query shares (`['settings']`, `['settings', 'cache']`, …). */
 const SETTINGS_QUERY_KEY = ['settings'] as const;
-import { getApiErrorMessage } from '../../utils/errors';
+import { getApiErrorCode, getApiErrorMessage } from '../../utils/errors';
+import { LOSE_ACCESS_MESSAGE, LOSE_ACCESS_TITLE } from '../../components/NetworkAccessNotes';
 import { logger } from '../../utils/logger';
 import { formatFileSize } from '../../utils/formatters';
 import type { Settings, DatabaseInfo } from '../../types';
-
-/** Export options for data export. */
-interface ExportOptions {
-  includeTemplates: boolean;
-  includeKnowledge: boolean;
-  includeLenses: boolean;
-  includeWorkflows: boolean;
-  includeSources: boolean;
-  includeEmbeddings: boolean;
-}
 
 /** Return type for the useSettingsActions hook. */
 interface UseSettingsActionsReturn {
@@ -102,7 +93,6 @@ export function useSettingsActions(): UseSettingsActionsReturn {
   const [exportOptions, setExportOptions] = useState<ExportOptions>({
     includeTemplates: true,
     includeKnowledge: true,
-    includeLenses: true,
     includeWorkflows: true,
     includeSources: true,
     includeEmbeddings: false,
@@ -156,7 +146,7 @@ export function useSettingsActions(): UseSettingsActionsReturn {
     loadSettings();
   }, [loadSettings]);
 
-  const handleSave = async () => {
+  const save = async (acceptLosingAccess: boolean) => {
     if (!settings) return;
 
     try {
@@ -165,7 +155,16 @@ export function useSettingsActions(): UseSettingsActionsReturn {
       // The self-saved sections (the Cache and GraphRAG accordions) are saved
       // by their own controls; sending this page's copy back would undo a
       // toggle made since the page loaded (SELF_SAVED_SECTIONS).
-      const response = await settingsApi.update(pageSaveUpdates(settings));
+      const response = await settingsApi.update(
+        pageSaveUpdates(settings),
+        acceptLosingAccess,
+      );
+
+      if (acceptLosingAccess) {
+        // From here on this browser is refused, so nothing can be read again.
+        showAlert('Settings Saved', 'This device cannot open Chaos Cypher any more.');
+        return;
+      }
 
       if (response.settings) {
         setSettings(response.settings as Settings);
@@ -192,6 +191,14 @@ export function useSettingsActions(): UseSettingsActionsReturn {
       await queryClient.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY });
       setTimeout(() => setSuccess(false), 3000);
     } catch (error) {
+      if (getApiErrorCode(error) === 'WOULD_LOSE_ACCESS') {
+        confirmDialog.open({
+          title: LOSE_ACCESS_TITLE,
+          message: LOSE_ACCESS_MESSAGE,
+          onConfirm: () => void save(true),
+        });
+        return;
+      }
       logger.error('Failed to save settings:', error);
       // Surface the backend's actionable message (unknown keys, range
       // violations) instead of a fixed string.
@@ -200,6 +207,8 @@ export function useSettingsActions(): UseSettingsActionsReturn {
       setSaving(false);
     }
   };
+
+  const handleSave = () => save(false);
 
   const handleReset = () => {
     confirmDialog.open({
@@ -240,7 +249,9 @@ export function useSettingsActions(): UseSettingsActionsReturn {
       setExporting(true);
       setImportError(null);
 
-      const blob = await dataApi.export(exportOptions);
+      const blob = await dataApi.export(exportOptions, undefined, (warnings) =>
+        showAlert('Export incomplete', warnings.join('\n\n')),
+      );
 
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');

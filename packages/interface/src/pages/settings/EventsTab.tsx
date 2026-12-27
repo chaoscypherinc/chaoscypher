@@ -19,6 +19,7 @@ import DeleteOutlineIcon from '@mui/icons-material/DeleteOutlined';
 import { useSystemEvents } from '../../hooks/useSystemEvents';
 import { ghostTableHeadCellSx, ghostTableRowSx } from '../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../theme/palette';
+import { parseServerTime } from '../../utils/formatters';
 
 /** Event type filter options. */
 const EVENT_FILTERS = [
@@ -48,7 +49,7 @@ const TYPE_COLORS: Record<string, string> = {
 
 /** Format a timestamp as time + relative hint (e.g., "14:32 (2m ago)"). */
 function formatEventTime(timestamp: string): string {
-  const date = new Date(timestamp);
+  const date = parseServerTime(timestamp);
   if (isNaN(date.getTime())) return timestamp;
 
   const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });

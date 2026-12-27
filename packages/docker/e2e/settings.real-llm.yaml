@@ -33,7 +33,7 @@ llm:
 embedding:
   provider: ollama
   model: nomic-embed-text:latest
-  api_base: http://host.docker.internal:11434
+  ollama_api_base: http://host.docker.internal:11434
   is_configured: true
 
 rate_limit:

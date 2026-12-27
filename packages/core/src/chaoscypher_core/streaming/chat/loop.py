@@ -15,7 +15,8 @@ leaked-tool-call/empty-answer recovery, the forced final answer, tool
 execution, event emission, and message buffering (``pending_messages``).
 
 The CALLER owns: chat status transitions, persistence of the buffered
-messages, done-event publication, spend recording, and queue/idempotency
+messages, done-event publication, the daily spend total (``spend_guard`` reads
+it before every call, ``spend_record`` adds each call to it), and queue/idempotency
 semantics. Buffered messages are only ever persisted by the caller on the
 success path — a run that raises leaves nothing behind, which is what makes
 a transient-error retry idempotent.
@@ -25,12 +26,22 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
+from chaoscypher_core.exceptions import LLMSpendCapExceededError, LLMSpendCheckError
+from chaoscypher_core.services.workflows.tools.engine.chunk_hydration import fence_untrusted
+from chaoscypher_core.streaming.chat.metering import MeteredProvider, SpendRecord
 from chaoscypher_core.streaming.chat.repetition import RepetitionGuard, trim_repeats
+from chaoscypher_core.utils.id import generate_tool_call_id
 from chaoscypher_core.utils.logging.app_config import get_logger
-from chaoscypher_core.utils.stream_errors import error_from_stream_chunk, stream_error_event
+from chaoscypher_core.utils.stream_errors import (
+    UNREADABLE_TOOL_CALL,
+    error_from_stream_chunk,
+    stream_error_event,
+)
+from chaoscypher_core.utils.text_patterns import CONTROL_CHAR_PATTERN
 
 
 if TYPE_CHECKING:
@@ -57,12 +68,17 @@ class ChatEventSink(Protocol):
 
 
 class ApprovalBroker(Protocol):
-    """Source of tool-approval decisions (cross-process for the worker)."""
+    """Source of tool-approval decisions (cross-process for the worker).
+
+    ``approval_id`` is made here for each question. The model server's call id
+    is not used: one that repeats its ids would let the answer to an old
+    question decide a new one.
+    """
 
     async def request(
         self,
         chat_id: str,
-        tool_call_id: str,
+        approval_id: str,
         tool_name: str,
         arguments: dict[str, Any],
         iteration: int,
@@ -70,7 +86,7 @@ class ApprovalBroker(Protocol):
         """Record that a decision is needed for this tool call."""
         ...
 
-    async def wait(self, chat_id: str, tool_call_id: str, timeout_s: float) -> str:
+    async def wait(self, chat_id: str, approval_id: str, timeout_s: float) -> str:
         """Block until a decision arrives.
 
         Returns 'approve' / 'reject' / 'timeout' (anything but 'approve'
@@ -89,14 +105,14 @@ class AutoApproveBroker:
     async def request(
         self,
         chat_id: str,
-        tool_call_id: str,
+        approval_id: str,
         tool_name: str,
         arguments: dict[str, Any],
         iteration: int,
     ) -> None:
         """No-op — nothing to record."""
 
-    async def wait(self, chat_id: str, tool_call_id: str, timeout_s: float) -> str:
+    async def wait(self, chat_id: str, approval_id: str, timeout_s: float) -> str:
         """Immediately approve."""
         return "approve"
 
@@ -104,10 +120,10 @@ class AutoApproveBroker:
 SpendGuard = Callable[[], Awaitable[None]]
 """Raises (e.g. LLMSpendCapExceededError) when the spend cap is reached.
 
-Invoked before the first LLM call. Exceptions propagate to the caller,
-which classifies them (permanent caps fail the chat without retry).
+Invoked before every LLM call. Before the first one an exception propagates to
+the caller, which classifies it (permanent caps fail the chat without retry);
+before a later one it ends the turn without an answer, with a line that says why.
 """
-
 
 CancelCheck = Callable[[], Awaitable[bool]]
 """Returns True when the user requested cancellation of the running turn.
@@ -168,6 +184,9 @@ class ChatLoopDeps:
     sink: ChatEventSink
     approval: ApprovalBroker = field(default_factory=AutoApproveBroker)
     spend_guard: SpendGuard | None = None
+    spend_record: SpendRecord | None = None
+    """Given each model call's tokens as the call ends, whatever ended it
+    (:class:`~chaoscypher_core.streaming.chat.metering.MeteredProvider`)."""
     cancel_check: CancelCheck | None = None
     tools: list[dict[str, Any]] | None = None
     decoding_attempt: int = 0
@@ -195,6 +214,27 @@ class ChatLoopResult:
 
 
 @dataclass
+class _Ending:
+    """What a turn that ends without an answer can still tell the person."""
+
+    reason: str | None = None
+    """The warning kind of the last answer that held nothing (``why_nothing_was_written``)."""
+    text: str = ""
+    """The last text the model wrote beside a tool call, unless it only told of the call."""
+
+    def keep(self, text: str) -> None:
+        """Remember ``text`` if it says something to the person."""
+        from chaoscypher_core.streaming.chat.tools import (
+            contains_leaked_tool_call,
+            is_intent_fragment,
+        )
+        from chaoscypher_core.streaming.chat.utils import strip_thinking_tags
+
+        if not (_no_answer(text) or is_intent_fragment(text) or contains_leaked_tool_call(text)):
+            self.text = strip_thinking_tags(text)
+
+
+@dataclass
 class _ToolLoopState:
     """Mutable state for the tool-calling iteration loop."""
 
@@ -203,6 +243,14 @@ class _ToolLoopState:
     all_thinking_parts: list[str] = field(default_factory=list)
     total_tool_calls: int = 0
     iteration: int = 0
+    calls_were_cut: bool = False
+    """Whether a round's calls were refused because the answer ended at its output limit.
+    It happens once a turn; nothing ran in that round, so the turn gets one more."""
+
+    def start_refused_round(self) -> None:
+        """Drop the text beside the calls: it often tells of a step that was not done."""
+        self.content = ""
+        self.calls_were_cut = True
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +433,7 @@ async def guarded_chat(
     tools: list[Any] | None = None,
     max_tokens: int | None = None,
     reasoning_as_content: bool = False,
+    may_retry: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[str, str | None, list[Any] | None, bool, dict[str, Any] | None]:
     """One streamed chat call under the repetition guard, with its retry policy.
 
@@ -406,7 +455,8 @@ async def guarded_chat(
     with thinking off) and the first attempt's loop as ``first_loop``
     (``phase``, ``reason``, ``thinking_chars``). ``max_tokens`` caps the
     output of both calls (the provider's ``num_predict``); None leaves the
-    provider's own cap.
+    provider's own cap. ``may_retry`` is asked before the second call (the
+    chat loop's spending limit); on False the first result stands.
     """
     extra: dict[str, Any] = {} if max_tokens is None else {"max_tokens": max_tokens}
     guard = repetition_guard(settings)
@@ -433,7 +483,7 @@ async def guarded_chat(
         thinking,
         enable_thinking=enable_thinking,
         reasoning_as_content=reasoning_as_content,
-    ):
+    ) and (may_retry is None or await may_retry()):
         assert done is not None  # _thinking_loop checked it
         logger.info(
             "chat_stream_loop_retry_without_thinking",
@@ -501,6 +551,10 @@ async def run_chat_tool_loop(
         regenerate_temperature=float(getattr(chat, "regenerate_temperature", 0.0) or 0.0),
         attempt=deps.decoding_attempt,
     )
+    if deps.spend_record is not None:
+        # Every call of the turn goes through this provider, so each one is on the
+        # day's total before the guard reads it for the next.
+        deps = replace(deps, provider=MeteredProvider(deps.provider, deps.spend_record))
     with decoding_override(decoding):
         result = await _run_turn(messages_for_llm, deps)
     result.decoding = decoding.record()
@@ -509,9 +563,14 @@ async def run_chat_tool_loop(
 
 async def _run_turn(messages_for_llm: list[dict[str, Any]], deps: ChatLoopDeps) -> ChatLoopResult:
     """The body of :func:`run_chat_tool_loop`, run under the turn's seed."""
-    from chaoscypher_core.streaming.chat.messages import detect_truncation_warnings
+    from chaoscypher_core.streaming.chat.messages import (
+        cut_in_a_tool_call,
+        detect_truncation_warnings,
+        why_nothing_was_written,
+    )
 
     result = ChatLoopResult()
+    asked_again = False
 
     # Enforce the daily spend cap before spending tokens on this turn.
     # Exceptions (permanent caps) propagate to the caller.
@@ -540,7 +599,37 @@ async def _run_turn(messages_for_llm: list[dict[str, Any]], deps: ChatLoopDeps) 
         settings=deps.settings,
         enable_thinking=deps.settings.llm.thinking_for_chat,
         tools=deps.tools,
+        may_retry=partial(_may_spend, deps, 0, result.warnings),
     )
+
+    if (
+        not stream_error
+        and not tool_calls
+        and _no_answer(content)
+        and _worth_asking_again(done_chunk, deps)
+    ):
+        if await _cancel_requested_mid_loop(deps, 0, result.warnings):
+            result.thinking = thinking
+            result.cancelled = True
+            return result
+        if await _may_spend(deps, 0, result.warnings):
+            asked_again = True
+            first_thinking = thinking
+            logger.info(
+                "chat_completion_empty_answer_retry",
+                chat_id=deps.chat_id,
+                finish_reason=(done_chunk or {}).get("finish_reason"),
+            )
+            content, thinking, tool_calls, stream_error, done_chunk = await guarded_chat(
+                deps.provider,
+                messages_for_llm,
+                sink=deps.sink,
+                chat_id=deps.chat_id,
+                settings=deps.settings,
+                enable_thinking=False,
+                tools=deps.tools,
+            )
+            thinking = thinking or first_thinking
 
     if stream_error:
         result.error_occurred = True
@@ -550,14 +639,20 @@ async def _run_turn(messages_for_llm: list[dict[str, Any]], deps: ChatLoopDeps) 
     # Detect silent truncation on the first call (output cut off by the token
     # budget, or prompt tokens pinned at the context window because the
     # provider dropped the head of the prompt) and tell the user.
-    result.warnings = detect_truncation_warnings(done_chunk or {}, deps.settings, deps.chat_id)
-    for warning in result.warnings:
+    truncated = detect_truncation_warnings(done_chunk or {}, deps.settings, deps.chat_id)
+    result.warnings.extend(truncated)
+    for warning in truncated:
         await deps.sink.emit("warning", dict(warning))
 
     result.content = content
     result.thinking = thinking
 
-    if tool_calls:
+    ending = _Ending(reason=why_nothing_was_written(done_chunk))
+    calls_cut = cut_in_a_tool_call(done_chunk)
+    asked_again = asked_again or bool((done_chunk or {}).get("loop_retried"))
+    if calls_cut and asked_again:
+        result.content = ""  # cut on the second ask too: ``_say_why_there_is_no_answer``
+    elif tool_calls:
         (
             result.content,
             result.thinking,
@@ -573,12 +668,99 @@ async def _run_turn(messages_for_llm: list[dict[str, Any]], deps: ChatLoopDeps) 
             pending_messages=result.pending_messages,
             warnings=result.warnings,
             tool_timings=result.tool_timings,
+            calls_cut=calls_cut,
+            asked_again=asked_again,
+            ending=ending,
         )
         if tool_loop_error:
             result.error_occurred = True
             result.error_stage = "tool_loop"
 
+    if not result.error_occurred and not result.cancelled:
+        await _say_why_there_is_no_answer(result, deps, ending)
     return result
+
+
+def _no_answer(content: str | None) -> bool:
+    """Whether the text holds nothing for the person: empty, or only the model's reasoning."""
+    from chaoscypher_core.streaming.chat.utils import strip_thinking_tags
+
+    text = content or ""
+    unclosed = reasoning_in_content(text) and "</think" not in text.lower()
+    return unclosed or not strip_thinking_tags(text).strip()
+
+
+def _worth_asking_again(done: dict[str, Any] | None, deps: ChatLoopDeps) -> bool:
+    """Whether a first call that wrote nothing may be asked once more, without thinking.
+
+    Only where that is another call: thinking was on, and the provider can turn
+    it off. Not after a loop (:func:`guarded_chat` has asked again already).
+    """
+    ended = done or {}
+    if ended.get("loop_retried") or ended.get("finish_reason") == "loop":
+        return False
+    return (
+        bool(deps.settings.llm.thinking_for_chat)
+        and getattr(deps.provider, "can_turn_thinking_off", False) is True
+    )
+
+
+async def _say_why_there_is_no_answer(
+    result: ChatLoopResult, deps: ChatLoopDeps, ending: _Ending
+) -> None:
+    """Give a turn that ended without an answer a line that says why, and what to do.
+
+    The spending limit stopped it, or the model wrote nothing. Without the line
+    the person reads only "no response" or a general apology. Text the model
+    wrote beside a tool call stays, with the line under it: it may be all there
+    is, and it is not the answer after the tools.
+    """
+    from chaoscypher_core.streaming.chat.messages import (
+        LIMIT_ANSWER_START,
+        NO_ANSWER_START,
+        TOOL_CALL_CUT,
+        UNCHECKED_ANSWER_START,
+        UNFINISHED_ANSWER_START,
+    )
+
+    if not _no_answer(result.content):
+        return
+    stopped = {w["kind"]: w["message"] for w in result.warnings}
+    steps = len(result.tool_timings)
+    ran = f"{steps} tool step{'' if steps == 1 else 's'} ran" if steps else "No tool step ran"
+    room = (
+        "Increase the model's context window or output token limit in Settings, start a new "
+        "chat, or ask a narrower question."
+    )
+    why, advice = {
+        TOOL_CALL_CUT: (
+            ": it ran out of room while writing a tool call, so that call did not run",
+            room,
+        ),
+        "output_truncated": (": it ran out of room first", room),
+        UNREADABLE_TOOL_CALL: (
+            ": it started a tool call that could not be read, most often because it ran out of room",
+            room,
+        ),
+    }.get(
+        ending.reason or "",
+        ("", "Ask in other words, or choose another chat model in Settings."),
+    )
+    if "spend_cap" in stopped:
+        line = (
+            f"{LIMIT_ANSWER_START}. {ran}. To go on, raise `llm.max_tokens_per_day` in the "
+            "settings, or wait for the next UTC day."
+        )
+    elif "spend_unchecked" in stopped:
+        line = f"{UNCHECKED_ANSWER_START}. {ran}. {stopped['spend_unchecked']}"
+    elif not ending.text:
+        line = f"{NO_ANSWER_START}{why}. {ran}. {advice}"
+    else:
+        line = f"{UNFINISHED_ANSWER_START}{why}. {ran}. {advice}"
+    if ending.text:
+        line = f"\n\n{line}"
+    result.content = f"{ending.text}{line}"
+    await deps.sink.emit("content", {"delta": line, "accumulated": result.content})
 
 
 async def _handle_tool_loop(
@@ -590,6 +772,9 @@ async def _handle_tool_loop(
     pending_messages: list[dict[str, Any]],
     warnings: list[dict[str, str]],
     tool_timings: list[dict[str, Any]] | None = None,
+    calls_cut: bool = False,
+    asked_again: bool = False,
+    ending: _Ending | None = None,
 ) -> tuple[str, str | None, int, bool, bool]:
     """Execute the iterative tool-calling loop.
 
@@ -610,6 +795,12 @@ async def _handle_tool_loop(
             also emitted as a ``warning`` event.
         tool_timings: Optional collector for per-tool durations
             (name/duration_ms/tool_call_id), surfaced via llm_debug.
+        calls_cut: Whether the first answer ended at its output limit: its calls
+            are refused, and the model is asked once to send them again.
+        asked_again: Whether the turn has already asked again for a missing
+            answer; then cut calls end the loop.
+        ending: Told why the last answer held nothing and what stood beside the
+            tool calls, for the line a turn without an answer gets.
 
     Returns:
         Tuple of (final_content, final_thinking, total_tool_calls,
@@ -617,16 +808,16 @@ async def _handle_tool_loop(
 
     """
     from chaoscypher_core.streaming.chat.messages import (
+        cut_in_a_tool_call,
         enforce_tool_loop_budget,
+        why_nothing_was_written,
     )
     from chaoscypher_core.streaming.chat.tools import (
         _extract_tool_defaults,
-        _filter_duplicate_tool_calls,
-        _retry_unfulfilled_intent,
     )
-    from chaoscypher_core.streaming.chat.utils import strip_thinking_tags
 
     chat_id = deps.chat_id
+    ending = ending or _Ending()
     state = _ToolLoopState(
         content=content,
         thinking=thinking,
@@ -642,8 +833,10 @@ async def _handle_tool_loop(
     # actually bind (2026-06-10 audit: they were fake before this).
     max_iterations, max_total_calls = _tool_limits(deps.settings)
 
-    while current_tool_calls and state.iteration < max_iterations:
+    while current_tool_calls and state.iteration < max_iterations + state.calls_were_cut:
         state.iteration += 1
+        if calls_cut:
+            state.start_refused_round()
         batch_size = len(current_tool_calls)
         state.total_tool_calls += batch_size
 
@@ -679,59 +872,24 @@ async def _handle_tool_loop(
             )
             break
 
-        # Skip calls already executed with identical arguments — local models
-        # spin on the same search ("search_nodes Natasha" x4 in the live
-        # repro), burning the iteration budget before ever answering.
-        filtered_calls, duplicate_calls = _filter_duplicate_tool_calls(
+        # One usable id per call, before anything names the call by it: the
+        # events, the history, the approval question and the stored result.
+        current_tool_calls = _with_unique_call_ids(current_tool_calls, messages_for_llm)
+
+        if await _run_round(
             current_tool_calls,
-            executed_signatures,
-            chat_id,
-            state.iteration,
+            state=state,
+            executed_signatures=executed_signatures,
             tool_defaults=tool_defaults,
-        )
-        if duplicate_calls:
-            await deps.sink.emit(
-                "cached_tool_calls",
-                {"tool_calls": duplicate_calls, "iteration": state.iteration},
-            )
-
-        if filtered_calls:
-            await deps.sink.emit(
-                "tool_calls",
-                {"tool_calls": filtered_calls, "iteration": state.iteration},
-            )
-
-            # Add assistant message with the executed tool calls to LLM context
-            clean_content = strip_thinking_tags(state.content)
-            messages_for_llm.append(
-                {
-                    "role": "assistant",
-                    "content": clean_content,
-                    "tool_calls": filtered_calls,
-                }
-            )
-
-            # Execute each tool in the batch, gating behind user approval
-            # when the configured policy demands it. Denied calls still get
-            # their signature tracked so the model cannot loop on them.
-            if await _run_tool_batch(
-                filtered_calls=filtered_calls,
-                iteration=state.iteration,
-                executed_signatures=executed_signatures,
-                tool_defaults=tool_defaults,
-                messages_for_llm=messages_for_llm,
-                pending_messages=pending_messages,
-                tool_timings=tool_timings,
-                warnings=warnings,
-                deps=deps,
-            ):
-                cancelled = True
-                break
-        else:
-            # Every call this round was a repeat — inject corrective guidance
-            # (with the node IDs already found) instead of re-executing, and
-            # let the follow-up call pick a different approach.
-            _inject_duplicate_guidance(messages_for_llm, duplicate_calls, chat_id, state.iteration)
+            messages_for_llm=messages_for_llm,
+            pending_messages=pending_messages,
+            tool_timings=tool_timings,
+            warnings=warnings,
+            deps=deps,
+            calls_cut=calls_cut,
+        ):
+            cancelled = True
+            break
 
         # Keep the grown prompt inside the context window before the next LLM
         # call — otherwise Ollama silently drops the HEAD of the prompt
@@ -741,10 +899,12 @@ async def _handle_tool_loop(
 
         # Re-check the spend cap before every follow-up call — a multi-hop
         # turn can cross the cap mid-loop. Unlike the first-call check
-        # (which fails the turn), a mid-loop cap ends the loop gracefully:
-        # the gathered tool results still produce an answer below.
+        # (which fails the turn), a mid-loop cap ends the loop gracefully. What
+        # the model wrote before its tool call is not an answer, so it goes and
+        # ``_run_turn`` says what happened instead.
         if await _spend_capped_mid_loop(deps, state.iteration, warnings):
             spend_capped = True
+            state.content = ""
             break
 
         # Step boundary: a user cancel lands here before the next LLM call.
@@ -752,21 +912,25 @@ async def _handle_tool_loop(
             cancelled = True
             break
 
-        # Follow-up LLM call to check for more tools or final response
-        followup_result = await deps.provider.chat(
-            messages=messages_for_llm,
-            tools=deps.tools,
-            stream=True,
-            enable_thinking=deps.settings.llm.thinking_for_tools,
-        )
-
+        # Follow-up LLM call to check for more tools or final response. After cut
+        # calls it goes without thinking, which leaves the most room for them.
+        asked_again = asked_again or calls_cut
         (
             followup_content,
             followup_thinking,
             next_tool_calls,
             followup_error,
             followup_done,
-        ) = await consume_llm_stream(followup_result, deps.sink, chat_id)
+        ) = await consume_llm_stream(
+            await deps.provider.chat(
+                messages=messages_for_llm,
+                tools=deps.tools,
+                stream=True,
+                enable_thinking=deps.settings.llm.thinking_for_tools and not calls_cut,
+            ),
+            deps.sink,
+            chat_id,
+        )
 
         # If follow-up errored, stop the tool loop (error event already emitted)
         if followup_error:
@@ -778,50 +942,181 @@ async def _handle_tool_loop(
         # repeat the same warning every iteration.
         await _collect_followup_warnings(followup_done, deps, state.iteration, warnings)
 
-        _apply_followup_state(state, followup_content, followup_thinking)
+        ending.reason = why_nothing_was_written(followup_done)
+        ending.keep(state.content)
+        calls_cut = cut_in_a_tool_call(followup_done)
+        if calls_cut and asked_again:
+            # Cut again: once is enough.
+            state.content = ""
+            current_tool_calls = None
+            break
 
-        current_tool_calls = next_tool_calls
+        _apply_followup_state(
+            state, followup_content, followup_thinking, calls_more_tools=bool(next_tool_calls)
+        )
 
-        # The LLM sometimes *describes* the next tool call ("Let me now
-        # analyze the graph structure...") instead of emitting one, which
-        # would otherwise finalize the fragment as the answer. Retry to
-        # prompt it into actually calling the tool.
-        if not current_tool_calls:
-            retry_tool_calls = await _retry_unfulfilled_intent(
-                followup_content=followup_content,
-                iteration=state.iteration,
-                messages_for_llm=messages_for_llm,
-                chat_provider=deps.provider,
-                available_tools=deps.tools,
-                chat_id=chat_id,
-                settings=deps.settings,
-            )
-            if retry_tool_calls:
-                logger.info(
-                    "chat_completion_unfulfilled_intent_retry",
-                    chat_id=chat_id,
-                    iteration=state.iteration,
-                    retry_tool_count=len(retry_tool_calls),
-                )
-                current_tool_calls = retry_tool_calls
+        current_tool_calls = next_tool_calls or await _calls_it_only_described(
+            followup_content, state, messages_for_llm, warnings, deps
+        )
+
+    if current_tool_calls and not cancelled:
+        # The rounds or calls ran out with calls outstanding: what the model
+        # wrote beside them is not the answer after them.
+        ending.keep("" if calls_cut else state.content)
+        state.content = ""
+
+    # Refused calls leave no result to force an answer from.
+    nothing_ran = tool_timings is not None and not tool_timings
+    if nothing_ran:
+        state.content, ending.text = _text_without_results(state), ""
 
     # Final-content recovery makes one more LLM call — skipped after a
-    # mid-loop spend cap (the cap is the reason the loop stopped; the
-    # spend_cap warning explains a thin or apologetic answer) and after a
+    # mid-loop spend cap (the cap is the reason the loop stopped) and after a
     # cancel (the user said stop; no further LLM spend).
-    if not error_occurred and not spend_capped and not cancelled:
+    if not error_occurred and not spend_capped and not cancelled and not nothing_ran:
         state.content = await _resolve_final_content(
             content=state.content,
             messages_for_llm=messages_for_llm,
             deps=deps,
+            may_call=partial(_may_spend, deps, state.iteration, warnings),
+            ending=ending,
         )
 
     # Join all thinking parts for multi-step display
-    final_thinking = (
-        "\n\n---\n\n".join(state.all_thinking_parts) if state.all_thinking_parts else None
+    return (
+        state.content,
+        "\n\n---\n\n".join(state.all_thinking_parts) or None,
+        state.total_tool_calls,
+        error_occurred,
+        cancelled,
     )
 
-    return state.content, final_thinking, state.total_tool_calls, error_occurred, cancelled
+
+def _text_without_results(state: _ToolLoopState) -> str:
+    """The last text of a turn whose every call was refused; empty when it is no answer.
+
+    Call syntax is none, nor is "let me ..." after a cut call. After a call the
+    user denied, "I'll need your approval" is one.
+    """
+    from chaoscypher_core.streaming.chat.tools import (
+        contains_leaked_tool_call,
+        is_intent_fragment,
+    )
+
+    described = state.calls_were_cut and is_intent_fragment(state.content)
+    return "" if described or contains_leaked_tool_call(state.content) else state.content
+
+
+async def _calls_it_only_described(
+    followup_content: str,
+    state: _ToolLoopState,
+    messages_for_llm: list[Any],
+    warnings: list[dict[str, str]],
+    deps: ChatLoopDeps,
+) -> list[Any] | None:
+    """The tool calls the model makes when it is asked for the one it described.
+
+    The LLM sometimes *describes* the next tool call ("Let me now analyze the
+    graph structure...") instead of emitting one, which would otherwise
+    finalize the fragment as the answer.
+    """
+    from chaoscypher_core.streaming.chat.tools import _retry_unfulfilled_intent
+
+    calls = await _retry_unfulfilled_intent(
+        followup_content=followup_content,
+        iteration=state.iteration,
+        messages_for_llm=messages_for_llm,
+        chat_provider=deps.provider,
+        available_tools=deps.tools,
+        chat_id=deps.chat_id,
+        settings=deps.settings,
+        may_call=partial(_may_spend, deps, state.iteration, warnings),
+    )
+    if calls:
+        logger.info(
+            "chat_completion_unfulfilled_intent_retry",
+            chat_id=deps.chat_id,
+            iteration=state.iteration,
+            retry_tool_count=len(calls),
+        )
+    return calls
+
+
+async def _run_round(
+    tool_calls: list[Any],
+    *,
+    state: _ToolLoopState,
+    executed_signatures: dict[str, int],
+    tool_defaults: Any,
+    messages_for_llm: list[Any],
+    pending_messages: list[dict[str, Any]],
+    tool_timings: list[dict[str, Any]] | None,
+    warnings: list[dict[str, str]],
+    deps: ChatLoopDeps,
+    calls_cut: bool,
+) -> bool:
+    """Run the calls of one answer, the repeated ones left out; True when a cancel landed mid-batch.
+
+    The parameters are :func:`_run_tool_batch`'s, with the loop's ``state`` for
+    the round's number and the text beside the calls.
+    """
+    from chaoscypher_core.streaming.chat.tools import _filter_duplicate_tool_calls
+    from chaoscypher_core.streaming.chat.utils import strip_thinking_tags
+
+    # Skip calls already executed with identical arguments — local models
+    # spin on the same search ("search_nodes Natasha" x4 in the live
+    # repro), burning the iteration budget before ever answering.
+    filtered_calls, duplicate_calls = _filter_duplicate_tool_calls(
+        tool_calls,
+        executed_signatures,
+        deps.chat_id,
+        state.iteration,
+        tool_defaults=tool_defaults,
+    )
+    if duplicate_calls:
+        await deps.sink.emit(
+            "cached_tool_calls",
+            {"tool_calls": duplicate_calls, "iteration": state.iteration},
+        )
+
+    if filtered_calls:
+        await deps.sink.emit(
+            "tool_calls",
+            {"tool_calls": filtered_calls, "iteration": state.iteration},
+        )
+
+        # Add assistant message with the executed tool calls to LLM context
+        clean_content = strip_thinking_tags(state.content)
+        messages_for_llm.append(
+            {
+                "role": "assistant",
+                "content": clean_content,
+                "tool_calls": filtered_calls,
+            }
+        )
+
+        # Execute each tool in the batch, gating behind user approval
+        # when the configured policy demands it. Denied calls still get
+        # their signature tracked so the model cannot loop on them.
+        if await _run_tool_batch(
+            filtered_calls=filtered_calls,
+            iteration=state.iteration,
+            executed_signatures=executed_signatures,
+            tool_defaults=tool_defaults,
+            messages_for_llm=messages_for_llm,
+            pending_messages=pending_messages,
+            tool_timings=tool_timings,
+            warnings=warnings,
+            deps=deps,
+            calls_cut=calls_cut,
+        ):
+            return True
+    else:
+        # Every call this round was a repeat — inject corrective guidance
+        # (with the node IDs already found) instead of re-executing, and
+        # let the follow-up call pick a different approach.
+        _inject_duplicate_guidance(messages_for_llm, duplicate_calls, deps.chat_id, state.iteration)
+    return False
 
 
 def _inject_duplicate_guidance(
@@ -888,20 +1183,54 @@ def _apply_followup_state(
     state: _ToolLoopState,
     followup_content: str,
     followup_thinking: str | None,
+    *,
+    calls_more_tools: bool,
 ) -> None:
     """Fold a follow-up call's content/thinking into the loop state.
 
     Args:
         state: Mutable loop state.
-        followup_content: Content from the follow-up call (empty keeps the
-            previous round's content).
+        followup_content: Content from the follow-up call.
         followup_thinking: Thinking from the follow-up call, if any.
+        calls_more_tools: Whether it calls more tools. When it does not, an empty
+            content replaces the previous round's: what the model wrote before
+            its tool call is not the answer after it.
 
     """
-    if followup_content:
+    if followup_content or not calls_more_tools:
         state.content = followup_content
     if followup_thinking:
         state.all_thinking_parts.append(followup_thinking)
+
+
+def _with_unique_call_ids(tool_calls: list[Any], messages_for_llm: list[Any]) -> list[Any]:
+    """Give every call an id that no other call in this conversation has.
+
+    A model server may send no id, or number its calls from ``call_0`` in every
+    reply. The user's decision is matched to a call by this id, so a call without
+    one could not be asked about, and an answer meant for one call could be taken
+    for another with the same id. A usable id is kept as it came.
+
+    Args:
+        tool_calls: The calls of one reply (not mutated).
+        messages_for_llm: The history, whose calls and results have used their ids.
+
+    Returns:
+        A copy of each call, under its id.
+
+    """
+    used: set[Any] = set()
+    for message in messages_for_llm:
+        used.add(message.get("tool_call_id"))
+        used.update(call.get("id") for call in message.get("tool_calls") or [])
+    named: list[Any] = []
+    for call in tool_calls:
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id.strip() or call_id in used:
+            call_id = generate_tool_call_id()
+        used.add(call_id)
+        named.append({**call, "id": call_id})
+    return named
 
 
 async def _run_tool_batch(
@@ -914,6 +1243,7 @@ async def _run_tool_batch(
     tool_timings: list[dict[str, Any]] | None,
     warnings: list[dict[str, str]],
     deps: ChatLoopDeps,
+    calls_cut: bool = False,
 ) -> bool:
     """Execute one approved tool batch; True when a cancel landed mid-batch.
 
@@ -933,21 +1263,54 @@ async def _run_tool_batch(
         tool_timings: Optional per-tool duration collector.
         warnings: Run-level warning collector (cancel appends here).
         deps: Loop dependencies.
+        calls_cut: Whether the answer that made these calls ended at its output
+            limit; then every one is refused, unasked.
 
     Returns:
         True when the batch was interrupted by a user cancel.
 
     """
     from chaoscypher_core.streaming.chat.tools import _track_tool_signature
+    from chaoscypher_core.streaming.chat.utils import parse_tool_arguments
 
     approval_mode, mutating_tools = _approval_policy(deps.settings)
     for tool_call in filtered_calls:
         # Step boundary: a user cancel lands between tool executions.
         if await _cancel_requested_mid_loop(deps, iteration, warnings):
             return True
+        if calls_cut:
+            # Before the signature is kept: the same call sent whole must run.
+            await _refuse_tool_call(
+                tool_call=tool_call,
+                decision="cut_off",
+                content=_CUT_CALL_MESSAGE,
+                iteration=iteration,
+                messages_for_llm=messages_for_llm,
+                pending_messages=pending_messages,
+                deps=deps,
+            )
+            continue
         _track_tool_signature(tool_call, executed_signatures, tool_defaults)
+        function = tool_call.get("function", {})
+        name = (function.get("name") or "").strip()
+        written = function.get("arguments")
+        arguments = parse_tool_arguments(written, name, deps.chat_id)
+        if arguments is None or not name:
+            # Nobody can say yes to a call nobody can read, and running it
+            # without its arguments is another call than the model made.
+            await _refuse_tool_call(
+                tool_call=tool_call,
+                decision="invalid_arguments",
+                content=_unreadable_call_message(written, named=bool(name)),
+                iteration=iteration,
+                messages_for_llm=messages_for_llm,
+                pending_messages=pending_messages,
+                deps=deps,
+            )
+            continue
         if approval_mode != "never-ask" and not await _approve_tool_call(
             tool_call=tool_call,
+            arguments=arguments,
             approval_mode=approval_mode,
             mutating_tools=mutating_tools,
             iteration=iteration,
@@ -958,6 +1321,7 @@ async def _run_tool_batch(
             continue
         await _execute_tool(
             tool_call=tool_call,
+            arguments=arguments,
             deps=deps,
             messages_for_llm=messages_for_llm,
             iteration=iteration,
@@ -1018,8 +1382,9 @@ async def _spend_capped_mid_loop(
 ) -> bool:
     """Run the spend guard between iterations; True when the cap was hit.
 
-    A mid-loop cap appends (once) and emits a ``spend_cap`` warning so the
-    user knows why the answer stopped where it did.
+    It appends (once) and emits a warning so the user knows why the answer
+    stopped where it did: ``spend_cap``, or ``spend_unchecked`` when a limit is
+    set and the day's total cannot be read (hosts check nothing without one).
 
     Args:
         deps: Loop dependencies (guard may be None).
@@ -1034,24 +1399,45 @@ async def _spend_capped_mid_loop(
         return False
     try:
         await deps.spend_guard()
-    except Exception:
+    except LLMSpendCapExceededError:
         logger.warning(
             "chat_completion_spend_cap_mid_loop",
             chat_id=deps.chat_id,
             iteration=iteration,
         )
-        cap_warning = {
+        stop = {
             "kind": "spend_cap",
             "message": (
-                "The daily LLM spend cap was reached mid-answer; "
-                "finishing with the information gathered so far."
+                "The daily token limit was reached, so the model was not called again "
+                "for this answer."
             ),
         }
-        if all(existing["kind"] != "spend_cap" for existing in warnings):
-            warnings.append(cap_warning)
-            await deps.sink.emit("warning", dict(cap_warning))
-        return True
-    return False
+    except Exception as exc:
+        logger.warning(
+            "chat_completion_spend_check_failed",
+            chat_id=deps.chat_id,
+            iteration=iteration,
+            exc_info=True,
+        )
+        reason = exc.reason if isinstance(exc, LLMSpendCheckError) else type(exc).__name__
+        stop = {
+            "kind": "spend_unchecked",
+            "message": (
+                f"The day's total cannot be read ({reason}), so the model was not called "
+                "again for this answer. Please try again in a moment."
+            ),
+        }
+    else:
+        return False
+    if all(existing["kind"] != stop["kind"] for existing in warnings):
+        warnings.append(stop)
+        await deps.sink.emit("warning", dict(stop))
+    return True
+
+
+async def _may_spend(deps: ChatLoopDeps, iteration: int, warnings: list[dict[str, str]]) -> bool:
+    """Whether the turn may make one more optional call (a retry, a forced answer)."""
+    return not await _spend_capped_mid_loop(deps, iteration, warnings)
 
 
 async def _collect_followup_warnings(
@@ -1102,96 +1488,83 @@ def _approval_policy(settings: Any) -> tuple[str, frozenset[str]]:
     return mode, mutating
 
 
-async def _approve_tool_call(
+# What the model reads back of arguments it wrote badly: enough to see the fault,
+# not the whole of an answer that ran to its token limit.
+_QUOTED_ARGUMENTS_CHARS = 1000
+
+
+_CUT_CALL_MESSAGE = json.dumps(
+    {
+        "error": "The tool was not run: your answer reached its output limit while you wrote the "
+        "call, so its arguments may be incomplete. Send the whole call again, as short as you can."
+    }
+)
+
+
+def _unreadable_call_message(arguments: Any, *, named: bool) -> str:
+    """The tool message for a call without a tool's name, or whose arguments are no JSON object.
+
+    The quote is fenced as outside text: a document can steer what the model
+    writes there, and the quote comes back to it as a tool's message.
+    """
+    written = arguments if isinstance(arguments, str) else json.dumps(arguments, default=str)
+    quoted = fence_untrusted(CONTROL_CHAR_PATTERN.sub("", written[:_QUOTED_ARGUMENTS_CHARS]))
+    if len(written) > _QUOTED_ARGUMENTS_CHARS:
+        quoted += f"... [cut here, {len(written)} characters in all]"
+    error = (
+        "The tool was not run: its arguments are not a JSON object. "
+        "Call it again and send valid JSON."
+        if named
+        else "Nothing was run: the call names no tool. Call it again with the tool's name."
+    )
+    return json.dumps({"error": error, "arguments": quoted}, ensure_ascii=False)
+
+
+async def _refuse_tool_call(
     tool_call: dict[str, Any],
-    approval_mode: str,
-    mutating_tools: frozenset[str],
+    decision: str,
+    content: str,
     iteration: int,
     messages_for_llm: list[Any],
     pending_messages: list[dict[str, Any]],
     deps: ChatLoopDeps,
-) -> bool:
-    """Gate one tool call behind the user's approval decision.
-
-    Emits ``tool_approval_required``, asks the broker, and waits for the
-    decision. On denial (reject or timeout) a tool-response message is
-    synthesized into the LLM history and the persistence buffer so the
-    model knows the call was denied and the record survives reloads, and a
-    ``tool_rejected`` event is emitted.
+    approval_id: str | None = None,
+) -> None:
+    """Answer a call that does not run: the history, the stored rows and ``tool_rejected``.
 
     Args:
-        tool_call: The tool call under consideration.
-        approval_mode: 'always-ask' or 'ask-on-write'.
-        mutating_tools: Tool names gated by 'ask-on-write'.
+        tool_call: The refused call.
+        decision: Why: 'reject', 'timeout', 'invalid_arguments' or 'cut_off'.
+        content: What the model is told.
         iteration: Current tool-loop iteration.
         messages_for_llm: Mutable message history.
         pending_messages: Run-level persistence buffer.
         deps: Loop dependencies.
-
-    Returns:
-        True when the tool may execute; False when it was denied.
+        approval_id: The question that was asked, None when none was.
 
     """
-    function = tool_call.get("function", {})
-    tool_name = function.get("name", "")
-    tool_call_id = tool_call.get("id") or tool_call.get("tool_call_id", "")
-
-    needs_approval = approval_mode == "always-ask" or tool_name in mutating_tools
-    if not needs_approval or not tool_call_id:
-        return True
-
-    # Parse arguments for display in the approval dialog. Parse errors are
-    # swallowed — the UI just needs something human-readable; the real parse
-    # happens later in _execute_tool.
-    raw_args = function.get("arguments", "{}")
-    try:
-        args_for_display = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-    except ValueError, TypeError:
-        args_for_display = {}
-    if not isinstance(args_for_display, dict):
-        args_for_display = {"_raw": args_for_display}
-
-    await deps.sink.emit(
-        "tool_approval_required",
-        {
-            "tool_call_id": tool_call_id,
-            "tool_name": tool_name,
-            "arguments": args_for_display,
-            "iteration": iteration,
-        },
-    )
-    await deps.approval.request(deps.chat_id, tool_call_id, tool_name, args_for_display, iteration)
-
-    timeout = getattr(getattr(deps.settings, "chat", None), "tool_approval_timeout_seconds", 120)
-    if not isinstance(timeout, (int, float)):
-        timeout = 120
-    decision = await deps.approval.wait(deps.chat_id, tool_call_id, float(timeout))
-
-    if decision == "approve":
-        return True
-
-    # Synthesize a tool-response message and skip execution so the LLM
-    # knows the call was denied and can continue the conversation.
-    denied_content = f"User {decision}ed this tool call. Do not retry."
+    tool_name = tool_call.get("function", {}).get("name") or ""
+    tool_call_id = tool_call.get("id")
     messages_for_llm.append(
         {
             "role": "tool",
             "tool_call_id": tool_call_id,
             "name": tool_name,
-            "content": denied_content,
+            "content": content,
         }
     )
     pending_messages.append(
         deps.chat_service.build_message(
             deps.chat_id,
             "tool",
-            denied_content,
+            content,
             {"tool_call_id": tool_call_id, "name": tool_name},
         )
     )
     await deps.sink.emit(
         "tool_rejected",
         {
+            "approval_id": approval_id,
             "tool_call_id": tool_call_id,
             "tool_name": tool_name,
             "decision": decision,
@@ -1205,6 +1578,93 @@ async def _approve_tool_call(
         decision=decision,
         iteration=iteration,
     )
+
+
+async def _approve_tool_call(
+    tool_call: dict[str, Any],
+    arguments: dict[str, Any],
+    approval_mode: str,
+    mutating_tools: frozenset[str],
+    iteration: int,
+    messages_for_llm: list[Any],
+    pending_messages: list[dict[str, Any]],
+    deps: ChatLoopDeps,
+) -> bool:
+    """Gate one tool call behind the user's approval decision.
+
+    Fail-closed: a gated call that carries no id cannot be matched to an answer,
+    so it is refused without asking (the loop gives every call an id before this).
+
+    Emits ``tool_approval_required``, asks the broker, and waits for the
+    decision. On denial (reject or timeout) a tool-response message is
+    synthesized into the LLM history and the persistence buffer so the
+    model knows the call was denied and the record survives reloads, and a
+    ``tool_rejected`` event is emitted.
+
+    Args:
+        tool_call: The tool call under consideration.
+        arguments: Its parsed arguments, which the question shows.
+        approval_mode: 'always-ask' or 'ask-on-write'.
+        mutating_tools: Tool names gated by 'ask-on-write'.
+        iteration: Current tool-loop iteration.
+        messages_for_llm: Mutable message history.
+        pending_messages: Run-level persistence buffer.
+        deps: Loop dependencies.
+
+    Returns:
+        True when the tool may execute; False when it was denied.
+
+    """
+    tool_name = tool_call.get("function", {}).get("name", "")
+    tool_call_id = tool_call.get("id")
+
+    needs_approval = approval_mode == "always-ask" or tool_name in mutating_tools
+    if not needs_approval:
+        return True
+
+    approval_id = generate_tool_call_id()
+
+    deny = partial(
+        _refuse_tool_call,
+        tool_call=tool_call,
+        iteration=iteration,
+        messages_for_llm=messages_for_llm,
+        pending_messages=pending_messages,
+        deps=deps,
+        approval_id=approval_id,
+    )
+
+    if not tool_call_id:
+        await deny(
+            decision="reject",
+            content="This tool call needs the user's approval and carried no id to ask about, "
+            "so it was not run.",
+        )
+        return False
+
+    await deps.sink.emit(
+        "tool_approval_required",
+        {
+            "approval_id": approval_id,
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "iteration": iteration,
+        },
+    )
+    await deps.approval.request(deps.chat_id, approval_id, tool_name, arguments, iteration)
+
+    timeout = getattr(getattr(deps.settings, "chat", None), "tool_approval_timeout_seconds", 120)
+    if not isinstance(timeout, (int, float)):
+        timeout = 120
+    decision = await deps.approval.wait(deps.chat_id, approval_id, float(timeout))
+
+    if decision == "approve":
+        return True
+
+    # Synthesize a tool-response message and skip execution so the LLM
+    # knows the call was denied and can continue the conversation.
+    await deny(decision=decision, content=f"User {decision}ed this tool call. Do not retry.")
     return False
 
 
@@ -1212,6 +1672,8 @@ async def _resolve_final_content(
     content: str,
     messages_for_llm: list[Any],
     deps: ChatLoopDeps,
+    may_call: Callable[[], Awaitable[bool]] | None = None,
+    ending: _Ending | None = None,
 ) -> str:
     """Turn a non-answer loop ending into usable final content.
 
@@ -1222,15 +1684,19 @@ async def _resolve_final_content(
     empty content with tool results available. Forces one no-tools call to
     turn the gathered tool results into an actual answer. On failure: a
     narration fragment is kept, but raw tool-call syntax is never shown —
-    it is blanked so finalize applies the apology fallback.
+    it is blanked, and ``_run_turn`` says there is no answer.
 
     Args:
         content: Final content as the loop left it.
         messages_for_llm: Full message history including all tool results.
         deps: Loop dependencies.
+        may_call: Asked before the extra call (the spending limit); on False
+            the call is skipped and there is no answer.
+        ending: Told why the extra call wrote nothing.
 
     Returns:
-        The resolved final content (possibly empty for unrecoverable leaks).
+        The resolved final content (empty for unrecoverable leaks and when the
+        limit forbade the call).
 
     """
     from chaoscypher_core.streaming.chat.tools import (
@@ -1242,23 +1708,33 @@ async def _resolve_final_content(
     # Empty content after a tool loop is recoverable: the gathered tool
     # results are still in the history, so one no-tools call usually
     # produces the answer. Without tool results there is nothing to answer
-    # from — keep the apology path.
+    # from.
     has_tool_results = any(m.get("role") == "tool" for m in messages_for_llm)
-    is_empty = (not content or not content.strip()) and has_tool_results
+    is_empty = _no_answer(content) and has_tool_results
     if not (is_leak or is_empty or is_intent_fragment(content)):
         return content
 
-    forced_content = await _force_final_answer(messages_for_llm=messages_for_llm, deps=deps)
+    if may_call is not None and not await may_call():
+        return ""  # none of the three is an answer: ``_run_turn`` says the limit stopped it
+    forced_content = await _force_final_answer(
+        messages_for_llm=messages_for_llm,
+        deps=deps,
+        # an empty answer: the thinking may have used the room for it
+        enable_thinking=deps.settings.llm.thinking_for_chat and not is_empty,
+        ending=ending or _Ending(),
+    )
     if forced_content and not contains_leaked_tool_call(forced_content):
         return forced_content
     if is_leak or is_empty:
-        return ""  # finalize applies the apology fallback
+        return ""  # ``_run_turn`` says there is no answer
     return content
 
 
 async def _force_final_answer(
     messages_for_llm: list[Any],
     deps: ChatLoopDeps,
+    enable_thinking: bool,
+    ending: _Ending,
 ) -> str:
     """One no-tools LLM call converting gathered tool results into an answer.
 
@@ -1269,12 +1745,17 @@ async def _force_final_answer(
     Args:
         messages_for_llm: Full message history including all tool results.
         deps: Loop dependencies.
+        enable_thinking: Whether the model may think first.
+        ending: Told why this call wrote nothing.
 
     Returns:
         The forced answer content, or "" when the call errors or returns
         nothing (caller keeps the fragment).
 
     """
+    from chaoscypher_core.streaming.chat.messages import why_nothing_was_written
+
+    ending.reason = None
     logger.info("chat_completion_forced_final_answer", chat_id=deps.chat_id)
     forced_messages = [
         *messages_for_llm,
@@ -1293,11 +1774,12 @@ async def _force_final_answer(
             messages=forced_messages,
             tools=None,
             stream=True,
-            enable_thinking=deps.settings.llm.thinking_for_chat,
+            enable_thinking=enable_thinking,
         )
-        content, _thinking, _tool_calls, stream_error, _done = await consume_llm_stream(
+        content, _thinking, _tool_calls, stream_error, done = await consume_llm_stream(
             forced_result, deps.sink, deps.chat_id
         )
+        ending.reason = why_nothing_was_written(done)
     except Exception:
         logger.warning("chat_completion_forced_final_answer_failed", chat_id=deps.chat_id)
         return ""
@@ -1306,6 +1788,7 @@ async def _force_final_answer(
 
 async def _execute_tool(
     tool_call: dict[str, Any],
+    arguments: dict[str, Any],
     deps: ChatLoopDeps,
     messages_for_llm: list[Any],
     iteration: int,
@@ -1314,13 +1797,13 @@ async def _execute_tool(
 ) -> None:
     """Execute a single tool call, emit events, and buffer the result.
 
-    Parses arguments from the tool call, runs the tool via the executor,
-    emits start/result events, buffers the tool result message for
-    end-of-run persistence, and appends it to the LLM message history.
+    Runs the tool via the executor, emits start/result events, buffers the
+    tool result message for end-of-run persistence, and appends it to the
+    LLM message history.
 
     Args:
-        tool_call: Tool call dict with ``function.name`` and
-            ``function.arguments``.
+        tool_call: Tool call dict with ``function.name``.
+        arguments: Its parsed arguments.
         deps: Loop dependencies.
         messages_for_llm: Mutable message history.
         iteration: Current tool iteration number.
@@ -1331,13 +1814,8 @@ async def _execute_tool(
             (name/duration_ms/tool_call_id), surfaced via llm_debug.
 
     """
-    from chaoscypher_core.streaming.chat.utils import parse_tool_arguments
-
     chat_id = deps.chat_id
-    function = tool_call.get("function", {})
-    tool_name = function.get("name", "unknown")
-    arguments_raw = function.get("arguments", {})
-    arguments = parse_tool_arguments(arguments_raw, tool_name, chat_id)
+    tool_name = tool_call.get("function", {}).get("name", "unknown")
     tool_call_id = tool_call.get("id")
 
     logger.info(
@@ -1375,7 +1853,7 @@ async def _execute_tool(
         "chat_completion_tool_result",
         chat_id=chat_id,
         tool_name=tool_name,
-        result_preview=result_json[:200],
+        result_length=len(result_json),
         iteration=iteration,
         duration_ms=duration_ms,
     )

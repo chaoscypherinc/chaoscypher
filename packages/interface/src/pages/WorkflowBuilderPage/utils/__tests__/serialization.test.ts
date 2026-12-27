@@ -4,14 +4,13 @@
 import { describe, it, expect } from 'vitest';
 import type { Node, Edge } from '@xyflow/react';
 import {
-  serializeWorkflow,
   serializeWorkflowSteps,
   deserializeWorkflow,
   validateWorkflow,
+  withServerIds,
 } from '../serialization';
 import type {
   WorkflowStepNodeData,
-  ConditionalNodeData,
   TriggerNodeData,
   EventTriggerNodeData,
   WorkflowMetadata,
@@ -58,24 +57,9 @@ function makeStepNode(
   };
 }
 
-function makeConditionalNode(
-  id: string,
-  data: Partial<ConditionalNodeData> = {}
-): Node<ConditionalNodeData> {
-  return {
-    id,
-    type: 'conditionalNode',
-    position: { x: 0, y: 0 },
-    data: {
-      name: 'My Condition',
-      condition: {
-        field: 'status',
-        operator: 'equals',
-        value: 'ok',
-      },
-      ...data,
-    },
-  };
+/** The step payloads alone, without the canvas node ids. */
+function serializeWorkflow(nodes: Node[], edges: Edge[]) {
+  return serializeWorkflowSteps(nodes, edges).map(({ step }) => step);
 }
 
 function makeTriggerNode(): Node<TriggerNodeData> {
@@ -132,7 +116,7 @@ function makeWorkflowTrigger(overrides: Partial<WorkflowTrigger> & Pick<Workflow
 // ============================================================================
 
 describe('serializeWorkflow', () => {
-  it('returns empty array when there are no step or conditional nodes', () => {
+  it('returns empty array when there are no step nodes', () => {
     const triggerNode = makeTriggerNode();
     const result = serializeWorkflow([triggerNode], []);
     expect(result).toEqual([]);
@@ -195,34 +179,6 @@ describe('serializeWorkflow', () => {
     const stepNumbers = result.map((r) => r.step_number);
     // Should be [1, 2, 3] in some order (topological)
     expect(new Set(stepNumbers)).toEqual(new Set([1, 2, 3]));
-  });
-
-  it('serializes a conditional node correctly', () => {
-    const cond = makeConditionalNode('c1', {
-      name: 'Branch',
-      condition: { field: 'status', operator: 'equals', value: 'done' },
-    });
-
-    const result = serializeWorkflow([cond], []);
-    expect(result).toHaveLength(1);
-    expect(result[0]).toMatchObject({
-      step_number: 1,
-      name: 'Branch',
-      tool_type: 'system_tool',
-      tool_id: 'logic.conditional',
-      configuration: { condition: { field: 'status', operator: 'equals', value: 'done' } },
-      continue_on_error: false,
-    });
-  });
-
-  it('uses default name "Condition" when conditional node name is empty', () => {
-    const cond = makeConditionalNode('c1', {
-      name: '',
-      condition: { field: 'x', operator: 'equals', value: 1 },
-    });
-
-    const result = serializeWorkflow([cond], []);
-    expect(result[0].name).toBe('Condition');
   });
 
   it('defaults configuration to empty object when undefined', () => {
@@ -355,28 +311,47 @@ describe('deserializeWorkflow', () => {
     expect(data.thinkingMode).toBe('enabled');
   });
 
-  it('converts a logic.conditional step to a conditionalNode', () => {
-    const metadata = makeWorkflowMetadata();
+  it.each(['entry', 'trigger', 'step-1700000000000'])(
+    'loads and saves clean a step an older save made depend on "%s"',
+    (dangling) => {
+      const root = makeWorkflowStep({ id: 's1', name: 'Root', depends_on: [dangling] });
+      const next = makeWorkflowStep({ id: 's2', name: 'Next', depends_on: ['s1', dangling] });
+
+      const { nodes, edges } = deserializeWorkflow(makeWorkflowMetadata(), [root, next]);
+
+      expect(edges.map((e) => [e.source, e.target])).toEqual([
+        ['s1', 's2'],
+        ['trigger', 's1'],
+      ]);
+      expect(validateWorkflow(nodes, edges)).toEqual([]);
+      expect(serializeWorkflow(nodes, edges).map((s) => s.depends_on)).toEqual([[], ['s1']]);
+    },
+  );
+
+  it('keeps the whole configuration of a conditional step', () => {
+    const configuration = {
+      condition: { field: 'status', operator: 'equals', value: 'done' },
+      if_true: 'yes',
+      if_false: 'no',
+    };
     const step = makeWorkflowStep({
-      id: 'cond-1',
-      name: 'Branch Step',
+      id: 'c1',
+      name: 'Branch',
+      description: 'Picks one',
       tool_id: 'logic.conditional',
-      tool_type: 'system_tool',
-      configuration: {
-        condition: { field: 'status', operator: 'equals', value: 'done' },
-      },
+      configuration,
+      continue_on_error: true,
     });
 
-    const { nodes } = deserializeWorkflow(metadata, [step]);
-    const condNode = nodes.find((n) => n.id === 'cond-1');
-    expect(condNode?.type).toBe('conditionalNode');
+    const { nodes, edges } = deserializeWorkflow(makeWorkflowMetadata(), [step]);
 
-    const data = condNode?.data as ConditionalNodeData;
-    expect(data.name).toBe('Branch Step');
-    expect(data.condition).toEqual({ field: 'status', operator: 'equals', value: 'done' });
-    // Regression: conditional nodes must carry their server step id, or
-    // every save deletes and recreates them.
-    expect(data.stepId).toBe('cond-1');
+    expect(serializeWorkflow(nodes, edges)[0]).toMatchObject({
+      name: 'Branch',
+      description: 'Picks one',
+      tool_id: 'logic.conditional',
+      configuration,
+      continue_on_error: true,
+    });
   });
 
   it('creates edges from depends_on', () => {
@@ -415,22 +390,6 @@ describe('deserializeWorkflow', () => {
     expect(e).toBeDefined();
   });
 
-  it('sets default condition when step has no configuration.condition', () => {
-    const metadata = makeWorkflowMetadata();
-    const step = makeWorkflowStep({
-      id: 'cond-1',
-      name: 'Branch',
-      tool_id: 'logic.conditional',
-      tool_type: 'system_tool',
-      configuration: {},
-    });
-
-    const { nodes } = deserializeWorkflow(metadata, [step]);
-    const condNode = nodes.find((n) => n.id === 'cond-1');
-    const data = condNode?.data as ConditionalNodeData;
-    expect(data.condition).toEqual({ field: '', operator: 'equals', value: '' });
-  });
-
   it('returns an empty workflow with only a trigger node when steps is empty', () => {
     const metadata = makeWorkflowMetadata();
     const { nodes, edges } = deserializeWorkflow(metadata, []);
@@ -455,18 +414,33 @@ describe('deserializeWorkflow', () => {
     expect(data.toolCategory).toBe('graph');
   });
 
-  it('applies workflow type as conditionalNode', () => {
+  it('loads a nested-workflow step as a step and saves it back unchanged', () => {
     const metadata = makeWorkflowMetadata();
     const step = makeWorkflowStep({
       id: 'wf-step',
       name: 'Sub Workflow',
-      tool_id: 'some.workflow',
+      description: 'Runs the child',
+      tool_id: 'wf_child',
       tool_type: 'workflow',
+      configuration: { x: 1 },
+      continue_on_error: true,
     });
 
-    const { nodes } = deserializeWorkflow(metadata, [step]);
+    const { nodes, edges } = deserializeWorkflow(metadata, [step]);
     const node = nodes.find((n) => n.id === 'wf-step');
-    expect(node?.type).toBe('conditionalNode');
+    expect(node?.type).toBe('stepNode');
+
+    // Loaded as a conditional node, this was saved as `logic.conditional`.
+    const [saved] = serializeWorkflowSteps(nodes, edges);
+    expect(saved.nodeId).toBe('wf-step');
+    expect(saved.step).toMatchObject({
+      name: 'Sub Workflow',
+      description: 'Runs the child',
+      tool_type: 'workflow',
+      tool_id: 'wf_child',
+      configuration: { x: 1 },
+      continue_on_error: true,
+    });
   });
 });
 
@@ -475,33 +449,54 @@ describe('deserializeWorkflow', () => {
 // ============================================================================
 
 describe('serializeWorkflowSteps', () => {
-  it('keeps each serialized step correlated with its originating node and stepId', () => {
-    const s1 = makeStepNode('n1', { stepId: 'step-a', name: 'First' });
-    const s2 = makeStepNode('n2', { stepId: 'step-b', name: 'Second' });
-    const s3 = makeStepNode('n3', { name: 'New step (no id yet)' });
-    const edges = [makeEdge('n1', 'n2'), makeEdge('n2', 'n3')];
+  it('keeps each serialized step together with its canvas node', () => {
+    const s1 = makeStepNode('n1', { name: 'First' });
+    const s2 = makeStepNode('n2', { name: 'Second' });
 
-    const result = serializeWorkflowSteps([s1, s2, s3], edges);
+    const result = serializeWorkflowSteps([s2, s1], [makeEdge('n1', 'n2')]);
 
-    expect(result).toHaveLength(3);
-    const byNode = new Map(result.map((r) => [r.nodeId, r]));
-    expect(byNode.get('n1')?.stepId).toBe('step-a');
-    expect(byNode.get('n1')?.step.name).toBe('First');
-    expect(byNode.get('n2')?.stepId).toBe('step-b');
-    expect(byNode.get('n2')?.step.name).toBe('Second');
-    expect(byNode.get('n3')?.stepId).toBeUndefined();
-    expect(byNode.get('n3')?.step.name).toBe('New step (no id yet)');
+    expect(result.map((r) => [r.nodeId, r.step.name])).toEqual([
+      ['n1', 'First'],
+      ['n2', 'Second'],
+    ]);
   });
 
-  it('carries stepId for conditional nodes too', () => {
-    const cond = makeConditionalNode('c1', { stepId: 'step-cond' });
+  it('never depends on the start box or a trigger', () => {
+    const s1 = makeStepNode('s1');
+    const edges = [makeEdge('trigger', 's1'), makeEdge('entry', 's1'), makeEdge('trigger-t1', 's1')];
 
-    const result = serializeWorkflowSteps([cond], []);
+    const [{ step }] = serializeWorkflowSteps([makeTriggerNode(), s1], edges);
 
-    expect(result).toHaveLength(1);
-    expect(result[0].nodeId).toBe('c1');
-    expect(result[0].stepId).toBe('step-cond');
-    expect(result[0].step.tool_id).toBe('logic.conditional');
+    expect(step.depends_on).toEqual([]);
+  });
+
+});
+
+describe('withServerIds', () => {
+  it('renames steps in depends_on and in references at any depth', () => {
+    const step = {
+      step_number: 2,
+      name: 'B',
+      tool_type: 'system_tool' as const,
+      tool_id: 'ai.prompt',
+      depends_on: ['n1'],
+      configuration: {
+        prompt: 'Sum up {{ steps.n1.output }} and {{steps.n1.title}} for {{ inputs.n1 }}',
+        nested: [{ value: '{{ steps.n1.a.b }}' }],
+        other: '{{ steps.kept.x }}',
+        count: 3,
+      },
+    };
+
+    const result = withServerIds(step, (id) => (id === 'n1' ? 'srv-1' : id));
+
+    expect(result.depends_on).toEqual(['srv-1']);
+    expect(result.configuration).toEqual({
+      prompt: 'Sum up {{ steps.srv-1.output }} and {{steps.srv-1.title}} for {{ inputs.n1 }}',
+      nested: [{ value: '{{ steps.srv-1.a.b }}' }],
+      other: '{{ steps.kept.x }}',
+      count: 3,
+    });
   });
 });
 
@@ -634,17 +629,6 @@ describe('validateWorkflow', () => {
 
     const errors = validateWorkflow([s1, s2, s3, s4], [e1, e2, e3, e4]);
     expect(errors.some((e) => e.message.includes('cycle'))).toBe(false);
-  });
-
-  it('does not check name/toolId on conditional nodes', () => {
-    const cond = makeConditionalNode('c1');
-    const trigger = makeTriggerNode();
-    const edge = makeEdge('trigger', 'c1');
-
-    const errors = validateWorkflow([trigger, cond], [edge]);
-    // Conditional node should not trigger name/toolId errors
-    const fieldErrors = errors.filter((e) => e.field === 'name' || e.field === 'toolId');
-    expect(fieldErrors).toHaveLength(0);
   });
 
   it('accumulates multiple errors independently', () => {

@@ -12,11 +12,11 @@ stripping ``_``/``-``, max 64 chars) so legitimately created databases
 keep loading.
 """
 
-import pydantic
 import pytest
 from pydantic import ValidationError
 
 from chaoscypher_core.app_config import Settings
+from chaoscypher_core.exceptions import ValidationError as RefusedValueError
 
 
 @pytest.mark.parametrize(
@@ -41,7 +41,7 @@ def test_config_manager_update_rejects_traversal_without_writing(tmp_path) -> No
     settings_path = tmp_path / "settings.yaml"
     manager = ConfigManager(settings_path=str(settings_path))
     try:
-        with pytest.raises(pydantic.ValidationError):
+        with pytest.raises(RefusedValueError):
             manager.update_settings({"current_database": "../x"})
         content = settings_path.read_text() if settings_path.exists() else ""
         assert "../x" not in content

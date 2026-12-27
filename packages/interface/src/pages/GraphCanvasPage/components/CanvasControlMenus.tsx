@@ -8,7 +8,7 @@
  * - Keyboard shortcuts
  */
 
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Popover,
   Box,
@@ -25,17 +25,21 @@ import {
   Checkbox,
   SelectChangeEvent,
   Button,
+  TextField,
 } from '@mui/material';
 import SaveIcon from '@mui/icons-material/SaveOutlined';
 import FolderOpenIcon from '@mui/icons-material/FolderOpenOutlined';
 import { Template } from '../../../types';
 import { useAppConfig } from '../../../contexts/useAppConfig';
 import { useTemplates } from '../../../services/api/useTemplates';
-import { useSourceSummaries } from '../../../services/api/useSources';
+import { useSourceSummaries, useSourcesByIds } from '../../../services/api/useSources';
+import { useDebouncedValue } from '../../../hooks/useDebouncedValue';
 import { hexToRgba } from '../../../theme/cardStyles';
 import { GraphColors } from '../../../theme/colors';
 import { Overlays } from '../../../theme/overlays';
 import { logger } from '../../../utils/logger';
+
+const SOURCE_SEARCH_DEBOUNCE_MS = 300;
 
 // Layout & Display Menu
 interface LayoutDisplayMenuProps {
@@ -188,13 +192,23 @@ export const FiltersMenu: React.FC<FiltersMenuProps> = ({
   const { data: allTemplates, isError: templatesError, error: templatesQueryError } =
     useTemplates('node', { enabled: open });
 
-  // Source summaries for the "Source Documents" filter (page-size lookup).
+  // Source summaries for the "Source Documents" filter: one page, searched on
+  // the server so a source past it can be found.
+  const [sourceSearch, setSourceSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(sourceSearch, SOURCE_SEARCH_DEBOUNCE_MS);
   const {
     data: sourcesData,
     isError: sourcesError,
     error: sourcesQueryError,
-  } = useSourceSummaries(sourcePageSize, { enabled: open });
-  const sources = useMemo(() => sourcesData ?? [], [sourcesData]);
+  } = useSourceSummaries(sourcePageSize, { enabled: open, search: debouncedSearch });
+  const found = sourcesData?.data ?? [];
+  const totalSources = sourcesData?.pagination?.total ?? found.length;
+  // The chosen sources stay in the menu, by name, when the search leaves them out.
+  const { sources: chosen } = useSourcesByIds(
+    selectedSourceFilters.filter((id) => !found.some((source) => source.id === id)),
+    open && sourcesData !== undefined,
+  );
+  const sources = [...chosen, ...found];
 
   const templates = useMemo<Template[]>(
     () =>
@@ -282,6 +296,15 @@ export const FiltersMenu: React.FC<FiltersMenuProps> = ({
       <Typography variant="caption" sx={{ display: 'block', mb: 1, color: Overlays.prominent.dark }}>
         Filter by source documents. Leave empty to show all.
       </Typography>
+      <TextField
+        fullWidth
+        size="small"
+        placeholder="Search sources..."
+        value={sourceSearch}
+        onChange={(e) => setSourceSearch(e.target.value)}
+        slotProps={{ htmlInput: { 'aria-label': 'Search sources' } }}
+        sx={{ ...selectSx, mb: 1.5 }}
+      />
       {sources.length > 0 ? (
         <>
           <FormControl fullWidth size="small">
@@ -328,7 +351,12 @@ export const FiltersMenu: React.FC<FiltersMenuProps> = ({
 
           {selectedSourceFilters.length > 0 && (
             <Typography variant="caption" sx={{ display: 'block', mt: 1, fontWeight: 500, color: Overlays.strong.dark }}>
-              Showing {selectedSourceFilters.length} of {sources.length} sources
+              Showing {selectedSourceFilters.length} chosen source{selectedSourceFilters.length === 1 ? '' : 's'}
+            </Typography>
+          )}
+          {totalSources > found.length && (
+            <Typography variant="caption" sx={{ display: 'block', mt: 1, color: Overlays.prominent.dark }}>
+              The menu lists the first {found.length} of {totalSources}. Search to find the others.
             </Typography>
           )}
         </>
@@ -336,7 +364,11 @@ export const FiltersMenu: React.FC<FiltersMenuProps> = ({
         <Typography variant="body2" sx={{
           color: "text.secondary"
         }}>
-          No sources available
+          {sourcesError
+            ? 'Could not load sources'
+            : debouncedSearch.trim()
+              ? 'No matching sources'
+              : 'No sources available'}
         </Typography>
       )}
       <Divider sx={{ my: 2 }} />

@@ -141,10 +141,11 @@ function makeSettings(
     embedding: {
       provider: 'local',
       model: 'nomic-ai/nomic-embed-text-v1.5',
-      api_key: null,
-      api_base: null,
+      openai_api_key: null,
+      gemini_api_key: null,
+      openai_api_base: null,
+      gemini_api_base: null,
       ollama_instance_id: '',
-      max_text_length: 8192,
       ...embeddingOverrides,
     },
     search: {
@@ -465,10 +466,10 @@ describe('Dimensions TextField', () => {
 // ---------------------------------------------------------------------------
 
 describe('API Key field (cloud)', () => {
-  it('value is empty string when api_key === "configured"; shows placeholder', () => {
+  it('value is empty string when the key is "configured"; shows placeholder', () => {
     render(
       <EmbeddingProviderConfig
-        settings={makeSettings({ provider: 'openai', api_key: 'configured' })}
+        settings={makeSettings({ provider: 'openai', openai_api_key: 'configured' })}
         setSettings={vi.fn()}
       />,
     );
@@ -477,10 +478,10 @@ describe('API Key field (cloud)', () => {
     expect(field.placeholder).toMatch(/API key configured/);
   });
 
-  it('value reflects api_key when not "configured"', () => {
+  it('value reflects the key when not "configured"', () => {
     render(
       <EmbeddingProviderConfig
-        settings={makeSettings({ provider: 'openai', api_key: 'sk-abc123' })}
+        settings={makeSettings({ provider: 'openai', openai_api_key: 'sk-abc123' })}
         setSettings={vi.fn()}
       />,
     );
@@ -488,25 +489,25 @@ describe('API Key field (cloud)', () => {
     expect(field.value).toBe('sk-abc123');
   });
 
-  it('typing in API Key calls updateEmbedding("api_key", value)', () => {
+  it("typing in API Key sets the active provider's key", () => {
     const setSettings = vi.fn();
     render(
       <EmbeddingProviderConfig
-        settings={makeSettings({ provider: 'openai', api_key: '' })}
+        settings={makeSettings({ provider: 'openai', openai_api_key: '' })}
         setSettings={setSettings}
       />,
     );
     fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'new-key' } });
 
     const payload = setSettings.mock.calls[0][0] as Settings;
-    expect(payload.embedding.api_key).toBe('new-key');
+    expect(payload.embedding.openai_api_key).toBe('new-key');
   });
 
-  it('typing in API Base URL calls updateEmbedding("api_base", value)', () => {
+  it("typing in API Base URL sets the active provider's endpoint", () => {
     const setSettings = vi.fn();
     render(
       <EmbeddingProviderConfig
-        settings={makeSettings({ provider: 'openai', api_base: '' })}
+        settings={makeSettings({ provider: 'openai', openai_api_base: '' })}
         setSettings={setSettings}
       />,
     );
@@ -515,7 +516,29 @@ describe('API Key field (cloud)', () => {
     });
 
     const payload = setSettings.mock.calls[0][0] as Settings;
-    expect(payload.embedding.api_base).toBe('https://custom.endpoint.com/v1');
+    expect(payload.embedding.openai_api_base).toBe('https://custom.endpoint.com/v1');
+  });
+
+  it("never shows or edits another provider's key and endpoint", () => {
+    const setSettings = vi.fn();
+    render(
+      <EmbeddingProviderConfig
+        settings={makeSettings({
+          provider: 'gemini',
+          openai_api_key: 'sk-openai', // pragma: allowlist secret
+          openai_api_base: 'https://proxy.example',
+        })}
+        setSettings={setSettings}
+      />,
+    );
+    const field = screen.getByLabelText('API Key') as HTMLInputElement;
+    expect(field.value).toBe('');
+    expect((screen.getByLabelText('API Base URL (optional)') as HTMLInputElement).value).toBe('');
+
+    fireEvent.change(field, { target: { value: 'gm-key' } });
+    const payload = setSettings.mock.calls[0][0] as Settings;
+    expect(payload.embedding.gemini_api_key).toBe('gm-key');
+    expect(payload.embedding.openai_api_key).toBe('sk-openai');
   });
 
   it('helper text mentions OpenAI when provider is openai', () => {

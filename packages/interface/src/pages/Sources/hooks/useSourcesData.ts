@@ -1,23 +1,24 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   useSourcesList,
   useExtractionDomains,
-  useLlmQueueStats,
   useExtractionCapacity,
   useSourceQualityScores,
   DEFAULT_EXTRACTION_CAPACITY,
   type ExtractionCapacitySettings,
-  type QueueStats,
 } from '../../../services/api/useSources';
+import { useLlmStats } from '../../../services/api/useLlm';
 import { SITES_QUERY_KEY } from '../../../services/api/sites';
 import { useSites } from '../../../services/api/useSites';
 import type { ExtractionDomain } from '../../../services/api/sources';
 import type { Site, UnifiedSource, SourceQualityScore, TagMatch } from '../../../types';
-import { getApiErrorMessage } from '../../../utils/errors';
+import type { LlmStats } from '../../../types/queue';
+import { isSourceInFlight } from '../../../types';
+import { combineLoads } from '../../../utils/loadState';
 
 interface UseSourcesDataOptions {
   pollInterval?: number;
@@ -28,14 +29,20 @@ interface UseSourcesDataReturn {
   sources: UnifiedSource[];
   /** The imported sites, one row each (empty while the list is filtered). */
   sites: Site[];
+  /** How many sources there are when the list shows only the newest of them, else null. */
+  cut: { shown: number; total: number } | null;
+  /** Any filter is on, so an empty list is not an empty library. */
+  filtered: boolean;
   loading: boolean;
-  error: string | null;
+  /** Everything asked for has arrived: only then can an empty list be called empty. */
+  ready: boolean;
+  /** Why the last load failed, or null. The rows it brought before stay. */
+  error: unknown;
   domains: ExtractionDomain[];
-  queueStats: QueueStats | null;
+  queueStats: LlmStats | null;
   extractionCapacity: ExtractionCapacitySettings;
   qualityScores: Map<string, SourceQualityScore>;
   refresh: (silent?: boolean) => Promise<void>;
-  clearError: () => void;
 }
 
 interface Filters {
@@ -72,28 +79,20 @@ function groupsSites(filters: Filters): boolean {
 const EMPTY_DOMAINS: ExtractionDomain[] = [];
 const EMPTY_QUALITY_SCORES = new Map<string, SourceQualityScore>();
 
-// Any non-active, non-errored source means work is still in flight, so the
-// list + queue queries should keep polling. `awaiting_confirmation` is
-// poll-terminal: it rests indefinitely until a human confirms, so polling it
-// would spin forever for no state change.
+// Any source that will move on by itself keeps the list + queue queries polling.
 export function hasProcessingSources(sources: UnifiedSource[] | undefined): boolean {
-  return !!sources?.some(
-    (s) => s.stage !== 'active' && s.status !== 'error' && s.status !== 'awaiting_confirmation',
-  );
+  return !!sources?.some(isSourceInFlight);
 }
 
 /**
  * Sources-list data hook, backed by TanStack Query.
  *
  * Server state (the list, domains, queue stats, settings-derived extraction
- * capacity, quality scores) is owned by the query hooks in
- * `services/api/useSources.ts`. This hook composes them and adapts the result
+ * capacity, quality scores) is owned by the query hooks in `services/api/`. This hook composes them and adapts the result
  * to the shape the Sources page already consumed: a flat `sources` array,
- * a `loading` boolean, a string `error`, and a `refresh()` that re-runs the
- * list + queue queries.
+ * its load state, and a `refresh()` that re-runs the list + queue queries.
  *
- * Polling: while any source is still processing (any non-active source that
- * isn't errored) the list and queue queries poll on `pollInterval`; once
+ * Polling: while any source is in flight (`isSourceInFlight`) the list and queue queries poll on `pollInterval`; once
  * everything settles, polling stops. TanStack already pauses background
  * refetches for a hidden tab and refetches on window focus, which replaces
  * the old manual `usePolling` + visibilitychange wiring. The imported sites
@@ -105,10 +104,6 @@ export function useSourcesData(
 ): UseSourcesDataReturn {
   const { pollInterval = SOURCES_POLL_INTERVAL_MS } = options;
 
-  // Dismissible error: the page can clear the inline alert without forcing a
-  // refetch. A successful refetch resets the query error and re-shows nothing.
-  const [errorDismissed, setErrorDismissed] = useState(false);
-
   const queryClient = useQueryClient();
   const grouped = groupsSites(filters);
   const listFilters = useMemo(
@@ -119,22 +114,22 @@ export function useSourcesData(
     pollInterval,
     shouldPoll: hasProcessingSources,
   });
-  const sources = sourcesQuery.data ?? EMPTY_SOURCES;
+  const list = sourcesQuery.data;
+  const sources = list?.sources ?? EMPTY_SOURCES;
   const sitesQuery = useSites({ pollInterval, enabled: grouped });
   const sites = grouped ? (sitesQuery.data ?? EMPTY_SITES) : EMPTY_SITES;
 
-  const queueRefetchInterval = hasProcessingSources(sourcesQuery.data)
+  const queueRefetchInterval = hasProcessingSources(list?.sources)
     ? pollInterval
     : false;
 
   const domainsQuery = useExtractionDomains();
-  const queueStatsQuery = useLlmQueueStats({ refetchInterval: queueRefetchInterval });
+  const queueStatsQuery = useLlmStats({ refetchInterval: queueRefetchInterval });
   const capacityQuery = useExtractionCapacity();
   const qualityQuery = useSourceQualityScores(sources);
 
   const refresh = useCallback(
     async (_silent = false) => {
-      setErrorDismissed(false);
       await Promise.all([
         sourcesQuery.refetch(),
         queueStatsQuery.refetch(),
@@ -144,26 +139,22 @@ export function useSourcesData(
     [sourcesQuery, queueStatsQuery, queryClient],
   );
 
-  const clearError = useCallback(() => {
-    setErrorDismissed(true);
-  }, []);
-
-  const loadError = sourcesQuery.error;
-  const error =
-    loadError && !errorDismissed
-      ? 'Failed to load sources: ' + getApiErrorMessage(loadError)
-      : null;
+  const { loading, ready, error } = combineLoads(
+    grouped ? [sourcesQuery, sitesQuery] : [sourcesQuery],
+  );
 
   return {
     sources,
     sites,
-    loading: sourcesQuery.isLoading,
+    cut: list && list.total > list.loaded ? { shown: list.loaded, total: list.total } : null,
+    filtered: !grouped,
+    loading,
+    ready,
     error,
     domains: domainsQuery.data ?? EMPTY_DOMAINS,
     queueStats: queueStatsQuery.data ?? null,
     extractionCapacity: capacityQuery.data ?? DEFAULT_EXTRACTION_CAPACITY,
     qualityScores: qualityQuery.data ?? EMPTY_QUALITY_SCORES,
     refresh,
-    clearError,
   };
 }

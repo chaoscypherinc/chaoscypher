@@ -26,6 +26,20 @@ import { ACCENT_COLORS } from '../../theme/accentStyles';
 import { ghostSuccessAlertSx, ghostErrorAlertSx, ghostInfoAlertSx } from '../../theme/ghostStyles';
 import { getApiErrorMessage } from '../../utils/errors';
 
+/** Said by both resets that delete sources, before anything happens. */
+const UPLOADS_GO_TOO =
+  'The files you uploaded are deleted from this server too. Backups do not contain them, so keep your own copies.';
+
+/** What a reset could not do about the uploaded files; empty when they are all gone. */
+const uploadsLeftNote = (result: { [key: string]: unknown }): string => {
+  if (result.uploads_deleted === null) {
+    return ' The uploaded files could not be looked up, so some may remain on this server.';
+  }
+  return result.uploads_left
+    ? ` The files of ${result.uploads_left} sources could not be deleted yet; the server tries again later.`
+    : '';
+};
+
 interface ResetDialogState {
   open: boolean;
   type: string;
@@ -74,7 +88,11 @@ export default function DatabaseResetTab() {
             `Knowledge base reset. Removed: ` +
             `${result.sources_deleted || 0} sources, ` +
             `${result.chunks_deleted || 0} chunks, ` +
-            `${result.triples_deleted || 0} graph triples.`
+            `${result.triples_deleted || 0} graph triples` +
+            (result.uploads_deleted === null
+              ? '.'
+              : `, the uploaded files of ${result.uploads_deleted || 0} sources.`) +
+            uploadsLeftNote(result)
           );
           break;
         case 'workflows':
@@ -95,11 +113,18 @@ export default function DatabaseResetTab() {
             `${result.arq_jobs_deleted || 0} jobs deleted.`
           );
           break;
-        case 'all':
-          await settingsApi.resetAll('CONFIRM');
-          setSuccess('All data reset. Reloading...');
-          setTimeout(() => window.location.reload(), 2000);
+        case 'all': {
+          result = await settingsApi.resetAll('CONFIRM');
+          const note = uploadsLeftNote(result);
+          if (note) {
+            // No reload of its own: it would take the note away before it is read.
+            setSuccess(`All data reset.${note} Reload the page to continue.`);
+          } else {
+            setSuccess('All data reset. Reloading...');
+            setTimeout(() => window.location.reload(), 2000);
+          }
           break;
+        }
         case 'cleanup_orphans':
           result = await settingsApi.cleanupOrphans();
           setSuccess(
@@ -211,7 +236,7 @@ export default function DatabaseResetTab() {
                   e,
                   'knowledge',
                   'Reset Knowledge Base',
-                  'This will delete all imported knowledge content including sources, chunks, the knowledge graph, and search indices. Workflows, chats, and queue stats will be preserved.'
+                  `This will delete all imported knowledge content including sources, chunks, the knowledge graph, and search indices. ${UPLOADS_GO_TOO} Workflows, chats, and queue stats will be preserved.`
                 )}
                 disabled={resetting}
                 sx={btnSx}
@@ -224,6 +249,7 @@ export default function DatabaseResetTab() {
             <Alert severity="info" sx={ghostInfoAlertSx}>
               <Typography variant="body2">
                 Deletes all sources, chunks, graph data (nodes, edges, templates, lenses), and search indices.
+                {' '}{UPLOADS_GO_TOO}{' '}
                 Preserves workflows, chats, and queue statistics.
               </Typography>
             </Alert>
@@ -382,7 +408,7 @@ export default function DatabaseResetTab() {
                   e,
                   'all',
                   'Reset ALL Data',
-                  'This will delete the ENTIRE database and recreate it with defaults. ALL data will be permanently lost.',
+                  `This will delete the ENTIRE database and recreate it with defaults. ALL data will be permanently lost. ${UPLOADS_GO_TOO}`,
                   true
                 )}
                 disabled={resetting}
@@ -396,7 +422,7 @@ export default function DatabaseResetTab() {
             <Alert severity="error" sx={ghostErrorAlertSx}>
               <Typography variant="body2">
                 This will delete the entire database — knowledge graph, workflows, chats, sources,
-                queue stats — and recreate it with defaults. This action <strong>cannot be undone</strong>.
+                queue stats — and recreate it with defaults. {UPLOADS_GO_TOO} This action <strong>cannot be undone</strong>.
               </Typography>
             </Alert>
           </AccordionDetails>

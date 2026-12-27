@@ -13,12 +13,15 @@ Targets:
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
+
+from chaoscypher_core.app_config import ShutdownSettings
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +46,7 @@ def _fake_settings(
     """
     return SimpleNamespace(
         llm=SimpleNamespace(
+            chat_provider="ollama",
             primary_ollama_url="http://localhost:11434",
             ollama_chat_model=chat_model,
             ollama_extraction_model=extraction_model,
@@ -55,23 +59,8 @@ def _fake_settings(
             api_port=api_port,
         ),
         ports=SimpleNamespace(web_ui_api=web_ui_api),
+        shutdown=ShutdownSettings(),
     )
-
-
-class _FakeResponse:
-    """Minimal stand-in for urlopen context-manager return."""
-
-    def __init__(self, status: int) -> None:
-        self.status = status
-
-    def __enter__(self) -> _FakeResponse:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def read(self) -> bytes:
-        return b""
 
 
 def _invoke_doctor(
@@ -89,6 +78,7 @@ def _invoke_doctor(
     web_ui_api: int = 8080,
     cortex_candidates_seen: list[list[str]] | None = None,
     tmp_path: Any = None,
+    pack_notices: list[str] | None = None,
 ) -> Any:
     """Helper: patch all doctor probes and invoke the doctor command."""
     from chaoscypher_cli.commands import doctor as doctor_module
@@ -122,6 +112,7 @@ def _invoke_doctor(
     # Stale-file probe is a real os-path check; stub it out so doctor output
     # is deterministic regardless of the host config dir.
     monkeypatch.setattr(doctor_module, "check_stale_config_files", list)
+    monkeypatch.setattr(doctor_module, "check_domain_packs", lambda _settings: pack_notices or [])
 
     if config_file_result is not None:
         monkeypatch.setattr(doctor_module, "check_config_file", lambda: config_file_result)
@@ -137,27 +128,6 @@ def _invoke_doctor(
         )
 
     return CliRunner().invoke(doctor_cmd)
-
-
-# ---------------------------------------------------------------------------
-# check_lexicon_hub — missing branch: status >= 400 response
-# ---------------------------------------------------------------------------
-
-
-class TestCheckLexiconHubStatusBranch:
-    def test_non_2xx_3xx_status_returns_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A response with status 500 (not caught as HTTPError) → (False, 'HTTP 500')."""
-        from chaoscypher_cli.commands.doctor import check_lexicon_hub
-
-        monkeypatch.setattr(
-            "chaoscypher_cli.commands.doctor.urllib.request.urlopen",
-            lambda *_a, **_kw: _FakeResponse(500),
-        )
-
-        reachable, detail = check_lexicon_hub("https://hub.example.com", timeout=1.0)
-
-        assert reachable is False
-        assert detail == "HTTP 500"
 
 
 # ---------------------------------------------------------------------------
@@ -451,3 +421,32 @@ class TestDoctorIssuesSummary:
         )
         assert "1 issue found." in result.output
         assert result.exit_code == 1
+
+
+class TestDomainPacks:
+    """Doctor names the packs that were refused and the settings of a pack nothing reads."""
+
+    def test_a_refused_pack_and_an_ignored_limit_are_named(self, tmp_path: Any) -> None:
+        from chaoscypher_cli.commands.doctor import check_domain_packs
+        from chaoscypher_core.app_config import Settings
+        from chaoscypher_core.services.sources.engine.extraction.domains.registry import (
+            DomainRegistry,
+        )
+
+        shipped = DomainRegistry.builtin_plugin_dir() / "literary.jsonld"
+        pack = json.loads(shipped.read_text(encoding="utf-8"))
+        folder = tmp_path / "plugins" / "domains"
+        folder.mkdir(parents=True)
+        for name, limits in (("typo", {"max_degree": 90}), ("low", {"max_entity_degree": 1})):
+            config = {**pack, "name": name, "extraction_limits": limits}
+            (folder / f"{name}.jsonld").write_text(json.dumps(config), encoding="utf-8")
+        settings = Settings()
+        settings.paths.data_dir = str(tmp_path)
+        low, typo = check_domain_packs(settings)
+        assert low.startswith("'low' refused: extraction_limits.max_entity_degree 1 is below")
+        assert typo == "'typo': extraction_limits 'max_degree' is not a setting: it is ignored"
+
+    def test_the_notices_are_printed_as_they_are(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        result = _invoke_doctor(monkeypatch, pack_notices=["'mine' refused: a [red] thing"])
+        assert "Domain Pack     'mine' refused: a [red] thing" in result.output
+        assert result.exit_code == 0

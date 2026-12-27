@@ -8,11 +8,13 @@ Framework-agnostic — used by both Cortex API and CLI.
 """
 
 import contextlib
+import gzip
 import importlib.metadata
 import json
 import platform
 import re
 import zipfile
+import zlib
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path  # noqa: TC003 - used at runtime
@@ -30,6 +32,7 @@ from chaoscypher_core.services.diagnostics.models import (
     DiagnosticReport,
     SystemInfo,
 )
+from chaoscypher_core.utils.secret_patterns import mask_secrets
 
 
 if TYPE_CHECKING:
@@ -46,38 +49,27 @@ logger = structlog.get_logger(__name__)
 _VALID_TABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 # Per-file ceiling on log content pulled into a diagnostics bundle. logrotate
-# rotates daily with no size directive (packages/docker/config/logrotate.conf),
-# so a single day's file is unbounded; mirrors the bounded-read discipline of
+# looks at a file's size once an hour (packages/docker/config/logrotate.conf), so
+# a file can grow past its limit in between; mirrors the bounded-read discipline of
 # ``LogService._read_file_lines``.
 _MAX_LOG_BYTES = 8 * 1024 * 1024
 
+# The same ceiling, on the unpacked text, for a compressed rotation: logrotate
+# keeps seven per service, and every one of them is in memory until the ZIP is
+# written.
+_MAX_ROTATED_LOG_BYTES = 1024 * 1024
 
-# ---------------------------------------------------------------------------
-# Log-line scrubbing — applied before including log content in ZIP exports
-# ---------------------------------------------------------------------------
+# How much of one compressed rotation is unpacked to find that tail: a few
+# megabytes of repeated bytes unpack to gigabytes. Past it, the tail read so far.
+_MAX_UNPACKED_LOG_BYTES = 512 * 1024 * 1024
 
-_SECRET_PATTERNS: list[re.Pattern[str]] = [
-    # HTTP Authorization header: "Authorization: Bearer TOKEN", key=value form,
-    # or the production JSON log rendering '"authorization": "Bearer TOKEN"'
-    # (USE_JSON_LOGGING=true → structlog JSONRenderer quotes both key and value;
-    # the value class excludes quotes so the closing quote survives the mask).
-    re.compile(r"(authorization[\"']?\s*[:=]\s*[\"']?Bearer\s+)([^\s\"']+)", re.IGNORECASE),
-    # api_key / api-key as query param or structured field, plain or JSON-quoted
-    # (word boundary prevents matching "xapi_keyring", etc.)
-    re.compile(r"(\bapi[_-]?key[\"']?\s*[:=]\s*[\"']?)([\w.\-+/=]+)", re.IGNORECASE),
-    # URL query string: ?api_key=VALUE
-    re.compile(r"(\?api_key=)([\w.\-+/=]+)", re.IGNORECASE),
-    # token as a standalone keyword, plain or JSON-quoted (word boundary avoids
-    # "tokenizer", "tokenization")
-    re.compile(r"(\btoken[\"']?\s*[:=]\s*[\"']?)([\w.\-+/=]{16,})", re.IGNORECASE),
-]
+# cortex.log -> cortex, cortex.log.1 -> cortex.1, cortex.log.1.gz -> cortex.1
+_LOG_FILE_NAME = re.compile(r"(?P<service>.+)\.log(?:\.(?P<rotation>[0-9-]+)(?P<gz>\.gz)?)?")
 
 
-def _scrub_log_line(line: str) -> str:
-    """Mask common credential patterns before including a log line in a diagnostic export."""
-    for pat in _SECRET_PATTERNS:
-        line = pat.sub(r"\1***", line)
-    return line
+def _scrub_log_text(data: bytes) -> str:
+    """Decode a bounded log window and mask the credentials in it."""
+    return mask_secrets(data.decode(errors="replace").removesuffix("\n"))
 
 
 def bundle_settings(settings: Settings) -> dict[str, Any]:
@@ -213,24 +205,19 @@ class DiagnosticCollector:
 
         logs: dict[str, str] = {}
         for log_file in sorted(self._log_dir.iterdir()):
-            if not log_file.is_file():
+            name = _LOG_FILE_NAME.fullmatch(log_file.name)
+            if name is None or not log_file.is_file():
                 continue
-            if not log_file.name.endswith(".log") and ".log." not in log_file.name:
-                continue
-
-            # Map filename to key: cortex.log -> cortex, cortex.log.1 -> cortex.1
-            name = log_file.name
-            if name.endswith(".log"):
-                key = name[:-4]  # strip .log
-            elif ".log." in name:
-                base, _, suffix = name.partition(".log.")
-                key = f"{base}.{suffix}"
-            else:
-                continue
-
+            key = ".".join(part for part in (name["service"], name["rotation"]) if part)
+            if key in logs:  # cortex.log.1 beside cortex.log.1.gz: a rotation caught halfway
+                key += ".gz"
             try:
-                logs[key] = self._read_log_tail(log_file)
-            except OSError:
+                logs[key] = (
+                    self._read_compressed_log_tail(log_file)
+                    if name["gz"]
+                    else self._read_log_tail(log_file)
+                )
+            except OSError, EOFError, zlib.error:  # the last two: a torn .gz
                 logger.warning("log_read_failed", file=str(log_file))
 
         return logs
@@ -262,9 +249,34 @@ class DiagnosticCollector:
             # ``LogService._read_file_lines`` uses).
             data = data.partition(b"\n")[2]
 
-        # Scrub while iterating so the decoded text and the scrubbed copy are
-        # the only things alive, and only ever for the bounded window.
-        return "\n".join(_scrub_log_line(ln) for ln in data.decode(errors="replace").splitlines())
+        return _scrub_log_text(data)
+
+    @staticmethod
+    def _read_compressed_log_tail(log_file: Path) -> str:
+        """Return the scrubbed tail of a gzipped rotation, bounded once unpacked.
+
+        Read as text without unpacking, a rotation reaches the bundle as
+        unreadable bytes the scrubber cannot see into. It is unpacked in
+        chunks and only the last ``_MAX_ROTATED_LOG_BYTES`` are kept, so a
+        large day's file never sits in memory whole; unpacking stops at
+        ``_MAX_UNPACKED_LOG_BYTES``.
+        """
+        tail = b""
+        truncated = False
+        unpacked = 0
+        with gzip.open(log_file, "rb") as handle:
+            while unpacked < _MAX_UNPACKED_LOG_BYTES and (
+                chunk := handle.read(_MAX_ROTATED_LOG_BYTES)
+            ):
+                unpacked += len(chunk)
+                tail += chunk
+                if len(tail) > _MAX_ROTATED_LOG_BYTES:
+                    tail = tail[-_MAX_ROTATED_LOG_BYTES:]
+                    truncated = True
+        if truncated:
+            # As in ``_read_log_tail``: the window starts mid-line.
+            tail = tail.partition(b"\n")[2]
+        return _scrub_log_text(tail)
 
     def sanitize_settings(
         self,

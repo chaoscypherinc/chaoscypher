@@ -22,7 +22,11 @@ import type { Chat } from '../../../types';
 import { normalizeMessages } from './normalizeMessages';
 import { logger } from '../../../utils/logger';
 import { createAccumulator, handleStreamEvent } from './handleStreamEvent';
+import { createStreamTextBatcher } from './streamTextBatcher';
 import type { StreamCallbacks, UseChatStreamReturn } from './useChatStream.types';
+
+/** How many chats may keep a live stream open at once. */
+const MAX_OPEN_STREAMS = 3;
 
 /**
  * Manages SSE streaming and polling fallback for real-time chat messages.
@@ -31,9 +35,11 @@ import type { StreamCallbacks, UseChatStreamReturn } from './useChatStream.types
  * the response body, and delegates each parsed event to `handleStreamEvent`.
  * Polling runs as a degraded-mode fallback on a 5-second interval.
  *
- * @param callbacks   cache writer + stream-control setters
+ * Each chat has its own stream, so several turns can run side by side.
+ *
+ * @param callbacks   cache writer + per-chat stream-control setters
  * @param currentChat the chat currently loaded (drives polling), or null
- * @param isStreamingActive whether SSE is actively delivering events
+ * @param isStreamingActive whether SSE is delivering events for `currentChat`
  */
 export function useChatStream(
   callbacks: StreamCallbacks,
@@ -44,8 +50,10 @@ export function useChatStream(
   const chatPollMs = config.intervals_chat_poll_ms;
   const sseRecentEventWindowMs = config.intervals_sse_recent_event_window_ms;
   const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastStreamEventTimeRef = useRef<number>(0);
-  const streamAbortControllerRef = useRef<AbortController | null>(null);
+  /** When each chat's stream last said something. */
+  const lastEventAtRef = useRef<Record<string, number>>({});
+  /** The open streams by chat, oldest first. */
+  const openStreamsRef = useRef(new Map<string, AbortController>());
 
   // Refs for values read inside the polling interval — avoids recreating
   // the interval every time the chat object or streaming flag changes.
@@ -58,14 +66,7 @@ export function useChatStream(
     isStreamingActiveRef.current = isStreamingActive;
   }, [isStreamingActive]);
 
-  const {
-    cacheWriter,
-    setLoading,
-    setIsStreamingActive,
-    setContextInfo,
-    setError,
-    setPendingApproval,
-  } = callbacks;
+  const { cacheWriter, settersFor } = callbacks;
 
   // ---------------------------------------------------------------------------
   // Polling
@@ -91,11 +92,10 @@ export function useChatStream(
 
         // Also skip if we received a stream event recently (within the
         // operator-tunable SSE recency window).
-        const timeSinceLastEvent = Date.now() - lastStreamEventTimeRef.current;
-        if (timeSinceLastEvent < sseRecentEventWindowMs) return;
-
         const chat = currentChatRef.current;
         if (!chat) return;
+        const timeSinceLastEvent = Date.now() - (lastEventAtRef.current[chat.id] ?? 0);
+        if (timeSinceLastEvent < sseRecentEventWindowMs) return;
 
         const updated = await chatApi.getChat(chat.id);
 
@@ -116,13 +116,13 @@ export function useChatStream(
 
         if (updated.status !== 'processing') {
           stopPolling();
-          setLoading(false);
+          settersFor(updated.id).setLoading(false);
         }
       } catch (err) {
         logger.error('Polling error:', err);
       }
     }, chatPollMs);
-  }, [stopPolling, cacheWriter, setLoading, chatPollMs, sseRecentEventWindowMs]);
+  }, [stopPolling, cacheWriter, settersFor, chatPollMs, sseRecentEventWindowMs]);
 
   // Start polling when chat is processing; pause when tab is hidden.
   useEffect(() => {
@@ -147,10 +147,11 @@ export function useChatStream(
     };
   }, [currentChat?.status, currentChat?.id, startPolling, stopPolling]);
 
-  // Abort in-flight stream on unmount
+  // Abort every open stream on unmount
   useEffect(() => {
+    const open = openStreamsRef.current;
     return () => {
-      streamAbortControllerRef.current?.abort();
+      open.forEach((controller) => controller.abort());
     };
   }, []);
 
@@ -158,17 +159,18 @@ export function useChatStream(
   // SSE Event Stream
   // ---------------------------------------------------------------------------
 
-  const streamEvents = useCallback(async (chatId: string, wasNewChat: boolean) => {
-    // Abort any previous stream
-    streamAbortControllerRef.current?.abort();
-    const controller = new AbortController();
-    streamAbortControllerRef.current = controller;
-
+  /** Read one chat's event stream to its end, writing into that chat only. */
+  const readStream = useCallback(async (chatId: string, wasNewChat: boolean, signal: AbortSignal) => {
+    const setters = settersFor(chatId);
     const eventsUrl = chatApi.getEventsUrl(chatId);
     const response = await fetch(eventsUrl, {
-      signal: controller.signal,
+      signal,
       credentials: 'include',
     });
+
+    // The page moved on (unmounted, or this chat has a newer stream): this one
+    // must not touch the chat's state again.
+    if (signal.aborted) return;
 
     if (!response.ok) {
       logger.warn('Events SSE failed, falling back to polling');
@@ -176,9 +178,11 @@ export function useChatStream(
       // keeps the input permanently disabled AND the poll guard
       // (`if (isStreamingActiveRef.current) return`) neuters the fallback —
       // stranding the user on an infinite spinner with no in-app recovery.
-      setLoading(false);
-      setIsStreamingActive(false);
-      startPolling();
+      setters.setLoading(false);
+      setters.setIsStreamingActive(false);
+      // The poller follows the chat on screen; opening another chat that is
+      // still processing attaches to its stream again.
+      if (currentChatRef.current?.id === chatId) startPolling();
       return;
     }
 
@@ -194,11 +198,7 @@ export function useChatStream(
     const dispatchers = {
       setMessages: (updater: (prev: Chat['messages']) => Chat['messages']) =>
         cacheWriter.updateMessages(chatId, updater),
-      setLoading,
-      setIsStreamingActive,
-      setContextInfo,
-      setError,
-      setPendingApproval,
+      ...setters,
     };
 
     const doneCallbacks = {
@@ -236,6 +236,14 @@ export function useChatStream(
       },
     };
 
+    const text = createStreamTextBatcher((data) => {
+      if (signal.aborted) return;
+      const ts = handleStreamEvent(data, acc, dispatchers, chatId, wasNewChat, doneCallbacks);
+      if (ts > 0) lastEventAtRef.current[chatId] = ts;
+    });
+    // A cancelled stream must not write again, not even its waiting text.
+    signal.addEventListener('abort', text.discard);
+
     if (reader) {
       try {
         while (true) {
@@ -254,11 +262,7 @@ export function useChatStream(
               if (!dataStr) continue;
 
               try {
-                const data = JSON.parse(dataStr);
-                const ts = handleStreamEvent(data, acc, dispatchers, chatId, wasNewChat, doneCallbacks);
-                if (ts > 0) {
-                  lastStreamEventTimeRef.current = ts;
-                }
+                text.push(JSON.parse(dataStr));
               } catch (parseErr) {
                 logger.error('Failed to parse SSE event:', parseErr);
               }
@@ -269,28 +273,54 @@ export function useChatStream(
         if (err instanceof DOMException && err.name === 'AbortError') {
           return; // Expected: stream was cancelled
         }
+        text.flush();
         throw err;
       }
     }
+    text.flush();
 
     // Ensure loading is cleared after stream completes
-    if (!acc.isDone) {
-      setLoading(false);
-      setIsStreamingActive(false);
+    if (!acc.isDone && !signal.aborted) {
+      setters.setLoading(false);
+      setters.setIsStreamingActive(false);
       cacheWriter.invalidateList();
     }
-  }, [
-    startPolling,
-    cacheWriter,
-    setLoading,
-    setIsStreamingActive,
-    setContextInfo,
-    setError,
-    setPendingApproval,
-  ]);
+  }, [startPolling, cacheWriter, settersFor]);
 
-  return {
-    streamEvents,
-    lastStreamEventTimeRef,
-  };
+  /**
+   * Open a chat's stream beside those of other chats. A browser allows a page
+   * about six connections to one server, and each stream holds one, so past
+   * MAX_OPEN_STREAMS the oldest one that is not on screen is closed. Its turn
+   * goes on in the worker; opening that chat attaches to it again.
+   */
+  const streamEvents = useCallback(async (chatId: string, wasNewChat: boolean) => {
+    const open = openStreamsRef.current;
+    open.get(chatId)?.abort();
+    open.delete(chatId);
+    const surplus = [...open.keys()]
+      .filter((id) => id !== currentChatRef.current?.id)
+      .slice(0, Math.max(0, open.size - (MAX_OPEN_STREAMS - 1)));
+    for (const id of surplus) {
+      open.get(id)?.abort();
+      open.delete(id);
+      cacheWriter.patchChat(id, { status: 'processing' });
+      const setters = settersFor(id);
+      setters.setLoading(false);
+      setters.setIsStreamingActive(false);
+    }
+
+    const controller = new AbortController();
+    open.set(chatId, controller);
+    try {
+      await readStream(chatId, wasNewChat, controller.signal);
+    } finally {
+      if (open.get(chatId) === controller) open.delete(chatId);
+    }
+  }, [readStream, cacheWriter, settersFor]);
+
+  const markStreamActivity = useCallback((chatId: string) => {
+    lastEventAtRef.current[chatId] = Date.now();
+  }, []);
+
+  return { streamEvents, markStreamActivity };
 }

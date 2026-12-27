@@ -19,6 +19,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm.session import SessionTransactionState
 from sqlmodel import Session
 
+from chaoscypher_core.adapters.sqlite.engine import begin_write, only_reads_replaced_file
 from chaoscypher_core.utils.retry import is_sqlite_lock_error
 
 
@@ -60,8 +61,8 @@ class SafeSession(Session):
 
         Args:
             *args: Positional arguments passed to Session
-            max_attempts: Max commit retry attempts (default from DatabaseSettings)
-            base_delay: Base delay in seconds for backoff (default from DatabaseSettings)
+            max_attempts: Max commit retry attempts (default: the database settings in use)
+            base_delay: Base delay in seconds for backoff (default: the same)
             backoff_multiplier: Per-attempt exponential growth factor. ``None``
                 (default) resolves to ``BackoffSettings().exponential_multiplier``
                 (the class default); callers holding engine settings inject it.
@@ -70,9 +71,9 @@ class SafeSession(Session):
         """
         super().__init__(*args, **kwargs)
 
-        from chaoscypher_core.settings import DatabaseSettings
+        from chaoscypher_core.settings import database_settings_in_use
 
-        defaults = DatabaseSettings()
+        defaults = database_settings_in_use()
         self._max_attempts = (
             max_attempts if max_attempts is not None else defaults.commit_max_retries
         )
@@ -320,6 +321,18 @@ class SafeSession(Session):
         if self._transaction_depth == 0 and not self.in_nested_transaction():
             self.rollback()
 
+    def leave_replaced_file(self) -> None:
+        """End a read on a database file since replaced, so the next statement reads the new one.
+
+        A read keeps the session's connection until something commits or rolls back, and so
+        keeps the old file. A session with changes not saved yet is left alone: its commit
+        says that they are lost.
+        """
+        if self.new or self.dirty or self.deleted or not self.in_transaction():
+            return
+        if self._transaction_depth == 0 and only_reads_replaced_file(self.connection()):
+            self.rollback()
+
     @contextmanager
     def write_locked(self) -> Iterator[None]:
         """A unit of work holding SQLite's writer lock from its first statement (``BEGIN IMMEDIATE``).
@@ -352,7 +365,7 @@ class SafeSession(Session):
         try:
             connection = self.connection()
             if not connection.connection.driver_connection.in_transaction:  # type: ignore[union-attr]
-                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                begin_write(connection)
                 self.flush()
                 self.expire_all()
             yield

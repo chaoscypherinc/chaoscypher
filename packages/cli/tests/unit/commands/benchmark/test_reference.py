@@ -293,8 +293,8 @@ def test_export_ships_the_extractors_completions_and_names_them_in_the_manifest(
     tmp_path: Path,
 ) -> None:
     """Only the extractor's build: a chat model's answers in the same store stay behind."""
-    from chaoscypher_core.cache.export import file_sha256
     from chaoscypher_core.cache.sqlite_store import read_entries
+    from chaoscypher_core.utils.file_hash import file_sha256
 
     _cached_graph(tmp_path / "ws")
     _record(_BUILD, _BUILD, "ollama:qwen3:14b:fff000@0.12.1", "ollama:gemma4:31b-it:aaa@0.12.1")
@@ -309,6 +309,7 @@ def test_export_ships_the_extractors_completions_and_names_them_in_the_manifest(
     assert [(ns, key) for ns, key, _ in rows] == [("completions", "key0"), ("completions", "key1")]
     assert {entry.model_build for _, _, entry in rows} == {_BUILD}
     assert pack.verify_llm_store() == pack.llm_store_path
+    assert pack.llm_store_num_batch == "512"  # part of those answers' keys
 
 
 def test_export_asks_which_build_when_the_store_holds_two(tmp_path: Path) -> None:

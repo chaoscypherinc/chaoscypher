@@ -16,11 +16,14 @@ from __future__ import annotations
 import asyncio
 import random
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import structlog
+from pydantic import SecretStr
 
 
 if TYPE_CHECKING:
@@ -88,17 +91,25 @@ def provider_config_fingerprint(config: dict[str, Any]) -> str:
     Model, decoding (temperature, seed, output cap), runtime options, timeouts
     and the URL. Until audit wave 5 ``reload_config`` rebuilt a provider only
     when its URL changed, so a second factory asking for another model, seed
-    or temperature on the same URL got the first factory's providers.
+    or temperature on the same URL got the first factory's providers. A server's
+    API key counts by its value (as text a secret is the same row of stars).
     """
     import hashlib
     import json
 
+    def plain(value: object) -> str:
+        """What stands for a value JSON has no form for."""
+        return value.get_secret_value() if isinstance(value, SecretStr) else str(value)
+
     kept = {k: v for k, v in config.items() if k not in _POOL_SIZING_KEYS}
-    return hashlib.sha256(json.dumps(kept, sort_keys=True, default=str).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(kept, sort_keys=True, default=plain).encode()).hexdigest()
 
 
 def pool_signature(llm_settings: LLMSettings) -> str:
-    """What names the instance pool settings ask for: the enabled instances' ids and URLs, the strategy.
+    """What names the instance pool settings ask for: the enabled instances' ids and URLs, the strategy, the servers' API keys.
+
+    The keys as a digest: the signature is plain text. They count because the pool's
+    own providers send them (the health check of a failed instance).
 
     Not the model or the decoding: those are served per caller
     (:meth:`OllamaLoadBalancer.acquire_instance` with ``llm_settings``), so a
@@ -106,14 +117,25 @@ def pool_signature(llm_settings: LLMSettings) -> str:
     """
     import json
 
+    from chaoscypher_core.utils.ollama_auth import ollama_keys
+
     enabled = sorted(
         (str(d.get("id")), str(d.get("base_url")))
         for d in (inst.model_dump() for inst in (llm_settings.ollama_instances or []))
         if d.get("enabled", True)
     )
     return json.dumps(
-        {"instances": enabled, "strategy": llm_settings.ollama_load_balancing}, sort_keys=True
+        {
+            "instances": enabled,
+            "strategy": llm_settings.ollama_load_balancing,
+            "keys": provider_config_fingerprint({"ollama_api_keys": ollama_keys(llm_settings)}),
+        },
+        sort_keys=True,
     )
+
+
+MAX_CONFIG_PROVIDERS = 16
+"""How many providers built for callers' own configs the pool keeps (a sweep makes one per config)."""
 
 
 class OllamaLoadBalancer:
@@ -123,8 +145,10 @@ class OllamaLoadBalancer:
     - Hot reload: Update instances without restart via reload_config()
     - Per-instance semaphores: Prevents overloading any single instance
     - Load balancing strategies: round_robin, least_loaded, random
-    - Health monitoring: Auto-disables unhealthy instances
-    - Graceful draining: Waits for in-flight requests before removing instances
+    - Health monitoring: Leaves an unhealthy instance out and asks it again every
+      ``ollama_unhealthy_recheck_seconds``, so one that answers comes back by itself
+    - Graceful draining: Waits for in-flight requests before removing instances, while
+      the other instances go on serving
 
     Example:
         >>> balancer = OllamaLoadBalancer()
@@ -133,27 +157,43 @@ class OllamaLoadBalancer:
         ...     result = await provider.chat(messages)
     """
 
-    def __init__(self, drain_max_iterations: int | None = None) -> None:
+    _recheck_interval: float = 0.0
+    """Seconds between two health checks of an unhealthy instance; 0 until settings are loaded."""
+
+    @cached_property
+    def _reload_lock(self) -> asyncio.Lock:
+        """Held for a whole reload, drains included; ``_lock`` only for a step without a wait."""
+        return asyncio.Lock()
+
+    @cached_property
+    def _retiring(self) -> set[str]:
+        """Instances that finish the calls they have and get no new ones."""
+        return set()
+
+    @cached_property
+    def _pool_changed(self) -> asyncio.Event:
+        """Wakes the calls that wait for a replacement (:meth:`_announce_pool_change`)."""
+        return asyncio.Event()
+
+    @cached_property
+    def _next_recheck(self) -> dict[str, float]:
+        """When (monotonic clock) an unhealthy instance is asked again; not listed: now."""
+        return {}
+
+    @cached_property
+    def _recheck_tasks(self) -> set[asyncio.Task[Any]]:
+        """The running re-checks (a task nobody holds can be collected)."""
+        return set()
+
+    def __init__(self, drain_max_iterations: int = 10) -> None:
         """Initialize empty load balancer (call reload_config to populate).
 
         Args:
-            drain_max_iterations: Max poll iterations when draining an instance
-                during shutdown. ``None`` falls back to the ``RetrySettings``
-                class default. Callers that hold engine settings should inject
-                ``settings.retries.ollama_drain_max_iterations`` here; the
-                module-level ``get_ollama_load_balancer()`` accessor constructs
-                with no args and therefore always uses the class default.
+            drain_max_iterations: Max poll iterations when draining an instance.
+                The worker, which runs the model calls, sets it from
+                ``timeouts.instance_drain_max_wait`` (:meth:`configure_drain`).
 
         """
-        # Lazy import to avoid circular import during package init.
-        from chaoscypher_core.settings import RetrySettings
-
-        resolved_drain = (
-            drain_max_iterations
-            if drain_max_iterations is not None
-            else RetrySettings().ollama_drain_max_iterations
-        )
-
         self._instances: dict[str, dict[str, Any]] = {}  # id -> instance config
         self._providers: dict[str, Any] = {}  # id -> OllamaProvider instance
         self._semaphores: dict[str, PrioritySemaphore] = {}  # id -> semaphore
@@ -163,7 +203,7 @@ class OllamaLoadBalancer:
         self._config_version: int = 0
         self._global_config: dict[str, Any] = {}  # Shared model config
         self._pool_signature: str | None = None  # pool_signature() of the last load
-        self._drain_max_wait: int = resolved_drain
+        self._drain_max_wait: int = drain_max_iterations
         self._drain_check_interval: float = 1.0
 
     def configure_drain(
@@ -189,29 +229,92 @@ class OllamaLoadBalancer:
         - Removing old instances (waits for in-flight requests)
         - Updating strategy
 
+        Calls go on meanwhile: an instance that stays serves them, and one that is
+        replaced takes no new call until its running ones are done. Two reloads run
+        one after the other.
+
         Args:
             llm_settings: LLMSettings object with ollama_instances list
         """
-        async with self._lock:
-            await self._reload_locked(llm_settings)
+        async with self._reload_lock:
+            await self._reload(llm_settings)
 
     async def ensure_loaded(self, llm_settings: LLMSettings) -> None:
         """Load the pool these settings ask for, unless it is the pool already loaded.
 
-        One check and reload under the balancer's lock (audit wave 6: the
+        One check and reload under the reload lock (audit wave 6: the
         factory read the fingerprint, reloaded and acquired as three steps, so
         two configs in one process could get each other's provider). Only the
         pool is compared (:func:`pool_signature`): the model and decoding are
-        served per caller by :meth:`acquire_instance`.
+        served per caller by :meth:`acquire_instance`. A pool that is being
+        changed to these settings counts as loaded: selection waits for it.
+        """
+        wanted = pool_signature(llm_settings)
+        if self._is_loaded(wanted):
+            return
+        async with self._reload_lock:
+            if not self._is_loaded(wanted):
+                await self._reload(llm_settings)
+
+    def _is_loaded(self, signature: str) -> bool:
+        """Whether the pool is the one ``signature`` names."""
+        return bool(self._config_version) and getattr(self, "_pool_signature", None) == signature
+
+    async def _reload(self, llm_settings: LLMSettings) -> None:
+        """The body of :meth:`reload_config`; the caller holds ``self._reload_lock``.
+
+        ``self._lock`` is not held while instances drain: every selection and every
+        failure report needs it. Whatever stops the reload, the pool ends as the new
+        settings ask, with the drains cut short.
         """
         async with self._lock:
-            wanted = pool_signature(llm_settings)
-            if self._config_version and getattr(self, "_pool_signature", None) == wanted:
-                return
-            await self._reload_locked(llm_settings)
+            previous = dict(self._instances)
+            wanted = self._start_reload(llm_settings)
+            retiring = sorted(self._retiring)
 
-    async def _reload_locked(self, llm_settings: LLMSettings) -> None:
-        """The body of :meth:`reload_config`; the caller holds ``self._lock``."""
+        done = False
+        try:
+            self._add_ready_instances(wanted, previous)
+            # Concurrent requests match the instances
+            if wanted:
+                reserved = llm_settings.llm_reserved_interactive
+                await update_llm_semaphore_config(
+                    max_concurrent=len(wanted), reserved_high_priority=reserved
+                )
+                logger.info(
+                    "global_semaphore_updated_from_instances",
+                    max_concurrent=len(wanted),
+                    reserved_high_priority=reserved,
+                )
+
+            async def replace(instance_id: str) -> None:
+                """Drain one instance, then add what may take its place."""
+                await self._drain_and_remove_instance(instance_id)
+                self._add_ready_instances(wanted, previous)
+
+            # Together, so an idle instance is not out while a busy one drains; all
+            # awaited, so none is left running when one fails.
+            for outcome in await asyncio.gather(
+                *(replace(instance_id) for instance_id in retiring), return_exceptions=True
+            ):
+                if isinstance(outcome, BaseException):
+                    raise outcome
+            done = True
+        finally:
+            if not done:
+                self._pool_signature = None  # the next ensure_loaded loads again
+            self._finish_reload(wanted, previous)
+
+        logger.info(
+            "load_balancer_config_reloaded",
+            instances=len(wanted),
+            strategy=self._strategy,
+            version=self._config_version,
+            instance_ids=list(wanted),
+        )
+
+    def _start_reload(self, llm_settings: LLMSettings) -> dict[str, dict[str, Any]]:
+        """Take over the settings and mark the instances to replace; the wanted instances by id."""
         # ollama_instances is non-empty by default (LLMSettings seeds a
         # single "default" instance), so this should always have entries.
         instances_config = llm_settings.ollama_instances or []
@@ -235,57 +338,64 @@ class OllamaLoadBalancer:
         # llm_max_concurrent is set to instance count to match available capacity
         instance_count = len(new_instances)
         self._global_config = balancer_provider_config(llm_settings, instance_count)
-
-        # Remove instances that are no longer in config
-        removed_ids = set(self._providers.keys()) - set(new_instances.keys())
-        for instance_id in removed_ids:
-            await self._drain_and_remove_instance(instance_id)
-
-        # Add new instances
-        added_ids = set(new_instances.keys()) - set(self._providers.keys())
-        for instance_id in added_ids:
-            inst_config = new_instances[instance_id]
-            self._add_instance(instance_id, inst_config)
-
-        # Rebuild a provider whose config moved (URL, model, decoding, options):
-        # a provider answers with the config it was built from.
-        for instance_id, inst_config in new_instances.items():
-            if instance_id in self._instances and instance_id not in added_ids:
-                built = self._built_fingerprints.get(instance_id)
-                wanted = provider_config_fingerprint(self._provider_config(inst_config))
-                if built != wanted:
-                    await self._drain_and_remove_instance(instance_id)
-                    self._add_instance(instance_id, inst_config)
-                else:
-                    # Just update config (name, etc.)
-                    self._instances[instance_id] = inst_config
-
-        self._instances = new_instances
         self._strategy = llm_settings.ollama_load_balancing
+        self._recheck_interval = llm_settings.ollama_unhealthy_recheck_seconds
         self._config_version += 1
         self._pool_signature = pool_signature(llm_settings)
 
-        # Update global semaphore to match instance count
-        # This ensures concurrent requests match available instances
-        if instance_count > 0:
-            reserved = llm_settings.llm_reserved_interactive
-            await update_llm_semaphore_config(
-                max_concurrent=instance_count,
-                reserved_high_priority=reserved,
-            )
-            logger.info(
-                "global_semaphore_updated_from_instances",
-                max_concurrent=instance_count,
-                reserved_high_priority=reserved,
-            )
+        # Replace a provider whose config moved (URL, model, decoding, options):
+        # a provider answers with the config it was built from.
+        for instance_id in self._providers:
+            inst_config = new_instances.get(instance_id)
+            if inst_config is None or self._built_fingerprints.get(
+                instance_id
+            ) != provider_config_fingerprint(self._provider_config(inst_config)):
+                self._retiring.add(instance_id)
+            else:
+                # Just update config (name, etc.)
+                self._instances[instance_id] = self._keep_health(
+                    inst_config, self._instances.get(instance_id)
+                )
+        return new_instances
 
-        logger.info(
-            "load_balancer_config_reloaded",
-            instances=len(new_instances),
-            strategy=self._strategy,
-            version=self._config_version,
-            instance_ids=list(new_instances.keys()),
-        )
+    @staticmethod
+    def _keep_health(inst_config: dict[str, Any], before: dict[str, Any] | None) -> dict[str, Any]:
+        """``inst_config`` with what is known of the server it had before, if it is the same one."""
+        if before is None or before.get("base_url") != inst_config["base_url"]:
+            return inst_config
+        known = ("healthy", "last_health_check", "last_error")
+        return {**inst_config, **{key: before[key] for key in known if key in before}}
+
+    def _add_ready_instances(
+        self, wanted: dict[str, dict[str, Any]], previous: dict[str, dict[str, Any]]
+    ) -> None:
+        """Add the wanted instances that are missing and whose place is free, and wake the waiting.
+
+        Not one on the URL of an instance that still drains: that server is busy.
+        """
+        draining = {self._instances.get(i, {}).get("base_url") for i in self._retiring}
+        try:
+            for instance_id, inst_config in wanted.items():
+                if instance_id not in self._providers and inst_config["base_url"] not in draining:
+                    self._add_instance(
+                        instance_id, self._keep_health(inst_config, previous.get(instance_id))
+                    )
+        finally:
+            self._announce_pool_change()
+
+    def _finish_reload(
+        self, wanted: dict[str, dict[str, Any]], previous: dict[str, dict[str, Any]]
+    ) -> None:
+        """Leave the pool as ``wanted``, in its order, also after a reload that was cut short."""
+        for instance_id in sorted(self._retiring):
+            self._remove_instance(instance_id)
+        self._add_ready_instances(wanted, previous)
+        self._instances = {i: self._instances[i] for i in wanted if i in self._instances}
+
+    def _announce_pool_change(self) -> None:
+        """Let every call that waits for an instance look again."""
+        self._pool_changed.set()
+        self._pool_changed.clear()
 
     @property
     def _built_fingerprints(self) -> dict[str, str]:
@@ -295,7 +405,10 @@ class OllamaLoadBalancer:
 
     @property
     def _keyed_providers(self) -> dict[tuple[str, str], Any]:
-        """Providers built for a caller's config: ``(instance_id, fingerprint) -> provider``."""
+        """Providers built for a caller's config: ``(instance_id, fingerprint) -> provider``.
+
+        Least recently used first, at most :data:`MAX_CONFIG_PROVIDERS`.
+        """
         keyed: dict[tuple[str, str], Any] = self.__dict__.setdefault("_providers_by_config", {})
         return keyed
 
@@ -314,16 +427,21 @@ class OllamaLoadBalancer:
         if self._built_fingerprints.get(instance_id) == fingerprint:
             return self._providers[instance_id]
         key = (instance_id, fingerprint)
-        if key not in self._keyed_providers:
+        provider = self._keyed_providers.pop(key, None)
+        if provider is None:
             from chaoscypher_core.adapters.llm.providers.ollama_provider import OllamaProvider
 
-            self._keyed_providers[key] = OllamaProvider(config)
+            provider = OllamaProvider(config)
             logger.info(
                 "load_balancer_provider_built_for_config",
                 instance_id=instance_id,
                 model=config.get("ollama_chat_model"),
             )
-        return self._keyed_providers[key]
+        self._keyed_providers[key] = provider  # last: the most recently used
+        while len(self._keyed_providers) > MAX_CONFIG_PROVIDERS:
+            # dropped, not closed: a call may still be running on it
+            self._keyed_providers.pop(next(iter(self._keyed_providers)))
+        return provider
 
     @property
     def config_fingerprint(self) -> str:
@@ -409,7 +527,11 @@ class OllamaLoadBalancer:
                 action="removing_anyway_waiters_reselect_on_wake",
             )
 
-        # Remove instance
+        self._remove_instance(instance_id)
+
+    def _remove_instance(self, instance_id: str) -> None:
+        """Take an instance out of the pool, with everything built for it."""
+        self._retiring.discard(instance_id)
         self._providers.pop(instance_id, None)
         self._semaphores.pop(instance_id, None)
         self._instances.pop(instance_id, None)
@@ -471,7 +593,7 @@ class OllamaLoadBalancer:
             >>> async with balancer.acquire_instance(high_priority=True) as (inst_id, provider):
             ...     result = await provider.chat(messages)
         """
-        if not self._providers:
+        if not self._providers and not self._retiring:
             raise self._unavailable_error("No Ollama instances configured")
 
         for attempt in range(1, _ACQUIRE_MAX_ATTEMPTS + 1):
@@ -527,8 +649,10 @@ class OllamaLoadBalancer:
                         or "connection" in error_str
                         or "timeout" in error_str
                     ):
-                        await self.mark_instance_unhealthy(instance_id, str(e))
+                        await self.mark_instance_unhealthy(instance_id, str(e), held=sem)
                     raise
+                else:
+                    await self._mark_instance_served(instance_id, held=sem)
                 finally:
                     logger.debug("load_balancer_instance_released", instance_id=instance_id)
                 return
@@ -546,42 +670,62 @@ class OllamaLoadBalancer:
         sequence: reads from ``self._instances`` / ``self._providers`` /
         ``self._semaphores`` and the increment of ``self._round_robin_index``
         would otherwise race with ``reload_config`` (which can pop entries
-        mid-select).
+        mid-select). When every instance is being replaced, waits without the
+        lock for the first replacement: at most the drain budget.
         """
-        async with self._lock:
-            # Get healthy instances only
-            healthy_ids = [
-                inst_id
-                for inst_id, inst in self._instances.items()
-                if inst.get("healthy", True) and inst_id in self._providers
-            ]
+        while True:
+            async with self._lock:
+                self._start_due_rechecks()
+                serving = [i for i in self._providers if i not in self._retiring]
+                if serving:
+                    return self._choose(serving)
+                if not self._retiring:
+                    raise RuntimeError("No Ollama instances available")
+            await self._pool_changed.wait()
 
-            if not healthy_ids:
-                # Fall back to all enabled instances if none are healthy
-                healthy_ids = list(self._providers.keys())
+    def _choose(self, serving: list[str]) -> str:
+        """One of ``serving`` by the strategy: a healthy one, or any when none is."""
+        ids = [
+            inst_id
+            for inst_id, inst in self._instances.items()
+            if inst.get("healthy", True) and inst_id in serving
+        ] or serving
 
-            if not healthy_ids:
-                raise RuntimeError("No Ollama instances available")
+        if self._strategy == "least_loaded":
+            # Pick instance with fewest active + waiting requests
+            return min(ids, key=lambda i: self._pending_requests(self._semaphores[i]))
 
-            if self._strategy == "round_robin":
-                idx = self._round_robin_index % len(healthy_ids)
-                self._round_robin_index += 1
-                return healthy_ids[idx]
+        if self._strategy == "random":
+            return random.choice(ids)  # noqa: S311 - not cryptographic
 
-            if self._strategy == "least_loaded":
-                # Pick instance with fewest active + waiting requests
-                return min(
-                    healthy_ids,
-                    key=lambda i: self._pending_requests(self._semaphores[i]),
-                )
+        # round_robin, and the default for unknown strategies
+        idx = self._round_robin_index % len(ids)
+        self._round_robin_index += 1
+        return ids[idx]
 
-            if self._strategy == "random":
-                return random.choice(healthy_ids)  # noqa: S311 - not cryptographic
+    def _start_due_rechecks(self) -> None:
+        """Ask the unhealthy instances whose interval is over again, beside the calls.
 
-            # Default to round robin for unknown strategies
-            idx = self._round_robin_index % len(healthy_ids)
-            self._round_robin_index += 1
-            return healthy_ids[idx]
+        Started by a call and not by a timer: a pool nobody uses asks nothing, and the
+        call that starts it does not wait for the answer.
+        """
+        if not self._recheck_interval:
+            return
+        now = time.monotonic()
+        due = {
+            inst_id
+            for inst_id, inst in self._instances.items()
+            if not inst.get("healthy", True)
+            and inst_id in self._providers
+            and inst_id not in self._retiring
+            and self._next_recheck.get(inst_id, now) <= now
+        }
+        if not due:
+            return
+        self._next_recheck.update(dict.fromkeys(due, now + self._recheck_interval))
+        task = asyncio.create_task(self.health_check_all(due))
+        self._recheck_tasks.add(task)
+        task.add_done_callback(self._recheck_tasks.discard)
 
     def get_total_capacity(self) -> int:
         """Get total concurrent slots across all instances."""
@@ -608,57 +752,67 @@ class OllamaLoadBalancer:
             "instances": instance_stats,
         }
 
-    async def health_check_all(self) -> dict[str, bool]:
-        """Check health of all instances and update their status.
+    async def health_check_all(self, instance_ids: set[str] | None = None) -> dict[str, bool]:
+        """Check health of all instances (or of ``instance_ids``) and update their status.
 
-        Health check HTTP calls run without holding the lock to avoid blocking
-        acquire_instance() during network I/O. Instance state mutations are
-        then batched under the lock to prevent races with reload_config().
+        All at once, and each answer counts when it comes: a server that does not
+        answer holds back no other.
 
         Returns:
             Dict mapping instance_id to health status.
         """
-        # Snapshot providers outside the lock — safe because dict iteration
-        # on a stale reference only risks missing a just-added instance,
-        # which will be picked up on the next health-check cycle.
-        providers_snapshot = dict(self._providers)
+        asked = {
+            inst_id: provider
+            for inst_id, provider in self._providers.items()
+            if instance_ids is None or inst_id in instance_ids
+        }
+        answers = await asyncio.gather(*(self._check_health(*one) for one in asked.items()))
+        return dict(zip(asked, answers, strict=True))
 
-        # Phase 1: Collect health results (no lock — network I/O)
-        check_results: dict[str, tuple[bool, str | None]] = {}
-        for inst_id, provider in providers_snapshot.items():
-            try:
-                is_healthy = await provider.check_health()
-                check_results[inst_id] = (is_healthy, None)
-                logger.info(
-                    "load_balancer_health_check",
-                    instance_id=inst_id,
-                    healthy=is_healthy,
-                )
-            except Exception as e:
-                check_results[inst_id] = (False, str(e))
-                logger.warning(
-                    "load_balancer_health_check_failed",
-                    instance_id=inst_id,
-                    error=str(e),
-                )
+    async def _check_health(self, instance_id: str, provider: Any) -> bool:
+        """Ask one instance and write down its answer.
 
-        # Phase 2: Batch-update instance state under the lock
-        now_iso = datetime.now(UTC).isoformat()
+        The call runs without the lock, so it does not block acquire_instance();
+        the write is under it, so it cannot race with reload_config().
+        """
+        error: str | None = None
+        try:
+            is_healthy = bool(await provider.check_health())
+            logger.info("load_balancer_health_check", instance_id=instance_id, healthy=is_healthy)
+        except Exception as e:
+            is_healthy, error = False, str(e)
+            logger.warning(
+                "load_balancer_health_check_failed", instance_id=instance_id, error=error
+            )
         async with self._lock:
-            for inst_id, (is_healthy, error) in check_results.items():
-                if inst_id not in self._instances:
-                    continue  # Instance removed during health checks
-                self._instances[inst_id]["healthy"] = is_healthy
-                self._instances[inst_id]["last_health_check"] = now_iso
-                if is_healthy:
-                    self._instances[inst_id]["last_error"] = None
-                else:
-                    self._instances[inst_id]["last_error"] = error
+            # Not when the instance was removed or replaced during the check
+            if instance_id in self._instances and self._providers.get(instance_id) is provider:
+                self._write_health(instance_id, healthy=is_healthy, error=error)
+        return is_healthy
 
-        return {inst_id: healthy for inst_id, (healthy, _) in check_results.items()}
+    def _write_health(self, instance_id: str, *, healthy: bool, error: str | None = None) -> None:
+        """Set an instance's health; the caller holds the lock."""
+        instance = self._instances[instance_id]
+        instance["healthy"] = healthy
+        instance["last_health_check"] = datetime.now(UTC).isoformat()
+        if healthy:
+            instance["last_error"] = None
+        elif error:  # a plain "no" says less than the error it was marked with
+            instance["last_error"] = error
 
-    async def mark_instance_unhealthy(self, instance_id: str, error: str) -> None:
-        """Mark an instance as unhealthy after a failure.
+    async def _mark_instance_served(self, instance_id: str, *, held: PrioritySemaphore) -> None:
+        """A call went well: an instance that was marked unhealthy is healthy again."""
+        if self._instances.get(instance_id, {}).get("healthy", True):
+            return
+        async with self._lock:
+            if instance_id in self._instances and self._semaphores.get(instance_id) is held:
+                self._write_health(instance_id, healthy=True)
+                logger.info("load_balancer_instance_healthy_again", instance_id=instance_id)
+
+    async def mark_instance_unhealthy(
+        self, instance_id: str, error: str, *, held: PrioritySemaphore | None = None
+    ) -> None:
+        """Mark an instance as unhealthy after a failure, until it answers a re-check or serves a call.
 
         Holds ``self._lock`` so the write cannot race with ``reload_config``
         popping the instance dict.
@@ -666,12 +820,21 @@ class OllamaLoadBalancer:
         Args:
             instance_id: The instance that failed
             error: Error message
+            held: The semaphore the failed call ran under. When the id has another one by
+                now, the call ran on the instance that was replaced, and its error says
+                nothing about this one.
         """
         async with self._lock:
+            if held is not None and self._semaphores.get(instance_id) is not held:
+                logger.info(
+                    "load_balancer_error_of_replaced_instance_ignored",
+                    instance_id=instance_id,
+                    error=error,
+                )
+                return
             if instance_id in self._instances:
-                self._instances[instance_id]["healthy"] = False
-                self._instances[instance_id]["last_error"] = error
-                self._instances[instance_id]["last_health_check"] = datetime.now(UTC).isoformat()
+                self._next_recheck[instance_id] = time.monotonic() + self._recheck_interval
+                self._write_health(instance_id, healthy=False, error=error)
                 logger.warning(
                     "load_balancer_instance_marked_unhealthy",
                     instance_id=instance_id,

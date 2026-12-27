@@ -136,6 +136,10 @@ class TestListNodes:
             page_size=50,
             minimal=False,
             include_stats=False,
+            search=None,
+            include_system=True,
+            sort_by=None,
+            sort_order="asc",
         )
 
         mock_service.list_nodes.assert_called_once_with(
@@ -145,12 +149,16 @@ class TestListNodes:
             page_size=50,
             minimal=False,
             include_stats=False,
+            search=None,
+            include_system=True,
+            sort_by=None,
+            descending=False,
         )
         assert len(result.data) == 3
 
     @pytest.mark.asyncio
-    async def test_passes_template_id_filter(self) -> None:
-        """Handler forwards template_id filter to the service."""
+    async def test_passes_the_filters_and_the_sort(self) -> None:
+        """Handler forwards the filters and the sort to the service."""
         mock_service = MagicMock()
         mock_service.list_nodes.return_value = _paginated_nodes(1)
 
@@ -164,6 +172,10 @@ class TestListNodes:
             page_size=50,
             minimal=False,
             include_stats=False,
+            search="ada",
+            include_system=False,
+            sort_by="edge_count",
+            sort_order="desc",
         )
 
         mock_service.list_nodes.assert_called_once_with(
@@ -173,6 +185,10 @@ class TestListNodes:
             page_size=50,
             minimal=False,
             include_stats=False,
+            search="ada",
+            include_system=False,
+            sort_by="edge_count",
+            descending=True,
         )
 
     @pytest.mark.asyncio
@@ -191,6 +207,10 @@ class TestListNodes:
             page_size=10,
             minimal=True,
             include_stats=True,
+            search=None,
+            include_system=True,
+            sort_by=None,
+            sort_order="asc",
         )
 
         mock_service.list_nodes.assert_called_once_with(
@@ -200,6 +220,10 @@ class TestListNodes:
             page_size=10,
             minimal=True,
             include_stats=True,
+            search=None,
+            include_system=True,
+            sort_by=None,
+            descending=False,
         )
 
     @pytest.mark.asyncio
@@ -611,6 +635,7 @@ class TestBatchNodesOperation:
         mock_queue.enqueue_task.assert_awaited_once()
         call_kwargs = mock_queue.enqueue_task.call_args[1]
         assert call_kwargs["operation"] == "bulk_nodes"
+        assert call_kwargs["metadata"]["database_name"] == settings.current_database
         assert len(call_kwargs["data"]["operations"]) == 2
         assert result.task_id == "task-abc"
         assert result.status == "queued"

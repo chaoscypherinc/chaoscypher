@@ -38,6 +38,9 @@ class _AdapterStub:
     def __init__(self) -> None:
         self.sessions: list[object] = []
 
+    def get_oldest_waiting_extraction(self, database_name: str) -> None:
+        """No source waits for the extraction slot."""
+
     @contextlib.asynccontextmanager
     async def session_scope(self) -> AsyncIterator[object]:
         session = object()
@@ -54,7 +57,12 @@ def _service(
 ) -> tuple[PauseService, _AdapterStub]:
     adapter = _AdapterStub()
     return (
-        PauseService(repository=repository, source_recovery=source_recovery, adapter=adapter),
+        PauseService(
+            repository=repository,
+            source_recovery=source_recovery,
+            adapter=adapter,
+            settings=MagicMock(),
+        ),
         adapter,
     )
 

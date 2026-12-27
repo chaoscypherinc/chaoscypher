@@ -7,14 +7,15 @@ import json
 from typing import Any
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
 from chaoscypher_cli.context import pass_context
+from chaoscypher_cli.utils.console import CommandConsole, print_json
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()
@@ -78,7 +79,7 @@ def score(ctx: Any, source_id: str, details: bool, output_json: bool) -> None:
 
         # Get domain-specific quality config
         domain = source.get("extraction_domain")
-        quality_config = get_quality_config(domain, database_name)
+        quality_config = get_quality_config(domain, ctx)
 
         # Score the source
         scorer = QualityScorer(quality_config)
@@ -140,12 +141,13 @@ def score(ctx: Any, source_id: str, details: bool, output_json: bool) -> None:
                     }
                     for s in result.relationship_scores
                 ]
-            console.print_json(json.dumps(output))
+            print_json(json.dumps(output, indent=2))
             return
 
         # Rich output
-        title = source.get("title", source_id)
-        console.print(Panel(f"[bold]{title}[/bold]\n{domain or 'unknown'} domain", title="Source"))
+        title = escape(source.get("title") or source_id)
+        domain_name = escape(domain or "unknown")
+        console.print(Panel(f"[bold]{title}[/bold]\n{domain_name} domain", title="Source"))
 
         # Quality Grade summary
         grade_color = (
@@ -288,8 +290,8 @@ def score(ctx: Any, source_id: str, details: bool, output_json: bool) -> None:
                         else "red"
                     )
                     entity_table.add_row(
-                        s.entity_name[:30],
-                        s.entity_type,
+                        escape(s.entity_name[:30]),
+                        escape(s.entity_type),
                         f"[{color}]{s.total_score:.1f}[/{color}]",
                     )
                 console.print(entity_table)
@@ -314,9 +316,9 @@ def score(ctx: Any, source_id: str, details: bool, output_json: bool) -> None:
                         else "red"
                     )
                     rel_table.add_row(
-                        rs.relationship_type,
-                        rs.source_entity[:20],
-                        rs.target_entity[:20],
+                        escape(rs.relationship_type),
+                        escape(rs.source_entity[:20]),
+                        escape(rs.target_entity[:20]),
                         f"[{color}]{rs.total_score:.1f}[/{color}]",
                     )
                 console.print(rel_table)

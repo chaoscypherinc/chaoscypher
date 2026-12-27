@@ -26,12 +26,11 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 import click
-from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json
 
 
 if TYPE_CHECKING:
@@ -39,7 +38,7 @@ if TYPE_CHECKING:
     from chaoscypher_core.ports.storage_sites import SourceSiteRecord
 
 
-console = Console()
+console = CommandConsole()
 
 
 def _require_site(ctx: CLIContext, ref: str) -> SourceSiteRecord:
@@ -218,27 +217,26 @@ def refresh_site(
         SitePageOptions,
         brought_back_line,
         left_out_line,
-        refresh_blocked,
         run_site,
     )
-    from chaoscypher_core.exceptions import ValidationError
+    from chaoscypher_core.exceptions import ConflictError, ValidationError
     from chaoscypher_core.operations.sources.site_runs import begin_site_refresh
 
     if include_all and exclude:
         raise click.UsageError("--include-all and --exclude cannot be used together.")
     ctx = get_context(database_name=database)
     record = _require_site(ctx, site_ref)
-    if refresh_blocked(record):
-        console.print(
-            f"[yellow]{escape(record['title'])} is already being imported or checked "
-            f"(status: {record['status']}).[/yellow]"
-        )
-        sys.exit(1)
     wanted = [] if include_all else (list(exclude) if exclude else None)
     try:
         back = begin_site_refresh(
             ctx.storage_adapter, record["id"], ctx.database_name, exclude=wanted
         )
+    except ConflictError as exc:
+        console.print(
+            f"[yellow]{escape(record['title'])} is already being imported or checked "
+            f"(status: {exc.details['status']}).[/yellow]"
+        )
+        sys.exit(1)
     except ValidationError as exc:
         print_caught_error(exc, console=console)
         sys.exit(1)

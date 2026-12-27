@@ -72,6 +72,7 @@ Secret fields (API keys, tokens, passwords) are always masked in responses — a
     ],
     "ollama_load_balancing": "round_robin",
     "ollama_chat_model": "qwen3:30b-instruct",
+    "ollama_num_batch": 512,
     "ollama_num_ctx": 32768,
     "openai_api_key": null,
     "openai_chat_model": "gpt-4.1",
@@ -86,7 +87,7 @@ Secret fields (API keys, tokens, passwords) are always masked in responses — a
     // + extraction models, context windows, streaming, cost tracking, etc.
   },
   "queue": {
-    "queue_host": "valkey",
+    "queue_host": "127.0.0.1",
     "queue_port": 6379,
     "queue_database": 0
     // + queue_password, queue_ssl
@@ -99,9 +100,9 @@ Secret fields (API keys, tokens, passwords) are always masked in responses — a
   },
   "embedding": {
     "provider": "local",
-    "model": "Qwen/Qwen3-Embedding-0.6B",
-    "default_ollama_model": "qwen3-embedding:4b"
-    // + api_key, api_base, ollama_instance_id, max_text_length, allow_model_download
+    "model": "Qwen/Qwen3-Embedding-0.6B"
+    // + openai_api_key, gemini_api_key, ollama_api_base, openai_api_base, gemini_api_base,
+    //   ollama_instance_id, ollama_num_ctx, allow_model_download
   },
   "search": {
     "enable_vector_search": true,
@@ -114,7 +115,7 @@ Secret fields (API keys, tokens, passwords) are always masked in responses — a
     "auto_extract_entities": true,
     "entity_deduplication_mode": "semantic",
     "relationship_confidence_threshold": 0.5
-    // + chunking strategy, dedup thresholds, max ratios, etc.
+    // + dedup thresholds, max ratios, etc.
   },
   "export": {
     "export_version": "1.0.0",
@@ -137,7 +138,7 @@ Secret fields (API keys, tokens, passwords) are always masked in responses — a
     "llm_chat_wait": 120,
     "http_request": 30,
     "hot_reload_delay": 10
-    // + embedding, operation, worker, health check, SQLite timeouts
+    // + embedding, operation, worker, health check, ffmpeg timeouts
   },
   "ports": { "web_ui_api": 8080, "valkey": 6379 },
   "batching": {
@@ -157,16 +158,17 @@ Secret fields (API keys, tokens, passwords) are always masked in responses — a
     "llm_max_retries": 3,
     "llm_worker_max_tries": 5,
     "operations_worker_max_tries": 5
-    // + HTTP, SQLite, extraction retries
+    // + HTTP, extraction retries
   },
-  "services": {
-    "cortex_internal_url": "http://cortex:8080",
-    "valkey_internal_url": "valkey://valkey:6379"
+  "database": {
+    "busy_timeout_ms": 60000,
+    "cache_size_kb": 64000
+    // + connection timeout, connection pool, commit retries, schema drift
   },
   "backoff": {
     "retry_delays": [2.0, 4.0, 8.0, 16.0],
     "max_seconds": 30
-    // + LLM/SQLite backoff multipliers
+    // + backoff multipliers
   },
   "analysis": { "quick_sample_size": 5, "extraction_max_input_chars": 8000 },
   "chat_context": {
@@ -197,6 +199,12 @@ PATCH /api/v1/settings
 ### Request Body
 
 Any valid settings fields to update. Supports nested updates by passing the top-level group key.
+
+What you leave out stays as it is, entries of a map included. `null` removes one entry of a map: `{"llm": {"openai_default_headers": {"X-Old": null}}}`.
+
+Some settings belong to the deployment and are left as they are when sent; one sent with another value is named in `warnings`: `dev_mode`, every setting that says where a file or folder is (`tls`, `paths`, `backup.backup_dir`, `cache.dir`, `search.rerank_cache_dir`) and the secrets and paths of `local_auth`. Set those in `settings.yaml` or the environment.
+
+A change of `security` after which you could not open Chaos Cypher from where you are is not saved. The answer is `409` with `WOULD_LOSE_ACCESS`. To save it all the same, send the request to `/api/v1/settings?accept_losing_access=true`. Once answered, `security.network_access` cannot go back to `unanswered` (`400`).
 
 ### Example Request
 
@@ -250,13 +258,13 @@ As with [Get Settings](#get-settings), secret fields in the response are masked 
 
 :::info[Automatic trigger sync]
 
-When `enable_auto_embedding` changes, system triggers for `node.created` and `node.updated` events are automatically updated. Only system workflows are affected -- user-created workflows remain unchanged.
+When `enable_auto_embedding` changes, system triggers for the `node.create` event are switched on or off. Only system workflows are affected -- user-created workflows remain unchanged.
 
 :::
 
 :::warning[Warnings]
 
-The response may include warnings when a change has side effects. For example, changing `vector_dimensions` warns about orphaned embeddings that need regeneration.
+The response may include warnings when a change has side effects. For example, changing `vector_dimensions` warns about orphaned embeddings that need regeneration. A value that was saved while the environment sets another one is named too: the environment's stays in use.
 
 :::
 
@@ -264,7 +272,7 @@ The response may include warnings when a change has side effects. For example, c
 
 ## Reset Settings
 
-Reset all settings to their default values. The `settings.yaml` file is overwritten with defaults.
+Reset all settings to their default values. The `settings.yaml` file is overwritten with defaults. Only the answer who can reach the installation stays (`security.network_access`, with `security.allowed_hosts`).
 
 ```
 POST /api/v1/settings/reset
@@ -377,7 +385,7 @@ curl http://localhost/api/v1/settings/presets
     {
       "name": "vram_16gb",
       "display_name": "16GB VRAM",
-      "description": "High-end consumer configuration: a 9B chat model and a 14B extraction model with larger context. Great for complex documents and multi-turn conversations.",
+      "description": "High-end consumer configuration: a 9B chat model and a 12B extraction model with larger context. Great for complex documents and multi-turn conversations.",
       "vram_gb": 16,
       "gpu_examples": ["RTX 4080 Super", "RTX 5080", "RTX 4080", "RX 7900 XT"],
       "version": "1.0.0",
@@ -385,10 +393,10 @@ curl http://localhost/api/v1/settings/presets
       "builtin": true,
       "ollama_settings": {
         "ollama_chat_model": "qwen3.5:9b",
-        "ollama_extraction_model": "qwen2.5:14b-instruct",
+        "ollama_extraction_model": "gemma4:12b",
         "ollama_vision_model": "qwen3-vl:8b",
         "ollama_num_ctx": 16384,
-        "ollama_num_batch": 2048
+        "ollama_num_batch": 512
       },
       "llm_settings": {
         "ai_context_window": 16384,
@@ -408,10 +416,10 @@ curl http://localhost/api/v1/settings/presets
       "builtin": true,
       "ollama_settings": {
         "ollama_chat_model": "qwen3.8:27b",
-        "ollama_extraction_model": "gemma4:26b",
+        "ollama_extraction_model": "muse-glimmer-1.5:30b",
         "ollama_vision_model": "qwen3-vl:30b",
         "ollama_num_ctx": 16384,
-        "ollama_num_batch": 2048
+        "ollama_num_batch": 512
       },
       "llm_settings": {
         "ai_context_window": 16384,
@@ -464,10 +472,10 @@ curl http://localhost/api/v1/settings/presets/vram_24gb
   "builtin": true,
   "ollama_settings": {
     "ollama_chat_model": "qwen3.8:27b",
-    "ollama_extraction_model": "gemma4:26b",
+    "ollama_extraction_model": "muse-glimmer-1.5:30b",
     "ollama_vision_model": "qwen3-vl:30b",
     "ollama_num_ctx": 16384,
-    "ollama_num_batch": 2048
+    "ollama_num_batch": 512
   },
   "llm_settings": {
     "ai_context_window": 16384,
@@ -519,10 +527,10 @@ curl -X POST http://localhost/api/v1/settings/presets/apply \
   "preset_name": "24GB VRAM",
   "settings_updated": {
     "ollama_chat_model": "qwen3.8:27b",
-    "ollama_extraction_model": "gemma4:26b",
+    "ollama_extraction_model": "muse-glimmer-1.5:30b",
     "ollama_vision_model": "qwen3-vl:30b",
     "ollama_num_ctx": 16384,
-    "ollama_num_batch": 2048,
+    "ollama_num_batch": 512,
     "ai_context_window": 16384,
     "ai_max_tokens": 65536,
     "extraction_max_tokens": 16384,
@@ -1120,12 +1128,15 @@ curl -X POST http://localhost/api/v1/settings/reset/source_processing
     "entity_embeddings_deleted": 180,
     "extraction_tasks_deleted": 15,
     "extraction_jobs_deleted": 15,
+    "uploads_deleted": 15,
+    "uploads_left": 0,
+    "old_texts_deleted": 0,
     "imports_directory_deleted": true
   }
 }
 ```
 
-**Deletes:** Every source (committed ones included) with its chunks and citations, the nodes and edges only sources attest, staged document chunks, entity embeddings, chunk extraction jobs and tasks. The `imports_directory_deleted` flag reports whether the database's legacy `imports/` folder was removed; files you uploaded (staged under `databases/<db>/sources/`) are not deleted by this reset — the worker's orphaned-file sweep removes them later, for the active database.
+**Deletes:** Every source (committed ones included) with its chunks and citations, the nodes and edges only sources attest, staged document chunks, entity embeddings, chunk extraction jobs and tasks, and the sources' [uploaded files](#uploaded-files-and-resets). The `imports_directory_deleted` flag reports whether the database's legacy `imports/` folder was removed.
 
 **Preserves:** Person-made nodes and edges, workflows, tools, triggers, conversations.
 
@@ -1158,9 +1169,9 @@ curl -X POST http://localhost/api/v1/settings/reset/knowledge
 }
 ```
 
-The reset runs on the background worker. Poll `GET /api/v1/queue/tasks/{task_id}/result` for the statistics payload (`status`, `message`, `sources_deleted`, `chunks_deleted`, `nodes_deleted`, `edges_deleted`, `templates_deleted`, `imports_directory_deleted` — a boolean for whether the legacy `imports/` folder was removed; uploaded files under `databases/<db>/sources/` are not deleted by this reset, the worker's orphaned-file sweep removes them later, for the active database — and `search_indices_cleared`, a boolean).
+The reset runs on the background worker. Poll `GET /api/v1/queue/tasks/{task_id}/result` for the statistics payload (`status`, `message`, `sources_deleted`, `chunks_deleted`, `nodes_deleted`, `edges_deleted`, `templates_deleted`, `uploads_deleted`, `uploads_left`, `old_texts_deleted`, `imports_directory_deleted` — a boolean for whether the legacy `imports/` folder was removed — and `search_indices_cleared`, a boolean).
 
-**Deletes:** Import history and file records, discovery sessions and AI suggestions, knowledge graph (nodes, edges, templates), document sources (sources, chunks, citations, tags), search indices (full-text and vector).
+**Deletes:** Import history and file records, discovery sessions and AI suggestions, knowledge graph (nodes, edges, templates), document sources (sources, chunks, citations, tags) with their [uploaded files](#uploaded-files-and-resets), search indices (full-text and vector).
 
 **Preserves:** Workflows, tools, triggers, conversations, queue statistics.
 
@@ -1201,9 +1212,11 @@ curl -X POST http://localhost/api/v1/settings/reset/all \
 }
 ```
 
-The reset runs on the background worker. Poll `GET /api/v1/queue/tasks/{task_id}/result` for the statistics payload (`status`, `action`, `workflows_created`, `system_tools_created`, `triggers_created`).
+The reset runs on the background worker. Poll `GET /api/v1/queue/tasks/{task_id}/result` for the statistics payload (`status`, `action`, `uploads_deleted`, `uploads_left`, `old_texts_deleted`, `workflows_created`, `system_tools_created`, `triggers_created`).
 
-**Deletes:** Entire `app.db` file (including all knowledge graph nodes, edges, templates, search indices, queue history) and the database's legacy `imports/` folder. Uploaded files under `databases/<db>/sources/` are left on disk.
+**Deletes:** Everything in the database (all knowledge graph nodes, edges, templates, search indices, chats, workflows), the sources' [uploaded files](#uploaded-files-and-resets), the queue history, and the database's legacy `imports/` folder.
+
+The file `app.db` itself stays: its content is replaced in one transaction by that of a new database, so a failure before that changes nothing, and running processes go on with the new content. Backups, and copies a restore kept beside the database, are not deleted.
 
 **Recreates:** Fresh database with system defaults, system tools (40+), default workflows (3), default triggers (2).
 
@@ -1212,6 +1225,14 @@ The reset runs on the background worker. Poll `GET /api/v1/queue/tasks/{task_id}
 Returned when `confirmation` is not set to `"CONFIRM"`.
 
 :::
+
+### Uploaded files and resets
+
+`reset/source_processing`, `reset/knowledge` and `reset/all` delete the files of every source they remove: the upload itself (`databases/<db>/sources/<source_id>/`), the page images made from it (`databases/<db>/images/<source_id>/`) and the copy of its text that versions up to 0.8.0 kept (`sources/<source_id>/original.txt` in the data folder). **A backup does not contain them**, so restoring one brings the sources back without their files. Keep your own copies.
+
+The rows go first, then the files, so a reset that fails leaves both. Other databases' files, backups, an upload still under way and a file a source only reads in place (`/data/mcp`) are not touched, and a link is removed without following it. The folder of the old text copies is shared by all databases: a copy stays while another database, such as a folder you copied by hand, has an upload with the same id.
+
+`uploads_deleted` counts the sources whose files are gone, `uploads_left` those with files that could not be deleted, `old_texts_deleted` the old text copies among them. All three are `null` when `reset/all` could not read which sources a damaged database had: their files could not be looked up and may remain, and `action` says so. The worker deletes the uploads and images left over in the active database later, with their old text copies (`source_recovery.orphan_files_retention_days`, 1 day by default).
 
 ---
 
@@ -1324,7 +1345,7 @@ curl http://localhost/api/v1/settings/tls/status
 POST /api/v1/settings/tls/selfsigned
 ```
 
-Generate a self-signed TLS certificate and enable HTTPS. Suitable for local development and self-hosted deployments where certificate warnings are acceptable. Accepts an optional `hostname` query parameter to set the certificate's subject.
+Generate a self-signed TLS certificate and enable HTTPS. The answer comes once nginx serves the certificate; if it does not, you get `409` and the previous state is put back (this holds for a custom certificate too). Suitable for local development and self-hosted deployments where certificate warnings are acceptable. Accepts an optional `hostname` query parameter to set the certificate's subject.
 
 ```bash
 curl -X POST "http://localhost/api/v1/settings/tls/selfsigned?hostname=localhost"
@@ -1347,7 +1368,7 @@ curl -X POST "http://localhost/api/v1/settings/tls/selfsigned?hostname=localhost
 POST /api/v1/settings/tls/custom
 ```
 
-Upload a custom TLS certificate and private key (e.g. from Let's Encrypt or a CA).
+Upload a custom TLS certificate and private key (e.g. from Let's Encrypt or a CA). Both are PEM; the certificate may be followed by its chain, and the key has no passphrase. A key that belongs to another certificate is refused with `400`.
 
 ```bash
 curl -X POST http://localhost/api/v1/settings/tls/custom \
@@ -1402,10 +1423,14 @@ curl http://localhost/api/v1/settings/embedding/models
 
 **Response** `200 OK`
 
-`curated` is a list of vetted local/Ollama models; `cloud` is a dictionary keyed by provider id (`openai`, `gemini`, ...) whose values are lists of cloud models.
+`curated` is a list of vetted local/Ollama models; `cloud` is a dictionary keyed by provider id (`openai`, `gemini`, ...) whose values are lists of cloud models. `defaults` names the model a new setup starts from on `ollama` and on `local`.
 
 ```json
 {
+  "defaults": {
+    "ollama": { "model": "qwen3-embedding:4b", "dimensions": 2560 },
+    "local": { "model": "Qwen/Qwen3-Embedding-0.6B", "dimensions": 1024 }
+  },
   "curated": [
     {
       "name": "Qwen3 Embedding 0.6B",
@@ -1562,7 +1587,7 @@ The full catalog spans these field groups:
 
 ### Get Host Access Hint
 
-Returns the hostname the client used to reach this server and whether it is a loopback address. Auth-exempt, used by the setup wizard.
+Returns what the server knows about how this caller reached it. Auth-exempt, used by the setup wizard and the network access settings.
 
 ```
 GET /api/v1/settings/host
@@ -1581,9 +1606,15 @@ curl http://localhost/api/v1/settings/host
 ```json
 {
   "request_host": "localhost",
-  "is_loopback": true
+  "is_loopback": true,
+  "in_container": true,
+  "published_on": "this_computer",
+  "would_lose_access": false
 }
 ```
+
+`published_on` is what the start command says with `CHAOSCYPHER_PUBLISHED_ON`: `this_computer`, `network` or `unknown`.
+`would_lose_access` says whether this caller could not come back once `security.network_access` is `this_computer`.
 
 ---
 

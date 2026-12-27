@@ -25,6 +25,7 @@ import { getApiErrorMessage } from '../../utils/errors';
 import { logger } from '../../utils/logger';
 import { useAuth } from '../../contexts/useAuth';
 import { LLM_HEALTH_KEY } from '../../hooks/useLLMHealth';
+import { useEmbeddingModelsQuery } from '../settings/hooks/useEmbeddingModels';
 import { mergeWizardSecretsFromContext, stripWizardSecrets } from './wizardHelpers';
 import type { Settings } from '../../types';
 
@@ -32,22 +33,6 @@ import type { Settings } from '../../types';
  *  consumer GPUs (RTX 4070 Ti / 4080 / 7900 XT class). Users with bigger
  *  or smaller cards switch via the dropdown. */
 const DEFAULT_OLLAMA_PRESET_ID = 'vram_16gb';
-
-/** Embedding default derived from the chat provider. Ollama-chat users
- *  get GPU-accelerated Qwen3 4B at its native 2560d — they already have
- *  a GPU available, so we lean on the higher-quality model. Cloud-chat
- *  users fall back to local CPU embeddings on Qwen3 0.6B at its native
- *  1024d (avoids hitting another paid API and stays light on CPU). Both
- *  support MRL, so the user can truncate to a smaller index later
- *  without re-embedding. */
-function deriveEmbeddingDefault(
-  chatProvider: string,
-): { provider: 'ollama' | 'local'; model: string; dimensions: number } {
-  if (chatProvider === 'ollama') {
-    return { provider: 'ollama', model: 'qwen3-embedding:4b', dimensions: 2560 };
-  }
-  return { provider: 'local', model: 'Qwen/Qwen3-Embedding-0.6B', dimensions: 1024 };
-}
 
 export type WizardStep = 0 | 1 | 2;
 
@@ -58,8 +43,12 @@ interface UseSetupWizardReturn {
   setWorking: (settings: Settings) => void;
   submitting: boolean;
   error: string | null;
+  /** Step 1 only: the default embedding models are still being read, so Continue waits. */
+  awaitingEmbeddingDefaults: boolean;
+  /** Step 1 only: that read failed with Ollama chosen, so embeddings stay on the local model. */
+  embeddingStaysLocal: boolean;
   /** Called by AccountStep after the credential is created and the cookie is live. */
-  onAccountComplete: (network: { allow_external_access: boolean; allowed_hosts: string[] }) => void;
+  onAccountComplete: () => void;
   /** Advance to the next step (or Finish if on step 3). */
   continueStep: () => Promise<void>;
   /** Go back one step (no-op on step 0 / step 1). */
@@ -114,8 +103,6 @@ export function useSetupWizard({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const pendingNetworkRef = useRef<{ allow_external_access: boolean; allowed_hosts: string[] } | null>(null);
-
   // Once the user advances to (or past) step 2, they own the embedding
   // slice. Up to and including step 1, the wizard mirrors the chat
   // provider into the embedding defaults — Ollama-chat → Ollama-embed,
@@ -151,34 +138,48 @@ export function useSetupWizard({
         rehydratedDraftRef.current = null;
         return;
       }
-      const seed = pendingNetworkRef.current
-        ? { ...contextSettings, security: { ...pendingNetworkRef.current } }
-        : contextSettings;
-      setWorking(seed);
-      pendingNetworkRef.current = null;
+      setWorking(contextSettings);
     }
   }, [contextSettings, working]);
 
+  // The server names the default model per provider. Asked for only once the
+  // settings are in: before the account exists the request would be refused.
+  const embeddingRead = useEmbeddingModelsQuery(working !== null);
+  const embeddingDefaults = embeddingRead.data?.defaults;
+  // Leaving step 1 hands the embedding slice to the user, so an answer that
+  // arrives after that is lost: Continue waits for it.
+  const awaitingEmbeddingDefaults = step === 1 && embeddingRead.isPending;
+  const embeddingStaysLocal =
+    step === 1 &&
+    embeddingRead.isError &&
+    working?.llm.chat_provider === 'ollama' &&
+    working.embedding.provider === 'local';
+
   // While the user is on / before step 1, keep the embedding slice in
-  // sync with the chat provider. The check is idempotent — if embedding
-  // already matches the derived default we no-op — so this useEffect
-  // doesn't churn on unrelated edits to other fields.
+  // sync with the chat provider: Ollama chat embeds on Ollama too (there is
+  // a GPU), cloud chat embeds locally on the CPU (no second paid API). The
+  // check is idempotent — if embedding already matches the default we
+  // no-op — so this useEffect doesn't churn on unrelated edits to other
+  // fields. Until the defaults arrive the saved settings stand.
   useEffect(() => {
-    if (!working || !embeddingFollowsChat) return;
-    const desired = deriveEmbeddingDefault(working.llm.chat_provider);
+    if (!working || !embeddingFollowsChat || !embeddingDefaults) return;
+    const provider = working.llm.chat_provider === 'ollama' ? 'ollama' : 'local';
+    const desired = embeddingDefaults[provider];
     if (
-      working.embedding.provider === desired.provider &&
+      working.embedding.provider === provider &&
       working.embedding.model === desired.model &&
       working.search.vector_dimensions === desired.dimensions
     ) {
       return;
     }
-    setWorking({
-      ...working,
-      embedding: { ...working.embedding, provider: desired.provider, model: desired.model },
-      search: { ...working.search, vector_dimensions: desired.dimensions },
+    // From the latest draft, not this render's: the defaults can arrive while
+    // the user is typing, and that edit must survive.
+    setWorking((prev) => prev && {
+      ...prev,
+      embedding: { ...prev.embedding, provider, model: desired.model },
+      search: { ...prev.search, vector_dimensions: desired.dimensions },
     });
-  }, [working, embeddingFollowsChat]);
+  }, [working, embeddingFollowsChat, embeddingDefaults]);
 
   // Pre-fill cloud providers' chat / extraction / vision model fields with
   // each provider's `recommended` model on first mount. Without this, the
@@ -287,23 +288,7 @@ export function useSetupWizard({
       });
   }, [working]);
 
-  const onAccountComplete = useCallback(
-    (network: { allow_external_access: boolean; allowed_hosts: string[] }) => {
-      // Seed the working draft's security slice so it's persisted along
-      // with the rest of the wizard payload on Finish (step 2).
-      setWorking((prev) => {
-        if (!prev) {
-          // Working hasn't loaded yet — stash the network selection so the
-          // seed-from-context effect can merge it in on its first run.
-          pendingNetworkRef.current = network;
-          return prev;
-        }
-        return { ...prev, security: { ...network } };
-      });
-      setStep(1);
-    },
-    [],
-  );
+  const onAccountComplete = useCallback(() => setStep(1), []);
 
   /** PATCH the full working settings + setup_completed=true, then dashboard. */
   const finish = useCallback(
@@ -311,7 +296,9 @@ export function useSetupWizard({
       setSubmitting(true);
       setError(null);
       try {
-        const payload: Settings = { ...final, setup_completed: true };
+        // Who may reach the installation was saved with the account. A draft from before
+        // a change of it must not bring the old answer back.
+        const payload: Settings = { ...final, security: undefined, setup_completed: true };
         await settingsApi.update(payload);
         await refreshSettings();
         // Invalidate the LLM health cache so the banner re-evaluates
@@ -337,6 +324,7 @@ export function useSetupWizard({
       await finish(working);
       return;
     }
+    if (awaitingEmbeddingDefaults) return;
     // Advancing past step 1 hands the embedding slice over to the user —
     // any further chat-provider edits (e.g. on a Back-and-edit pass) won't
     // clobber whatever they pick on step 2.
@@ -344,7 +332,7 @@ export function useSetupWizard({
       setEmbeddingFollowsChat(false);
     }
     setStep((s) => Math.min(2, s + 1) as WizardStep);
-  }, [step, working, finish]);
+  }, [step, working, finish, awaitingEmbeddingDefaults]);
 
   const backStep = useCallback(() => {
     // Step 0 (Account) is one-shot — once submitted, the cookie is set and
@@ -358,6 +346,8 @@ export function useSetupWizard({
     setWorking,
     submitting,
     error,
+    awaitingEmbeddingDefaults,
+    embeddingStaysLocal,
     onAccountComplete,
     continueStep,
     backStep,

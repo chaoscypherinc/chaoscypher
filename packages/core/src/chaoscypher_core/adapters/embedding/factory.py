@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_core.adapters.embedding._retry import retry_args
 from chaoscypher_core.adapters.embedding.gemini_provider import GeminiEmbeddingProvider
 from chaoscypher_core.adapters.embedding.local_provider import LocalEmbeddingProvider
 from chaoscypher_core.adapters.embedding.models import ModelValidationResult
@@ -24,9 +25,13 @@ from chaoscypher_core.adapters.embedding.openai_provider import OpenAIEmbeddingP
 from chaoscypher_core.cache.wiring import digest_build_resolver, wrap_embedding
 from chaoscypher_core.embedding_registry import get_curated_dimensions
 from chaoscypher_core.exceptions import VectorSearchOff
+from chaoscypher_core.utils.ollama_auth import ollama_auth, ollama_keys
 
 
 if TYPE_CHECKING:
+    import httpx
+
+    from chaoscypher_core.app_config import Settings
     from chaoscypher_core.cache.build import BuildResolver
     from chaoscypher_core.ports.embedding import EmbeddingProviderProtocol
     from chaoscypher_core.settings import EngineSettings
@@ -41,7 +46,7 @@ def resolve_ollama_base_url(settings: EngineSettings) -> str:
     """Resolve the Ollama base URL for embedding requests.
 
     Priority:
-    1. ``settings.embedding.api_base`` (explicit embedding-only override)
+    1. ``settings.embedding.ollama_api_base`` (explicit embedding-only override)
     2. Matching instance from ``settings.llm.ollama_instances`` (by id)
     3. ``settings.llm.primary_ollama_url`` (first enabled instance)
 
@@ -52,8 +57,8 @@ def resolve_ollama_base_url(settings: EngineSettings) -> str:
         Ollama server base URL string.
 
     """
-    if settings.embedding.api_base:
-        return settings.embedding.api_base
+    if settings.embedding.ollama_api_base:
+        return settings.embedding.ollama_api_base
 
     instance_id = settings.embedding.ollama_instance_id
     for instance in settings.llm.ollama_instances:
@@ -63,14 +68,9 @@ def resolve_ollama_base_url(settings: EngineSettings) -> str:
     return settings.llm.primary_ollama_url
 
 
-async def _ollama_build_report(base_url: str, model: str) -> Mapping[str, Any]:
-    """What the Ollama server at ``base_url`` says about ``model`` (read at call time, so fakeable)."""
-    from chaoscypher_core.adapters.llm.providers import ollama_provider
-
-    return await ollama_provider.ollama_model_build(base_url, model)
-
-
-def ollama_embedding_build(base_url: str, model: str) -> BuildResolver:
+def ollama_embedding_build(
+    base_url: str, model: str, *, timeout: float | None = None, auth: httpx.Auth | None = None
+) -> BuildResolver:
     """A resolver of the Ollama embedder's model build (its digest and server version).
 
     The completion cache's digest step
@@ -78,9 +78,20 @@ def ollama_embedding_build(base_url: str, model: str) -> BuildResolver:
     the embedder's model: one rule for a chat and an embedding build. Called
     by the embedding cache on its first lookup, never at wrap time; answers
     None when the server cannot report the digest, so the cache bypasses
-    rather than keying on the model name alone.
+    rather than keying on the model name alone. ``timeout`` is how long it
+    waits in all (``settings.cache.model_build_timeout``).
     """
-    by_model = digest_build_resolver("ollama", base_url, _ollama_build_report)
+
+    async def report(base_url: str, model: str) -> Mapping[str, Any]:
+        """What the Ollama server says about ``model`` (looked up at call time, so fakeable)."""
+        from chaoscypher_core.adapters.llm.providers import ollama_provider
+
+        wait = ollama_provider.MODEL_BUILD_TIMEOUT_SECONDS if timeout is None else timeout
+        return await ollama_provider.ollama_model_build(
+            base_url, model, timeout=wait, parameters=False, auth=auth
+        )
+
+    by_model = digest_build_resolver("ollama", base_url, report)
 
     async def resolve() -> str | None:
         """The embedder's build, by the shared digest resolver."""
@@ -111,17 +122,28 @@ def create_embedding_provider(settings: EngineSettings) -> EmbeddingProviderProt
     """
     provider = _build_embedding_provider(settings)
     resolve_build = (
-        ollama_embedding_build(provider.base_url, provider.model_name)
+        ollama_embedding_build(
+            provider.base_url,
+            provider.model_name,
+            timeout=settings.cache.model_build_timeout,
+            auth=provider.auth,
+        )
         if isinstance(provider, OllamaEmbeddingProvider)
         else None
     )
     return wrap_embedding(provider, settings, resolve_build=resolve_build)
 
 
+def vector_search_on(settings: EngineSettings | Settings) -> bool:
+    """Whether these settings want vectors, for a caller that hands the embedding to a worker."""
+    return settings.search.enable_vector_search
+
+
 def embedding_provider_for(settings: EngineSettings) -> EmbeddingProviderProtocol | None:
     """The embedding provider these settings call for, or None when vector search is off.
 
-    The one reader of ``search.enable_vector_search`` in the code base: the
+    With :func:`vector_search_on`, the one reader of
+    ``search.enable_vector_search`` in the code base: the
     Engine, the commit service's fallback and every other builder in the
     Engine's reach ask this function instead of reading the switch, so a
     keyword-only process never builds or calls an embedding model. None
@@ -135,9 +157,30 @@ def embedding_provider_for(settings: EngineSettings) -> EmbeddingProviderProtoco
         ``settings.search.enable_vector_search`` is false.
 
     """
-    if not settings.search.enable_vector_search:
+    if not vector_search_on(settings):
         return None
     return create_embedding_provider(settings)
+
+
+def provider_inputs(settings: EngineSettings) -> tuple[object, ...]:
+    """Everything the functions above read from ``settings``, the cache wrapper included.
+
+    Two settings with equal inputs call for the same provider, so a cached one
+    can be kept.
+    """
+    return (
+        settings.embedding,
+        settings.search.enable_vector_search,
+        settings.search.vector_dimensions,
+        (resolve_ollama_base_url(settings), ollama_keys(settings.llm))
+        if settings.embedding.provider == "ollama"
+        else None,
+        settings.paths.data_dir,
+        settings.cache.embeddings,
+        settings.cache.resolved_dir(settings.paths.data_dir),
+        settings.database.connection_timeout_secs,
+        retry_args(settings),
+    )
 
 
 def require_embedding_provider(
@@ -202,6 +245,9 @@ def _build_embedding_provider(settings: EngineSettings) -> EmbeddingProviderProt
             model_name=model_name,
             vector_dimensions=vector_dimensions,
             base_url=base_url,
+            retry=retry_args(settings),
+            auth=ollama_auth(settings.llm),
+            num_ctx=settings.embedding.ollama_num_ctx,
         )
 
     if provider in _CLOUD_PROVIDERS:
@@ -225,6 +271,7 @@ def _build_embedding_provider(settings: EngineSettings) -> EmbeddingProviderProt
                 vector_dimensions=vector_dimensions,
                 api_key=api_key,
                 api_base=api_base,
+                retry=retry_args(settings),
             )
 
         return GeminiEmbeddingProvider(
@@ -232,6 +279,7 @@ def _build_embedding_provider(settings: EngineSettings) -> EmbeddingProviderProt
             vector_dimensions=vector_dimensions,
             api_key=api_key,
             api_base=api_base,
+            retry=retry_args(settings),
         )
 
     msg = f"Unknown embedding provider: {provider}"
@@ -281,4 +329,5 @@ __all__ = [
     "ollama_embedding_build",
     "require_embedding_provider",
     "validate_embedding_model",
+    "vector_search_on",
 ]

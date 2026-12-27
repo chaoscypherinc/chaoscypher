@@ -6,12 +6,15 @@
  *
  * Computes the output fields available from all upstream nodes for a
  * given selected node.  Used by the properties panel's variable picker
- * to offer auto-complete references such as `{{ steps.<id>.<field> }}`.
+ * to offer auto-complete references such as `{{ steps.<id>.<field> }}` and
+ * `{{ inputs.<field> }}`.
  */
 
 import { useMemo } from 'react';
 import type { Node, Edge } from '@xyflow/react';
 import { parseJsonSchema } from '../utils/schemaParser';
+import { systemToolIdOf } from './useToolSchemas';
+import { EVENT_PAYLOAD_FIELDS } from '../constants/eventSchemas';
 import type {
   WorkflowStepNodeData,
   UnifiedEntryNodeData,
@@ -91,32 +94,30 @@ export function useUpstreamFields(
       if (node.type === 'unifiedEntryNode' || node.type === 'triggerNode') {
         const entryData = node.data as UnifiedEntryNodeData;
         const workflowInputs = entryData.workflowInputs || [];
-        const eventFields = entryData.eventFields || [];
-        for (const field of [...workflowInputs, ...eventFields]) {
+        for (const field of workflowInputs) {
           fields.push({
             nodeId,
             nodeName,
             field,
-            reference: `{{ steps.${nodeId}.${field.name} }}`,
+            // The engine keeps workflow inputs, like an event's data, under `inputs`.
+            reference: `{{ inputs.${field.name} }}`,
           });
         }
       } else if (node.type === 'eventTriggerNode') {
         const triggerData = node.data as EventTriggerNodeData;
-        fields.push({
-          nodeId,
-          nodeName: triggerData.name || nodeName,
-          field: {
-            name: 'event',
-            type: 'object' as const,
-            required: true,
-            description: 'Event payload data',
-          },
-          reference: `{{ steps.${nodeId}.event }}`,
-        });
+        for (const field of EVENT_PAYLOAD_FIELDS) {
+          fields.push({
+            nodeId,
+            nodeName: triggerData.name || nodeName,
+            field,
+            reference: `{{ inputs.${field.name} }}`,
+          });
+        }
       } else if (node.type === 'stepNode' || node.type === 'multiPortStepNode') {
         const stepData = node.data as WorkflowStepNodeData;
         if (stepData.toolId) {
-          const rawSchema = getRawSchema(stepData.toolId);
+          const systemToolId = systemToolIdOf(stepData);
+          const rawSchema = systemToolId ? getRawSchema(systemToolId) : null;
           if (rawSchema?.output) {
             const outputFields = parseJsonSchema(rawSchema.output);
             for (const field of outputFields) {

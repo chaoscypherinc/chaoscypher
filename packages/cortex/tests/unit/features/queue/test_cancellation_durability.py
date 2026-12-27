@@ -20,6 +20,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chaoscypher_core.constants import QUEUE_LLM
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -116,7 +118,7 @@ async def test_cancel_task_persists_to_sqlite() -> None:
     client = QueueClient()
     client.client = valkey
     client._connected = True
-    client._cancel_ttl = _LLM_WORKER_DEFAULT + 300
+    client._worker_timeouts = {QUEUE_LLM: _LLM_WORKER_DEFAULT}
 
     # Patch get_task to return a running extraction task
     client.get_task = AsyncMock(return_value=_extraction_task_hash(task_id))
@@ -241,7 +243,7 @@ async def test_cancel_task_uses_extended_ttl() -> None:
     client = QueueClient()
     client.client = valkey
     client._connected = True
-    client._cancel_ttl = llm_worker_default + 300  # set by connect() from settings
+    client._worker_timeouts = {QUEUE_LLM: llm_worker_default}  # as connect() sets it
 
     client.get_task = AsyncMock(return_value=_extraction_task_hash(task_id))
 
@@ -345,7 +347,7 @@ async def test_cancel_tasks_batch_persists_to_sqlite() -> None:
     client = QueueClient()
     client.client = valkey
     client._connected = True
-    client._cancel_ttl = _LLM_WORKER_DEFAULT + 300
+    client._worker_timeouts = {QUEUE_LLM: _LLM_WORKER_DEFAULT}
     client.get_task = AsyncMock(side_effect=_fake_get_task)
 
     with patch(

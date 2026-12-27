@@ -9,10 +9,11 @@
  * are searched and filtered; synthetic hubs are not data.
  */
 
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import type Graph from 'graphology';
 import type { NodeAttributes, EdgeAttributes } from '../types';
 import { isSyntheticNode } from '../types';
+import { useGraphNodesVersion } from './useGraphNodesVersion';
 
 interface UseSearchHighlightProps {
   graph: Graph<NodeAttributes, EdgeAttributes>;
@@ -51,14 +52,13 @@ export function searchMatches(
 
 export function useSearchHighlight({ graph, templateFilters }: UseSearchHighlightProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [highlightedNodeIds, setHighlightedNodeIds] = useState<Set<string>>(new Set());
+  const nodesVersion = useGraphNodesVersion(graph);
 
-  const handleSearch = useCallback(
-    (query: string) => {
-      setSearchQuery(query);
-      setHighlightedNodeIds(new Set(searchMatches(graph, query)));
-    },
-    [graph],
+  const highlightedNodeIds = useMemo(
+    () => new Set(searchMatches(graph, searchQuery)),
+    // nodesVersion is the graph-change signal; graph itself is stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [graph, searchQuery, nodesVersion],
   );
 
   // Set of node IDs hidden by template filters
@@ -73,12 +73,13 @@ export function useSearchHighlight({ graph, templateFilters }: UseSearchHighligh
       }
     });
     return hidden;
-  }, [graph, templateFilters]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [graph, templateFilters, nodesVersion]);
 
   const hasActiveSearch = searchQuery.trim().length > 0;
 
   return {
-    handleSearch,
+    handleSearch: setSearchQuery,
     highlightedNodeIds,
     hiddenNodeIds,
     hasActiveSearch,

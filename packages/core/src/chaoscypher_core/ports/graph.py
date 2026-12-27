@@ -8,8 +8,14 @@ Main app implements this via an adapter class that wraps its GraphRepository.
 """
 
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
 
+
+NodeSort = Literal["label", "template", "edge_count", "relationship_type_count", "property_count"]
+"""What a list of nodes can be sorted by (``template``: the template's name)."""
+
+EdgeSort = Literal["label", "source", "target"]
+"""What a list of edges can be sorted by (``source``, ``target``: the label of the node at that end)."""
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
@@ -24,10 +30,21 @@ if TYPE_CHECKING:
         NodeCreate,
         NodeUpdate,
         ReleasedRows,
+        RestoredEdits,
         Template,
         TemplateCreate,
         TemplateUpdate,
     )
+    from chaoscypher_core.ports.transactional import TransactionalSession
+
+
+class GraphExportRecords(TypedDict):
+    """What :meth:`GraphRepositoryProtocol.export_graph_records` read, from one moment."""
+
+    nodes: list[dict[str, Any]]
+    edges: list[dict[str, Any]]
+    # Edges in scope left out because one of their nodes is not among ``nodes``.
+    edges_dropped: int
 
 
 class _HasId(Protocol):
@@ -72,6 +89,11 @@ class GraphRepositoryProtocol(Protocol):
     to satisfy this interface (structural typing).
     """
 
+    @property
+    def session(self) -> TransactionalSession:
+        """The session this repository writes on, for a search write in the same transaction."""
+        ...
+
     # ==================== Node Operations ====================
 
     def get_node(self, node_id: str, *, include_embedding: bool = True) -> Node | None:
@@ -104,12 +126,18 @@ class GraphRepositoryProtocol(Protocol):
         minimal: bool = False,
         include_embedding: bool = True,
         after_id: str | None = None,
+        search: str | None = None,
+        *,
+        exclude_template_ids: Sequence[str] = (),
+        sort_by: NodeSort | None = None,
+        descending: bool = False,
     ) -> list[Node]:
         """List all nodes, optionally filtered by template, source, and enabled status.
 
         Args:
             template_id: Optional template ID to filter by (None = all nodes)
             source_ids: Optional list of source document IDs to filter by
+            search: Optional words the label must contain, in any case
             skip: Number of results to skip (for pagination)
             limit: Maximum number of results to return (default 100)
             include_disabled_sources: If False (default), excludes nodes from disabled sources
@@ -120,6 +148,10 @@ class GraphRepositoryProtocol(Protocol):
             after_id: Keyset cursor: only nodes whose id sorts after it (``""``
                 for the first page). Pages are in id order; a read of every page
                 goes through :func:`pages_by_id`, never ``skip``.
+            exclude_template_ids: Leave out the nodes of these templates
+            sort_by: What the whole list is ordered by before it is paged by
+                ``skip`` (None: id order); not together with ``after_id``
+            descending: Turn ``sort_by``'s order round
 
         Returns:
             List of Node objects (empty list if none found)
@@ -190,7 +222,12 @@ class GraphRepositoryProtocol(Protocol):
         ...
 
     def create_node(
-        self, node_create: NodeCreate, custom_id: str | None = None, *, person_made: bool = False
+        self,
+        node_create: NodeCreate,
+        custom_id: str | None = None,
+        *,
+        person_made: bool = False,
+        by_person: bool = False,
     ) -> Node:
         """Create a new node in the graph.
 
@@ -200,6 +237,8 @@ class GraphRepositoryProtocol(Protocol):
             person_made: A person makes it (the create tools, the API, the SDK, the
                 CLI): no release deletes or rewrites it (migration 0025). Never request
                 input: only the person paths pass it.
+            by_person: A person, not an agent's tool, typed it in: its label and
+                properties are recorded as theirs, as :meth:`update_node`'s are.
 
         Returns:
             Created Node object with generated ID
@@ -362,12 +401,27 @@ class GraphRepositoryProtocol(Protocol):
         """
         ...
 
-    def update_node(self, node_id: str, node_update: NodeUpdate) -> Node | None:
+    def update_node(
+        self,
+        node_id: str,
+        node_update: NodeUpdate,
+        *,
+        by_person: bool = False,
+        sources_say: tuple[str, dict[str, Any]] | None = None,
+    ) -> Node | None:
         """Update an existing node.
+
+        The fields a person changed (``person_edits``, migration 0032) win over every write
+        that is not a person's: a rebuild, a merge or an agent's update leaves them as the
+        person set them.
 
         Args:
             node_id: Node ID to update
             node_update: Node update data
+            by_person: A person makes this change (the interface, the API, the CLI, the SDK):
+                the fields it changes are recorded as theirs.
+            sources_say: The label and properties the node's sources say, when known: a
+                field the person had changed and sets back to that follows the sources again.
 
         Returns:
             Updated Node object or None if not found
@@ -401,32 +455,28 @@ class GraphRepositoryProtocol(Protocol):
         """
         ...
 
-    def count_nodes(self, include_disabled_sources: bool = True) -> int:
-        """Count total nodes.
+    def count_nodes(
+        self,
+        include_disabled_sources: bool = True,
+        *,
+        template_id: str | None = None,
+        source_ids: list[str] | None = None,
+        search: str | None = None,
+        exclude_template_ids: Sequence[str] = (),
+    ) -> int:
+        """Count the nodes ``list_nodes`` would return for the same filters.
 
         Args:
             include_disabled_sources: When False, excludes nodes from disabled
                 sources so the count matches ``list_nodes`` (used for pagination
                 totals). Defaults True (true storage total).
+            template_id: Only nodes of this template
+            source_ids: Only nodes of these source documents
+            search: Only nodes whose label contains these words
+            exclude_template_ids: Leave out the nodes of these templates
 
         Returns:
             Count of nodes
-
-        """
-        ...
-
-    def count_nodes_by_source(
-        self, source_ids: list[str], include_disabled_sources: bool = True
-    ) -> int:
-        """Count nodes from specific source documents.
-
-        Args:
-            source_ids: List of source document IDs
-            include_disabled_sources: When False, also drops nodes from disabled
-                sources (mirrors ``list_nodes``).
-
-        Returns:
-            Count of nodes from those sources
 
         """
         ...
@@ -454,7 +504,12 @@ class GraphRepositoryProtocol(Protocol):
     # ==================== Edge Operations ====================
 
     def create_edge(
-        self, edge_create: EdgeCreate, custom_id: str | None = None, *, person_made: bool = False
+        self,
+        edge_create: EdgeCreate,
+        custom_id: str | None = None,
+        *,
+        person_made: bool = False,
+        by_person: bool = False,
     ) -> Edge:
         """Create a new edge between two nodes.
 
@@ -464,6 +519,7 @@ class GraphRepositoryProtocol(Protocol):
             person_made: A person makes it (the create tools, the API, the SDK, the
                 CLI): no release deletes or rewrites it (migration 0025). Never request
                 input: only the person paths pass it.
+            by_person: A person, not an agent's tool, typed it in; see :meth:`create_node`.
 
         Returns:
             Created Edge object with generated ID
@@ -554,6 +610,12 @@ class GraphRepositoryProtocol(Protocol):
         minimal: bool = False,
         with_nodes: bool = False,
         after_id: str | None = None,
+        node_id: str | None = None,
+        edge_types: list[str] | None = None,
+        scope_source_ids: list[str] | None = None,
+        *,
+        sort_by: EdgeSort | None = None,
+        descending: bool = False,
     ) -> list[Edge] | list[EdgeWithNodes]:
         """List edges, optionally filtered by source/target node or source document.
 
@@ -570,6 +632,12 @@ class GraphRepositoryProtocol(Protocol):
             after_id: Keyset cursor: only edges whose id sorts after it (``""``
                 for the first page). Pages are in id order; a read of every page
                 goes through :func:`pages_by_id`, never ``skip``.
+            node_id: Optional node ID filter on either end
+            edge_types: Optional list of labels or template IDs, one of which the edge has
+            scope_source_ids: Optional source scope both end nodes must be in
+            sort_by: What the whole list is ordered by before it is paged by
+                ``skip`` (None: id order); not together with ``after_id``
+            descending: Turn ``sort_by``'s order round
 
         Returns:
             List of Edge objects, or EdgeWithNodes when with_nodes=True.
@@ -598,12 +666,21 @@ class GraphRepositoryProtocol(Protocol):
         """
         ...
 
-    def update_edge(self, edge_id: str, edge_update: EdgeUpdate) -> Edge | None:
+    def update_edge(
+        self,
+        edge_id: str,
+        edge_update: EdgeUpdate,
+        *,
+        by_person: bool = False,
+        sources_say: tuple[str, dict[str, Any]] | None = None,
+    ) -> Edge | None:
         """Update an existing edge.
 
         Args:
             edge_id: Edge ID to update
             edge_update: Edge update data
+            by_person: A person makes this change; see :meth:`update_node`.
+            sources_say: What the edge's sources say, when known; see :meth:`update_node`.
 
         Returns:
             Updated Edge object or None if not found
@@ -703,6 +780,17 @@ class GraphRepositoryProtocol(Protocol):
         """
         ...
 
+    def list_templates_without_embeddings(
+        self, *, after_id: str | None = None, limit: int = 10000
+    ) -> list[Template]:
+        """Templates with no embedding vector, ordered by id, after ``after_id`` when given.
+
+        Args:
+            after_id: Keyset cursor: only ids after it; None starts at the beginning.
+            limit: Maximum number of results.
+        """
+        ...
+
     def get_template(self, template_id: str) -> Template | None:
         """Get a template by ID.
 
@@ -759,12 +847,17 @@ class GraphRepositoryProtocol(Protocol):
         """
         ...
 
-    def update_template(self, template_id: str, template_update: TemplateUpdate) -> Template | None:
+    def update_template(
+        self, template_id: str, template_update: TemplateUpdate | dict[str, Any]
+    ) -> Template | None:
         """Update an existing template.
+
+        A new name or description drops the vector made from the old one.
 
         Args:
             template_id: Template ID to update
-            template_update: Template update data
+            template_update: Template update data; the embedding jobs pass a
+                dict with the vector, which TemplateUpdate does not carry
 
         Returns:
             Updated Template object or None if not found
@@ -781,6 +874,9 @@ class GraphRepositoryProtocol(Protocol):
 
         Returns:
             True if template was deleted, False if not found
+
+        Raises:
+            ConflictError: If nodes or edges use it and ``force`` is not set
 
         """
         ...
@@ -826,21 +922,22 @@ class GraphRepositoryProtocol(Protocol):
         self,
         *,
         source_ids: list[str] | None = None,
-        max_items: int = 100000,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Export graph nodes + edges as dicts carrying the persisted ``ccx_iri``.
+        include_embeddings: bool = False,
+    ) -> GraphExportRecords:
+        """Export every graph node + edge in scope as dicts carrying the persisted ``ccx_iri``.
 
         Unlike :meth:`export_graph` (which returns Pydantic-model dumps that
-        drop the ``ccx_iri`` stable-identity column), this projects the ORM
-        rows directly so the CCX 3.0 exporter can key identity on ``ccx_iri``.
+        drop the ``ccx_iri`` stable-identity column), this carries what the
+        CCX 3.0 exporter keys identity on. Nodes and edges are of one moment.
 
         Args:
-            source_ids: When given, restrict to nodes/edges of these sources;
-                edges survive only when BOTH endpoints survive the node filter.
-            max_items: Maximum nodes/edges to export per entity type.
+            source_ids: When given, restrict to nodes/edges of these sources.
+            include_embeddings: Carry each node's vector as ``embedding``
+                (``embedding_dimensions`` is there either way).
 
         Returns:
-            ``{"nodes": [node dicts], "edges": [edge dicts]}`` including ``ccx_iri``.
+            The node and edge dicts; an edge survives only when BOTH endpoints
+            do, and ``edges_dropped`` counts the ones that did not.
         """
         ...
 
@@ -1106,6 +1203,15 @@ class GraphRepositoryProtocol(Protocol):
         """Every source that attests some node: the graph's sources, by membership."""
         ...
 
+    def own_session(self) -> AbstractContextManager[GraphRepositoryProtocol]:
+        """This repository on a new database session, for a worker thread.
+
+        A long read moved off the event loop must not use the caller's session
+        there: a session belongs to one thread. Enter this in the thread; it
+        does not see what the caller has written and not committed.
+        """
+        ...
+
     def write_locked(self) -> AbstractContextManager[None]:
         """A unit of work that holds the database's writer lock from its first statement.
 
@@ -1142,6 +1248,17 @@ class GraphRepositoryProtocol(Protocol):
         """Every edge from ``node_id`` with ``label``, open or closed."""
         ...
 
+    def edges_into(self, node_id: str, label: str) -> list[Edge]:
+        """Every edge into ``node_id`` with ``label``, open or closed."""
+        ...
+
+    def node_ids_named(self, name: str) -> list[str]:
+        """The ids of the visible nodes whose label is ``name``, case and accents folded, oldest first.
+
+        Every node of that name, indexed for search or not. Reads every label.
+        """
+        ...
+
     def set_edge_validity(
         self,
         edge_id: str,
@@ -1175,6 +1292,38 @@ class GraphRepositoryProtocol(Protocol):
 
     def edge_members(self, edge_id: str) -> dict[str, dict[str, Any]]:
         """Map source_id to the snapshot that source wrote for this edge."""
+        ...
+
+    def node_person_edits(self, node_id: str) -> dict[str, Any]:
+        """What a person changed on this node (``resolution.person_edits``); empty when nothing."""
+        ...
+
+    def edge_person_edits(self, edge_id: str) -> dict[str, Any]:
+        """What a person changed on this edge; empty when nothing."""
+        ...
+
+    def deleting_takes_person_edits(self, node_id: str) -> bool:
+        """Whether a person typed in or changed this node, or an edge that would go with it."""
+        ...
+
+    def hold_person_edits(self, source_id: str) -> None:
+        """Keep the edits on the rows a release of ``source_id`` deletes, for its next commit.
+
+        Call before the release, in its transaction, when the source is to be read again.
+        A person-made edge the release takes with one of its ends is held whole. What is
+        held goes with the source when it is deleted, and so does what a deleted source
+        called an end of an edge held for another one.
+        """
+        ...
+
+    def restore_person_edits(self, source_id: str) -> RestoredEdits:
+        """Lay the edits held for ``source_id`` on the rows its commit wrote; what that changed.
+
+        An item that did not come back loses its edits: nothing stays held. A held
+        person-made edge is drawn again when both its ends are in the graph; when the
+        missing one is another source's that is being read again too, it is held for that
+        source instead. Joins the caller's transaction.
+        """
         ...
 
     def node_member_sources(self, node_ids: Iterable[str]) -> dict[str, set[str]]:

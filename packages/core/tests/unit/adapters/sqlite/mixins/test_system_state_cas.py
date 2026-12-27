@@ -87,3 +87,11 @@ def test_expect_paused_by_refuses_foreign_pause(adapter: SqliteAdapter) -> None:
     state = adapter.get_system_state()
     assert state["processing_paused"] is True
     assert state["paused_by"] == "user"
+
+
+def test_the_activity_list_leaves_out_another_databases_events(adapter: SqliteAdapter) -> None:
+    for name in ("test", "other", None):
+        adapter.record_system_event(event_type="recovery", action=str(name), database_name=name)
+
+    assert {e["action"] for e in adapter.list_system_events()} == {"test", "None"}
+    assert len(adapter.list_system_events(limit=1)) == 1

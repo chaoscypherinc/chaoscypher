@@ -12,22 +12,16 @@ and importing reads it read-only, so its sha256 never moves.
 
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 from chaoscypher_core.cache.sqlite_store import SqliteCacheStore, read_entries
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 EXPORT_MAX_BYTES = 1 << 62
 """The cap of an exported file: none in effect (an export must hold every entry it takes)."""
-
-
-def file_sha256(path: Path) -> str:
-    """The hex sha256 of a file's bytes."""
-    with Path(path).open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def export_store(
@@ -66,4 +60,4 @@ def import_store(path: Path, into: SqliteCacheStore, *, namespace: str) -> int:
     )
 
 
-__all__ = ["EXPORT_MAX_BYTES", "export_store", "file_sha256", "import_store"]
+__all__ = ["EXPORT_MAX_BYTES", "export_store", "import_store"]

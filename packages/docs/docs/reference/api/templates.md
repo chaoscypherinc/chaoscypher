@@ -242,6 +242,8 @@ PATCH /api/v1/templates/{template_id}
 | `color` | string | No | New color hex code |
 | `properties` | [PropertyDefinition](#propertydefinition)[] | No | Replacement property definitions (replaces the entire list) |
 
+A new name or description drops the template's embedding, which was made from the old text. Keyword search finds the template at once. With vector search on, a background job embeds the new text, and semantic search finds the template again when it is done. If the job could not be queued, [regenerate the embeddings](#regenerate-template-embeddings).
+
 :::note[Property replacement]
 
 When `properties` is provided, the entire property list is replaced. To add a property, include all existing properties plus the new one.
@@ -301,6 +303,7 @@ Returns the full updated [TemplateResponse](#templateresponse).
 | Status | Reason |
 |--------|--------|
 | `400` | Template name starts with `system_` |
+| `403` | The template is a built-in one |
 | `404` | Template not found |
 | `422` | Validation error |
 
@@ -348,6 +351,7 @@ No response body.
 
 | Status | Reason |
 |--------|--------|
+| `403` | The template is a built-in one (`force=true` or not) |
 | `404` | Template not found |
 | `409` | Template is in use by nodes or edges (use `force=true` to override) |
 
@@ -415,6 +419,8 @@ Each operation in the list has the following structure:
 |-------|------|----------|-------------|
 | `operation` | string | **Yes** | Operation type: `create`, `update`, or `delete` |
 | `data` | object | **Yes** | Operation-specific payload (see examples below) |
+
+The operations run in order, each on its own, by the same rules as the single calls: a reserved name, a built-in template or a template in use (without `force`) fails that operation with its reason in the result's `errors`.
 
 ### Example Request
 

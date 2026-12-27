@@ -5,7 +5,7 @@
 
 Covers (leaving the heavy ``setup_chat_providers`` factory wiring alone):
 - select_tools (essential-first ordering + MAX_TOOLS cap + dedup)
-- parse_tool_arguments (valid JSON / invalid -> {} / dict passthrough)
+- parse_tool_arguments (valid JSON / invalid -> None / dict passthrough)
 - extract_thinking_from_tags / strip_thinking_tags (multiple blocks, empty)
 - get_model_name / get_context_window_for_provider (patched get_provider_config)
 """
@@ -47,6 +47,11 @@ def test_select_tools_essential_first_ordering():
     assert "non_essential_tool" in names
 
 
+def test_the_default_cap_holds_every_essential_tool():
+    """Essential tools are never cut, so a smaller default would state a limit chat ignores."""
+    assert len(ESSENTIAL_TOOL_NAMES) <= MAX_TOOLS
+
+
 def test_select_tools_respects_max_tools_cap():
     """No more than MAX_TOOLS tools are returned."""
     # Build more non-essential tools than MAX_TOOLS so the cap engages.
@@ -76,10 +81,9 @@ def test_parse_tool_arguments_valid_json_string():
     assert out == {"query": "hi", "limit": 3}
 
 
-def test_parse_tool_arguments_invalid_json_returns_empty():
-    """Invalid JSON yields an empty dict (and logs a warning)."""
-    out = parse_tool_arguments("{not json", "search", "chat-2")
-    assert out == {}
+def test_parse_tool_arguments_invalid_json_returns_none():
+    """Invalid JSON is not an empty call: the caller refuses it."""
+    assert parse_tool_arguments("{not json", "search", "chat-2") is None
 
 
 def test_parse_tool_arguments_dict_passthrough():

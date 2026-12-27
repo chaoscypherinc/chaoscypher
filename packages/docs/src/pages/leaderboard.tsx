@@ -4,7 +4,13 @@ import Layout from "@theme/Layout";
 import Link from "@docusaurus/Link";
 import data from "../data/leaderboard.json";
 import styles from "./leaderboard.module.css";
-import { speedFill, speedLabel, speedTiersSentence } from "../lib/leaderboardScore";
+import {
+  compareColumn,
+  shortRun,
+  speedFill,
+  speedLabel,
+  speedTiersSentence,
+} from "../lib/leaderboardScore";
 import { boardCorpora, boardCorpus } from "../lib/boardCorpora";
 import {
   type BoardProvenance,
@@ -25,7 +31,8 @@ type Suite = {
   /** How many runs the row pools; absent in older files means one. */
   runs?: number;
   p50_ms: number;
-  minutes: number;
+  /** Null when the answers came from the cache of an earlier run. */
+  minutes: number | null;
   truncated: number;
   aborted: number;
   thinking_honoured: boolean | null;
@@ -203,6 +210,10 @@ type Model = {
   /** Set on harness-track rows: "mcp:<client>", a model run through an MCP client. */
   harness?: string | null;
   pins_applied?: boolean;
+  /** Its probes are another measurement (prompt or scorer) than the local rows'. */
+  probes_apart?: boolean;
+  /** Its Overall and the best local row's cannot be told apart on the tasks they share. */
+  level_with_top?: boolean;
   native?: Suite;
   carrier?: Suite;
   chat?: Chat;
@@ -220,10 +231,11 @@ type Sort = { key: SortKey; dir: SortDir };
 // Pinned rows (our temperature/seed/thinking) and harness rows (a model run
 // through an MCP client on its own settings) share the table; a harness row is
 // marked in its model cell and shows "—" where a column does not apply.
-const models = data.models as Model[];
+// `unknown` first: TypeScript reads the JSON's intervals as number[], not as pairs.
+const models = data.models as unknown as Model[];
 const probes = data.probes as Probe[];
 // Absent until an export includes a chat run. The board corpus's: the chat column and Overall.
-const chatSuite = (data.suites as { chat?: ChatSuite }).chat;
+const chatSuite = (data.suites as unknown as { chat?: ChatSuite }).chat;
 // The corpus the chat column and Overall rest on, by the name the board gives it.
 const BOARD_LABEL = boardCorpus(data)?.label ?? "the reference corpus";
 // The labels the export fixes: the interval level and the thinking settings each suite ran on.
@@ -346,7 +358,7 @@ function p50(m: Model): number | null {
   return ms ? ms : null;
 }
 
-/** What a column sorts on; null means "not measured" and always sorts last. */
+/** What a column sorts on; null means "not measured" (see compareColumn for the order). */
 const SORT_VALUE: Record<SortKey, (m: Model) => number | string | null> = {
   model: (m) => m.label.toLowerCase(),
   overall: (m) => m.scores.overall,
@@ -366,15 +378,15 @@ const FIRST_DIR: Record<SortKey, SortDir> = {
   speed: "asc",
 };
 
+const shortOf = (m: Model, column: string) =>
+  shortRun(m, data.suites, column);
+
 function compare(a: Model, b: Model, { key, dir }: Sort): number {
-  const va = SORT_VALUE[key](a);
-  const vb = SORT_VALUE[key](b);
-  if (va == null || vb == null) return va == null ? (vb == null ? 0 : 1) : -1;
-  const c =
-    typeof va === "string"
-      ? va.localeCompare(vb as string)
-      : va - (vb as number);
-  return dir === "asc" ? c : -c;
+  const side = (m: Model) => ({
+    value: SORT_VALUE[key](m),
+    partial: shortOf(m, key) != null,
+  });
+  return compareColumn(side(a), side(b), dir);
 }
 
 function sortRows(rows: Model[], sort: Sort): Model[] {
@@ -492,12 +504,17 @@ function ModelCell({ m }: { m: Model }) {
 function Overall({ m, tied }: { m: Model; tied: boolean }) {
   const value = m.scores.overall;
   if (value == null) {
+    const short = shortOf(m, "overall");
     return (
       <td
         className={styles.score}
-        title="Needs the extraction probes and the grounded-chat board."
+        title={
+          short
+            ? `No Overall. ${short.long}`
+            : "Needs the extraction probes and the grounded-chat board."
+        }
       >
-        —
+        —{short && <span className={styles.ci}>{short.short}</span>}
       </td>
     );
   }
@@ -557,6 +574,7 @@ function Extraction({ m }: { m: Model }) {
   }
   const ci = interval(m.scores.extraction_ci90);
   const runs = Math.max(runsOf(m.native), runsOf(m.carrier));
+  const short = shortOf(m, "extraction");
   const lines = [
     `Extraction ${pct(value)}: does the model follow the extraction prompt, ${THINKING}`,
     `In chunks ${counts(m.carrier)}, ${pct(100 * rate(m.carrier))}: each instruction inside ${CARRIER_TEXT}. Weighted ${share(WEIGHTS.extraction.carrier)}, because this is what transfers to real data.`,
@@ -564,6 +582,7 @@ function Extraction({ m }: { m: Model }) {
     ci
       ? `${INTERVAL} ${fmtInterval(ci)} from resampling the probes${runs > 1 ? `, mean of ${runs} runs` : ""}.`
       : "",
+    short?.long ?? "",
     "The strips under the row show every probe: one cell each, orange = failed, half orange = failed in some runs. Hover a cell for its instruction.",
   ].filter(Boolean);
   return (
@@ -572,6 +591,7 @@ function Extraction({ m }: { m: Model }) {
         label={<span className={styles.chip}>{pct(value)}</span>}
         lines={lines}
       />
+      {short && <span className={styles.ci}>{short.short}</span>}
       <span className={styles.scoreBar} aria-hidden="true">
         <i style={{ width: `${Math.round(value)}%` }} />
       </span>
@@ -723,6 +743,7 @@ function ChatCell({ m }: { m: Model }) {
       `${c.truncated} ${c.truncated === 1 ? "answer" : "answers"} hit the output-token cap`,
     );
   const ci = interval(m.scores.chat_ci90);
+  const short = shortOf(m, "chat");
   const runs = runsOf(c);
   const floor = chatSuite?.retrieval_floor ?? 0;
   const detail = [
@@ -730,6 +751,7 @@ function ChatCell({ m }: { m: Model }) {
       ? `Chat ${pct(m.scores.chat!)}: ${c.passed}/${c.total} questions answered right from a fixed reference graph of ${BOARD_LABEL}, ${m.harness ? "on the client's own settings" : CHAT_THINKING}${runs > 1 ? `, mean of ${runs} runs` : ""}`
       : "Chat: the run did not finish, so it counts as 0",
     "Pass = names the right thing, invents nothing the retrieved context lacks, declines only when the sources really lack it.",
+    short?.long ?? "",
     ci ? `${INTERVAL} ${fmtInterval(ci)} from resampling the questions.` : "",
     c.citation_accuracy != null
       ? `Citation accuracy ${pct(c.citation_accuracy)}: of the answers that cite a chunk, this share cite one that holds the answer. Reported, not scored.`
@@ -778,6 +800,7 @@ function ChatCell({ m }: { m: Model }) {
         lines={detail}
       />{" "}
       {flag}
+      {short && <span className={styles.ci}>{short.short}</span>}
       <span className={styles.scoreBar} aria-hidden="true">
         <i style={{ width: `${Math.round(value)}%` }} />
       </span>
@@ -832,7 +855,9 @@ function Speed({ m }: { m: Model }) {
         title={
           m.harness
             ? "Not measured: the client runs the model."
-            : "Not measured."
+            : m.carrier?.minutes === null
+              ? "Not measured: the answers came from the cache of an earlier run."
+              : "Not measured."
         }
       >
         —
@@ -840,14 +865,16 @@ function Speed({ m }: { m: Model }) {
     );
   }
   const label = speedLabel(ms);
-  const run = m.carrier
+  const short = shortOf(m, "speed");
+  const run = m.carrier?.minutes != null
     ? `the ${m.carrier.total}-probe chunk run took ${Math.round(m.carrier.minutes)} min`
     : "";
   const lines = [
     `${label}: ${(ms / 1000).toFixed(1)} s median per probe on one 32 GB consumer GPU, ${THINKING}${run ? `; ${run}` : ""}.`,
+    short?.long ?? "",
     "One probe is a production-sized chunk group of about 3,000 characters.",
     `${speedTiersSentence()}. Fixed thresholds, so a label never moves when other models are added.`,
-  ];
+  ].filter(Boolean);
   return (
     <td className={`${styles.gaugeCell} ${styles.hideMid}`}>
       <Tip
@@ -861,6 +888,7 @@ function Speed({ m }: { m: Model }) {
       >
         <i style={{ width: `${Math.round(100 * speedFill(ms))}%` }} />
       </span>
+      {short && <span className={styles.ci}>{short.short}</span>}
     </td>
   );
 }
@@ -1105,8 +1133,8 @@ function GraphAdvantage({
         <>
           <p className={styles.chatNote}>
             Worked examples: the graph questions with the largest lift over
-            plain vector RAG, for the best local model (and the best Claude row once one
-            has all three rungs). Each
+            plain vector RAG, for the local model with the highest score, by however
+            little (and the best Claude row once one has all three rungs). Each
             rung's retrieved context is trimmed to the lines that hold an answer
             term and two lines around them; nothing is hand-edited.
           </p>
@@ -1200,9 +1228,10 @@ const HEADERS: Record<string, string[]> = {
   overall: [
     "Overall: one number for the whole job",
     `${share(WEIGHTS.overall.extraction)} of the extraction score plus ${share(WEIGHTS.overall.chat)} of the chat score, which is on ${BOARD_LABEL} only.`,
-    "Needs both boards. A chat run that did not finish counts as 0, like any probe that does not finish.",
+    "Needs both boards, each run in full: a row that ran part of the probes shows how many instead. A chat run that did not finish counts as 0, like any probe that does not finish.",
     `Every score carries a ${INTERVAL} from resampling its tasks, shown as ± beside the number. Sorted by Overall, ≈ marks a row within the interval of the row above: the board cannot tell those apart.`,
     "Speed is left out because it depends on the GPU.",
+    "The extraction runs asked Ollama for a batch size of 512. The older chat runs asked for none, and Ollama picked it.",
   ],
   extraction: [
     `Extraction: does the model follow the extraction prompt, ${THINKING}`,
@@ -1380,6 +1409,28 @@ export default function Leaderboard() {
   const nativeTotal = data.suites.native.total;
   const carrierTotal = data.suites.carrier.total;
   const chatTotal = chatSuite?.total ?? 80;
+  // Boards exported before 2026-12-23 do not record the probe scorer or prompt.
+  const probePrompts = (data.suites.native as { probe_prompts?: string[] })
+    .probe_prompts;
+  const probesPredateFullPrompt = !probePrompts?.every(
+    (prompt) => !prompt.startsWith("unrecorded"),
+  );
+  // The 22-model run the note under the lead describes, by its prompt and its output guard; a
+  // later run needs its own words.
+  const probeGuards = (data.suites.native as { probe_guards?: string[] })
+    .probe_guards;
+  const probesOfDecember2026 =
+    probePrompts?.join() === "d65c9d3b3cf8" && // pragma: allowlist secret
+    probeGuards?.join() === "ed167bc7848f"; // pragma: allowlist secret
+  // The local rows that reasoned although the extraction probes run with thinking off.
+  const thoughtAnyway = models
+    .filter((m) => m.harness == null && m.carrier?.thinking_honoured === false)
+    .map((m) => m.label)
+    .sort();
+  // The exporter compares every local row with the first one on the tasks they share.
+  const levelAtTheTop = models
+    .filter((m) => m.level_with_top)
+    .sort((a, b) => (b.scores.overall ?? 0) - (a.scores.overall ?? 0));
 
   return (
     <Layout
@@ -1409,6 +1460,33 @@ export default function Leaderboard() {
         {provenance.provisional && (
           <p className={styles.provenance} role="note">
             {provenanceNote(provenance)}
+          </p>
+        )}
+
+        {probesOfDecember2026 && (
+          <p className={styles.chatNote} role="note">
+            The extraction scores of the local models are from 25 and 26
+            December 2026 (UTC), one run per model, with the whole prompt the product
+            sends. They replace scores made with an older, shorter prompt and
+            cannot be compared with those.
+            {thoughtAnyway.length > 0 &&
+              ` ${new Intl.ListFormat("en").format(thoughtAnyway)} reasoned before answering although thinking was off.`}{" "}
+            The chat scores did not change. A score is for the model inside
+            Chaos Cypher with its default limits, not for the model alone: an
+            answer that writes the same lines again is stopped and fails whole,
+            even if what came before was right. The older probe scores of the Claude rows tend
+            to run higher and cannot be put beside the local ones.
+            {levelAtTheTop.length > 1 &&
+              ` ${new Intl.ListFormat("en").format(levelAtTheTop.map((m) => `${m.label} (${m.scores.overall})`))} are level at the top: on the tasks they share, neither is reliably ahead.`}{" "}
+            The probes asked Ollama for a batch size of 512, the size Chaos Cypher
+            asks for too. When 14 models went from 1,024 to 512, 12 of them moved by less
+            than 3 points of Overall and two by 7 and 9. There is one run per model, so read
+            small gaps as nothing. The chat scores are from October 2026, at the size
+            Ollama picked.{" "}
+            <Link to="/docs/reference/extraction-benchmark#probe-scorer-versions">
+              What changed
+            </Link>
+            .
           </p>
         )}
 
@@ -1503,7 +1581,18 @@ export default function Leaderboard() {
         <p className={styles.repro}>
           The extraction columns come from <code>chaoscypher benchmark run probes --local-only</code> and the
           chat column from <code>chaoscypher benchmark run chat-probes --local-only</code>, on consumer GPUs
-          with the models pulled from Ollama (each model&apos;s rows on one card); the scorer and the probes are in the repository. Hover a cell in the strip to read the instruction that failed.
+          with the models pulled from Ollama (each model&apos;s rows on one card);{" "}
+          {probesPredateFullPrompt && (
+            <>
+              the extraction columns were measured before 23 December 2026, with a shorter
+              prompt than the product sends, so{" "}
+              <Link to="/docs/reference/extraction-benchmark#probe-scorer-versions">
+                a newer probe run does not compare with them
+              </Link>
+              ;{" "}
+            </>
+          )}
+          the scorer and the probes are in the repository. Hover a cell in the strip to read the instruction that failed.
         </p>
       </main>
     </Layout>

@@ -11,6 +11,7 @@ repository are mocked — no real DB access.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -199,11 +200,58 @@ class TestSourceCrud:
         ((adapter, database, given), kwargs) = refresh.call_args
         assert (given, kwargs["search"]) == (released, search_repo)
 
+    def test_a_deleted_source_leaves_no_file(self, tmp_path: Path) -> None:
+        """On a real database: the upload, the page images and an old text copy."""
+        from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
+        from chaoscypher_core.adapters.sqlite.engine import evict_engine
+        from chaoscypher_core.database.migrations.runner import upgrade_to_head
+        from chaoscypher_core.services.graph.management import SourceService as EngineSourceService
+        from chaoscypher_core.settings import EngineSettings
+
+        db_path = tmp_path / "databases" / "default" / "app.db"
+        db_path.parent.mkdir(parents=True)
+        upgrade_to_head(db_path)
+        adapter = SqliteAdapter(str(db_path), database_name="default")
+        adapter.connect()
+        engine_settings = EngineSettings()
+        engine_settings.paths.data_dir = str(tmp_path)
+        folders = [
+            db_path.parent / "sources" / "s1",
+            db_path.parent / "images" / "s1",
+            tmp_path / "sources" / "s1",
+        ]
+        try:
+            adapter.upload_source(
+                source_id="s1",
+                database_name="default",
+                filename="report.pdf",
+                file_content=b"private",
+                staging_dir=str(folders[0].parent),
+            )
+            for folder in folders:
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "original.txt").write_text("private")
+            service = _make_service(
+                engine_service=EngineSourceService(
+                    repository=adapter, database_name="default", settings=engine_settings
+                ),
+                storage_adapter=adapter,
+            )
+            with patch(
+                "chaoscypher_core.services.graph.management.release.refresh_after_release_sync"
+            ):
+                assert service.delete_source("s1") is True
+        finally:
+            adapter.disconnect()
+            evict_engine(db_path)
+
+        assert [folder for folder in folders if folder.exists()] == []
+
     def test_the_release_embedder_is_built_on_demand_and_owned(self) -> None:
         """Built from the engine settings only when the refresh needs it, then closed by it."""
         engine = MagicMock()
         service = _make_service(engine_service=engine)
-        with patch("chaoscypher_core.adapters.embedding.create_embedding_provider") as create:
+        with patch("chaoscypher_core.adapters.embedding.embedding_provider_for") as create:
             lazy = service._release_embedder()
             create.assert_not_called()
             assert lazy.owned is True

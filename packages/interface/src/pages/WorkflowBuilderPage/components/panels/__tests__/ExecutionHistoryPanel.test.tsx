@@ -14,6 +14,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { installApiClientMock } from '../../../../../test/mocks/apiClient';
+import { pageOf, rowsOf } from '../../../../../test/mocks/listEndpoint';
 import { makeWrapper } from '../../../../../test/renderWithProviders';
 import { ExecutionHistoryPanel } from '../ExecutionHistoryPanel';
 import { apiClient } from '../../../../../services/api/client';
@@ -54,20 +55,21 @@ describe('ExecutionHistoryPanel', () => {
   it('lists executions returned by the API', async () => {
     mockedApiClient.get.mockImplementation((url: string) => {
       if (url === '/workflows/wf1/executions') {
-        return Promise.resolve({ data: { data: [EXECUTION] } });
+        return Promise.resolve(pageOf([EXECUTION]));
       }
       return Promise.resolve({ data: {} });
     });
     renderPanel();
 
     expect(await screen.findByText('completed')).toBeTruthy();
-    expect(screen.getByText(/Recent Executions/)).toBeTruthy();
+    expect(screen.getByText('Recent Executions (1)')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
   });
 
   it('shows the empty state when there are no executions', async () => {
     mockedApiClient.get.mockImplementation((url: string) => {
       if (url === '/workflows/wf1/executions') {
-        return Promise.resolve({ data: { data: [] } });
+        return Promise.resolve(pageOf([]));
       }
       return Promise.resolve({ data: {} });
     });
@@ -92,7 +94,7 @@ describe('ExecutionHistoryPanel', () => {
   it('lazily fetches execution detail when a row is expanded', async () => {
     mockedApiClient.get.mockImplementation((url: string) => {
       if (url === '/workflows/wf1/executions') {
-        return Promise.resolve({ data: { data: [EXECUTION] } });
+        return Promise.resolve(pageOf([EXECUTION]));
       }
       if (url === '/workflows/wf1/executions/exec-1') {
         return Promise.resolve({ data: EXECUTION_DETAIL });
@@ -109,5 +111,18 @@ describe('ExecutionHistoryPanel', () => {
     });
     // The detail view renders the execution id.
     expect(await screen.findByText(/ID: exec-1/)).toBeTruthy();
+  });
+
+  it('says how many older runs there are and links to them', async () => {
+    const runs = rowsOf(25, (n) => ({ ...EXECUTION, id: `exec-${n}` }));
+    mockedApiClient.get.mockImplementation(
+      (_url: string, config?: { params?: { page?: number; page_size?: number } }) =>
+        Promise.resolve(pageOf(runs, config?.params)),
+    );
+    renderPanel();
+
+    expect(await screen.findByText('Recent Executions (10 of 25)')).toBeTruthy();
+    const all = screen.getByRole('link', { name: /show all 25 runs/i });
+    expect(all.getAttribute('href')).toBe('/automations/wf1/history');
   });
 });

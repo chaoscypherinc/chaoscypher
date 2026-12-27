@@ -298,8 +298,8 @@ async def test_spend_cap_error_is_permanent_no_queue_retry() -> None:
         result = await service._extract_chunk_handler(_handler_data(), metadata=None, task_id="t1")
 
     assert result["success"] is False
-    # And update_chunk_task was NEVER called to mark "queued" again
+    # And the row was NEVER put back to "queued"
     # (which would have signalled an inline retry).
-    adapter.update_chunk_task.assert_not_called()
+    adapter.requeue_chunk_task.assert_not_called()
     # Nor did we requeue.
     service.queue_extract_chunk.assert_not_awaited()

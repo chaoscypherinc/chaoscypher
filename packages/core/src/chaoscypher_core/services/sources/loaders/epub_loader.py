@@ -34,8 +34,9 @@ from xml.etree import ElementTree
 import structlog
 from bs4 import BeautifulSoup
 
-from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.exceptions import LoaderFileTooLargeError, ValidationError
 from chaoscypher_core.plugins import PluginMetadata
+from chaoscypher_core.services.sources.loaders.base import max_unpacked_bytes, reads_zip_document
 
 
 if TYPE_CHECKING:
@@ -101,6 +102,7 @@ class EPUBLoader:
         """
         self.settings = settings
 
+    @reads_zip_document
     def load_document(self, filepath: str) -> list[dict[str, Any]]:
         """Load an EPUB file.
 
@@ -116,10 +118,6 @@ class EPUBLoader:
                 zip container, missing required ``META-INF/container.xml``
                 rootfile, etc.).
         """
-        from chaoscypher_core.services.sources.loaders.base import check_loader_file_size
-
-        check_loader_file_size(filepath, self.settings)
-
         path = Path(filepath)
         try:
             with zipfile.ZipFile(path, "r") as zf:
@@ -175,8 +173,6 @@ class EPUBLoader:
         logger.info(
             "epub_loaded",
             filepath=str(path),
-            title=title,
-            author=author,
             chapter_count=len(chapters),
             chapters_skipped=chapters_skipped,
             character_count=len(content),
@@ -229,6 +225,8 @@ class EPUBLoader:
         replacement_total = 0
         encodings_seen: list[str] = []
         chapters_skipped = 0
+        cap = max_unpacked_bytes(self.settings)
+        unpacked = 0
 
         for item_id in spine_ids:
             href = manifest.get(item_id)
@@ -241,6 +239,15 @@ class EPUBLoader:
                 continue
             chapter_path = (f"{opf_dir}/{href}" if opf_dir else href).lstrip("/")
             try:
+                # A spine may list one chapter any number of times: count each.
+                unpacked += zf.getinfo(chapter_path).file_size
+                if unpacked > cap:
+                    raise LoaderFileTooLargeError(
+                        filename=Path(str(zf.filename)).name,
+                        actual_bytes=unpacked,
+                        max_bytes=cap,
+                        unpacked=True,
+                    )
                 raw_bytes = zf.read(chapter_path)
             except KeyError:
                 chapters_skipped += 1

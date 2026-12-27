@@ -102,6 +102,7 @@ def _reload_documents(
     """
     from chaoscypher_core.app_config.engine_factory import build_engine_settings
     from chaoscypher_core.services.sources.loaders import get_loader_registry
+    from chaoscypher_core.services.sources.management.paths import resolve_source_file
 
     src = adapter.get_source(source_id, database_name)
     if src is None:
@@ -122,7 +123,14 @@ def _reload_documents(
 
     engine_settings = build_engine_settings(settings)
     loader_registry = get_loader_registry(engine_settings)
-    return loader_registry.load_document(filepath)
+    return loader_registry.load_document(
+        resolve_source_file(
+            filepath,
+            source_id=source_id,
+            paths=engine_settings.paths,
+            database_name=database_name,
+        )
+    )
 
 
 def _splice_descriptions_into_documents(

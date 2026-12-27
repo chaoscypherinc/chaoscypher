@@ -241,3 +241,43 @@ async def test_a_remove_document_whose_cleanup_raises_still_answers_its_own_fail
     text, is_error = await call_raw(world.server, "remove_document", {"source_id": "src_x"})
     assert json.loads(text)["code"] == "OPERATION_FAILED"
     assert MARKER not in text
+
+
+async def test_a_node_with_an_edge_template_answers_wrong_template_type(
+    world: SimpleNamespace,
+) -> None:
+    edge = json.loads(
+        await call(world.server, "create_template", {"name": "cites", "template_type": "edge"})
+    )["template_id"]
+    before = world.graph.count_nodes()
+    # The shipped edge template too: naming it must not restore it and pass.
+    for template_id in (edge, "system_edge_related_to"):
+        text, is_error = await call_raw(
+            world.server,
+            "create_node",
+            {"template_id": template_id, "label": "a", "properties": {}},
+        )
+        assert is_error
+        answer = json.loads(text)
+        assert answer["code"] == "WRONG_TEMPLATE_TYPE"
+        assert "edge template" in answer["error"]
+    assert world.graph.count_nodes() == before
+
+
+async def test_an_edge_with_a_node_template_answers_wrong_template_type(
+    world: SimpleNamespace,
+) -> None:
+    a, b = await _two_nodes(world)
+    (note,) = [
+        t.id
+        for t in world.graph.list_templates(template_type="node")
+        if t.name == "Note" and not t.is_system
+    ]
+    text, is_error = await call_raw(
+        world.server,
+        "create_edge",
+        {"source_node_id": a, "target_node_id": b, "template_id": note},
+    )
+    assert is_error
+    assert json.loads(text)["code"] == "WRONG_TEMPLATE_TYPE"
+    assert world.graph.count_edges() == 0

@@ -146,7 +146,7 @@ statistics about the import:
 - Number of templates imported
 - Number of nodes imported
 - Number of edges imported
-- Number of workflows imported
+- Number of workflows imported (always 0: an import skips the trigger rows)
 - Any errors or warnings
 
 Each source's `keywords` become its tags, checked by the [tag rule](../../user-guide/sources.md#tags): a keyword the rule refuses is skipped, and keywords past the 32-tag cap are left off, each with a warning naming the source (`source "<name>": …`). Its `abstract` becomes its summary; one longer than `source_processing.summary_max_chars`, or not text, is skipped with a warning and the import goes on. No model is called during an import. On a re-import into the same database a source takes its title and summary from the package again, replacing a local edit (a package without an `abstract` keeps the local summary), and its keywords are added to its current tags.

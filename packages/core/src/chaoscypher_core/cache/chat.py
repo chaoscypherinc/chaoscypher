@@ -8,7 +8,8 @@ A call is looked up under :func:`~chaoscypher_core.cache.keys.completion_key`
 tools) when the policy says its decoding is pinned
 (:func:`~chaoscypher_core.cache.policy.cacheable`); anything else (a sampled
 temperature, an unseeded Ollama call, an unknown model build, input that is
-not plain message dicts) bypasses and goes to the inner provider as it came.
+not plain message dicts, a memory's private text) bypasses and goes to the
+inner provider as it came.
 
 A non-stream answer is stored as its response dict and served as a fresh
 copy; a stream is stored as its ordered chunk list and replayed as an async
@@ -36,7 +37,7 @@ from typing import Any, Protocol
 
 import structlog
 
-from chaoscypher_core.cache.build import LazyModelBuild, pinned_build
+from chaoscypher_core.cache.build import LazyModelBuild, pinned_build, pinned_num_batch
 from chaoscypher_core.cache.call_site import current_call_site
 from chaoscypher_core.cache.guard import store_call
 from chaoscypher_core.cache.keys import Decoding, completion_key, model_build_id
@@ -48,6 +49,7 @@ from chaoscypher_core.utils.decoding import (
     effective_seed,
     effective_temperature,
 )
+from chaoscypher_core.utils.logging.privacy import text_is_private
 
 
 logger = structlog.get_logger(__name__)
@@ -60,6 +62,9 @@ CLEAN_FINISH_REASONS: frozenset[str] = frozenset({"stop", "tool_calls"})
 
 NUM_CTX_CONFIG_KEYS: Mapping[str, str] = {"ollama": "ollama_num_ctx"}
 """The config key of the context window each provider that takes one is built with."""
+
+NUM_BATCH_CONFIG_KEYS: Mapping[str, str] = {"ollama": "ollama_num_batch"}
+"""The config key of the batch size each provider that takes one is built with."""
 
 ChatBuildResolver = Callable[[str], Awaitable[str | None]]
 """An async callable answering the build id of a model (by name), or None when unknown."""
@@ -109,6 +114,8 @@ class _Lookup:
     """The model build the key names."""
     seeded: bool
     """Whether a hit is the deterministic answer (:func:`~chaoscypher_core.cache.policy.seeded`)."""
+    source: LazyModelBuild | None = None
+    """What answered the build, asked again before a store; None for a pinned one."""
 
 
 def _stream_key(key: str) -> str:
@@ -151,9 +158,9 @@ def _stream_shaped(value: Any) -> bool:
 
 
 async def _replay(chunks: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
-    """Yield a stored stream's chunks, in order, with no delay."""
+    """Yield a stored stream's chunks, in order, with no delay; the done chunk is marked ``cached``."""
     for chunk in chunks:
-        yield chunk
+        yield {**chunk, "cached": True} if chunk.get("type") == "done" else chunk
 
 
 class CachedChatProvider:
@@ -262,6 +269,12 @@ class CachedChatProvider:
         seed = effective_seed(config.get("seed"))
         penalty = effective_repeat_penalty()
         num_ctx_key = NUM_CTX_CONFIG_KEYS.get(self.provider_type)
+        num_batch_key = NUM_BATCH_CONFIG_KEYS.get(self.provider_type)
+        num_batch = _positive_int(config.get(num_batch_key)) if num_batch_key else None
+        if self._require_hit:  # a replay only: the size its pack recorded, or that it has none
+            num_batch = pinned_num_batch(
+                self.provider_type, str(self.chat_model), configured=num_batch
+            )
         return Decoding(
             seed=seed if isinstance(seed, int) and not isinstance(seed, bool) else None,
             temperature=float(temp),
@@ -271,6 +284,7 @@ class CachedChatProvider:
             ),
             thinking=bool(enable_thinking),
             repeat_penalty=float(penalty) if isinstance(penalty, int | float) else None,
+            num_batch=num_batch,
         )
 
     def _model_build(self, model: str) -> LazyModelBuild:
@@ -319,12 +333,20 @@ class CachedChatProvider:
         Raises:
             ValidationError: Under ``require_hit`` when the model build is unknown.
         """
-        reason = self._bypass_reason(messages, tools, decoding)
+        reason = (
+            # a memory's facts: an answer kept here would outlive the memory's forget
+            "the call handles private text (a memory)"
+            if text_is_private()
+            else self._bypass_reason(messages, tools, decoding)
+        )
         if reason is not None:
             return reason
         assert decoding is not None  # _bypass_reason
         provider, model = self.provider_type, str(self.chat_model)
-        build = pinned_build(provider, model) or await self._model_build(model).get()
+        build = pinned_build(provider, model)
+        source = None if build else self._model_build(model)
+        if source is not None:
+            build = await source.get()
         if build is None:
             # an unknown build: keying on the name would serve a stale answer
             if self._require_hit:
@@ -340,6 +362,7 @@ class CachedChatProvider:
             key=_stream_key(key) if stream else key,
             build=build,
             seeded=seeded(decoding, provider),
+            source=source,
         )
 
     def _get(self, key: str, *, stream: bool) -> tuple[Any, int] | None:
@@ -387,6 +410,13 @@ class CachedChatProvider:
             logger.warning("llm_cache_degenerate_check_failed", exc_info=True)
             return False
 
+    async def _store_answer(self, lookup: _Lookup, site: str, answer: Any, latency_ms: int) -> None:
+        """Store ``answer``, unless the server's model changed since its build was read."""
+        if lookup.source is not None and not await lookup.source.confirm(lookup.build):
+            logger.info("llm_cache_build_changed", namespace=self._namespace)
+            return
+        await store_call(self._save, lookup, site, answer, latency_ms, default=None, op="put")
+
     async def _record(self, site: str, *, hit: bool | None, saved_ms: int = 0) -> None:
         """Count one call for ``site``: a hit (saving ``saved_ms``), a miss or a bypass."""
         await store_call(
@@ -414,9 +444,7 @@ class CachedChatProvider:
                     chunks.append(copy.deepcopy(chunk))
                     if chunk.get("type") == "done" and self._storable(chunk):
                         latency = _latency_ms(chunk, started)
-                        await store_call(
-                            self._save, lookup, site, chunks, latency, default=None, op="put"
-                        )
+                        await self._store_answer(lookup, site, chunks, latency)
                         storable = False  # stored once; anything after the done chunk is not
                 yield chunk
         finally:
@@ -437,7 +465,9 @@ class CachedChatProvider:
         """The answer: from the store when pinned and seen, else from the inner provider (then stored).
 
         Returns a response dict, or an async generator of chunk dicts when
-        ``stream`` (a hit replays the stored chunks).
+        ``stream`` (a hit replays the stored chunks). A hit carries ``cached: True``
+        (a stream's on its done chunk) beside its original ``usage``, so whoever
+        counts tokens or cost knows none were spent; a live answer has no such key.
 
         Raises:
             ValidationError: Under ``require_hit`` (a replay) when the call would
@@ -473,7 +503,7 @@ class CachedChatProvider:
         if found is not None:
             answer, latency_ms = found
             await self._record(site, hit=True, saved_ms=latency_ms)
-            return _replay(answer) if stream else answer
+            return _replay(answer) if stream else {**answer, "cached": True}
         if self._require_hit:
             msg = f"replay miss: {lookup.key}"
             raise ValidationError(msg, field="completions")
@@ -484,13 +514,14 @@ class CachedChatProvider:
         response = await forward()
         if isinstance(response, dict) and self._storable(response):
             latency = _latency_ms(response, started)
-            await store_call(self._save, lookup, site, response, latency, default=None, op="put")
+            await self._store_answer(lookup, site, response, latency)
         return response
 
 
 __all__ = [
     "CLEAN_FINISH_REASONS",
     "COMPLETIONS_NAMESPACE",
+    "NUM_BATCH_CONFIG_KEYS",
     "NUM_CTX_CONFIG_KEYS",
     "CachedChatProvider",
     "ChatBuildResolver",

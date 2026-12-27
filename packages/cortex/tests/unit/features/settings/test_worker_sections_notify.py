@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from chaoscypher_core.app_config import (
@@ -26,7 +27,6 @@ from chaoscypher_core.app_config import (
     set_settings,
 )
 from chaoscypher_cortex.shared import worker_notify
-from chaoscypher_cortex.shared.auth.dependencies import get_current_username
 
 
 @pytest.fixture
@@ -42,7 +42,10 @@ def notifications(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 @pytest.fixture
 def client(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notifications: list[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    notifications: list[str],
+    real_app: FastAPI,
 ) -> Iterator[TestClient]:
     del notifications
     original = get_settings()
@@ -51,12 +54,8 @@ def client(
     monkeypatch.setenv("CHAOSCYPHER_DATA_DIR", str(directory))
     get_config_manager.cache_clear()
     reload_settings()
-    from chaoscypher_cortex.app_factory import create_app
-
-    app = create_app()
-    app.dependency_overrides[get_current_username] = lambda: "test-user"
     try:
-        yield TestClient(app, base_url="http://localhost")
+        yield TestClient(real_app, base_url="http://localhost")
     finally:
         get_config_manager.cache_clear()
         set_settings(original)

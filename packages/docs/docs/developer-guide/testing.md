@@ -14,7 +14,7 @@ Chaos Cypher uses a multi-level testing approach:
 |-------|----------|--------|---------|
 | **Unit** | `packages/*/tests/unit/` | pytest | Individual functions and classes |
 | **Integration** | `packages/*/tests/integration/` (core and cli today) | pytest | Cross-component interactions within a package |
-| **End-to-End** | `e2e/` (repo root) | pytest in Docker | Full-stack API + browser + CLI harness |
+| **End-to-End** | `e2e/` (repo root) | pytest; the API, browser and migration tiers need Docker | Full-stack API, browser, CLI and migration tests |
 | **Docker** | `make docker-test` | pytest in Docker | Isolated, production-like environment |
 
 ## Running Tests
@@ -60,7 +60,7 @@ The workspace's `.venv` is uv-managed and never activated by hand, so every `pyt
 The system-level E2E harness at `e2e/` runs in tiers:
 
 ```bash
-make e2e-cli       # CLI tier — subprocess tests, no Docker required
+make e2e-cli       # CLI tier — runs the CLI inside the test process, no Docker required
 make e2e-browser   # Playwright browser tier only (Docker)
 make e2e           # CLI + Docker API tiers (fresh + resume); the browser tier is operator-run via make e2e-browser
 ```
@@ -92,10 +92,11 @@ After `make docker-test`, coverage reports land on the host at `packages/docker/
 Each package owns its own tests; the e2e harness lives at the repo root.
 
 ```
-e2e/                          # System-level harness (Docker-driven)
+e2e/                          # System-level harness
 ├── api/                      # HTTP journey tests via httpx
 ├── browser/                  # Playwright UI tests
-├── cli/                      # CLI subprocess tests
+├── cli/                      # CLI tests, run inside the test process
+├── migrations/               # Upgrades of a stored older database (Docker)
 └── fixtures/                 # Seed data shared across e2e tiers
 
 packages/core/tests/          # Core package — unit + integration
@@ -106,7 +107,8 @@ packages/interface/src/**/__tests__/   # Frontend (Vitest, colocated)
 ```
 
 `make test` runs all per-package tests but excludes e2e (no Docker required).
-`make test-all` runs everything including the Docker-dependent e2e harness.
+`make test-all` runs everything including the e2e harness. It starts no containers: it needs a
+running e2e stack on `localhost:8888`, which `make e2e-fresh` leaves up (`make e2e-cleanup` stops it).
 
 ### Testing Services
 

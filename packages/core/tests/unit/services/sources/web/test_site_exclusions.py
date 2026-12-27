@@ -16,12 +16,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from chaoscypher_core.exceptions import ValidationError
-from chaoscypher_core.models import SourceStatus
+from chaoscypher_core.models import SiteStatus, SourceStatus
 from chaoscypher_core.operations.sources.site_runs import (
     begin_site_refresh,
     create_site_row,
@@ -202,6 +202,7 @@ def test_an_address_that_names_no_page_of_the_site_is_refused(
     assert f"{docs}/ok" not in caught.value.message
 
     site_id = harness.create_site(docs, exclude=[f"{docs}/kept"])
+    harness.adapter.update_site(site_id, DB, {"status": SiteStatus.IMPORTED})
     with pytest.raises(ValidationError):
         begin_site_refresh(harness.adapter, site_id, DB, exclude=[bad])
     site = harness.adapter.get_site(site_id, DB)
@@ -225,12 +226,13 @@ async def test_an_http_spelling_of_a_left_out_page_is_stored_in_the_sites_scheme
 def test_a_shorter_list_names_the_pages_that_come_back(harness: SiteHarness) -> None:
     site_id = harness.create_site(exclude=[_url("a"), _url("b"), _url("c")])
 
-    assert begin_site_refresh(harness.adapter, site_id, DB, exclude=[_url("b")]) == [
-        f"{ROOT}/a",
-        f"{ROOT}/c",
-    ]
-    assert begin_site_refresh(harness.adapter, site_id, DB) == []  # the list stays
-    assert begin_site_refresh(harness.adapter, site_id, DB, exclude=[]) == [f"{ROOT}/b"]
+    def refresh(**kwargs: Any) -> list[str]:
+        harness.adapter.update_site(site_id, DB, {"status": SiteStatus.IMPORTED})
+        return begin_site_refresh(harness.adapter, site_id, DB, **kwargs)
+
+    assert refresh(exclude=[_url("b")]) == [f"{ROOT}/a", f"{ROOT}/c"]
+    assert refresh() == []  # the list stays
+    assert refresh(exclude=[]) == [f"{ROOT}/b"]
 
 
 @pytest.mark.asyncio

@@ -26,14 +26,9 @@ import {
 } from '../../services/api/useTriggers';
 import { useWorkflows } from '../../services/api/useWorkflows';
 import type { Trigger } from '../../services/api/triggers';
-import { EVENT_SOURCE_INFO } from '../WorkflowBuilderPage/constants/eventSchemas';
+import { EVENT_SOURCES } from '../WorkflowBuilderPage/constants/eventSchemas';
 
-// Filter options derived from the canonical event-source catalog (matching
-// the backend EventSource enum) so the filter matches real trigger values.
-const EVENT_SOURCE_OPTIONS = Object.values(EVENT_SOURCE_INFO).map((info) => ({
-  value: info.id,
-  label: info.label,
-}));
+const EVENT_SOURCE_OPTIONS = EVENT_SOURCES.map(({ id, label }) => ({ value: id, label }));
 
 const TriggersPage: React.FC = () => {
   const navigate = useNavigate();
@@ -88,6 +83,9 @@ const TriggersPage: React.FC = () => {
       { id: trigger.id, patch: { enabled: !trigger.enabled } },
       {
         onError: (err) => {
+          // A new failure shows even when its message matches one the user
+          // already closed: the dismissal is for that alert, not the text.
+          setDismissedError(null);
           setLocalError(
             err instanceof Error ? err.message : 'Failed to update trigger',
           );

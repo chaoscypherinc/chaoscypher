@@ -163,3 +163,15 @@ async def test_a_failed_index_after_an_update_still_answers_success(handlers, re
 
     assert r["success"] is True and r["indexed"] is False, r
     assert graph.get_node(created["node_id"]).label == "Sonya Rostova"
+
+
+async def test_a_deleted_node_leaves_the_keyword_index(handlers, repos) -> None:
+    """``delete_node`` removed the row only: the dead id stayed the top search hit."""
+    _, search, person = repos
+    r = await handlers.create_node(template_id=person.id, label="Dolokhov", properties={})
+    assert [h for h, _ in search.keyword_search("Dolokhov", item_type="node")] == [r["node_id"]]
+
+    deleted = await handlers.delete_node(node_id=r["node_id"])
+
+    assert deleted["success"], deleted
+    assert [h for h, _ in search.keyword_search("Dolokhov", item_type="node")] == []

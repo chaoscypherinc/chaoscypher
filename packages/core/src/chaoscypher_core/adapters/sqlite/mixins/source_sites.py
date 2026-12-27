@@ -26,6 +26,7 @@ from sqlmodel import col, delete, select
 from chaoscypher_core.adapters.sqlite.mixin_base import SqliteMixinBase
 from chaoscypher_core.adapters.sqlite.models import SourceRow, SourceSiteRow
 from chaoscypher_core.models import SiteStatus, SourceStatus
+from chaoscypher_core.utils.id import generate_hex_id
 
 
 if TYPE_CHECKING:
@@ -273,6 +274,7 @@ class SourceSitesMixin(SqliteMixinBase):
                     SourceRow.title,
                     SourceRow.status,
                     SourceRow.error_stage,
+                    SourceRow.error_message,
                     SourceRow.auto_analyze,
                     SourceRow.content_hash,
                     SourceRow.filepath,
@@ -289,6 +291,7 @@ class SourceSitesMixin(SqliteMixinBase):
                 "title": row.title,
                 "status": row.status,
                 "error_stage": row.error_stage,
+                "error_message": row.error_message,
                 "auto_analyze": bool(row.auto_analyze),
                 "content_hash": row.content_hash,
                 "filepath": row.filepath,
@@ -356,6 +359,7 @@ class SourceSitesMixin(SqliteMixinBase):
         payload: bytes,
         content_hash: str,
         title: str,
+        suffix: str,
     ) -> None:
         """Write a page's new content over its staged file and send the row back to PENDING.
 
@@ -363,6 +367,11 @@ class SourceSitesMixin(SqliteMixinBase):
         extraction (``force_re_extract``); this re-stages the bytes the
         indexing handler reads (``filepath``) and clears the indexing state so
         the queued ``index_document`` run re-chunks the new text.
+
+        ``suffix`` is the extension of the new content (it picks the loader).
+        When the staged file has another, the content goes to a file of that
+        extension beside it and the row names that one; the old file is left
+        for the caller, who removes it once this is committed.
 
         Raises:
             NotFoundError: The page is not in ``database_name`` or has no
@@ -373,14 +382,33 @@ class SourceSitesMixin(SqliteMixinBase):
         self._ensure_connected()
         row = self.session.exec(
             select(SourceRow)
-            .options(load_only(SourceRow.id, SourceRow.database_name, SourceRow.filepath))
+            .options(
+                load_only(
+                    SourceRow.id, SourceRow.database_name, SourceRow.filename, SourceRow.filepath
+                )
+            )
             .where(SourceRow.id == source_id, SourceRow.database_name == database_name)
         ).first()
         if row is None or not row.filepath:
             raise NotFoundError("Source", source_id)
         filepath = Path(row.filepath)
+        renamed: dict[str, str] = {}
+        if filepath.suffix != suffix:
+            filepath = filepath.with_suffix(suffix)
+            renamed = {
+                "filename": f"{Path(row.filename).stem}{suffix}",
+                "filepath": str(filepath),
+                "file_type": suffix.lstrip("."),
+            }
         filepath.parent.mkdir(parents=True, exist_ok=True)
-        self._write_to_staging(filepath, payload, None)  # type: ignore[attr-defined]  # SourceLifecycleMixin sibling on SqliteAdapter
+        # Written beside it and renamed over it: a process killed here leaves the
+        # old file or the new one, never half of one.
+        written = filepath.with_name(f"{filepath.name}.{generate_hex_id()}.new")
+        try:
+            self._write_to_staging(written, payload, None)  # type: ignore[attr-defined]  # SourceLifecycleMixin sibling on SqliteAdapter
+            written.replace(filepath)
+        finally:
+            written.unlink(missing_ok=True)
         self.session.execute(
             sqla_update(SourceRow)
             .where(col(SourceRow.id) == source_id, SourceRow.database_name == database_name)
@@ -397,6 +425,7 @@ class SourceSitesMixin(SqliteMixinBase):
                 recovery_attempts=0,
                 site_gone_at=None,
                 updated_at=datetime.now(UTC),
+                **renamed,
             )
         )
         self._maybe_commit()

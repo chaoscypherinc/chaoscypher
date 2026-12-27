@@ -110,7 +110,7 @@ export const NodeContextMenu: React.FC<NodeContextMenuProps> = ({
       </MenuItem>
       {onViewSourceDocument && (
         <MenuItem
-          disabled={!data?.content?.source_document_id}
+          disabled={!data?.sourceDocumentId}
           onClick={() => { onViewSourceDocument(nodeId, data); close(); }}
         >
           View Source Document

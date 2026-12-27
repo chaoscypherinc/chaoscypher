@@ -13,7 +13,7 @@ vi.mock('../../../../../services/api/useVisionPages', () => ({
   useVisionPages: () => ({ data: { job: null } }),
 }));
 
-// Stub the recharts-backed charts: noisy in jsdom and unrelated to the
+// Stub the charts: unrelated to the
 // band's layout. Performance now renders inline (no collapse), so these
 // mount eagerly — the stubs keep this test deterministic.
 vi.mock('../../charts', () => ({

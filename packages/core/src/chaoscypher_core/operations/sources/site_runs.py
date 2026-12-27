@@ -68,6 +68,35 @@ SITE_RUN_INTERRUPTED_MESSAGE = (
     "The import was interrupted (the worker stopped). Check for updates to resume it."
 )
 
+#: The page counts a run reports (``handle_import_site``), summed over its continuations.
+SITE_RUN_COUNTS = (
+    "added",
+    "updated",
+    "unchanged",
+    "failed",
+    "busy",
+    "unreachable",
+    "gone",
+    "search_behind",
+)
+
+
+def search_behind_line(result: Mapping[str, Any]) -> str:
+    """What to do when a run could not bring the search index up to date ("" when it did).
+
+    ``search_behind`` counts the changed pages whose search refresh failed in a
+    process with no queue to finish it. The rebuild drops what was deleted and
+    re-indexes the text; ``--embed-missing`` embeds the nodes whose text changed.
+    """
+    behind = int(result.get("search_behind") or 0)
+    if not behind:
+        return ""
+    pages = "1 changed page" if behind == 1 else f"{behind} changed pages"
+    return (
+        f"The search index is not up to date for {pages}: run "
+        "chaoscypher source rebuild-search, then again with --embed-missing."
+    )
+
 
 def site_page_options(options: Mapping[str, Any] | None) -> dict[str, Any]:
     """The upload options a site's every page is imported with, whatever the client sent.
@@ -291,7 +320,8 @@ def exclusion_keys(urls: Iterable[str] | None, *, site_url: str) -> list[str] | 
         ValidationError: More addresses than ``web.site_max_pages``, or an
             entry that names no page of the site (no scheme, a bare path,
             another host, outside its path): refused rather than dropped, so
-            a typo never empties the list and brings every page back.
+            a typo never empties the list and brings every page back. Also a
+            ``site_url`` that cannot be read as an address.
     """
     if urls is None:
         return None
@@ -302,7 +332,11 @@ def exclusion_keys(urls: Iterable[str] | None, *, site_url: str) -> list[str] | 
     if len(wanted) > web.site_max_pages:
         msg = f"A site leaves out at most {web.site_max_pages} pages (web.site_max_pages)."
         raise ValidationError(msg, field="exclude")
-    scope = SiteScope.from_url(site_url)
+    try:
+        scope = SiteScope.from_url(site_url)
+    except ValueError as exc:
+        msg = f"Not a web address: {site_url}"
+        raise ValidationError(msg, field="url") from exc
     keys = {url: site_page_key(url, scope) for url in wanted}
     bad = [url for url, key in keys.items() if key is None]
     if bad:
@@ -372,7 +406,9 @@ def begin_site_refresh(
     """Start a check for updates: the site queued, and its pages to leave out set.
 
     Every surface starts a refresh here (the web UI's route, the command line,
-    the MCP server), after its own check that no live run exists.
+    the MCP server), and this is the one check that no live run exists: read
+    under the writer lock that the "queued" is written in, so of two refreshes
+    started at once one takes the site and the other is refused.
 
     Args:
         storage: The site storage.
@@ -388,21 +424,24 @@ def begin_site_refresh(
 
     Raises:
         NotFoundError: No such site in ``database_name``.
+        ConflictError: A run of the site is queued or under way (not stale).
         ValidationError: More pages to leave out than ``web.site_max_pages``,
             or an entry that names no page of the site; nothing is written.
     """
     from chaoscypher_core.exceptions import NotFoundError
 
-    site = storage.get_site(site_id, database_name)
-    if site is None:
-        raise NotFoundError("Site", site_id)
-    updates: dict[str, Any] = {"status": SiteStatus.QUEUED, "error_message": None}
-    keys = exclusion_keys(exclude, site_url=site["url"])
-    back: list[str] = []
-    if keys is not None:
-        updates["excluded_pages"] = keys
-        back = sorted(set(site["excluded_pages"]) - set(keys))
-    storage.update_site(site_id, database_name, updates)
+    with storage.write_locked():
+        site = storage.get_site(site_id, database_name)
+        if site is None:
+            raise NotFoundError("Site", site_id)
+        refuse_while_running(site, "a check for updates")
+        updates: dict[str, Any] = {"status": SiteStatus.QUEUED, "error_message": None}
+        keys = exclusion_keys(exclude, site_url=site["url"])
+        back: list[str] = []
+        if keys is not None:
+            updates["excluded_pages"] = keys
+            back = sorted(set(site["excluded_pages"]) - set(keys))
+        storage.update_site(site_id, database_name, updates)
     return back
 
 
@@ -498,6 +537,7 @@ def leave_out_deleted_page(
 
 
 __all__ = [
+    "SITE_RUN_COUNTS",
     "SITE_RUN_INTERRUPTED_MESSAGE",
     "begin_site_refresh",
     "create_site_row",
@@ -510,6 +550,7 @@ __all__ = [
     "refuse_while_running",
     "retag_site",
     "run_stale_after_seconds",
+    "search_behind_line",
     "site_leaves_out",
     "site_page_key",
     "site_page_options",

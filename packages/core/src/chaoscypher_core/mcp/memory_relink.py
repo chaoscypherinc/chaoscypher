@@ -100,6 +100,7 @@ class RelinkReport:
             LinkOutcome.LINKED: "linked",
             LinkOutcome.LINKED_EMPTY: "linked_empty",
             LinkOutcome.FAILED: "failed",
+            LinkOutcome.UNINDEXED: "failed",
             LinkOutcome.NO_MODEL: "no_model",
             LinkOutcome.ELSEWHERE: "elsewhere",
             LinkOutcome.ALREADY_LINKED: "elsewhere",

@@ -16,12 +16,15 @@ import UnfoldMoreIcon from '@mui/icons-material/UnfoldMoreOutlined';
 import UnfoldLessIcon from '@mui/icons-material/UnfoldLessOutlined';
 import type { GraphNodeData } from '../types';
 import { SOURCE_GROUP_PREFIX } from '../types';
+import type { SourceGroupState } from '../hooks/useSourceGroups';
 
 interface SourceGroupPropertiesProps {
   /** The source group virtual node ID. */
   nodeId: string;
   /** The source group node data. */
   nodeData: GraphNodeData;
+  /** What the group holds and whether it is expanded. */
+  group?: SourceGroupState;
   /** Toggle expand/collapse for the source group. */
   onToggleSourceGroup?: (sourceId: string) => void;
   /** Navigate to a route. */
@@ -34,21 +37,20 @@ interface SourceGroupPropertiesProps {
 const SourceGroupProperties: React.FC<SourceGroupPropertiesProps> = ({
   nodeId,
   nodeData,
+  group,
   onToggleSourceGroup,
   onNavigate,
 }) => {
   const sourceId = nodeId.slice(SOURCE_GROUP_PREFIX.length);
-  const nodeAttrs = nodeData as GraphNodeData & {
-    title?: string;
-    sourceGroupEntityCount?: number;
-    expanded?: boolean;
-  };
+  // The canvas can hold fewer entities than the source has.
+  const shown = group?.memberNodeIds.length ?? 0;
+  const total = group?.group.entity_count ?? shown;
 
   return (
     <>
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
         <ImageIcon color="action" />
-        <Typography variant="h6">{nodeAttrs.title || 'Source Image'}</Typography>
+        <Typography variant="h6">{nodeData.title || 'Source Image'}</Typography>
       </Box>
       <Chip label="Source Image" size="small" color="primary" variant="outlined" sx={{ mb: 2 }} />
 
@@ -56,7 +58,7 @@ const SourceGroupProperties: React.FC<SourceGroupPropertiesProps> = ({
 
       <Typography variant="subtitle2" gutterBottom>Source Details</Typography>
       <Typography variant="body2" gutterBottom>
-        Entities: {nodeAttrs.sourceGroupEntityCount || 0}
+        {total === shown ? `Entities: ${shown}` : `Entities on the canvas: ${shown} of ${total}`}
       </Typography>
 
       <Divider sx={{ my: 2 }} />
@@ -66,11 +68,11 @@ const SourceGroupProperties: React.FC<SourceGroupPropertiesProps> = ({
           <Button
             variant="outlined"
             size="small"
-            startIcon={nodeAttrs.expanded ? <UnfoldLessIcon /> : <UnfoldMoreIcon />}
+            startIcon={group?.expanded ? <UnfoldLessIcon /> : <UnfoldMoreIcon />}
             onClick={() => onToggleSourceGroup(sourceId)}
             fullWidth
           >
-            {nodeAttrs.expanded ? 'Collapse Group' : 'Expand Group'}
+            {group?.expanded ? 'Collapse Group' : 'Expand Group'}
           </Button>
         )}
         {onNavigate && (

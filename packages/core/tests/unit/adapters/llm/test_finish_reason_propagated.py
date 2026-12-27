@@ -292,3 +292,22 @@ def test_normalize_finish_reason_maps_known_aliases() -> None:
     # Defensive defaults
     assert normalize_finish_reason(None) == "unknown"
     assert normalize_finish_reason("totally-not-a-reason") == "unknown"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "length",
+        "max_tokens",
+        "MAX_TOKENS",
+        "model_length",
+        "max_output_tokens",
+        "incomplete",
+        "model_context_window_exceeded",
+    ],
+)
+def test_every_word_for_the_output_limit_is_length(raw: str) -> None:
+    """The chat refuses the tool calls of an answer that ended there."""
+    from chaoscypher_core.adapters.llm.providers.base import normalize_finish_reason
+
+    assert normalize_finish_reason(raw) == "length"

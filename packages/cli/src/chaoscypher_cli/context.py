@@ -433,18 +433,21 @@ class CLIContext:
             True if the provider appears available
         """
         if provider == "ollama":
+            import httpx
+
             try:
-                import json
-                import urllib.error
-                import urllib.request
+                from chaoscypher_core.utils.checked_http import checked_sync_client
+                from chaoscypher_core.utils.ollama_auth import ollama_auth
+                from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING
 
                 base_url = self.settings.llm.primary_ollama_url
-                url = f"{base_url}/api/tags"
-                req = urllib.request.Request(url, method="GET")
-                with urllib.request.urlopen(
-                    req, timeout=self.settings.cli.ollama_connect_timeout
-                ) as resp:
-                    data = json.loads(resp.read().decode())
+                with checked_sync_client(
+                    OLLAMA_URL_SETTING,
+                    timeout=self.settings.cli.ollama_connect_timeout,
+                    auth=ollama_auth(self.settings.llm),
+                    follow_redirects=True,
+                ) as client:
+                    data = client.get(f"{base_url}/api/tags").raise_for_status().json()
 
                 # Connectivity confirmed — check model availability
                 installed: list[str] = [m.get("name", "") for m in data.get("models", [])]
@@ -469,7 +472,7 @@ class CLIContext:
 
                 return True
 
-            except (urllib.error.URLError, TimeoutError, OSError):  # fmt: skip
+            except (httpx.HTTPError, OSError):  # fmt: skip
                 return False
 
         if provider == "openai":
@@ -497,22 +500,17 @@ class CLIContext:
             True if the model was pulled successfully, False otherwise.
         """
         import json
-        import urllib.error
-        import urllib.request
 
+        import httpx
         from rich.console import Console
         from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn
 
-        console = Console()
-        console.print(f"  Pulling [bold]{model}[/bold] from Ollama...")
+        from chaoscypher_core.utils.checked_http import checked_sync_client
+        from chaoscypher_core.utils.ollama_auth import ollama_auth
+        from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING
 
-        payload = json.dumps({"name": model, "stream": True}).encode()
-        req = urllib.request.Request(
-            f"{base_url}/api/pull",
-            data=payload,
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
+        console = Console(stderr=True)  # stdout may be another program's (--json, mcp)
+        console.print(f"  Pulling [bold]{model}[/bold] from Ollama...")
 
         try:
             with Progress(
@@ -524,11 +522,20 @@ class CLIContext:
             ) as progress:
                 task_id = progress.add_task("Downloading...", total=None)
 
-                with urllib.request.urlopen(
-                    req, timeout=self.settings.cli.ollama_pull_timeout
-                ) as resp:
-                    for raw_line in resp:
-                        line = raw_line.decode().strip()
+                with (
+                    checked_sync_client(
+                        OLLAMA_URL_SETTING,
+                        timeout=self.settings.cli.ollama_pull_timeout,
+                        auth=ollama_auth(self.settings.llm),
+                        follow_redirects=True,
+                    ) as client,
+                    client.stream(
+                        "POST", f"{base_url}/api/pull", json={"name": model, "stream": True}
+                    ) as resp,
+                ):
+                    resp.raise_for_status()
+                    for raw_line in resp.iter_lines():
+                        line = raw_line.strip()
                         if not line:
                             continue
                         try:
@@ -557,7 +564,7 @@ class CLIContext:
             console.print(f"  [green]✓[/green] Model [bold]{model}[/bold] ready.")
             return True
 
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (httpx.HTTPError, OSError) as exc:
             import structlog
 
             structlog.get_logger(__name__).error(

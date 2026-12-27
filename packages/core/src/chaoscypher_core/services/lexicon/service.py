@@ -13,12 +13,11 @@ Used by both CLI and Cortex for lexicon operations.
 Example:
     from chaoscypher_core.services.lexicon import (
         LexiconService,
-        FileLexiconStorage,
         LexiconSearchRequest,
+        SettingsLexiconStorage,
     )
 
-    storage = FileLexiconStorage()
-    service = LexiconService(storage)
+    service = LexiconService(SettingsLexiconStorage())
 
     # Search packages
     results = await service.search(LexiconSearchRequest(query="medical"))
@@ -28,6 +27,8 @@ Example:
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import structlog
@@ -36,8 +37,13 @@ from pydantic import SecretStr
 from chaoscypher_core.services.lexicon.client import (
     AuthConfig,
     LexiconClient,
+    LexiconClientError,
+    LexiconPlainHttpError,
+    LexiconSignInError,
     PackageInfo,
     UploadResult,
+    readable_answer,
+    refuse_plain_http,
 )
 from chaoscypher_core.services.lexicon.models import (
     LexiconAuthConfig,
@@ -58,9 +64,27 @@ from chaoscypher_core.services.lexicon.models import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from chaoscypher_core.services.lexicon.storage import LexiconCredentialStorage
 
 logger = structlog.get_logger(__name__)
+
+
+def environment_token_note(storage: LexiconCredentialStorage, token: str) -> str | None:
+    """What to say after a sign-in when an environment variable's token stays in use.
+
+    Args:
+        storage: Where the sign-in was stored.
+        token: The token it brought.
+    """
+    in_use = storage.load_credentials()
+    if in_use is None or in_use.token is None or in_use.token.get_secret_value() == token:
+        return None
+    return (
+        "An environment variable sets a hub token, and that one stays in use. "
+        "Remove it to use this sign-in."
+    )
 
 
 def _auth_config_to_pydantic(auth: AuthConfig) -> LexiconAuthConfig:
@@ -94,6 +118,7 @@ def _pydantic_to_auth_config(auth: LexiconAuthConfig) -> AuthConfig:
         refresh_token=auth.refresh_token.get_secret_value() if auth.refresh_token else None,
         expires_at=auth.expires_at,
         username=auth.username,
+        hub=auth.signed_in_hub,
     )
 
 
@@ -155,13 +180,7 @@ class LexiconService:
         storage: Credential storage backend.
 
     Example:
-        # CLI usage with file storage
-        storage = FileCredentialStorage()
-        service = LexiconService(storage)
-
-        # Cortex usage with dict storage
-        storage = DictCredentialStorage(settings.lexicon.model_dump())
-        service = LexiconService(storage)
+        service = LexiconService(SettingsLexiconStorage())
     """
 
     def __init__(self, storage: LexiconCredentialStorage) -> None:
@@ -172,19 +191,47 @@ class LexiconService:
         """
         self.storage = storage
 
-    def _get_client(self, lexicon_url: str | None = None) -> LexiconClient:
-        """Create LexiconClient with stored credentials.
+    @asynccontextmanager
+    async def _hub(self) -> AsyncIterator[LexiconClient]:
+        """A client for the configured hub, with the stored token while it is valid.
 
-        Args:
-            lexicon_url: Optional hub URL override.
+        An expired token is not sent; what is public still works without it. One that
+        the hub refuses is marked, so that the status asks for a new sign-in.
 
-        Returns:
-            Configured LexiconClient instance.
+        Raises:
+            LexiconSignInError: The hub wants a sign-in for what was asked.
         """
-        creds = self.storage.load_credentials()
-        auth = _pydantic_to_auth_config(creds) if creds else None
-        url = lexicon_url or self.storage.get_lexicon_url()
-        return LexiconClient(base_url=url, auth=auth)
+        creds = await asyncio.to_thread(self.storage.load_credentials)
+        address = await self._address(None)
+        auth = _pydantic_to_auth_config(creds) if creds and creds.is_authenticated else None
+        try:
+            async with LexiconClient(base_url=address, auth=auth) as client:
+                yield client
+        except LexiconSignInError as exc:
+            if auth and auth.token:
+                await asyncio.to_thread(self.storage.expire_credentials, auth.token)
+            elif creds:
+                raise LexiconSignInError(had_token=True) from exc
+            raise
+
+    async def _address(self, lexicon_url: str | None) -> str:
+        """The hub a request names, or the one in the settings."""
+        if lexicon_url:
+            return lexicon_url
+        return await asyncio.to_thread(self.storage.get_lexicon_url)
+
+    def _keep(self, lexicon_url: str, auth: LexiconAuthConfig, message: str) -> LexiconAuthResponse:
+        """Store a sign-in; the answer about it."""
+        self.storage.save_credentials(lexicon_url, auth)
+        return LexiconAuthResponse(
+            success=True,
+            username=auth.username,
+            lexicon_url=lexicon_url,
+            message=message,
+            note=environment_token_note(
+                self.storage, auth.token.get_secret_value() if auth.token else ""
+            ),
+        )
 
     # =========================================================================
     # Auth Operations
@@ -207,7 +254,8 @@ class LexiconService:
         Raises:
             LexiconClientError: On request failure.
         """
-        async with LexiconClient(base_url=request.lexicon_url) as client:
+        lexicon_url = await self._address(request.lexicon_url)
+        async with LexiconClient(base_url=lexicon_url) as client:
             response = await client.request_device_code(
                 client_id=request.client_id,
                 scope=request.scope,
@@ -215,7 +263,7 @@ class LexiconService:
 
         logger.info(
             "device_code_requested",
-            lexicon_url=request.lexicon_url,
+            lexicon_url=lexicon_url,
             verification_uri=response.verification_uri,
         )
 
@@ -245,9 +293,8 @@ class LexiconService:
         Raises:
             LexiconClientError: On request failure or access denied.
         """
-        from chaoscypher_core.services.lexicon.client import LexiconClientError
-
-        async with LexiconClient(base_url=request.lexicon_url) as client:
+        lexicon_url = await self._address(request.lexicon_url)
+        async with LexiconClient(base_url=lexicon_url) as client:
             try:
                 # Single poll attempt
                 response = await client.post(
@@ -260,27 +307,18 @@ class LexiconService:
                 )
 
                 # Success - save credentials
-                auth = LexiconAuthConfig(
-                    token=response.get("access_token"),
-                    refresh_token=response.get("refresh_token"),
-                    expires_at=response.get("expires_at"),
-                    username=response.get("username"),
+                auth = _auth_config_to_pydantic(AuthConfig.from_answer(response))
+                answer = await asyncio.to_thread(
+                    self._keep, lexicon_url, auth, "Successfully authenticated"
                 )
-
-                self.storage.save_credentials(request.lexicon_url, auth)
 
                 logger.info(
                     "device_auth_success",
-                    lexicon_url=request.lexicon_url,
+                    lexicon_url=lexicon_url,
                     username=auth.username,
                 )
 
-                return LexiconAuthResponse(
-                    success=True,
-                    username=auth.username,
-                    lexicon_url=request.lexicon_url,
-                    message="Successfully authenticated",
-                )
+                return answer
 
             except LexiconClientError as e:
                 error_code = e.details.get("error", "")
@@ -289,14 +327,14 @@ class LexiconService:
                     return LexiconAuthResponse(
                         success=False,
                         username=None,
-                        lexicon_url=request.lexicon_url,
+                        lexicon_url=lexicon_url,
                         message="Authorization pending - user has not completed auth",
                     )
                 if error_code == "slow_down":
                     return LexiconAuthResponse(
                         success=False,
                         username=None,
-                        lexicon_url=request.lexicon_url,
+                        lexicon_url=lexicon_url,
                         message="Slow down - poll less frequently",
                     )
                 # Remap the RFC 8628 terminal errors to distinct HTTP statuses,
@@ -341,7 +379,8 @@ class LexiconService:
         Raises:
             LexiconClientError: On expired code, denied access, or timeout.
         """
-        async with LexiconClient(base_url=request.lexicon_url) as client:
+        lexicon_url = await self._address(request.lexicon_url)
+        async with LexiconClient(base_url=lexicon_url) as client:
             auth = await client.poll_device_token(
                 device_code=request.device_code,
                 client_id=request.client_id,
@@ -350,21 +389,17 @@ class LexiconService:
             )
 
         # Save credentials
-        hub_auth = _auth_config_to_pydantic(auth)
-        self.storage.save_credentials(request.lexicon_url, hub_auth)
+        answer = await asyncio.to_thread(
+            self._keep, lexicon_url, _auth_config_to_pydantic(auth), "Successfully authenticated"
+        )
 
         logger.info(
             "device_auth_success",
-            lexicon_url=request.lexicon_url,
+            lexicon_url=lexicon_url,
             username=auth.username,
         )
 
-        return LexiconAuthResponse(
-            success=True,
-            username=auth.username,
-            lexicon_url=request.lexicon_url,
-            message="Successfully authenticated",
-        )
+        return answer
 
     async def login(self, request: LexiconLoginRequest) -> LexiconAuthResponse:
         """Login with username and password.
@@ -380,25 +415,22 @@ class LexiconService:
         Raises:
             LexiconClientError: On authentication failure.
         """
-        async with LexiconClient(base_url=request.lexicon_url) as client:
+        lexicon_url = await self._address(request.lexicon_url)
+        async with LexiconClient(base_url=lexicon_url) as client:
             auth = await client.login(request.username, request.password.get_secret_value())
 
         # Save credentials
-        hub_auth = _auth_config_to_pydantic(auth)
-        self.storage.save_credentials(request.lexicon_url, hub_auth)
+        answer = await asyncio.to_thread(
+            self._keep, lexicon_url, _auth_config_to_pydantic(auth), "Successfully logged in"
+        )
 
         logger.info(
             "login_success",
-            lexicon_url=request.lexicon_url,
+            lexicon_url=lexicon_url,
             username=auth.username,
         )
 
-        return LexiconAuthResponse(
-            success=True,
-            username=auth.username,
-            lexicon_url=request.lexicon_url,
-            message="Successfully logged in",
-        )
+        return answer
 
     def set_token(self, request: LexiconTokenRequest) -> LexiconAuthResponse:
         """Set token directly.
@@ -410,43 +442,51 @@ class LexiconService:
 
         Returns:
             Auth response with success status.
+
+        Raises:
+            LexiconPlainHttpError: The token would be sent unencrypted over the internet.
         """
+        lexicon_url = request.lexicon_url or self.storage.get_lexicon_url()
+        refuse_plain_http(lexicon_url)
         auth = LexiconAuthConfig(
             token=request.token,
             username=request.username,
         )
-
-        self.storage.save_credentials(request.lexicon_url, auth)
+        answer = self._keep(lexicon_url, auth, "Token saved successfully")
 
         logger.info(
             "token_set",
-            lexicon_url=request.lexicon_url,
+            lexicon_url=lexicon_url,
             username=request.username,
         )
 
-        return LexiconAuthResponse(
-            success=True,
-            username=request.username,
-            lexicon_url=request.lexicon_url,
-            message="Token saved successfully",
-        )
+        return answer
 
     def logout(self) -> LexiconAuthResponse:
         """Clear stored credentials.
 
+        The hub has no known call that ends a token, so it stays valid there until it
+        expires.
+
         Returns:
-            Auth response confirming logout.
+            Auth response confirming logout. ``success`` is false when an environment
+            variable still sets a token.
         """
         lexicon_url = self.storage.get_lexicon_url()
         self.storage.clear_credentials()
+        signed_out = self.storage.load_credentials() is None
 
-        logger.info("logout_success")
+        logger.info("logout_done", success=signed_out)
 
         return LexiconAuthResponse(
-            success=True,
+            success=signed_out,
             username=None,
             lexicon_url=lexicon_url,
-            message="Successfully logged out",
+            message=(
+                "Successfully logged out"
+                if signed_out
+                else "An environment variable still sets a hub token. Remove it to sign out."
+            ),
         )
 
     def get_auth_status(self) -> LexiconAuthStatus:
@@ -463,7 +503,17 @@ class LexiconService:
             username=creds.username if creds else None,
             lexicon_url=lexicon_url,
             token_present=creds is not None and creds.token is not None,
+            note=self._why_not_sent(lexicon_url) if creds and creds.is_authenticated else None,
         )
+
+    @staticmethod
+    def _why_not_sent(lexicon_url: str) -> str | None:
+        """Why a token that is there is not sent to the hub, if it is not."""
+        try:
+            refuse_plain_http(lexicon_url)
+        except LexiconPlainHttpError as exc:
+            return f"Your sign-in is not sent to the hub. {exc.message}"
+        return None
 
     # =========================================================================
     # Package Operations
@@ -481,8 +531,7 @@ class LexiconService:
         Raises:
             LexiconClientError: On request failure.
         """
-        client = self._get_client()
-        async with client:
+        async with self._hub() as client:
             packages, total = await client.search(
                 query=request.query,
                 page=request.page,
@@ -493,12 +542,13 @@ class LexiconService:
                 conformance_class=request.conformance_class,
             )
 
-        return LexiconSearchResponse(
-            packages=[_package_info_to_pydantic(p) for p in packages],
-            total=total,
-            page=request.page,
-            limit=request.limit,
-        )
+        with readable_answer():
+            return LexiconSearchResponse(
+                packages=[_package_info_to_pydantic(p) for p in packages],
+                total=total,
+                page=request.page,
+                limit=request.limit,
+            )
 
     async def get_package_info(self, owner_username: str, repo_name: str) -> LexiconPackageInfo:
         """Get package metadata.
@@ -513,11 +563,11 @@ class LexiconService:
         Raises:
             LexiconClientError: On request failure or package not found.
         """
-        client = self._get_client()
-        async with client:
+        async with self._hub() as client:
             info = await client.get_package_info(owner_username, repo_name)
 
-        return _package_info_to_pydantic(info)
+        with readable_answer():
+            return _package_info_to_pydantic(info)
 
     async def download(self, request: LexiconDownloadRequest) -> bytes:
         """Download package archive.
@@ -531,8 +581,7 @@ class LexiconService:
         Raises:
             LexiconClientError: On download failure or package not found.
         """
-        client = self._get_client()
-        async with client:
+        async with self._hub() as client:
             archive = await client.download(
                 owner_username=request.owner_username,
                 repo_name=request.repo_name,
@@ -567,8 +616,7 @@ class LexiconService:
         Raises:
             LexiconClientError: On upload failure or validation error.
         """
-        client = self._get_client()
-        async with client:
+        async with self._hub() as client:
             result = await client.upload(
                 archive_data=archive_data,
                 public=request.public,

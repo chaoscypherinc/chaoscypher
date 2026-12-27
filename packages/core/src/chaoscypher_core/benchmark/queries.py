@@ -14,7 +14,7 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
-import yaml
+from chaoscypher_core.utils.fast_yaml import load_yaml
 
 
 if TYPE_CHECKING:
@@ -242,7 +242,7 @@ def load_queries(path: Path) -> LabeledQuerySet:  # noqa: C901, PLR0912, PLR0915
         TypeError: When the top level is not a YAML mapping.
     """
     data = path.read_bytes()
-    raw = yaml.safe_load(data.decode("utf-8"))
+    raw = load_yaml(data.decode("utf-8"))
     if not isinstance(raw, dict):
         msg = f"{path}: queries.yaml must be a YAML mapping"
         raise TypeError(msg)

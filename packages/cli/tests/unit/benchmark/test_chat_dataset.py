@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -214,8 +215,9 @@ def test_a_rung_without_its_wiring_is_refused_at_construction():
 
 def _pinned_dataset(tmp_path, *, pin_ids=("q1", "q2")):
     """A dataset over a fake graph whose pins dir holds graphrag pins for ``pin_ids``."""
-    from chaoscypher_core.benchmark.pins import file_sha256, new_pins
+    from chaoscypher_core.benchmark.pins import new_pins
     from chaoscypher_core.settings import EngineSettings
+    from chaoscypher_core.utils.file_hash import file_sha256
 
     snapshot = tmp_path / "app.db"
     snapshot.write_bytes(b"graph")
@@ -679,24 +681,43 @@ async def test_the_row_records_the_bytes_the_loader_parsed_not_a_second_read(tmp
 
 
 @pytest.mark.asyncio
-async def test_a_retry_backoff_is_recorded_apart_and_left_out_of_the_latency():
-    """``retry_wait_ms`` holds the wait; the latency is the chat call's own time."""
+async def test_a_retry_backoff_is_recorded_apart_and_left_out_of_the_latency(monkeypatch):
+    """``retry_wait_ms`` holds the wait; the latency is the chat call's own time.
+
+    On a clock of its own, which only a chat call (125 ms) and the wait (250 ms) move.
+    """
+    from chaoscypher_cli.benchmark import chat_dataset
     from chaoscypher_core.exceptions import LLMServiceError
 
+    now = [0.0]
+
+    async def sleep(seconds):
+        now[0] += seconds
+
     lost = LLMServiceError(provider="ollama", reason="Connection to Ollama lost", model="m")
-    chat = AsyncMock(side_effect=[lost, "A is the answer.", "B."])
-    ds = _rung_dataset("graphrag", chat=chat, question_retries=1, retry_backoff_seconds=0.2)
+    replies = iter([lost, "A is the answer.", "B."])
+
+    def answer(*_args, **_kwargs):
+        now[0] += 0.125
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(chat_dataset, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    monkeypatch.setattr(chat_dataset.asyncio, "sleep", sleep)
+    chat = AsyncMock(side_effect=answer)
+    ds = _rung_dataset("graphrag", chat=chat, question_retries=1, retry_backoff_seconds=0.25)
     out = await ds.run(ModelConfig(provider="anthropic", model="m", label="M"))
     first, second = out.extras["per_query"]
-    assert first["retries"] == 1 and first["retry_wait_ms"] >= 190
+    assert first["retries"] == 1 and first["retry_wait_ms"] == 250
     assert "retry_wait_ms" not in second
-    # the two instant chat calls take far less than the 200 ms the first one waited
-    assert max(out.per_chunk_latency_ms) < 150
+    assert out.per_chunk_latency_ms == [250, 125]  # the lost call and its retry; one call
     # audit wave 5: the row's own latency leaves the wait out too, and says so
     from chaoscypher_core.benchmark.results import LATENCY_EXCLUDES_RETRY_WAIT
 
     assert out.extras[LATENCY_EXCLUDES_RETRY_WAIT] is True
-    assert out.latency_ms < 150
+    assert out.latency_ms == 375
 
 
 def test_one_transient_retry_is_the_default():
@@ -731,3 +752,29 @@ async def test_a_judged_row_records_the_judge_prompts_fingerprint():
         ModelConfig(provider="anthropic", model="m", label="M")
     )
     assert probed.extras["judge_prompts_sha256"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rung", ["graphrag", "naive"])
+async def test_a_row_says_which_build_the_index_it_searched_names(tmp_path, rung):
+    """The naive rung searches its own index; either index may name another build than today's, or none."""
+    import json
+
+    from chaoscypher_core.benchmark.reference import READY_FILE
+
+    ds = _rung_dataset(rung, naive_index_root=tmp_path, naive_retriever=AsyncMock())
+    ds.naive_retriever.return_value = AsyncMock(return_value=[{"content": "naive"}])
+    async with ds.graph_provider.indexed_graph() as graph:
+        graph.builds = {"embedder_build": "now", "index_embedder_build": "graph's"}
+    model = ModelConfig(provider="anthropic", model="m", label="M")
+
+    out = await ds.run(model)
+    assert out.extras["embedder_build"] == "now"
+    named = out.extras["index_embedder_build"]
+    assert named == ("unrecorded" if rung == "naive" else "graph's")
+
+    ready = ds.naive_index_spec().cache_dir / READY_FILE
+    ready.parent.mkdir(parents=True)
+    ready.write_text(json.dumps({"embedder_build": "naive's"}), encoding="utf-8")
+    out = await ds.run(model)
+    assert out.extras["index_embedder_build"] == ("naive's" if rung == "naive" else "graph's")

@@ -29,8 +29,8 @@ from chaoscypher_core.benchmark.results import (
     row_comparability,
     stamp_cache_run_setting,
 )
-from chaoscypher_core.cache.export import file_sha256
 from chaoscypher_core.settings import CacheSettings, CacheStoreSettings
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 _BUILD = "ollama:gemma4:31b:abc123@0.12.1"
@@ -106,6 +106,31 @@ def test_a_store_needs_all_three_fields(tmp_path: Path, missing: str) -> None:
     fields = {k: v for k, v in _store_fields(root).items() if k != missing}
     with pytest.raises(ReferencePackError, match=f"missing {missing}"):
         write_manifest(root, {**load_pack(tmp_path, "book1").manifest, **fields})
+
+
+def test_the_batch_size_of_the_stores_answers_is_optional(tmp_path: Path) -> None:
+    root = _pack(tmp_path)
+    old = {**load_pack(tmp_path, "book1").manifest, **_store_fields(root)}
+    write_manifest(root, old)
+    assert load_pack(tmp_path, "book1").llm_store_num_batch is None
+    write_manifest(root, {**old, "llm_store_num_batch": "512"})
+    assert load_pack(tmp_path, "book1").llm_store_num_batch == "512"
+
+
+@pytest.mark.parametrize("size", ["0", "-1", "many", "512.0"])
+def test_a_batch_size_that_is_no_positive_number_is_refused(tmp_path: Path, size: str) -> None:
+    root = _pack(tmp_path)
+    fields = {**_store_fields(root), "llm_store_num_batch": size}
+    with pytest.raises(ReferencePackError, match="must be a positive number"):
+        write_manifest(root, {**load_pack(tmp_path, "book1").manifest, **fields})
+
+
+def test_a_batch_size_without_a_store_is_refused(tmp_path: Path) -> None:
+    root = _pack(tmp_path)
+    with pytest.raises(ReferencePackError, match="without an LLM store"):
+        write_manifest(
+            root, {**load_pack(tmp_path, "book1").manifest, "llm_store_num_batch": "512"}
+        )
 
 
 def test_a_store_named_but_absent_is_refused(tmp_path: Path) -> None:

@@ -6,7 +6,53 @@
 Validates workflow definitions and execution inputs.
 """
 
+import re
+from collections.abc import Mapping
 from typing import Any
+
+
+# The ids the builder gives its own start boxes: "trigger", "trigger-<trigger id>",
+# "trigger-new-<time>", "entry" and "entry-<time>". Until 2026-12-23 it saved a link
+# from such a box as a dependency on a step of this name. A "step-<time>" is no start
+# box: that is a link to a step, lost.
+_START_BOX_ID = re.compile(r"entry(-\d+)?|trigger(-.+)?")
+
+
+def without_start_links(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The steps without their dependencies on the builder's start boxes.
+
+    A step that really has such an id is a step like any other.
+    """
+    step_ids = {step.get("id") for step in steps}
+    return [
+        {
+            **step,
+            "depends_on": [
+                d for d in step["depends_on"] if d in step_ids or not _START_BOX_ID.fullmatch(d)
+            ],
+        }
+        if step.get("depends_on")
+        else step
+        for step in steps
+    ]
+
+
+def with_input_defaults(
+    input_schema: Mapping[str, Any] | None, provided_inputs: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The inputs, with the ``default`` of each property that is missing or null.
+
+    The engine reads a run's inputs through this
+    (:func:`~chaoscypher_core.services.workflows.engine.executor.create_tool_execution_node`),
+    and so does each check of them before the run.
+    """
+    properties = (input_schema or {}).get("properties")
+    defaults = {
+        name: prop["default"]
+        for name, prop in (properties.items() if isinstance(properties, dict) else ())
+        if isinstance(prop, dict) and "default" in prop and provided_inputs.get(name) is None
+    }
+    return {**provided_inputs, **defaults}
 
 
 class WorkflowValidator:
@@ -89,8 +135,11 @@ class WorkflowValidator:
         return errors
 
     @staticmethod
-    def validate_inputs(workflow: dict[str, Any], provided_inputs: dict[str, Any]) -> list[str]:
-        """Validate that required inputs are provided.
+    def validate_inputs(workflow: Mapping[str, Any], provided_inputs: dict[str, Any]) -> list[str]:
+        """Validate that the inputs ``input_schema.required`` names have a value.
+
+        One with a ``default`` in the schema has that value. A null counts as
+        missing: a step would read it as no value at all.
 
         Args:
             workflow: Workflow definition
@@ -100,19 +149,13 @@ class WorkflowValidator:
             List of validation errors (empty if valid)
 
         """
-        errors = []
-
-        # Get required inputs from workflow definition
-        required_inputs = workflow.get("required_inputs", [])
-
-        # Check each required input is provided
-        for input_name in required_inputs:
-            if input_name not in provided_inputs:
-                errors.append(f"Missing required input: '{input_name}'")
-            elif provided_inputs[input_name] is None:
-                errors.append(f"Required input '{input_name}' cannot be null")
-
-        return errors
+        input_schema = workflow.get("input_schema") or {}
+        inputs = with_input_defaults(input_schema, provided_inputs)
+        return [
+            f"Missing required input: '{name}'"
+            for name in input_schema.get("required") or []
+            if inputs.get(name) is None
+        ]
 
     @staticmethod
     def validate_dependencies(workflow: dict[str, Any]) -> list[str]:
@@ -130,7 +173,7 @@ class WorkflowValidator:
 
         """
         errors: list[str] = []
-        steps = workflow.get("steps") or []
+        steps = without_start_links(workflow.get("steps") or [])
         step_ids: set[str] = {s["id"] for s in steps if "id" in s}
 
         # Dangling-reference check

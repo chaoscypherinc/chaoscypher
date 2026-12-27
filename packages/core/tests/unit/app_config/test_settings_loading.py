@@ -35,7 +35,10 @@ def test_retired_keys_in_old_yaml_are_scrubbed(tmp_path: Path) -> None:
         "  vram_presets:\n"
         "    low_8gb:\n"
         "      chat: phi4:14b\n"
-        "  reindex_node_batch_limit: 50000\n",
+        "  reindex_node_batch_limit: 50000\n"
+        "embedding:\n"
+        "  max_text_length: 9000\n"
+        "  ollama_instance_id: gpu\n",
         encoding="utf-8",
     )
     settings = Settings.load_from_yaml(yaml_path)
@@ -48,6 +51,8 @@ def test_retired_keys_in_old_yaml_are_scrubbed(tmp_path: Path) -> None:
     assert settings.llm.ollama_num_ctx == 12345
     assert settings.chat.max_tool_iterations == 7
     assert settings.benchmark.reindex_node_batch_limit == 50000
+    assert not hasattr(settings.embedding, "max_text_length")
+    assert settings.embedding.ollama_instance_id == "gpu"
 
 
 def test_nested_typo_in_app_local_group_raises(tmp_path: Path) -> None:
@@ -58,26 +63,24 @@ def test_nested_typo_in_app_local_group_raises(tmp_path: Path) -> None:
     omitted ``model_config`` — so ``timeouts: {llm_chat_waitt: 5}`` was
     silently discarded and the operator's intended override never applied.
     """
-    import pydantic
-
     from chaoscypher_core.app_config import Settings
+    from chaoscypher_core.exceptions import ConfigError
 
     yaml_path = tmp_path / "settings.yaml"
     yaml_path.write_text("timeouts:\n  llm_chat_waitt: 5\n", encoding="utf-8")
 
-    with pytest.raises(pydantic.ValidationError, match="llm_chat_waitt"):
+    with pytest.raises(ConfigError, match="timeouts.llm_chat_waitt"):
         Settings.load_from_yaml(yaml_path)
 
 
 def test_nested_typo_in_local_auth_group_raises(tmp_path: Path) -> None:
-    import pydantic
-
     from chaoscypher_core.app_config import Settings
+    from chaoscypher_core.exceptions import ConfigError
 
     yaml_path = tmp_path / "settings.yaml"
     yaml_path.write_text("local_auth:\n  cookie_naem: cc_session\n", encoding="utf-8")
 
-    with pytest.raises(pydantic.ValidationError, match="cookie_naem"):
+    with pytest.raises(ConfigError, match="local_auth.cookie_naem"):
         Settings.load_from_yaml(yaml_path)
 
 

@@ -35,6 +35,7 @@ import {
   type FieldSource,
 } from '../../utils/fieldClassification';
 import { DataTypeColors } from '../../../../theme/colors';
+import { isFieldReference } from '../../utils/fieldReference';
 
 interface DynamicFormRendererProps {
   /** JSON Schema defining the form fields */
@@ -49,13 +50,6 @@ interface DynamicFormRendererProps {
   allowReferences?: boolean;
   /** Label for the form section */
   label?: string;
-}
-
-/**
- * Check if a value is a field reference
- */
-function isFieldReference(value: unknown): boolean {
-  return typeof value === 'string' && /\{\{\s*steps\.[^}]+\}\}/.test(value);
 }
 
 /**

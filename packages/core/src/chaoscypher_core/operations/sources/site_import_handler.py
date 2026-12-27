@@ -58,8 +58,13 @@ from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.models import SiteStatus, SourceErrorStage, SourceStatus
 from chaoscypher_core.operations import queue_utils
-from chaoscypher_core.operations.sources.page_reimport import reimport_page_in_place
+from chaoscypher_core.operations.sources.page_reimport import (
+    PageChangedMeanwhileError,
+    put_back_page_file,
+    reimport_page_in_place,
+)
 from chaoscypher_core.operations.sources.site_runs import (
+    SITE_RUN_COUNTS,
     page_key,
     site_leaves_out,
     site_page_options,
@@ -95,6 +100,9 @@ def _is_failed_fetch(page: SitePageRecord) -> bool:
         page["status"] == SourceStatus.ERROR and page["error_stage"] == SourceErrorStage.URL_FETCH
     )
 
+
+#: Opens a page's message when its update failed and it was left as it was.
+_NOT_UPDATED = "Not updated, so this page keeps its earlier text and facts: "
 
 #: Statuses the pipeline is done with (``INDEXED`` too, when extraction is off).
 _SETTLED = frozenset(
@@ -144,9 +152,7 @@ class _SiteRun:
         self.started = started
         self.settings = get_settings()
         self.options = site_page_options(site["options"])
-        self.counts = dict.fromkeys(
-            ("added", "updated", "unchanged", "failed", "busy", "unreachable", "gone"), 0
-        )
+        self.counts = dict.fromkeys(SITE_RUN_COUNTS, 0)
 
     async def fetch(self, url: str) -> FetchedPage:
         """``fetch_page`` under the site's throttle, refusing a page that left the site.
@@ -184,11 +190,13 @@ class _SiteRun:
         """Fetch a page the site has; re-import it in place only when its text changed.
 
         A page that cannot be fetched now keeps what it has (``unreachable``);
-        one still in the pipeline is left for the next check (``busy``).
+        one still in the pipeline, or taken by another run since the list was
+        read, is left for the next check (``busy``).
         """
         if not _is_settled(page):
             self.counts["busy"] += 1
             return
+        put_back_page_file(self.storage, page["id"], self.database_name)
         try:
             fetched = await self.fetch(url)
         except ValidationError as exc:
@@ -200,18 +208,28 @@ class _SiteRun:
             return
         if fetched.content_hash == page["content_hash"]:
             self.counts["unchanged"] += 1
+            if (page["error_message"] or "").startswith(_NOT_UPDATED):
+                # An earlier update failed; the site has the kept text again.
+                self.storage.update_file(page["id"], self.database_name, {"error_message": None})
             return
-        await reimport_page_in_place(
-            page["id"],
-            fetched,
-            storage=self.storage,
-            operations_manager=self.service.operations_manager,
-            search_repository=self.search_repository,
-            engine_settings=self.engine_settings,
-            settings=self.settings,
-            database_name=self.database_name,
-        )
+        try:
+            search_done = await reimport_page_in_place(
+                page,
+                fetched,
+                storage=self.storage,
+                operations_manager=self.service.operations_manager,
+                search_repository=self.search_repository,
+                engine_settings=self.engine_settings,
+                settings=self.settings,
+                database_name=self.database_name,
+            )
+        except PageChangedMeanwhileError:
+            logger.info("site_page_changed_meanwhile", source_id=page["id"], url=url)
+            self.counts["busy"] += 1
+            return
         self.counts["updated"] += 1
+        if not search_done:
+            self.counts["search_behind"] += 1
 
     def _unreachable(self, page: SitePageRecord, url: str, problem: str) -> None:
         """Log a page that could not be fetched now; it keeps its content."""
@@ -233,8 +251,11 @@ class _SiteRun:
             self._page_failed(page, url, exc)
 
     def _page_failed(self, page: SitePageRecord | None, url: str, exc: Exception) -> None:
-        """Record an unexpected error on its page (when it still exists) and go on."""
-        error = f"Unexpected error: {exc}"
+        """Record an unexpected error on its page (when it still exists) and go on.
+
+        A page the failure left as it was says so. One that is in error, or was put
+        there (its indexing could not be queued), keeps the reason it carries.
+        """
         logger.warning(
             "site_page_failed",
             site_id=self.site["id"],
@@ -247,7 +268,11 @@ class _SiteRun:
         if page is not None:
             # The page may be gone (deleted during the run): nothing to record on.
             with contextlib.suppress(Exception):
-                self.storage.update_file(page["id"], self.database_name, {"error_message": error})
+                row = self.storage.get_source(page["id"], self.database_name)
+                if row is not None and row["status"] == page["status"] != SourceStatus.ERROR:
+                    self.storage.update_file(
+                        page["id"], self.database_name, {"error_message": f"{_NOT_UPDATED}{exc}"}
+                    )
 
     def out_of_time(self) -> bool:
         """Whether the run has worked ``web.site_run_max_seconds`` (on the throttle's clock)."""
@@ -410,10 +435,12 @@ async def handle_import_site(
 
     Returns:
         ``{"status": "ok", "site_id", "method", "pages", "added", "updated",
-        "unchanged", "failed", "busy", "unreachable", "gone"}`` (page counts:
-        new pages imported, changed ones re-imported in place, unchanged,
-        failed pages, pages still processing and left alone, pages that could
-        not be fetched and kept their content, pages no longer listed), the
+        "unchanged", "failed", "busy", "unreachable", "gone", "search_behind"}``
+        (page counts, ``SITE_RUN_COUNTS``: new pages imported, changed ones
+        re-imported in place, unchanged, failed pages, pages still processing
+        and left alone, pages that could not be fetched and kept their
+        content, pages no longer listed, re-imported pages whose search
+        refresh failed and waits for a rebuild), the
         same with ``"status": "continued"`` when the rest was handed to a new
         run, or ``{"status": "error", "site_id", "error"}`` when the run stopped.
     """

@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * TriggerNodePanel: Properties content for trigger and event trigger nodes
+ * TriggerNodePanel: Properties content for the start box and event triggers
  *
- * Covers triggerNode, unifiedEntryNode, and eventTriggerNode types.
- * Renders trigger settings (label/name, event source, enabled/priority),
- * filter builder, and event data schema display.
+ * The start box (triggerNode, unifiedEntryNode) stands for a run started by
+ * hand and has nothing to set. An eventTriggerNode has its trigger's settings.
  */
 
 import React from 'react';
@@ -23,11 +22,10 @@ import {
   MenuItem,
   FormControl,
   InputLabel,
-  Chip,
 } from '@mui/material';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
-import type { TriggerNodeData, EventTriggerNodeData } from '../../types';
-import { EVENT_SOURCE_INFO, EVENT_SCHEMAS, type EventSource } from '../../constants/eventSchemas';
+import type { EventTriggerNodeData } from '../../types';
+import { EVENT_PAYLOAD_FIELDS, EVENT_SOURCES, findEventSource } from '../../constants/eventSchemas';
 import { FilterBuilder } from '../forms/FilterBuilder';
 import type { jsonToFilters } from '../forms/filterTypes';
 import { SchemaDisplay } from '../forms/SchemaDisplay';
@@ -45,13 +43,7 @@ interface TriggerNodePanelProps {
   onFilterChange: (rules: ReturnType<typeof jsonToFilters>) => void;
 }
 
-/**
- * Renders the appropriate trigger node settings based on node type.
- *
- * For triggerNode/unifiedEntryNode: label, event source, filters, event data.
- * For eventTriggerNode: name, event source, enabled, priority, filters,
- * event data, and trigger ID display.
- */
+/** Renders the settings of the selected start box or event trigger. */
 export const TriggerNodePanel: React.FC<TriggerNodePanelProps> = ({
   nodeType,
   nodeData,
@@ -59,97 +51,18 @@ export const TriggerNodePanel: React.FC<TriggerNodePanelProps> = ({
   onChange,
   onFilterChange,
 }) => {
-  // Start/Trigger node (triggerNode or unifiedEntryNode)
-  if (nodeType === 'triggerNode' || nodeType === 'unifiedEntryNode') {
-    const data = nodeData as unknown as TriggerNodeData;
+  if (nodeType !== 'eventTriggerNode') {
     return (
-      <>
-        <Accordion defaultExpanded disableGutters elevation={0}>
-          <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-            <Typography variant="body2" sx={{
-              fontWeight: 500
-            }}>
-              Trigger Settings
-            </Typography>
-          </AccordionSummary>
-          <AccordionDetails>
-            <TextField
-              label="Label"
-              value={data.label || ''}
-              onChange={(e) => onChange('label', e.target.value)}
-              fullWidth
-              size="small"
-              margin="dense"
-            />
-            <FormControl fullWidth size="small" margin="dense">
-              <InputLabel>Event Source</InputLabel>
-              <Select
-                value={data.eventSource || 'manual'}
-                label="Event Source"
-                onChange={(e) => onChange('eventSource', e.target.value)}
-              >
-                {Object.entries(EVENT_SOURCE_INFO).map(([key, info]) => (
-                  <MenuItem key={key} value={key}>
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                      <Typography variant="body2">{info.label}</Typography>
-                      <Chip
-                        label={info.category}
-                        size="small"
-                        sx={{ height: 16, fontSize: '0.55rem' }}
-                      />
-                    </Box>
-                  </MenuItem>
-                ))}
-              </Select>
-            </FormControl>
-          </AccordionDetails>
-        </Accordion>
-
-        {/* Filters - Visual Builder */}
-        <Accordion disableGutters elevation={0}>
-          <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-            <Typography variant="body2" sx={{
-              fontWeight: 500
-            }}>
-              Event Filters
-            </Typography>
-          </AccordionSummary>
-          <AccordionDetails>
-            <FilterBuilder
-              filters={localFilterRules}
-              onChange={onFilterChange}
-              eventSource={data.eventSource as EventSource}
-            />
-          </AccordionDetails>
-        </Accordion>
-
-        {/* Event Data Schema */}
-        {data.eventSource &&
-          EVENT_SCHEMAS[data.eventSource as EventSource]?.length > 0 && (
-            <Accordion disableGutters elevation={0}>
-              <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                <Typography variant="body2" sx={{
-                  fontWeight: 500
-                }}>
-                  Event Data
-                </Typography>
-              </AccordionSummary>
-              <AccordionDetails>
-                <SchemaDisplay
-                  fields={EVENT_SCHEMAS[data.eventSource as EventSource]}
-                  direction="output"
-                  title="Available in event payload"
-                  emptyMessage="This event type has no payload data."
-                />
-              </AccordionDetails>
-            </Accordion>
-          )}
-      </>
+      <Typography variant="body2" sx={{ p: 2, color: 'text.secondary' }}>
+        The workflow starts here when it is run by hand. To start it on an event, drag one from
+        the triggers in the tool palette onto the canvas.
+      </Typography>
     );
   }
 
   // Event trigger node (eventTriggerNode)
   const data = nodeData as unknown as EventTriggerNodeData;
+  const knownSource = findEventSource(data.eventSource);
   return (
     <>
       {/* Basic Info */}
@@ -171,24 +84,21 @@ export const TriggerNodePanel: React.FC<TriggerNodePanelProps> = ({
             margin="dense"
           />
           <FormControl fullWidth size="small" margin="dense">
-            <InputLabel>Event Source</InputLabel>
+            <InputLabel id="trigger-event-source">Event Source</InputLabel>
             <Select
+              labelId="trigger-event-source"
               value={data.eventSource || ''}
               label="Event Source"
               onChange={(e) => onChange('eventSource', e.target.value)}
             >
-              {Object.entries(EVENT_SOURCE_INFO).map(([key, info]) => (
-                <MenuItem key={key} value={key}>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                    <Typography variant="body2">{info.label}</Typography>
-                    <Chip
-                      label={info.category}
-                      size="small"
-                      sx={{ height: 16, fontSize: '0.55rem' }}
-                    />
-                  </Box>
+              {EVENT_SOURCES.map((source) => (
+                <MenuItem key={source.id} value={source.id}>
+                  {source.label}
                 </MenuItem>
               ))}
+              {data.eventSource && !knownSource && (
+                <MenuItem value={data.eventSource}>{data.eventSource} (never fires)</MenuItem>
+              )}
             </Select>
           </FormControl>
           <FormControlLabel
@@ -212,7 +122,7 @@ export const TriggerNodePanel: React.FC<TriggerNodePanelProps> = ({
             fullWidth
             size="small"
             margin="dense"
-            helperText="Lower values = higher priority"
+            helperText="Higher values run first"
           />
         </AccordionDetails>
       </Accordion>
@@ -230,14 +140,12 @@ export const TriggerNodePanel: React.FC<TriggerNodePanelProps> = ({
           <FilterBuilder
             filters={localFilterRules}
             onChange={onFilterChange}
-            eventSource={data.eventSource as EventSource}
           />
         </AccordionDetails>
       </Accordion>
 
       {/* Event Data Schema */}
-      {data.eventSource &&
-        EVENT_SCHEMAS[data.eventSource as EventSource]?.length > 0 && (
+      {knownSource && (
           <Accordion disableGutters elevation={0}>
             <AccordionSummary expandIcon={<ExpandMoreIcon />}>
               <Typography variant="body2" sx={{
@@ -248,10 +156,9 @@ export const TriggerNodePanel: React.FC<TriggerNodePanelProps> = ({
             </AccordionSummary>
             <AccordionDetails>
               <SchemaDisplay
-                fields={EVENT_SCHEMAS[data.eventSource as EventSource]}
+                fields={EVENT_PAYLOAD_FIELDS}
                 direction="output"
                 title="Available in event payload"
-                emptyMessage="This event type has no payload data."
               />
             </AccordionDetails>
           </Accordion>

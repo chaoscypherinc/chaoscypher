@@ -229,6 +229,47 @@ class VisionOperationsService:
         vision_provider = create_vision_provider(self.settings, vision_model)
         return VisionService(llm_provider=vision_provider)
 
+    async def _keep_page_image(
+        self,
+        image_bytes: bytes,
+        *,
+        adapter: Any,
+        database_name: str,
+        source_id: str,
+        row: dict[str, Any],
+    ) -> bool:
+        """Write a rendered page's image; False when its source is gone.
+
+        A delete or a reset while the page was rendered has already deleted the
+        images folder; writing now would bring it back with no source to own it.
+        What still slips in between is found by ``cleanup_orphan_source_files``.
+
+        Best-effort: a disk-write failure must not block the LLM call. The folder
+        goes with the source (``delete_source_folders``) and on indexing failure
+        (``cleanup_vision_images``).
+        """
+        if await asyncio.to_thread(adapter.get_source, source_id, database_name) is None:
+            logger.info("vision_page_handler_source_gone", page_id=row["id"], source_id=source_id)
+            return False
+        try:
+            await asyncio.to_thread(
+                _persist_page_image,
+                image_bytes,
+                data_dir=self.settings.paths.data_dir,
+                database_name=database_name,
+                source_id=source_id,
+                page_number=row["page_number"],
+            )
+        except Exception:
+            logger.warning(
+                "vision_page_image_persist_failed",
+                page_id=row["id"],
+                source_id=source_id,
+                page_number=row["page_number"],
+                exc_info=True,
+            )
+        return True
+
     async def _handle_vision_page(  # noqa: PLR0911 - one return per terminal page outcome (missing/stale/render/persist/no-model/cap/success)
         self,
         data: dict[str, Any],
@@ -322,26 +363,10 @@ class VisionOperationsService:
             return {"status": "render_failed"}
 
         # 2b. Persist the rendered PNG to the canonical UI-served location.
-        # Best-effort: a disk-write failure must not block the LLM call.
-        # cleanup_vision_images sweeps the directory on indexing failure /
-        # source delete.
-        try:
-            await asyncio.to_thread(
-                _persist_page_image,
-                image_bytes,
-                data_dir=settings.paths.data_dir,
-                database_name=database_name,
-                source_id=source_id,
-                page_number=row["page_number"],
-            )
-        except Exception:
-            logger.warning(
-                "vision_page_image_persist_failed",
-                page_id=page_id,
-                source_id=source_id,
-                page_number=row["page_number"],
-                exc_info=True,
-            )
+        if not await self._keep_page_image(
+            image_bytes, adapter=adapter, database_name=database_name, source_id=source_id, row=row
+        ):
+            return {"status": "skipped_missing"}
 
         # 3. Call vision LLM.
         vision_service = await self._resolve_vision_service(

@@ -4,14 +4,19 @@
 """ProbeDataset - instruction-following probes scored pass/fail.
 
 Extraction is not one skill; it is ~24 explicit instructions across three
-prompts plus a set of failure modes the parser and loop detector defend
+prompts plus a set of failure modes the parser and the output guard defend
 against. Each probe is a hand-written passage constructed so the correct
 extraction is unambiguous, plus checks a reader can verify by reading it.
 
-Probes call ``AIEntityExtractor.extract_single_chunk`` with the real prompts,
+Probes call ``AIEntityExtractor.extract_single_chunk`` with the product's whole
+prompt (the extraction plan of the probes' packs: type lists, guidance,
+examples, exclusions and the strict-type line; ``probes.probe_chunk_kwargs``),
 the real settings pins (seed, temperature, thinking) and the real line parser,
-so a pass means "the product could use this output" - we test the
-instruction-following the product depends on, not a synthetic prompt.
+so a pass means "the product could use this output". Rows from before
+2026-12-23 answered a shorter prompt, without the packs' guidance, exclusions
+and strict line; each row now carries the hash of the prompt it answered
+(``extras["probe_prompt"]``) and of the output guard that could stop its
+answers (``extras["probe_guard"]``).
 
 Tiers (easy/medium/hard) change only the passage, never the instruction or
 the checker, and are validated by outcome after each multi-model run: a probe
@@ -28,15 +33,20 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_cli.benchmark.dataset import DatasetSource, RawOutput
+from chaoscypher_core.benchmark.chat_run import chat_context_window
 from chaoscypher_core.benchmark.probes import (
     Probe,
     completion_counters,
     load_probe_sections,
     pad_with_filler,
     prepare_probe_passage,
-    probe_node_templates,
+    probe_chunk_kwargs,
+    probe_guard_recipe,
+    probe_prompt_recipe,
+    probe_stack_inputs,
     splice_into_carrier,
 )
+from chaoscypher_core.benchmark.results import PROBE_GUARD_KEY, PROBE_PROMPT_KEY
 from chaoscypher_core.benchmark.scorers.probes import ProbeScorer
 
 
@@ -101,9 +111,6 @@ class ProbeDataset:
         from chaoscypher_core.services.sources.engine.extraction.domains.stack import (
             DomainStack,
         )
-        from chaoscypher_core.services.sources.engine.extraction.orchestration import (
-            format_extraction_templates,
-        )
         from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
             AIEntityExtractor,
         )
@@ -120,6 +127,7 @@ class ProbeDataset:
         records: list[dict[str, Any]] = []
         total_in = total_out = 0
         ctx = None
+        made_under: dict[str, Any] = {}
         try:
             if model.provider == "ollama":
                 from chaoscypher_cli.benchmark.thinking_probe import (
@@ -138,16 +146,21 @@ class ProbeDataset:
 
             ctx = shim._build_temp_context(model)  # noqa: SLF001 - shared builder
             registry = get_domain_registry(ctx.settings, ctx.database_name)
-            templates = format_extraction_templates(
-                DomainStack.resolve(registry, self.packs),
-                examples_enabled=ctx.settings.llm.extraction_examples_enabled,
-                examples_max_chars=ctx.settings.llm.extraction_examples_max_chars,
+            # The prompt and the checks from one stack (probe_stack_inputs).
+            stack_inputs = probe_stack_inputs(
+                DomainStack.resolve(registry, self.packs), ctx.settings
             )
             extractor = AIEntityExtractor(settings=ctx.settings)
+            made_under = {
+                PROBE_PROMPT_KEY: probe_prompt_recipe(extractor, stack_inputs),
+                PROBE_GUARD_KEY: probe_guard_recipe(extractor, stack_inputs),
+                # a smaller window cuts the prompt, and the answers alone do not show it
+                "num_ctx": chat_context_window(ctx.settings.llm, provider=model.provider),
+            }
 
             selected = [p for p in self.probes if self.only is None or p.id in self.only]
             for probe in selected:
-                rec = await self._run_probe(probe, extractor, templates, model)
+                rec = await self._run_probe(probe, extractor, stack_inputs, model)
                 records.append(rec)
                 total_in += rec.get("input_tokens", 0)
                 total_out += rec.get("output_tokens", 0)
@@ -163,7 +176,7 @@ class ProbeDataset:
                 error=f"{type(exc).__name__}: {exc}",
                 chunks_truncated=truncated,
                 chunks_aborted_by_loop=aborted,
-                extras={"probes": records},
+                extras={"probes": records, **made_under},
             )
         finally:
             if ctx is not None:
@@ -182,6 +195,7 @@ class ProbeDataset:
             per_chunk_latency_ms=[r["latency_ms"] for r in records if "latency_ms" in r],
             extras={
                 "probes": records,
+                **made_under,
                 "selected_ids": sorted(
                     p.id for p in self.probes if self.only is None or p.id in self.only
                 ),
@@ -192,19 +206,17 @@ class ProbeDataset:
         self,
         probe: Probe,
         extractor: Any,
-        templates: dict[str, str],
+        stack_inputs: dict[str, Any],
         model: ModelConfig,
     ) -> dict[str, Any]:
-        """Run one probe; a failure becomes a record with ``error`` set."""
-        from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
-            ExclusionRule,
-        )
+        """Run one probe; a failure becomes a record with ``error`` set.
 
-        exclusions = [ExclusionRule(**e) for e in probe.entity_exclusions] or None
+        ``stack_inputs`` is :func:`probe_stack_inputs`: the prompt's type
+        lists and the vocabularies the checks read, from one stack.
+        """
         passage, probe_offset = prepare_probe_passage(
             probe, self.pack_dir, seed=self.seed, pad_to_chars=self.pad_to_chars
         )
-        node_templates = probe_node_templates(probe, templates["node_templates"])
         t0 = time.perf_counter()
         try:
             (
@@ -215,13 +227,7 @@ class ProbeDataset:
                 metrics,
             ) = await extractor.extract_single_chunk(
                 chunk_content=passage,  # the spliced/padded text, not the bare probe
-                node_templates_formatted=node_templates,
-                edge_templates_formatted=templates["edge_templates"],
-                entity_examples=templates.get("entity_examples"),
-                relationship_examples=templates.get("relationship_examples"),
-                entity_exclusions=exclusions,
-                strict_entity_types=probe.strict_types,
-                valid_entity_type_names=set(probe.entity_types) or None,
+                **probe_chunk_kwargs(probe, stack_inputs),
             )
         except Exception as exc:
             logger.warning("probe_failed", probe=probe.id, model=model.model_id, error=str(exc))
@@ -236,6 +242,7 @@ class ProbeDataset:
             "latency_ms": int((time.perf_counter() - t0) * 1000),
             "finish_reason": metrics.get("finish_reason", "unknown"),
             "aborted_by_loop": bool(metrics.get("aborted_by_loop", False)),
+            "abort_reason": metrics.get("abort_reason"),
             "parser_lines_dropped": int(metrics.get("parser_lines_dropped", 0) or 0),
             "invalid_relationship_count": int(metrics.get("invalid_relationship_count", 0) or 0),
             "raw_llm_response": metrics.get("raw_llm_response", ""),

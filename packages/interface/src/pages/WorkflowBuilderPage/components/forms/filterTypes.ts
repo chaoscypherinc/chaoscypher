@@ -7,85 +7,58 @@
  * Lives in its own file so FilterBuilder.tsx is Fast-Refresh-clean.
  */
 
-/**
- * Single filter rule
- */
+/** One filter: the event's `field` must equal the value. */
 export interface FilterRule {
   id: string;
   field: string;
-  operator: FilterOperator;
-  value: string;
+  /** The value as the input shows it. */
+  text: string;
+  /** The value as saved; kept while `text` is unchanged, so an edit elsewhere never retypes it. */
+  saved?: unknown;
 }
 
-/**
- * Filter operators
- */
-export type FilterOperator =
-  | 'equals'
-  | 'not_equals'
-  | 'contains'
-  | 'starts_with'
-  | 'ends_with'
-  | 'regex';
-
-function generateId(): string {
-  return `filter-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+function toText(value: unknown): string {
+  return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
-/**
- * Convert FilterRules to backend JSON format
- */
+let created = 0;
+
+/** A new, empty filter. */
+export function emptyFilter(): FilterRule {
+  return { id: `filter-${++created}`, field: '', text: '' };
+}
+
+/** The value a rule stands for. */
+function filterValue({ text, saved }: FilterRule): unknown {
+  if (saved === undefined || typeof saved === 'string') return text;
+  if (text === toText(saved)) return saved;
+  // It was not a string: a new number, true or null stays one.
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/** Whether the rule can never match: an event's fields are plain values. */
+export function neverMatches(filter: FilterRule): boolean {
+  const value = filterValue(filter);
+  return typeof value === 'object' && value !== null;
+}
+
+/** Convert FilterRules to the `{field: value}` object the backend stores. */
 export function filtersToJson(filters: FilterRule[]): Record<string, unknown> {
-  if (filters.length === 0) return {};
-
-  const result: Record<string, unknown> = {};
-
-  for (const filter of filters) {
-    if (!filter.field) continue;
-
-    // Simple equality - just use the value directly
-    if (filter.operator === 'equals') {
-      result[filter.field] = filter.value;
-    } else {
-      // Complex operator - use object format
-      result[filter.field] = {
-        operator: filter.operator,
-        value: filter.value,
-      };
-    }
-  }
-
-  return result;
+  return Object.fromEntries(
+    filters.filter((filter) => filter.field).map((filter) => [filter.field, filterValue(filter)]),
+  );
 }
 
-/**
- * Convert backend JSON to FilterRules
- */
+/** Convert the stored object to FilterRules. */
 export function jsonToFilters(json: Record<string, unknown> | null): FilterRule[] {
-  if (!json || typeof json !== 'object') return [];
-
-  const filters: FilterRule[] = [];
-
-  for (const [field, value] of Object.entries(json)) {
-    if (typeof value === 'object' && value !== null && 'operator' in value) {
-      // Complex format with operator
-      filters.push({
-        id: generateId(),
-        field,
-        operator:
-          ((value as Record<string, string>).operator as FilterOperator) || 'equals',
-        value: (value as Record<string, string>).value || '',
-      });
-    } else {
-      // Simple equality
-      filters.push({
-        id: generateId(),
-        field,
-        operator: 'equals',
-        value: String(value),
-      });
-    }
-  }
-
-  return filters;
+  return Object.entries(json ?? {}).map(([field, value]) => ({
+    ...emptyFilter(),
+    field,
+    text: toText(value),
+    saved: value,
+  }));
 }

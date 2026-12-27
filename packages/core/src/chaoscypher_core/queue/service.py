@@ -20,17 +20,23 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import structlog
 import structlog.contextvars
 
-from chaoscypher_core.exceptions import LLMError
+from chaoscypher_core.exceptions import (
+    DatabaseNotReadyError,
+    DatabaseReplacedError,
+    LLMError,
+    LLMRateLimitError,
+)
 from chaoscypher_core.queue.utils import iso_now as _iso_now
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from contextlib import AbstractAsyncContextManager
 
     from valkey.asyncio import Valkey
 
@@ -60,6 +66,53 @@ def register_worker_adapter(adapter: Any) -> None:
     """
     global _worker_adapter
     _worker_adapter = adapter
+
+
+class TaskBinder(Protocol):
+    """Gives each task handlers built on the database it was queued for.
+
+    Implemented by ``chaoscypher_neuron.task_databases.TaskDatabases``.
+    """
+
+    def bind(
+        self,
+        queue: str,
+        operation: str,
+        data: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> AbstractAsyncContextManager[Any]:
+        """Enter the task's database (its own session) and give the handler to call there."""
+        ...
+
+
+_task_binder: TaskBinder | None = None
+
+
+def register_task_binder(binder: TaskBinder | None) -> None:
+    """Route every task to the database it was queued for, through ``binder``.
+
+    ``None`` (the default) runs every task with the handler it was dispatched
+    to, inside the registered worker adapter's session.
+    """
+    global _task_binder
+    _task_binder = binder
+
+
+@asynccontextmanager
+async def _task_scope(
+    handler: Any,
+    queue: str,
+    operation: str,
+    data: dict[str, Any],
+    metadata: dict[str, Any],
+) -> AsyncIterator[Any]:
+    """Enter the task's database and session; give the handler to call there."""
+    if _task_binder is None:
+        async with _maybe_session_scope():
+            yield handler
+        return
+    async with _task_binder.bind(queue, operation, data, metadata) as bound:
+        yield bound
 
 
 @asynccontextmanager
@@ -169,6 +222,10 @@ def classify_error(exc: Exception) -> str:  # noqa: PLR0911 — linear classific
         )
         return "permanent"
 
+    # Before the word lists below: the upgrade record's own words prove nothing.
+    if isinstance(exc, (DatabaseNotReadyError, DatabaseReplacedError)):
+        return "transient"
+
     # Filesystem errors that will not resolve on retry (missing file, bad
     # permissions, wrong node type). Checked before the transient tuple because
     # these all subclass OSError, which is itself in TRANSIENT_ERROR_TYPES.
@@ -212,6 +269,20 @@ def classify_error(exc: Exception) -> str:  # noqa: PLR0911 — linear classific
 
     # Default to permanent (auth errors, validation errors, etc.)
     return "permanent"
+
+
+# The longest a retry waits because a provider asked for it.
+_PROVIDER_WAIT_LIMIT_SECONDS = 600
+
+
+def provider_wait_seconds(exc: BaseException) -> float:
+    """How long the provider asked to wait before the next request; 0 when it did not.
+
+    A retry inside that time is refused again and uses up a try for nothing.
+    """
+    if not isinstance(exc, LLMRateLimitError):
+        return 0.0
+    return float(min(exc.retry_after or 0, _PROVIDER_WAIT_LIMIT_SECONDS))
 
 
 def _json_default(value: Any) -> Any:
@@ -294,9 +365,10 @@ async def _execute_handler(
             request_id=_correlation_id,
         )
 
-    # Run the handler inside a fresh per-task session scope so concurrent
-    # handlers never share session state. See ``_maybe_session_scope`` and
-    # ``register_worker_adapter`` for the architectural rationale.
+    # Run the handler on the database the task was queued for (``_task_scope``),
+    # inside a fresh per-task session scope so concurrent handlers never share
+    # session state. See ``_maybe_session_scope`` and ``register_worker_adapter``
+    # for the architectural rationale.
     #
     # The outer try/finally guarantees that correlation_id and request_id
     # are unbound from structlog contextvars after every code path (success,
@@ -304,8 +376,11 @@ async def _execute_handler(
     # unrelated tasks never inherit a stale value.
     try:
         try:
-            async with _maybe_session_scope():
-                result = await handler(data, metadata=metadata, task_id=task_id)
+            async with _task_scope(handler, queue, operation, data, metadata) as bound:
+                result = await bound(data, metadata=metadata, task_id=task_id)
+        except DatabaseNotReadyError:
+            # Nothing ran: the worker puts the task off, it has not failed.
+            raise
         except asyncio.CancelledError:
             # Record the interruption, then RE-RAISE. Swallowing the
             # CancelledError here defeated the worker's ``asyncio.wait_for``
@@ -430,8 +505,8 @@ async def _execute_handler(
         # Expire the task hash on the same window as the result written above.
         # ``enqueue`` creates ``queue:task:{id}`` with no expiry and only
         # terminal *failures* ever EXPIRE it, so completed hashes accumulated
-        # forever — and the six ``scan_iter(match="queue:task:*")`` paths that
-        # HGETALL every key got proportionally slower with them. TTL rather
+        # forever — and every ``queue:task:*`` sweep (``_iter_task_records``)
+        # that HGETALLs each key got proportionally slower with them. TTL rather
         # than DELETE because ``LLMQueueService.wait_for_result`` polls
         # ``get_task`` after completion and raises "not found" on a missing
         # hash (llm_queue/queue_service.py:264); matching

@@ -268,6 +268,7 @@ class ArchiveExtractor:
         Raises:
             ArchiveSecurityError: If archive contains unsafe paths.
             ArchiveExtractionError: If extraction fails or limits exceeded.
+            UnsupportedArchiveError: If the file holds no gzipped tar.
         """
         # First pass: STREAMING open ("r|gz") so members are enumerated
         # incrementally as each header is read. Limits are enforced per
@@ -276,7 +277,14 @@ class ArchiveExtractor:
         # "r:gz" handle would).
         total_members = 0
         total_size = 0
-        with tarfile.open(archive_path, "r|gz") as tarf:
+        try:
+            # Opening reads the first header: only a file that is no gzip, or
+            # a gzip of something else than a tar, fails here.
+            stream = tarfile.open(archive_path, "r|gz")  # noqa: SIM115 - closed by the with below
+        except tarfile.ReadError as e:
+            msg = "This file is not a .tar.gz archive: there is no tar with documents inside it."
+            raise UnsupportedArchiveError(msg) from e
+        with stream as tarf:
             for member in tarf:
                 total_members += 1
                 if total_members > self.max_files:

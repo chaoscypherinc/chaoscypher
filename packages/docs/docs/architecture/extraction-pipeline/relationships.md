@@ -155,7 +155,7 @@ The extraction LLM receives **domain-specific relationship guidance** that shape
 - **Inverse relationship definitions:** Which edge types are inverses of each other.
 - **Symmetric relationship declarations:** Which edge types are bidirectional.
 
-This guidance is formatted into the LLM prompt by `format_extraction_templates()` and `format_domain_edge_templates()` from the orchestration layer.
+This guidance is formatted into the LLM prompt by `format_extraction_templates()` from the orchestration layer.
 
 **Implementation:** `orchestration.py` -- `format_extraction_templates()`, `detect_extraction_domain()`
 

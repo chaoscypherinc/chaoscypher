@@ -11,12 +11,11 @@ import asyncio
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import httpx
 import structlog
-from langchain_ollama import ChatOllama
-from ollama._types import ResponseError
 
 from chaoscypher_core.adapters.llm.providers.base import (
     BaseLLMProvider,
@@ -31,16 +30,22 @@ from chaoscypher_core.adapters.llm.utils import (
 )
 from chaoscypher_core.exceptions import LLMError, ToolCallingNotSupportedError
 from chaoscypher_core.plugins.base import PluginMetadata
+from chaoscypher_core.utils.checked_http import checked_client, checked_options
 from chaoscypher_core.utils.decoding import (
     effective_repeat_penalty,
     effective_seed,
     effective_temperature,
 )
+from chaoscypher_core.utils.first_use import FirstUse
+from chaoscypher_core.utils.ollama_auth import OllamaAuth, ollama_keys
 from chaoscypher_core.utils.stream_errors import (
     OLLAMA_PATTERNS,
+    UNREADABLE_TOOL_CALL,
     classify_llm_exception,
     error_chunk,
+    is_unreadable_tool_call,
 )
+from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING
 
 
 # Pattern to match <think>...</think> tags (including newlines)
@@ -54,27 +59,27 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+ChatOllama = FirstUse("chaoscypher_core.adapters.llm.providers.ollama_whole_schema", "ChatOllama")
+ResponseError = FirstUse("ollama._types", "ResponseError")
+
 
 OLLAMA_RUNTIME_OPTIONS: tuple[str, ...] = ("num_batch", "num_thread", "num_parallel")
 """The per-card performance options the provider requests (from the ``ollama_<name>``
 settings), beside ``num_ctx``, which rows record on their own. Not all reach Ollama:
-see :data:`OLLAMA_OPTIONS_NOT_SENT`."""
+see :func:`ollama_options_not_sent`."""
 
-OLLAMA_OPTIONS_NOT_SENT: frozenset[str] = frozenset(
-    name for name in OLLAMA_RUNTIME_OPTIONS if name not in ChatOllama.model_fields
-)
-"""The :data:`OLLAMA_RUNTIME_OPTIONS` ``ChatOllama`` drops without a word (audit wave 5).
 
-Read from ``ChatOllama``'s own fields (``extra="ignore"``): langchain-ollama 1.x
-has ``num_thread`` but no ``num_batch`` or ``num_parallel``, so those two are
-requested and never sent (``num_parallel`` is a server setting,
-``OLLAMA_NUM_PARALLEL``, not a request option at all). Sending ``num_batch``
-would take a per-call ``options`` dict that replaces every option
-``ChatOllama`` builds (temperature, seed, ``num_ctx`` ...), and it can change
-the numerics of a temperature-0 answer, so it is left unsent rather than
-started silently. A record of these values must say so:
-:func:`ollama_runtime_options_record`.
-"""
+@cache
+def ollama_options_not_sent() -> frozenset[str]:
+    """The :data:`OLLAMA_RUNTIME_OPTIONS` ``ChatOllama`` drops without a word (audit wave 5).
+
+    Read from ``ChatOllama``'s own fields (``extra="ignore"``): ours adds
+    ``num_batch`` to langchain-ollama's, and neither has ``num_parallel``, which is
+    a server setting (``OLLAMA_NUM_PARALLEL``) and no request option at all. A
+    record of these values must say so: :func:`ollama_runtime_options_record`.
+    """
+    fields = ChatOllama.load().model_fields
+    return frozenset(name for name in OLLAMA_RUNTIME_OPTIONS if name not in fields)
 
 
 OLLAMA_CALL_OPTIONS: tuple[str, ...] = ("repeat_penalty",)
@@ -98,14 +103,14 @@ def ollama_runtime_options_record(source: Any) -> dict[str, dict[str, Any]]:
 
     ``{"num_batch": {"value": 512, "sent": False}, "num_thread": {"value": 8, "sent": True}, ...}``:
     ``sent`` is False for an option ``ChatOllama`` drops
-    (:data:`OLLAMA_OPTIONS_NOT_SENT`) and for an unset one. The per-call
+    (:func:`ollama_options_not_sent`) and for an unset one. The per-call
     options (:data:`OLLAMA_CALL_OPTIONS`) follow, as a call made now would
     send them: ``{"repeat_penalty": {"value": None, "sent": False}}`` outside
     an override.
     """
     requested = {**ollama_runtime_options(source), **ollama_call_options()}
     return {
-        name: {"value": value, "sent": value is not None and name not in OLLAMA_OPTIONS_NOT_SENT}
+        name: {"value": value, "sent": value is not None and name not in ollama_options_not_sent()}
         for name, value in requested.items()
     }
 
@@ -117,8 +122,8 @@ def ollama_runtime_options(source: Any) -> dict[str, Any]:
     an ``LLMSettings`` with the same attribute names. The provider builds its
     ``ChatOllama`` from this, and a benchmark row records the same call's
     result (``extras["model_build"]``, audit wave 4). ``ChatOllama`` drops
-    ``num_batch`` and ``num_parallel`` (:data:`OLLAMA_OPTIONS_NOT_SENT`): those
-    are requested, not sent; :func:`ollama_runtime_options_record` says which.
+    ``num_parallel`` (:func:`ollama_options_not_sent`): it is requested, not
+    sent; :func:`ollama_runtime_options_record` says which.
     A falsy value (0, None) is not requested.
     """
 
@@ -130,6 +135,18 @@ def ollama_runtime_options(source: Any) -> dict[str, Any]:
     return {name: (get(name) or None) for name in OLLAMA_RUNTIME_OPTIONS}
 
 
+def ollama_load_options(llm: Any) -> dict[str, Any]:
+    """The options Ollama loads a model with, as every request of the provider names them.
+
+    A request that names another value than the loaded model has, or leaves one out,
+    can make Ollama load the model again. So a request made beside the provider
+    (the benchmark's thinking probe) sends these too.
+    """
+    options = {"num_ctx": llm.ollama_num_ctx or None, **ollama_runtime_options(llm)}
+    dropped = ollama_options_not_sent()
+    return {k: v for k, v in options.items() if v is not None and k not in dropped}
+
+
 def ollama_runtime_config(llm: Any) -> dict[str, Any]:
     """The ``ollama_<name>`` config entries a provider is built with, copied from ``LLMSettings``.
 
@@ -137,11 +154,15 @@ def ollama_runtime_config(llm: Any) -> dict[str, Any]:
     per-instance config (they kept two hand-written lists, audit wave 4):
     :data:`OLLAMA_RUNTIME_OPTIONS` plus ``num_ctx``, under the keys
     :func:`ollama_runtime_options` reads back, so what a provider sends is
-    what the settings say by construction.
+    what the settings say by construction. The servers' API keys go along; the
+    provider's :class:`OllamaAuth` sends each to its own server only.
     """
     return {
-        f"ollama_{name}": getattr(llm, f"ollama_{name}")
-        for name in (*OLLAMA_RUNTIME_OPTIONS, "num_ctx")
+        **{
+            f"ollama_{name}": getattr(llm, f"ollama_{name}")
+            for name in (*OLLAMA_RUNTIME_OPTIONS, "num_ctx")
+        },
+        "ollama_api_keys": ollama_keys(llm),
     }
 
 
@@ -155,7 +176,7 @@ MODEL_BUILD_KEYS: tuple[str, ...] = (
 """The keys of a row's ``extras["model_build"]`` (:func:`ollama_model_build`)."""
 
 MODEL_BUILD_TIMEOUT_SECONDS = 5.0
-"""How long :func:`ollama_model_build` waits for each Ollama API call."""
+"""How long :func:`ollama_model_build` waits for the server, all its requests together."""
 
 
 def _parameter_value(text: str) -> Any:
@@ -207,7 +228,9 @@ async def ollama_model_build(
     *,
     options: Mapping[str, Any] | None = None,
     timeout: float = MODEL_BUILD_TIMEOUT_SECONDS,
+    parameters: bool = True,
     transport: httpx.AsyncBaseTransport | None = None,
+    auth: httpx.Auth | None = None,
 ) -> dict[str, Any]:
     """What an Ollama server says about the model a row ran: its build, the server and the defaults.
 
@@ -224,6 +247,11 @@ async def ollama_model_build(
     API, an unknown model, a body that is not JSON) is None. (The test
     suites' Ollama guard raises a ``RuntimeError``, which is let through on
     purpose: a unit test fakes this call.)
+
+    ``timeout`` bounds the whole probe, not each request; what was read before
+    it ran out is kept. ``parameters=False`` leaves ``/api/show`` out, for a
+    caller that needs only the build (the caches). ``auth`` is the
+    :func:`~chaoscypher_core.utils.ollama_auth.ollama_auth` of the settings.
     """
     build: dict[str, Any] = {
         "digest": None,
@@ -235,13 +263,17 @@ async def ollama_model_build(
         },
     }
     root = base_url.rstrip("/")
+    reads = [("/api/version", _fill_version), ("/api/tags", _fill_digest)]
+    if parameters:
+        reads.append(("/api/show", _fill_parameters))
     try:
-        async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
-            for path, fill in (
-                ("/api/version", _fill_version),
-                ("/api/tags", _fill_digest),
-                ("/api/show", _fill_parameters),
-            ):
+        async with (
+            asyncio.timeout(timeout),
+            checked_client(
+                OLLAMA_URL_SETTING, timeout=timeout, transport=transport, auth=auth
+            ) as client,
+        ):
+            for path, fill in reads:
                 try:
                     if path == "/api/show":
                         response = await client.post(f"{root}{path}", json={"model": model})
@@ -256,6 +288,8 @@ async def ollama_model_build(
                         model=model,
                         error_type=type(exc).__name__,
                     )
+    except TimeoutError:
+        logger.warning("ollama_model_build_unavailable", model=model, error_type="TimeoutError")
     except httpx.HTTPError as exc:  # pragma: no cover - client construction does no I/O
         logger.warning("ollama_model_build_unavailable", model=model, error=str(exc)[:200])
     return build
@@ -370,6 +404,7 @@ class OllamaProvider(BaseLLMProvider):
         super().__init__(config)
         self.stream_chunk_timeout: float = float(config["stream_chunk_timeout"])
         self.base_url = config["base_url"]
+        self.auth = OllamaAuth(config.get("ollama_api_keys") or {})
         self.chat_model = config["ollama_chat_model"]
 
         # Store defaults for instance creation
@@ -396,8 +431,9 @@ class OllamaProvider(BaseLLMProvider):
         # so subsequent calls skip the wasteful try→fail→retry cycle.
         self._model_supports_reasoning: bool = True
 
-        # Initialize LangChain model
-        self.llm = self._init_llm()
+        # The default instance, built by the first call that takes it: the worker makes a
+        # provider for each server at its start, before any task needs LangChain.
+        self.llm: BaseChatModel | None = None
 
     def _call_decoding(self) -> CallDecoding:
         """The seed and per-call options a call made now sends (the active overrides, else configured)."""
@@ -415,7 +451,9 @@ class OllamaProvider(BaseLLMProvider):
 
         Makes a lightweight request to the Ollama API to verify it's running
         and accepting requests. Used before retrying failed requests to avoid
-        wasting tokens on immediate retries when Ollama is overloaded.
+        wasting tokens on immediate retries when Ollama is overloaded, and by
+        the load balancer to let an instance back in. Sends the server's key,
+        as the calls do.
 
         Returns:
             True if Ollama is healthy and responsive, False otherwise.
@@ -423,8 +461,8 @@ class OllamaProvider(BaseLLMProvider):
         """
         try:
             if self._health_client is None:
-                self._health_client = httpx.AsyncClient(
-                    timeout=self._health_check_timeout,
+                self._health_client = checked_client(
+                    OLLAMA_URL_SETTING, timeout=self._health_check_timeout, auth=self.auth
                 )
             response = await self._health_client.get(f"{self.base_url}/api/tags")
             is_healthy = response.status_code == 200
@@ -521,9 +559,10 @@ class OllamaProvider(BaseLLMProvider):
         # ran because the non-streaming path does not go through it. httpx
         # enforces this one on both paths, and a progressing generation never
         # trips it. Same setting the cloud providers already honour.
+        kwargs["client_kwargs"] = {**checked_options(OLLAMA_URL_SETTING), "auth": self.auth}
         request_timeout = self.config.get("llm_request_timeout")
         if request_timeout is not None:
-            kwargs["client_kwargs"] = {"timeout": float(request_timeout)}
+            kwargs["client_kwargs"]["timeout"] = float(request_timeout)
 
         logger.debug(
             "ollama_initialized",
@@ -569,7 +608,7 @@ class OllamaProvider(BaseLLMProvider):
             and sent == self._default_decoding()
         ):
             if self.llm is None:
-                raise RuntimeError("LLM not initialized")
+                self.llm = self._init_llm()
             return self.llm
 
         cache_key = (temperature, max_tokens, reasoning, sent.seed, sent.repeat_penalty)
@@ -638,7 +677,7 @@ class OllamaProvider(BaseLLMProvider):
                     "ollama_thinking_discarded_garbage",
                     provider="ollama",
                     model=self.chat_model,
-                    original_thinking=thinking[:50],
+                    thinking_length=len(thinking),
                 )
                 thinking = None
 
@@ -777,6 +816,11 @@ class OllamaProvider(BaseLLMProvider):
                 ),
             ) from e
 
+    @property
+    def can_turn_thinking_off(self) -> bool:
+        """True until the model has said that it does not think at all."""
+        return self._model_supports_reasoning
+
     def _is_tool_calling_error(self, error: Exception, has_tools: bool) -> bool:
         """Check if an error indicates tool calling is not supported.
 
@@ -856,7 +900,7 @@ class OllamaProvider(BaseLLMProvider):
                 enable_thinking=enable_thinking,
             )
             return await llm_with_reasoning.ainvoke(messages)
-        except ResponseError as e:
+        except ResponseError.load() as e:
             error_str = str(e)
 
             # Check if this is a "does not support thinking" error
@@ -883,7 +927,7 @@ class OllamaProvider(BaseLLMProvider):
 
                 try:
                     return await llm_no_reasoning.ainvoke(messages)
-                except ResponseError as e2:
+                except ResponseError.load() as e2:
                     # Check if the retry also failed due to tool calling issues
                     if self._is_tool_calling_error(e2, has_tools):
                         raise ToolCallingNotSupportedError(
@@ -937,10 +981,7 @@ class OllamaProvider(BaseLLMProvider):
             decoding=decoding,
         )
 
-        # Extract tool calls if present
-        tool_calls = None
-        if hasattr(response, "tool_calls") and response.tool_calls:
-            tool_calls = format_tool_calls_response(response.tool_calls)
+        tool_calls = format_tool_calls_response(response)
 
         # Extract usage/token info, finish_reason, and provider-native timings if available
         usage = {}
@@ -1121,9 +1162,7 @@ class OllamaProvider(BaseLLMProvider):
                         additional_kwargs_keys=list(chunk.additional_kwargs.keys())
                         if hasattr(chunk, "additional_kwargs") and chunk.additional_kwargs
                         else [],
-                        content_preview=chunk.content[:100]
-                        if hasattr(chunk, "content") and chunk.content
-                        else None,
+                        content_length=len(getattr(chunk, "content", None) or ""),
                     )
 
                 # Extract thinking from LangChain's reasoning parameter
@@ -1144,8 +1183,9 @@ class OllamaProvider(BaseLLMProvider):
                         "accumulated": accumulated_content,
                     }
 
-                if hasattr(chunk, "tool_calls") and chunk.tool_calls:
-                    tool_calls = format_tool_calls_response(chunk.tool_calls)
+                if chunk_calls := format_tool_calls_response(chunk):
+                    # Ollama sends whole calls, one or more per chunk: all of them count.
+                    tool_calls = [*(tool_calls or []), *chunk_calls]
 
             # Finalize: extract think tags and usage
             final_content, tag_thinking = self._extract_thinking_from_tags(accumulated_content)
@@ -1182,7 +1222,7 @@ class OllamaProvider(BaseLLMProvider):
                 "finish_reason": normalize_finish_reason(raw_finish_reason),
             }
 
-        except ResponseError as e:
+        except ResponseError.load() as e:
             if self._is_tool_calling_error(e, bool(tools)):
                 # The same verdict the non-streamed path raises (2026-10-19):
                 # a ModelCapabilityError the chat loop stops on, not a plain
@@ -1214,7 +1254,7 @@ class OllamaProvider(BaseLLMProvider):
                         error_type=type(fallback_error).__name__,
                         error_message=str(fallback_error),
                     )
-                    yield stream_error_chunk(fallback_error, self.chat_model)
+                    yield self._stream_end_chunk(fallback_error, tools, accumulated_thinking)
             else:
                 logger.exception(
                     "ollama_streaming_failed",
@@ -1223,7 +1263,7 @@ class OllamaProvider(BaseLLMProvider):
                     error_type=type(e).__name__,
                     error_message=str(e),
                 )
-                yield stream_error_chunk(e, self.chat_model)
+                yield self._stream_end_chunk(e, tools, accumulated_thinking)
 
         except Exception as e:
             logger.exception(
@@ -1234,6 +1274,28 @@ class OllamaProvider(BaseLLMProvider):
                 error_message=str(e),
             )
             yield stream_error_chunk(e, self.chat_model)
+
+    def _stream_end_chunk(
+        self, error: Exception, tools: list[dict] | None, thinking: str
+    ) -> dict[str, Any]:
+        """The chunk a failed stream ends with: an error, except for a tool call Ollama could not read.
+
+        That one is an answer that holds nothing (:data:`UNREADABLE_TOOL_CALL`),
+        most often because the output limit fell inside the call. Text streamed
+        before the call is no answer either, so the content is empty.
+        """
+        if not (tools and is_unreadable_tool_call(error)):
+            return stream_error_chunk(error, self.chat_model)
+        return {
+            "type": "done",
+            "content": "",
+            "thinking": thinking or None,
+            "tool_calls": None,
+            "usage": {},
+            "model": self.chat_model,
+            "provider": "ollama",
+            "finish_reason": UNREADABLE_TOOL_CALL,
+        }
 
     async def _stream_with_fallback(
         self,
@@ -1293,8 +1355,9 @@ class OllamaProvider(BaseLLMProvider):
                     "delta": delta_content,
                     "accumulated": accumulated_content,
                 }
-            if hasattr(chunk, "tool_calls") and chunk.tool_calls:
-                tool_calls = format_tool_calls_response(chunk.tool_calls)
+            if chunk_calls := format_tool_calls_response(chunk):
+                # Ollama sends whole calls, one or more per chunk: all of them count.
+                tool_calls = [*(tool_calls or []), *chunk_calls]
 
         usage = extract_streaming_usage(last_chunk) or usage
         provider_timings = extract_provider_timings(last_chunk)

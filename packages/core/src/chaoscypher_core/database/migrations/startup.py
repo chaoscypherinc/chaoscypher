@@ -26,6 +26,10 @@ the run applies what comes before it, then blocks on it and everything after it
 until the owner confirms. This is stronger than the ``manual`` gate by design,
 and fires only when the preview lists changes.
 
+A database a person put back to before an upgrade (a rollback, or an old backup
+restored) is not upgraded either: the run blocks, saying so, until the older version
+opens it or the person applies the upgrade (:func:`restoring`).
+
 A database with no schema yet is not upgraded at all: a new one, or one whose
 first build did not finish (tables, no version row, no rows), is built straight
 to head with no backup and no upgrade record, so no surface offers a notice or a
@@ -35,6 +39,8 @@ same lock).
 
 from __future__ import annotations
 
+import contextlib
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -42,6 +48,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from chaoscypher_core.database.backup import backup_database, free_space_ok
+from chaoscypher_core.database.migrations.gate import restore_mark
 from chaoscypher_core.database.migrations.runner import (
     FIRST_BUILD_STARTS,
     SchemaStart,
@@ -53,9 +60,11 @@ from chaoscypher_core.database.migrations.runner import (
     upgrade_to_head,
 )
 from chaoscypher_core.database.migrations.state import (
+    PUT_BACK_MESSAGE,
     clear_upgrade_state,
     describe_apply_failure,
     get_upgrade_state,
+    read_record,
     record_successful_upgrade,
     set_upgrade_state,
 )
@@ -66,7 +75,9 @@ from chaoscypher_core.database.migrations.tiers import (
     preview_error,
     read_migration_info,
 )
-from chaoscypher_core.utils.filelock import lock_file, unlock_file
+from chaoscypher_core.exceptions import OperationError, UnsupportedDatabaseLineageError
+from chaoscypher_core.utils.filelock import database_lock_path, held_lock
+from chaoscypher_core.utils.secure_write import atomic_secret_write
 
 
 if TYPE_CHECKING:
@@ -156,29 +167,19 @@ def upgrade_lock(db_path: Path) -> Iterator[None]:
     that does not exist yet would otherwise both build its schema, and the second
     fails on a table the first made.
 
-    The lock file is NEVER unlinked — matching engine.py's .init.lock.
-    flock binds to the inode, not the path: unlinking the name while a
-    waiter still holds (or is about to acquire) the old inode lets the
-    next process create a fresh inode at the same path and acquire its
-    lock instantly, so two migration runs (backup + upgrade_to_head)
-    proceed concurrently on the same SQLite file. A leftover lock file
-    is harmless litter; a recycled one is a broken mutex.
-
-    The lock sits beside the database, whose folder may not exist yet
+    The lock file is never deleted (:func:`held_lock` says why). It sits beside
+    the database file the path really leads to, whose folder may not exist yet
     (``chaoscypher mcp --database NEW`` migrates before any engine makes it).
+
+    Waiting is logged as a warning: a stdio server and the CLI show nothing
+    below it, and one waiting on another process's migration looked hung.
     """
-    lock_path = db_path.with_suffix(db_path.suffix + ".upgrade.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w", encoding="utf-8") as lock_handle:
-        try:
-            lock_file(lock_handle, blocking=False)
-        except BlockingIOError:
-            logger.info("startup_migrations_waiting_for_lock", db=str(db_path))
-            lock_file(lock_handle, blocking=True)
-        try:
-            yield
-        finally:
-            unlock_file(lock_handle)
+    lock_path = database_lock_path(db_path, f"{db_path.resolve().name}.upgrade.lock")
+    with held_lock(
+        lock_path,
+        on_wait=lambda: logger.warning("startup_migrations_waiting_for_lock", db=str(db_path)),
+    ):
+        yield
 
 
 def build_if_new(db_path: Path) -> bool:
@@ -237,14 +238,117 @@ def settle_nothing_pending(db_path: Path) -> None:
         clear_upgrade_state(db_path)
 
 
+@contextmanager
+def restoring(db_path: Path) -> Iterator[None]:
+    """Restore a backup over ``db_path`` inside this; then block if it is of an older version.
+
+    Applying what is pending would undo the restore at the next start, so a database
+    behind this version's migrations stays blocked until a person chooses. Holds
+    :func:`upgrade_lock`, so no start upgrades the database in between.
+
+    The mark holds the revision and the upgrade record from before. Whoever finds it (this
+    process after an error, or the next start after a kill) compares: unchanged, the
+    restore never happened and the record stays, with its reason and its rollback; changed,
+    it did, and the block is written.
+    """
+    with upgrade_lock(db_path):
+        # Damaged since an earlier restore was cut short: this one is the way out, and
+        # that one's mark still tells what the database was before both.
+        with contextlib.suppress(OperationError):
+            settle_interrupted_restore(db_path)
+        if not restore_mark(db_path).exists():
+            atomic_secret_write(restore_mark(db_path), json.dumps(read_record(db_path)))
+        try:
+            yield
+        except BaseException:
+            # An error can also come after the copy is in place.
+            try:
+                settle_interrupted_restore(db_path)
+            except Exception as exc:  # the mark stays, and the next start settles it
+                logger.warning("restore_not_settled", error_type=type(exc).__name__)
+            raise
+        # Raises: the mark stays, and the next start blocks.
+        _settle_restored(db_path)
+        restore_mark(db_path).unlink(missing_ok=True)
+
+
+def settle_interrupted_restore(db_path: Path) -> None:
+    """Finish or forget a restore that was cut short. Hold :func:`upgrade_lock`.
+
+    Raises:
+        OperationError: If the database was readable before the restore and is not now
+            (a passing lock is enough). The mark stays, and the next start asks again.
+    """
+    mark = restore_mark(db_path)
+    if not mark.exists():
+        return
+    if _was_restored(db_path):
+        _settle_restored(db_path)
+    mark.unlink(missing_ok=True)
+
+
+def _was_restored(db_path: Path) -> bool:
+    """Whether the marked restore replaced the database, by its revision and record."""
+    after = read_record(db_path)
+    try:
+        before = json.loads(restore_mark(db_path).read_text(encoding="utf-8"))
+    except ValueError:
+        before = {}  # cut short by a power failure: block rather than upgrade
+    if after is None and before is not None:
+        msg = (
+            "A restore of this database was cut short, and the database cannot be read "
+            "right now. Nothing was changed. Try again; if it stays like this, restore a backup."
+        )
+        raise OperationError(msg, operation="backup_restore")
+    return bool(before != after)  # both None: still the unreadable file it was for
+
+
+def _settle_restored(db_path: Path) -> None:
+    """Block a restored database that is behind this version; clear a stale block of its own."""
+    if schema_start(db_path) in FIRST_BUILD_STARTS:
+        return
+    try:
+        ensure_stamped(db_path)
+    except UnsupportedDatabaseLineageError:
+        # A newer version's backup: the next start names it. The data is restored.
+        logger.warning("restored_backup_of_an_unknown_version", db=str(db_path))
+        return
+    pending = pending_revisions(db_path)
+    if pending:
+        _block_until_chosen(db_path, pending)
+    else:
+        settle_nothing_pending(db_path)
+
+
+def _block_until_chosen(db_path: Path, pending: list[str]) -> None:
+    """Record the block of a database that was put back to before ``pending``."""
+    logger.warning("startup_migrations_wait_after_restore", pending=pending)
+    state = get_upgrade_state(db_path)
+    set_upgrade_state(
+        db_path,
+        ready=False,
+        blocked_on=pending,
+        # Only a backup an apply took from this very state: one recorded inside the
+        # restored file belongs to an upgrade that is not in it any more.
+        last_backup=state.last_backup if state.put_back else None,
+        message=PUT_BACK_MESSAGE,
+        put_back=True,
+    )
+
+
 def _migrate(db_path: Path, *, apply_destructive: bool) -> None:
     """The startup run itself, under the upgrade lock: a first build, nothing pending, or gated."""
+    # Before anything else writes: it compares the record with the one before a restore.
+    settle_interrupted_restore(db_path)
     if build_if_new(db_path):
         return
     ensure_stamped(db_path)
     pending = pending_revisions(db_path)
     if not pending:
         settle_nothing_pending(db_path)
+        return
+    if get_upgrade_state(db_path).put_back:
+        _block_until_chosen(db_path, pending)
         return
     _run_locked(db_path, pending, apply_destructive=apply_destructive)
 
@@ -453,4 +557,11 @@ def _run_locked(
         clear_upgrade_state(db_path)
 
 
-__all__ = ["build_if_new", "run_startup_migrations", "settle_nothing_pending", "upgrade_lock"]
+__all__ = [
+    "build_if_new",
+    "restoring",
+    "run_startup_migrations",
+    "settle_interrupted_restore",
+    "settle_nothing_pending",
+    "upgrade_lock",
+]

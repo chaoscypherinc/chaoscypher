@@ -43,6 +43,7 @@ import PropertyFieldRenderer from './PropertyFieldRenderer';
 import ProvenanceSection from './ProvenanceSection';
 import ConnectedNodesList from './ConnectedNodesList';
 import { entitySubtype, typeLabel } from '../../../utils/entityTypes';
+import { parseServerTime } from '../../../utils/formatters';
 
 interface NodePropertiesFormProps {
   /** The selected node ID. */
@@ -69,8 +70,6 @@ interface NodePropertiesFormProps {
   onDeleteTag: (tag: string) => void;
   /** Whether there are unsaved changes. */
   hasChanges: boolean;
-  /** Mark that a change was made (for title edits). */
-  onMarkChanged: () => void;
   /** Template for this node type, or null. */
   template: Template | null;
   /** Whether the template is loading. */
@@ -94,8 +93,7 @@ const PropertiesFactsList: React.FC<{
   properties: Record<string, unknown>;
   templatePropertyNames: string[];
   onPropertyChange?: (key: string, value: unknown) => void;
-  onMarkChanged?: () => void;
-}> = ({ properties, templatePropertyNames, onPropertyChange, onMarkChanged }) => {
+}> = ({ properties, templatePropertyNames, onPropertyChange }) => {
   const [expanded, setExpanded] = useState(false);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
@@ -140,7 +138,6 @@ const PropertiesFactsList: React.FC<{
     } catch {
       onPropertyChange(key, editValue);
     }
-    onMarkChanged?.();
     setEditingKey(null);
   };
 
@@ -253,7 +250,6 @@ const NodePropertiesForm: React.FC<NodePropertiesFormProps> = ({
   onAddTag,
   onDeleteTag,
   hasChanges,
-  onMarkChanged,
   template,
   loadingTemplate,
   onSave,
@@ -286,12 +282,12 @@ const NodePropertiesForm: React.FC<NodePropertiesFormProps> = ({
       </Typography>
       {selectedNodeData.createdAt && (
         <Typography variant="caption" sx={{ display: 'block' }}>
-          Created: {new Date(selectedNodeData.createdAt).toLocaleString()}
+          Created: {parseServerTime(selectedNodeData.createdAt).toLocaleString()}
         </Typography>
       )}
       {selectedNodeData.updatedAt && (
         <Typography variant="caption" sx={{ display: 'block' }}>
-          Updated: {new Date(selectedNodeData.updatedAt).toLocaleString()}
+          Updated: {parseServerTime(selectedNodeData.updatedAt).toLocaleString()}
         </Typography>
       )}
     </Box>
@@ -305,10 +301,7 @@ const NodePropertiesForm: React.FC<NodePropertiesFormProps> = ({
           label="Title"
           fullWidth
           value={nodeTitle}
-          onChange={(e) => {
-            onTitleChange(e.target.value);
-            onMarkChanged();
-          }}
+          onChange={(e) => onTitleChange(e.target.value)}
           size="small"
         />
         <Tooltip title={metadataContent} arrow placement="left" enterDelay={200}>
@@ -347,7 +340,6 @@ const NodePropertiesForm: React.FC<NodePropertiesFormProps> = ({
         properties={nodeProperties}
         templatePropertyNames={template?.properties.map(p => p.name) || []}
         onPropertyChange={onPropertyChange}
-        onMarkChanged={onMarkChanged}
       />
 
       {/* Tags */}

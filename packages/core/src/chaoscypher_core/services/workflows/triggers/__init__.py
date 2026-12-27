@@ -6,17 +6,13 @@
 Provides event-driven workflow trigger execution with CRUD management.
 
 Architecture:
-- management/: CRUD operations and statistics (TriggerService, TriggerStatsTracker)
+- management/: CRUD operations, history and statistics (TriggerService)
 - engine/: Execution engine (TriggerExecutor)
-- models/: Domain models (TriggerExecutionStatus, TriggerExecution, TriggerStats)
 
 Example:
     from chaoscypher_core.services.workflows.triggers import (
         TriggerService,
         TriggerExecutor,
-        TriggerStatsTracker,
-        TriggerExecution,
-        TriggerStats,
     )
 
     # Manage triggers
@@ -36,27 +32,12 @@ Example:
 # Management: CRUD and statistics
 # Engine: Execution
 from chaoscypher_core.services.workflows.triggers.engine import TriggerExecutor
-from chaoscypher_core.services.workflows.triggers.management import (
-    TriggerService,
-    TriggerStatsTracker,
-)
-
-# Models: Domain models
-from chaoscypher_core.services.workflows.triggers.models import (
-    TriggerExecution,
-    TriggerExecutionStatus,
-    TriggerStats,
-)
+from chaoscypher_core.services.workflows.triggers.management import TriggerService
 
 
 __all__ = [
-    "TriggerExecution",
-    # Models
-    "TriggerExecutionStatus",
     # Engine
     "TriggerExecutor",
     # Management
     "TriggerService",
-    "TriggerStats",
-    "TriggerStatsTracker",
 ]

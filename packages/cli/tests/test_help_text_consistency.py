@@ -61,6 +61,7 @@ TOP_LEVEL_COMMANDS: list[str] = [
     "mcp",
     "memory",
     "mount",
+    "network-access",
     "pull",
     "push",
     "render-orchestration",

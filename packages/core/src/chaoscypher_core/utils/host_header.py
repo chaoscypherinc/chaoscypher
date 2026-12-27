@@ -5,8 +5,8 @@
 
 A page whose name re-resolves to 127.0.0.1 reaches a local server same-origin, so CORS
 is never consulted; only a check of the Host header refuses it. Cortex's
-``HostHeaderCheckMiddleware`` and the CLI's fallback ``serve`` app both decide with
-:func:`host_allowed`, so the two servers cannot drift apart (the fallback had no check
+``NetworkAccessMiddleware`` and the CLI's fallback ``serve`` app both decide with
+:func:`host_allowed` (through ``utils.network_access``), so the two servers cannot drift apart (the fallback had no check
 at all until 2026-11-01).
 """
 

@@ -14,6 +14,7 @@ import { Box, CircularProgress, Drawer, Snackbar } from '@mui/material';
 import '@xyflow/react/dist/style.css';
 import './WorkflowBuilderPage.css';
 import ConfirmDialog from '../../components/ConfirmDialog';
+import { LoadFailed } from '../../components/LoadFailed';
 
 // Sub-components
 import { WorkflowToolbar } from './WorkflowToolbar';
@@ -52,6 +53,16 @@ export const WorkflowBuilderContent: React.FC = () => {
         }}
       >
         <CircularProgress />
+      </Box>
+    );
+  }
+
+  // No canvas either: a save would write what is drawn on it over the workflow
+  // that could not be read.
+  if (builder.loadError != null) {
+    return (
+      <Box sx={{ p: 3 }}>
+        <LoadFailed what="the workflow" error={builder.loadError} onRetry={builder.retryLoad} />
       </Box>
     );
   }
@@ -123,11 +134,10 @@ export const WorkflowBuilderContent: React.FC = () => {
           isOpen={builder.isPropertiesPanelOpen}
           selectedNode={builder.selectedNode}
           selectedEdge={builder.selectedEdge}
-          onNodeUpdate={builder.handleNodeUpdate}
+          state={builder.propertyPanel}
           onDeleteNode={builder.deleteSelectedNode}
           onDeleteEdge={builder.deleteSelectedEdge}
           onClose={builder.handlePaneClick}
-          onSaveAsTemplate={builder.handleSaveAsTemplate}
           toolSchema={builder.selectedToolSchema}
           toolOutputSchema={builder.selectedToolOutputSchema}
           upstreamFields={builder.upstreamFields}

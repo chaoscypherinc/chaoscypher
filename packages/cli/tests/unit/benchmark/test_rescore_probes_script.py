@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -107,40 +108,13 @@ def test_split_raw_harvest_response_inverts_the_recorded_format() -> None:
     assert script.split_raw_harvest_response(doubled) is None
 
 
-@pytest.mark.asyncio
-async def test_reparse_recovers_an_entity_line_with_the_aliases_field_omitted(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A saved record whose raw text omits the aliases slot gains that entity on reparse."""
+def _probe_row(record: dict[str, Any]) -> Any:
+    """A saved probes row carrying one probe record."""
     from datetime import UTC, datetime
 
-    from chaoscypher_core.benchmark.results import BenchmarkResult, dump_results, load_results
-    from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
-        format_raw_harvest_response,
-    )
+    from chaoscypher_core.benchmark.results import BenchmarkResult
 
-    script = _load_script()
-    sentences = [
-        "Anna Pávlovna Schérer received her guests in July.",
-        "Anna Pávlovna quoted Rousseau to the vicomte.",
-    ]
-    raw = format_raw_harvest_response(
-        "E|Anna Pávlovna|Character|Annette|0.9|S1|The hostess of the soirée in July\n"
-        "E|Rousseau|Author|1.0|S2|Author quoted by Anna Pávlovna in the salon",
-        "R|0|1|mentions|0.8|S2|Anna Pávlovna quoted Rousseau to the vicomte.",
-    )
-    saved_entity = {"name": "Anna Pávlovna", "type": "Character", "aliases": ["Annette"]}
-    record = {
-        "id": "A1-easy",
-        "entities": [saved_entity],
-        "relationships": [],
-        "parser_lines_dropped": 1,
-        "invalid_relationship_count": 0,
-        "raw_llm_response": raw,
-        "sentences": sentences,
-        "relationship_instructions": "",
-    }
-    row = BenchmarkResult(
+    return BenchmarkResult(
         model_id="m",
         model_label="Fake Model",
         dataset_id="probes",
@@ -168,18 +142,258 @@ async def test_reparse_recovers_an_entity_line_with_the_aliases_field_omitted(
         chunks_aborted_by_loop=0,
         extras={"probes": [record], "selected_ids": ["A1-easy"]},
     )
+
+
+@pytest.mark.asyncio
+async def test_reparse_recovers_an_entity_line_with_the_aliases_field_omitted(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A saved record whose raw text omits the aliases slot gains that entity on reparse."""
+    from chaoscypher_core.benchmark.results import dump_results, load_results
+    from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
+        format_raw_harvest_response,
+    )
+
+    script = _load_script()
+    sentences = [
+        "Anna Pávlovna Schérer received her guests in July.",
+        "Anna Pávlovna quoted Rousseau to the vicomte.",
+    ]
+    raw = format_raw_harvest_response(
+        "E|Anna Pávlovna|Character|Annette|0.9|S1|The hostess of the soirée in July\n"
+        "E|Rousseau|Author|1.0|S2|Author quoted by Anna Pávlovna in the salon",
+        "R|0|1|mentions|0.8|S2|Anna Pávlovna quoted Rousseau to the vicomte.",
+    )
+    saved_entity = {"name": "Anna Pávlovna", "type": "Character", "aliases": ["Annette"]}
+    record = {
+        "id": "A1-easy",
+        "entities": [saved_entity],
+        "relationships": [],
+        "parser_lines_dropped": 1,
+        "invalid_relationship_count": 0,
+        "raw_llm_response": raw,
+        "sentences": sentences,
+        "relationship_instructions": "",
+    }
+    row = _probe_row(record)
     path = tmp_path / "results.json"
     dump_results([row], path)
     rows = load_results(path)
     probe = SimpleNamespace(id="A1-easy", entity_exclusions=(), strict_types=False, entity_types=())
 
-    await script.reparse_rows(rows, {"A1-easy": probe})
+    await script.reparse_rows(rows, {"A1-easy": probe}, ("literary",))
 
     reparsed = rows[0].extras["probes"][0]
     assert [e["name"] for e in reparsed["entities"]] == ["Anna Pávlovna", "Rousseau"]
     assert reparsed["entities"][1]["aliases"] == []
     assert reparsed["parser_lines_dropped"] == 0
     assert "Fake Model: reparsed 1, entity count changed in 1 (+1" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_reparse_places_a_subtype_the_probe_prompt_offers(tmp_path: Path) -> None:
+    """The reparse checks read the probe stack's vocabularies, as the runner now does.
+
+    Regression (2026-12-20): ``reparse_rows`` resolved its limits without the
+    stack's ``type_vocabulary``, so every ``Person/character`` came back
+    flagged ``unplaced_type``, as in the live runner.
+    """
+    from chaoscypher_core.benchmark.results import dump_results, load_results
+    from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
+        UNPLACED_TYPE_KEY,
+    )
+    from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
+        format_raw_harvest_response,
+    )
+
+    script = _load_script()
+    sentences = ["Anna Pávlovna Schérer received her guests in July."]
+    raw = format_raw_harvest_response(
+        "E|Anna Pávlovna|Person/character||0.9|S1|The hostess of the soirée in July", ""
+    )
+    record = {
+        "id": "A1-easy",
+        "entities": [],
+        "relationships": [],
+        "raw_llm_response": raw,
+        "sentences": sentences,
+    }
+    path = tmp_path / "results.json"
+    dump_results([_probe_row(record)], path)
+    rows = load_results(path)
+    probe = SimpleNamespace(id="A1-easy", entity_exclusions=(), strict_types=False, entity_types=())
+
+    await script.reparse_rows(rows, {"A1-easy": probe}, ("literary",))
+
+    (entity,) = rows[0].extras["probes"][0]["entities"]
+    assert entity["type"] == "Person"
+    assert UNPLACED_TYPE_KEY not in (entity.get("properties") or {}), entity
+
+
+def _v1_record() -> dict[str, Any]:
+    """A record of the time doubted entities were deleted: pass 2 saw two of the three."""
+    from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
+        format_raw_harvest_response,
+    )
+
+    pass1 = (
+        "E|Kutuzov|Character||1.0|S1|Kutuzov commanded the Russian army in 1812.\n"
+        "E|Napoleon|Character||1.0|S1|Napoleon is not named in the cited sentence.\n"
+        "E|Bagration|Character||1.0|S2|Bagration led the Second Army under Kutuzov.\n"
+    )
+    shown = [
+        {
+            "name": "Kutuzov",
+            "description": "Kutuzov commanded the Russian army in 1812.",
+            "sent_ref": "S1",
+        },
+        {
+            "name": "Bagration",
+            "description": "Bagration led the Second Army under Kutuzov.",
+            "sent_ref": "S2",
+        },
+    ]
+    return {
+        "id": "A1-easy",
+        "entities": shown,
+        "relationships": [],
+        "raw_llm_response": format_raw_harvest_response(
+            pass1, "R|1|0|serves_under|1.0|S2|Bagration led the Second Army under Kutuzov."
+        ),
+        "sentences": [
+            "Kutuzov commanded the Russian army in 1812.",
+            "Bagration led the Second Army under Kutuzov.",
+        ],
+        "finish_reason": "stop",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_reparse_keeps_pass_2_pointing_at_the_entities_it_was_shown(tmp_path: Path) -> None:
+    """The R| indices count the list of the run, not the longer one a reparse keeps.
+
+    Until 2026-12-23 ``1`` (Bagration) read the reparsed list, where it is
+    the once-deleted Napoleon. A second reparse changes nothing.
+    """
+    from chaoscypher_core.benchmark.results import dump_results, load_results
+
+    script = _load_script()
+    path = tmp_path / "results.json"
+    dump_results([_probe_row(_v1_record())], path)
+    rows = load_results(path)
+    probe = SimpleNamespace(id="A1-easy", entity_exclusions=(), strict_types=False, entity_types=())
+    for _ in range(2):
+        await script.reparse_rows(rows, {"A1-easy": probe}, ("literary",))
+        record = rows[0].extras["probes"][0]
+        names = [e["name"] for e in record["entities"]]
+        assert names == ["Kutuzov", "Napoleon", "Bagration"]
+        (rel,) = record["relationships"]
+        assert (names[rel["source"]], names[rel["target"]]) == ("Bagration", "Kutuzov")
+        assert record["pass2_lines_lost"] == 0
+    assert rows[0].extras["reparsed"]["from_scorer_version"] == 1
+
+
+def test_reindex_pass2_drops_a_gone_endpoint_and_keeps_an_invalid_index_invalid() -> None:
+    script = _load_script()
+    shown = [{"name": "A"}, {"name": "B"}, {"name": "C"}]
+    current = [{"name": "X"}, {"name": "A"}, {"name": "C"}]
+    text = "- R|0|2|knows|1.0|S1|a|b\nR|0|1|knows|1.0|S1|gone\nR|0|3|knows|1.0|S1|beyond\nnotes"
+    assert script.reindex_pass2(text, shown, current) == (
+        "- R|1|2|knows|1.0|S1|a|b\nR|1|3|knows|1.0|S1|beyond\nnotes",
+        1,
+    )
+
+
+def test_a_v1_probe_row_is_rescored_only_from_its_replies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The saved entities lack what was deleted, so no new stamp without --reparse; the prompt stays old."""
+    from chaoscypher_core.benchmark.results import (
+        PROBE_PROMPT_KEY,
+        UNRECORDED_PROBE_PROMPT,
+        probe_comparability,
+    )
+
+    with pytest.raises(SystemExit, match="pass --reparse"):
+        _run(monkeypatch, tmp_path, [_probe_row(_v1_record())])
+    assert not (tmp_path / "out.json").exists()
+
+    (row,) = _run(monkeypatch, tmp_path, [_probe_row(_v1_record())], "--reparse")
+    assert row.scorer_version == 3 and PROBE_PROMPT_KEY not in row.extras
+    assert probe_comparability(row)["probe_prompt"] == UNRECORDED_PROBE_PROMPT
+    assert "not comparable with a newer run" in capsys.readouterr().out
+    # once reparsed, a later rescore needs no flag
+    assert _run(monkeypatch, tmp_path, [row])[0].scorer_version == 3
+
+    without_reply = _v1_record()
+    del without_reply["raw_llm_response"]
+    for record in (_v1_record() | {"raw_llm_response": "no passes"}, without_reply):
+        (tmp_path / "out.json").unlink(missing_ok=True)
+        with pytest.raises(SystemExit, match=r"Fake Model.*could not split.*Nothing was") as told:
+            _run(monkeypatch, tmp_path, [_probe_row(record)], "--reparse")
+        assert "pass --reparse" not in str(told.value)  # it was passed
+        assert not (tmp_path / "out.json").exists()
+
+
+def test_a_v2_row_is_brought_to_the_current_scorer_without_a_reparse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its entities are the current pipeline's, and v3 reads the rest from the saved reply."""
+    from dataclasses import replace
+
+    old = _probe_row(_v1_record())
+    row = replace(old, scorer_version=2, extras={**old.extras, "probe_prompt": "abc"})
+    (rescored,) = _run(monkeypatch, tmp_path, [row])
+    assert rescored.scorer_version == 3 and rescored.extras["probe_prompt"] == "abc"
+
+
+def test_check_names_the_files_an_older_scorer_graded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What rebuild_board.sh asks before it regrades: exit 1, nothing written."""
+    from dataclasses import replace
+
+    from chaoscypher_core.benchmark.results import dump_results
+
+    script = _load_script()
+    verdicts = {"verdicts": [{"id": "A1-easy", "section": "A", "passed": True}]}
+    row = replace(_probe_row(_v1_record()), metrics=verdicts)
+    for version in (1, 3):
+        dump_results([replace(row, scorer_version=version)], tmp_path / f"v{version}.json")
+    before = sorted(tmp_path.iterdir())
+    files = [str(tmp_path / "v1.json"), str(tmp_path / "v3.json")]
+    monkeypatch.setattr(sys, "argv", ["rescore_probes.py", "--check", *files])
+    with pytest.raises(SystemExit, match=r"before probe scorer v3: v1\.json \(v1\)$"):
+        script.main()
+    monkeypatch.setattr(sys, "argv", ["rescore_probes.py", "--check", files[1]])
+    script.main()
+    assert sorted(tmp_path.iterdir()) == before
+
+
+def test_probe_calibration_refuses_rows_that_are_not_one_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A pass rate over two scorers is a rate of nothing; both chunks use the hard band."""
+    import importlib.util
+    from dataclasses import replace
+
+    from chaoscypher_core.benchmark.results import dump_results
+
+    path = Path(__file__).resolve().parents[5] / "scripts" / "benchmark" / "probe_calibration.py"
+    spec = importlib.util.spec_from_file_location("probe_calibration", path)
+    assert spec is not None and spec.loader is not None
+    calibration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(calibration)
+    verdicts = {"verdicts": [{"id": "A1-easy-carrier2", "section": "H", "passed": True}]}
+    row = replace(_probe_row(_v1_record()), metrics=verdicts, scorer_version=3)
+    results = tmp_path / "results.json"
+    monkeypatch.setattr(sys, "argv", ["probe_calibration.py", str(results)])
+    dump_results([row, replace(row, model_label="Other", scorer_version=2)], results)
+    with pytest.raises(SystemExit, match=r"not one measurement.*scorer_version"):
+        calibration.main()
+    dump_results([row], results)
+    calibration.main()
+    assert "too easy" in capsys.readouterr().out  # 100% against the hard band
 
 
 def test_a_chat_rescore_stamps_and_prints_the_scorer_recipe(

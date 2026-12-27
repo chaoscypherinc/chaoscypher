@@ -156,7 +156,7 @@ def test_bundle_builtin_used_when_no_user_override(tmp_path: Path) -> None:
     bundle = load_dataset_bundle("demo", user_root=tmp_path / "empty_user", builtin_root=builtin)
     assert bundle.source == "builtin"
     assert bundle.queries is None
-    assert bundle.domain == "technical"
+    assert bundle.packs == ("technical",)
 
 
 def test_core_dataset_root_holds_the_probe_pack() -> None:

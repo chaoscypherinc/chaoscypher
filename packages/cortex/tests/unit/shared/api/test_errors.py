@@ -31,8 +31,10 @@ from fastapi.responses import JSONResponse
 
 from chaoscypher_core.exceptions import (
     ChaosCypherException,
+    EmbeddingLengthError,
     LLMNotVerifiedError,
     LLMRateLimitError,
+    MissingWorkflowInputError,
     NotFoundError,
 )
 from chaoscypher_cortex.shared.api.errors import (
@@ -84,6 +86,27 @@ async def test_domain_handler_not_found_maps_to_404() -> None:
     # NotFoundError always carries details, so the details branch is exercised.
     assert body["details"]["resource_type"] == "Workflow"
     assert body["details"]["identifier"] == "abc123"
+
+
+@pytest.mark.asyncio
+async def test_a_missing_workflow_input_is_a_422_that_names_it() -> None:
+    exc = MissingWorkflowInputError(["Required input missing: city"])
+    response = await chaoscypher_exception_handler(_fake_request(), exc)
+
+    assert response.status_code == 422
+    body = _body(response)
+    assert body["error"] == "MISSING_WORKFLOW_INPUT"
+    assert body["message"] == "Required input missing: city"
+
+
+@pytest.mark.asyncio
+async def test_an_embedding_of_the_wrong_length_is_a_422_that_says_both_lengths() -> None:
+    response = await chaoscypher_exception_handler(_fake_request(), EmbeddingLengthError(3, 1024))
+
+    assert response.status_code == 422
+    body = _body(response)
+    assert body["error"] == "EMBEDDING_LENGTH"
+    assert body["message"].startswith("The embedding has 3 values, but search needs 1024")
 
 
 @pytest.mark.asyncio

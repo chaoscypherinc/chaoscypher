@@ -69,43 +69,6 @@ async def test_force_reconcile_all_queues_merges_stats() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_recovery_counters_reads_from_valkey() -> None:
-    service = QueueService()
-    service.queue_client = MagicMock()
-    service.queue_client.is_available = True
-    service.queue_client.client = MagicMock()
-    service.queue_client.client.hgetall = AsyncMock(
-        return_value={
-            b"recovered_orphans": b"3",
-            b"recovered_crashed": b"1",
-            b"failed_unrecoverable": b"0",
-        }
-    )
-
-    counters = await service.get_recovery_counters("llm")
-
-    assert counters["recovered_orphans"] == 3
-    assert counters["recovered_crashed"] == 1
-    assert counters["failed_unrecoverable"] == 0
-
-
-@pytest.mark.asyncio
-async def test_get_recovery_counters_returns_zero_when_absent() -> None:
-    service = QueueService()
-    service.queue_client = MagicMock()
-    service.queue_client.is_available = True
-    service.queue_client.client = MagicMock()
-    service.queue_client.client.hgetall = AsyncMock(return_value={})
-
-    counters = await service.get_recovery_counters("llm")
-    assert counters == {
-        "recovered_orphans": 0,
-        "recovered_crashed": 0,
-        "failed_unrecoverable": 0,
-    }
-
-
-@pytest.mark.asyncio
 async def test_force_reconcile_cutoff_tracks_workers_yaml_not_settings_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -164,4 +127,5 @@ async def test_force_reconcile_unavailable_returns_zero_stats() -> None:
         "recovered_orphans": 0,
         "recovered_crashed": 0,
         "failed_unrecoverable": 0,
+        "recovered_stranded": 0,
     }

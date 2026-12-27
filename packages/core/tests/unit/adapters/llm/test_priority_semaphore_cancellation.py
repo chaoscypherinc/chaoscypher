@@ -13,19 +13,11 @@ permanently consumes a slot and (at max_concurrent=1) deadlocks all LLM calls.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 
 import pytest
 
 from chaoscypher_core.adapters.llm.limit import PrioritySemaphore
-
-
-async def _wait_until(predicate: Callable[[], bool], timeout: float = 1.0) -> None:
-    """Spin the event loop until ``predicate()`` is true (bounded)."""
-    async with asyncio.timeout(timeout):
-        # Polling semaphore-internal waiter counts; there is no Event to await.
-        while not predicate():  # noqa: ASYNC110
-            await asyncio.sleep(0)
+from chaoscypher_core.testing.waiting import WAIT_SECONDS, until
 
 
 @pytest.mark.asyncio
@@ -51,7 +43,7 @@ async def test_cancelled_queued_waiter_does_not_leak_slot() -> None:
             pass
 
     waiter_task = asyncio.create_task(waiter())
-    await _wait_until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
+    await until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
 
     # Cancel the queued waiter mid-wait.
     waiter_task.cancel()
@@ -69,7 +61,7 @@ async def test_cancelled_queued_waiter_does_not_leak_slot() -> None:
         async with sem.acquire():
             return True
 
-    assert await asyncio.wait_for(fresh(), timeout=1.0) is True
+    assert await asyncio.wait_for(fresh(), timeout=WAIT_SECONDS) is True
     assert sem.active_count == 0
     assert sem.get_stats()["waiting_low_priority"] == 0
 
@@ -102,7 +94,7 @@ async def test_cancelled_cleared_waiter_does_not_release_phantom_slot() -> None:
             pass
 
     waiter_task = asyncio.create_task(waiter())
-    await _wait_until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
+    await until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
 
     # Clear-wake the parked waiter (event set, no slot granted), then cancel
     # it before the event loop lets it resume.
@@ -117,12 +109,33 @@ async def test_cancelled_cleared_waiter_does_not_release_phantom_slot() -> None:
 
     # No extra admission: a fresh request must wait until the holder releases.
     fresh_task = asyncio.create_task(waiter())
-    await _wait_until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
+    await until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
     assert sem.active_count == 1
 
     holder_release.set()
     await holder_task
-    await asyncio.wait_for(fresh_task, timeout=1.0)
+    await asyncio.wait_for(fresh_task, timeout=WAIT_SECONDS)
+    assert sem.active_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_request_cancelled_before_its_first_grant_leaks_no_slot() -> None:
+    """Cancelled while it waits for the semaphore's own lock, just after it queued."""
+    sem = PrioritySemaphore(max_concurrent=1, reserved_high_priority=0)
+
+    async def request() -> bool:
+        async with sem.acquire():
+            return True
+
+    async with sem.lock:
+        task = asyncio.create_task(request())
+        await until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert await asyncio.wait_for(request(), timeout=WAIT_SECONDS) is True
     assert sem.active_count == 0
 
 
@@ -139,14 +152,14 @@ async def test_repeated_cancellations_do_not_exhaust_slots() -> None:
 
     h1 = asyncio.create_task(holder())
     h2 = asyncio.create_task(holder())
-    await _wait_until(lambda: sem.active_count == 2)
+    await until(lambda: sem.active_count == 2)
 
     async def waiter() -> None:
         async with sem.acquire():
             pass
 
     waiters = [asyncio.create_task(waiter()) for _ in range(5)]
-    await _wait_until(lambda: sem.get_stats()["waiting_low_priority"] == 5)
+    await until(lambda: sem.get_stats()["waiting_low_priority"] == 5)
     for w in waiters:
         w.cancel()
     for w in waiters:
@@ -160,5 +173,5 @@ async def test_repeated_cancellations_do_not_exhaust_slots() -> None:
         async with sem.acquire():
             return True
 
-    assert await asyncio.wait_for(fresh(), timeout=1.0) is True
+    assert await asyncio.wait_for(fresh(), timeout=WAIT_SECONDS) is True
     assert sem.active_count == 0

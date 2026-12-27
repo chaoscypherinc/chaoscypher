@@ -29,6 +29,10 @@ GET /api/v1/nodes
 | `page_size` | integer | No | From settings | Items per page (capped at `max_page_size` from settings) |
 | `minimal` | boolean | No | `false` | Load minimal fields only (id, label, template_id, position). Excludes properties and embedding for better performance with large graphs |
 | `include_stats` | boolean | No | `false` | Include edge_count, citation_count, and relationship_type_count for each node. Slightly slower due to additional queries |
+| `search` | string | No | — | Only nodes whose label contains this text, in any case |
+| `include_system` | boolean | No | `true` | `false` leaves out the nodes the app keeps for itself (workflows, workflow steps, lenses), from the total too |
+| `sort_by` | string | No | — | `label`, `template` (by its name), `edge_count`, `relationship_type_count` or `property_count`. The whole list is sorted, then paged. An unknown value is a `422` |
+| `sort_order` | string | No | `asc` | `asc` or `desc`, with `sort_by` |
 
 ### Example Request
 
@@ -71,7 +75,7 @@ curl 'http://localhost/api/v1/nodes?source_ids=src-001&source_ids=src-002'
 
 :::info[Stats fields]
 
-The `edge_count`, `incoming_edge_count`, `outgoing_edge_count`, `citation_count`, and `relationship_type_count` fields are only populated when `include_stats=true`. Otherwise they return `null`.
+On this list endpoint the `edge_count`, `incoming_edge_count`, `outgoing_edge_count`, `citation_count`, and `relationship_type_count` fields are only populated when `include_stats=true`; otherwise they return `null`. [Get Node](#get-node) always populates them.
 
 :::
 
@@ -99,7 +103,7 @@ POST /api/v1/nodes
 | `label` | string | **Yes** | Human-readable label/title |
 | `properties` | object | No | Property values matching the template schema |
 | `position` | object | No | Canvas position with `x` and `y` coordinates |
-| `embedding` | list[float] | No | Embedding vector for semantic search |
+| `embedding` | list[float] | No | Embedding vector for semantic search, exactly `search.vector_dimensions` values long (`422` otherwise). Without it one is made |
 | `source_id` | string | No | Source document ID (links node to a source) |
 | `entity_type` | string | No | Entity type the node was extracted as (a subtype or core type) |
 
@@ -186,11 +190,12 @@ curl http://localhost/api/v1/nodes/node-a1b2c3d4
   "source_id": null,
   "created_at": "2026-01-15T10:30:00Z",
   "updated_at": "2026-02-20T14:22:00Z",
-  "edge_count": null,
-  "incoming_edge_count": null,
-  "outgoing_edge_count": null,
-  "citation_count": null,
-  "relationship_type_count": null
+  "corrected_fields": ["label", "birth_year"],
+  "edge_count": 12,
+  "incoming_edge_count": 5,
+  "outgoing_edge_count": 7,
+  "citation_count": 3,
+  "relationship_type_count": 4
 }
 ```
 
@@ -225,7 +230,7 @@ All fields are optional. Only provided fields are updated.
 | `label` | string | No | New label |
 | `properties` | object | No | New properties (full replacement) |
 | `position` | object | No | New position with `x` and `y` coordinates |
-| `embedding` | list[float] | No | New embedding vector |
+| `embedding` | list[float] | No | New embedding vector, kept as given; exactly `search.vector_dimensions` values long (`422` otherwise). Without it a new label or new properties get a new vector |
 
 ### Example Request
 
@@ -251,7 +256,7 @@ Returns the full updated node. Same schema as [Get Node](#get-node).
 
 :::note[Properties replacement]
 
-The `properties` field performs a **full replacement**, not a merge. Include all desired properties in the update, not just the changed ones.
+The `properties` field performs a **full replacement**, not a merge. Include all desired properties in the update, not just the changed ones. A property you leave out counts as one you removed by hand, and [stays removed](../../user-guide/knowledge-graph.md#correcting-by-hand) whatever the sources say.
 
 :::
 
@@ -587,7 +592,11 @@ curl 'http://localhost/api/v1/nodes/node-a1b2c3d4/citations?page=1&page_size=10'
         "id": "chunk-xyz789",
         "content": "Albert Einstein published his theory of special relativity in 1905, fundamentally changing our understanding of space and time.",
         "page_number": 42,
+        "start_time": null,
+        "end_time": null,
         "section": "Chapter 3: The Revolution of 1905",
+        "start_time": null,
+        "end_time": null,
         "chunk_metadata": {
           "char_count": 124,
           "token_count": 22
@@ -611,7 +620,11 @@ curl 'http://localhost/api/v1/nodes/node-a1b2c3d4/citations?page=1&page_size=10'
         "id": "chunk-uvw456",
         "content": "The 1921 Nobel Prize in Physics was awarded to Albert Einstein for his discovery of the law of the photoelectric effect.",
         "page_number": null,
+        "start_time": null,
+        "end_time": null,
         "section": "Physics Laureates",
+        "start_time": null,
+        "end_time": null,
         "chunk_metadata": null
       },
       "confidence": 0.92,
@@ -648,7 +661,10 @@ Each citation contains:
 | `chunk.id` | string | Chunk ID |
 | `chunk.content` | string | Full text of the chunk where the entity was found |
 | `chunk.page_number` | integer or null | Page number in the source document |
+| `chunk.start_time`, `chunk.end_time` | number or null | Where the chunk starts and ends in an audio or video source, in seconds |
 | `chunk.section` | string or null | Section heading in the source document |
+| `chunk.start_time` | float or null | Where the chunk starts in an audio or video source, in seconds |
+| `chunk.end_time` | float or null | Where the chunk ends in an audio or video source, in seconds |
 | `chunk.chunk_metadata` | object or null | Additional chunk metadata (char count, token count, etc.) |
 | `confidence` | float | Extraction confidence score (0.0 to 1.0) |
 | `extraction_method` | string | How the entity was extracted (e.g., `llm`) |
@@ -684,14 +700,16 @@ Returned by Create, Get, Update, and Update Position endpoints.
 | `properties` | object | Key-value property data |
 | `position` | object or null | Canvas position (`x`, `y` floats) |
 | `embedding` | list[float] or null | Embedding vector for semantic search |
-| `source_id` | string or null | Source document ID if this node represents a source |
+| `source_id` | string or null | The home source: one of the sources that name this node |
+| `person_made` | boolean or null | Made by a person, not extracted from a source |
 | `created_at` | datetime | Creation timestamp |
 | `updated_at` | datetime | Last modification timestamp |
-| `edge_count` | integer or null | Total edges (only with `include_stats=true`) |
-| `incoming_edge_count` | integer or null | Incoming edges (only with `include_stats=true`) |
-| `outgoing_edge_count` | integer or null | Outgoing edges (only with `include_stats=true`) |
-| `citation_count` | integer or null | Number of citations (only with `include_stats=true`) |
-| `relationship_type_count` | integer or null | Distinct relationship types (only with `include_stats=true`) |
+| `corrected_fields` | list[string] or null | What a person [set by hand](../../user-guide/knowledge-graph.md#correcting-by-hand): `label` and property names (only on Get Node) |
+| `edge_count` | integer or null | Total edges (always on Get Node; on the list only with `include_stats=true`) |
+| `incoming_edge_count` | integer or null | Incoming edges (always on Get Node; on the list only with `include_stats=true`) |
+| `outgoing_edge_count` | integer or null | Outgoing edges (always on Get Node; on the list only with `include_stats=true`) |
+| `citation_count` | integer or null | Number of citations (always on Get Node; on the list only with `include_stats=true`) |
+| `relationship_type_count` | integer or null | Distinct relationship types (always on Get Node; on the list only with `include_stats=true`) |
 
 ### PaginatedNodesResponse
 

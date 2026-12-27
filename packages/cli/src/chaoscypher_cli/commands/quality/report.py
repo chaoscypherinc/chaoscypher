@@ -10,12 +10,13 @@ import sys
 from typing import Any
 
 import click
-from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli.context import pass_context
+from chaoscypher_cli.utils.console import CommandConsole
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()
@@ -99,7 +100,7 @@ def report(
                 continue
 
             # Get domain-specific quality config
-            quality_config = get_quality_config(source_domain, database_name)
+            quality_config = get_quality_config(source_domain, ctx)
 
             # Score
             scorer = QualityScorer(quality_config)
@@ -155,7 +156,7 @@ def report(
                 domain_metrics[d]["total_relationship_quality"] += score.avg_relationship_quality
                 domain_metrics[d]["sources_with_relationships"] += 1
 
-        if not results:
+        if not results and output_format != "json":
             console.print("[yellow]No sources found[/yellow]")
             return
 
@@ -166,7 +167,7 @@ def report(
         total_sources = len(results)
         total_entities = sum(r["entity_count"] for r in results)
         total_relationships = sum(r["relationship_count"] for r in results)
-        avg_grade = sum(r["quality_grade"] for r in results) / total_sources
+        avg_grade = sum(r["quality_grade"] for r in results) / total_sources if results else 0.0
         avg_entity_quality = (
             sum(r["avg_entity_quality"] for r in results if r["entity_count"] > 0)
             / sum(1 for r in results if r["entity_count"] > 0)
@@ -211,18 +212,22 @@ def report(
             report_data["domains"] = domain_comparison
 
         # Output - use context manager for file, nullcontext for stdout
-        with open(output, "w") if output else contextlib.nullcontext(sys.stdout) as out_file:
+        with (
+            open(output, "w", encoding="utf-8")
+            if output
+            else contextlib.nullcontext(sys.stdout) as out_file
+        ):
             if output_format == "json":
                 json.dump(report_data, out_file, indent=2)
                 if output:
-                    console.print(f"[green]Report written to {output}[/green]")
+                    console.print(f"[green]Report written to {escape(str(output))}[/green]")
 
             elif output_format == "csv":
                 writer = csv.DictWriter(out_file, fieldnames=results[0].keys())
                 writer.writeheader()
                 writer.writerows(results)
                 if output:
-                    console.print(f"[green]Report written to {output}[/green]")
+                    console.print(f"[green]Report written to {escape(str(output))}[/green]")
 
             else:  # table
                 from rich.table import Table
@@ -249,8 +254,8 @@ def report(
                     grade = r["quality_grade"]
                     grade_color = "green" if grade >= 70 else "yellow" if grade >= 50 else "red"
                     table.add_row(
-                        r["title"][:30],
-                        r["domain"],
+                        escape(r["title"][:30]),
+                        escape(r["domain"]),
                         f"[{grade_color}]{grade:.0f}[/{grade_color}]",
                         r["quality_label"],
                         str(r["entity_count"]),
@@ -272,7 +277,7 @@ def report(
                         grade = d["avg_grade"]
                         grade_color = "green" if grade >= 70 else "yellow" if grade >= 50 else "red"
                         domain_table.add_row(
-                            d["domain"],
+                            escape(d["domain"]),
                             str(d["source_count"]),
                             f"[{grade_color}]{grade:.0f}[/{grade_color}]",
                             str(d["total_entities"]),

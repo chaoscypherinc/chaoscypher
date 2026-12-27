@@ -49,11 +49,12 @@ import { useApiKeys, useCreateApiKey, useRevokeApiKey } from '../../services/api
 import { getApiErrorMessage } from '../../utils/errors';
 import { accentAccordionSx, accordionSummarySx } from '../../theme/settings';
 import { ACCENT_COLORS } from '../../theme/accentStyles';
+import { parseServerTime } from '../../utils/formatters';
 
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return 'Never';
   try {
-    return new Date(iso).toLocaleDateString(undefined, {
+    return parseServerTime(iso).toLocaleDateString(undefined, {
       year: 'numeric',
       month: 'short',
       day: 'numeric',

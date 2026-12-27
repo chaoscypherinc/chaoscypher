@@ -3,6 +3,7 @@
 
 import { useCallback, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
+import { editsBetween } from '../../../services/api/edits';
 import {
   useNode,
   useNodeCitations,
@@ -29,8 +30,11 @@ interface UseNodeDetailState {
   citations: Citation[];
   citationsLoading: boolean;
   citationsTotal: number;
+  citationsHasMore: boolean;
+  citationsError: unknown;
   connections: ConnectedNode[];
   connectionsLoading: boolean;
+  connectionsError: unknown;
   connectionsTotal: number;
   connectionsSortBy: string;
   connectionsHasMore: boolean;
@@ -48,6 +52,8 @@ interface UseNodeDetailActions {
   handleConfirmDelete: () => Promise<void>;
   closeConfirmDelete: () => void;
   loadConnections: (reset?: boolean) => Promise<void>;
+  loadMoreCitations: () => void;
+  retryCitations: () => void;
 }
 
 /**
@@ -72,6 +78,8 @@ export function useNodeDetail(nodeId: string | undefined): {
 
   const [editing, setEditing] = useState(false);
   const [formData, setFormData] = useState<Partial<Node>>({});
+  // The entity as it was when editing began: the save sends what differs from it.
+  const [shown, setShown] = useState<Partial<Node>>({});
   const [activeTab, setActiveTab] = useState(0);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [expandedImage, setExpandedImage] = useState<string | null>(null);
@@ -108,13 +116,13 @@ export function useNodeDetail(nodeId: string | undefined): {
 
   // Citations are loaded lazily once the Sources tab (index 2) is opened.
   const citationsQuery = useNodeCitations(nodeId, activeTab === 2);
-  const citations = citationsQuery.data?.items ?? [];
+  const citations = citationsQuery.data?.pages.flatMap((p) => p.items) ?? [];
 
   // Citation total: prefer the entity's pre-seeded count so the Statistics
   // sidebar and Sources tab badge are right before the tab is ever opened;
   // once citations are fetched, the response's total is authoritative.
   const citationsTotal =
-    citationsQuery.data?.total ??
+    citationsQuery.data?.pages[0]?.total ??
     (typeof entity?.citation_count === 'number' ? entity.citation_count : 0);
 
   // Source images derive from the entity's source document id.
@@ -138,6 +146,7 @@ export function useNodeDetail(nodeId: string | undefined): {
   const handleEdit = useCallback(() => {
     setEditing(true);
     setFormData(entity || {});
+    setShown(entity || {});
   }, [entity]);
 
   const handleCancel = useCallback(() => {
@@ -152,17 +161,14 @@ export function useNodeDetail(nodeId: string | undefined): {
       setActionError(null);
       await updateNode.mutateAsync({
         id: nodeId,
-        updates: {
-          label: formData.label,
-          properties: formData.properties,
-        },
+        edits: editsBetween(shown, formData),
       });
       setEditing(false);
     } catch (err) {
       logger.error('Failed to save entity:', err);
       setActionError('Failed to save entity');
     }
-  }, [nodeId, formData.label, formData.properties, updateNode]);
+  }, [nodeId, shown, formData, updateNode]);
 
   const handleDelete = useCallback(() => {
     if (!nodeId) return;
@@ -202,10 +208,13 @@ export function useNodeDetail(nodeId: string | undefined): {
       sourceImages,
       expandedImage,
       citations,
-      citationsLoading: citationsQuery.isLoading && activeTab === 2,
+      citationsLoading: citationsQuery.isFetching && activeTab === 2,
       citationsTotal,
+      citationsHasMore: citationsQuery.hasNextPage,
+      citationsError: citationsQuery.error,
       connections,
       connectionsLoading: connectionsQuery.isFetching,
+      connectionsError: connectionsQuery.error,
       connectionsTotal,
       connectionsSortBy,
       connectionsHasMore,
@@ -222,6 +231,8 @@ export function useNodeDetail(nodeId: string | undefined): {
       handleConfirmDelete,
       closeConfirmDelete,
       loadConnections,
+      loadMoreCitations: () => void citationsQuery.fetchNextPage(),
+      retryCitations: () => void citationsQuery.refetch(),
     },
   };
 }

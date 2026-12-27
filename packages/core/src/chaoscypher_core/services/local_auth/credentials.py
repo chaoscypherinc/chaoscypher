@@ -92,8 +92,10 @@ class CredentialsFile:
     """Flat-file credential store for single-user local deployments.
 
     Holds one user (username + bcrypt password hash), a list of hashed API
-    keys, and a monotonically increasing ``session_epoch`` used to invalidate
-    outstanding session cookies when the password or username changes.
+    keys, and a ``session_epoch`` that goes up to invalidate outstanding
+    session cookies when the password or username changes. It starts at a
+    random number: recovering from a forgotten password makes a new file under
+    the same signing secret, and a restart at 1 would accept the old cookies.
 
     All writes go through :meth:`_atomic_write`, which writes a sibling
     tempfile, chmods it to ``0600`` on POSIX, then renames it over the target
@@ -161,7 +163,7 @@ class CredentialsFile:
                     "password_hash": bcrypt.using(rounds=BCRYPT_ROUNDS).hash(password),
                 },
                 "api_keys": [],
-                "session_epoch": 1,
+                "session_epoch": secrets.randbelow(2**48) + 1,
             }
             self._atomic_write(data)
 
@@ -181,12 +183,13 @@ class CredentialsFile:
 
         """
         data = self._load()
-        if data["user"]["username"] != username:
-            return False
+        # The hash is checked for a wrong username too: it takes most of the time,
+        # and a quick answer would tell a guesser that the name is wrong.
         try:
-            return bool(bcrypt.verify(password, data["user"]["password_hash"]))
+            password_fits = bool(bcrypt.verify(password, data["user"]["password_hash"]))
         except ValueError:
             return False
+        return password_fits and data["user"]["username"] == username
 
     def change_password(self, username: str, old_password: str, new_password: str) -> None:
         """Rotate the stored password and bump the session epoch.

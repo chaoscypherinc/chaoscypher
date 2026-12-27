@@ -27,8 +27,10 @@ from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 import structlog
 
+from chaoscypher_core.utils.first_use import load_own_modules
 from chaoscypher_core.utils.id import generate_id
 from chaoscypher_core.utils.sampling import evenly_spaced_indices
+from chaoscypher_core.utils.text_splitter import split_recursively
 
 
 if TYPE_CHECKING:
@@ -299,6 +301,7 @@ class ChunkingService:
                 get_hierarchical_groups().
 
         """
+        load_own_modules()  # a program may use the service from several threads
         if settings is None:
             from chaoscypher_core.settings import EngineSettings
 
@@ -323,8 +326,8 @@ class ChunkingService:
         self.normalize_newlines = chunk_settings.normalize_newlines
         self.normalize_remove_structural_noise = chunk_settings.normalize_remove_structural_noise
 
-        # Quick-mode group cap (Phase 7 audit P1 #5, 2026-05-09)
-        self.quick_mode_max_groups = chunk_settings.quick_mode_max_groups
+        # Quick-mode group cap: the one the extraction step samples with too
+        self.quick_sample_size = settings.analysis.quick_sample_size
 
         logger.info(
             "chunking_service_initialized",
@@ -866,7 +869,7 @@ class ChunkingService:
     ) -> tuple[list[dict[str, Any]], int, int, int]:
         """Create small chunks with sentence/paragraph boundaries.
 
-        Uses RecursiveCharacterTextSplitter with configurable size (~900 chars default)
+        Uses split_recursively with configurable size (~900 chars default)
         for optimal RAG retrieval.
 
         NO EMBEDDINGS - those are generated at index time!
@@ -920,12 +923,10 @@ class ChunkingService:
         # Protect quoted text so the splitter won't break mid-dialogue
         full_text = self._protect_quoted_text(full_text)
 
-        # Create text splitter with sentence-aware boundaries
-        # keep_separator="end" ensures periods stay at END of chunks, not start of next
+        # Split with sentence-aware boundaries: each separator stays with the text
+        # before it, so periods stay at END of chunks, not start of next
         # Separator priority: sentences FIRST, then paragraphs - this ensures chunks
         # end at complete sentences rather than mid-sentence at paragraph breaks
-        from langchain_text_splitters import RecursiveCharacterTextSplitter
-
         if self.respect_boundaries:
             # Sentence-aware separators (default): break at "." / "!" / "?"
             # before falling back to paragraphs / lines / whitespace.
@@ -945,17 +946,12 @@ class ChunkingService:
             # (e.g. log files, code) skip sentence-aware boundary detection.
             separators = ["\n\n", "\n", " ", ""]
 
-        text_splitter = RecursiveCharacterTextSplitter(
+        chunk_texts = split_recursively(
+            full_text,
+            separators=separators,
             chunk_size=self.small_chunk_size,
             chunk_overlap=self.small_chunk_overlap,
-            length_function=len,
-            is_separator_regex=False,
-            keep_separator="end",
-            separators=separators,
         )
-
-        # Split text
-        chunk_texts = text_splitter.split_text(full_text)
 
         logger.info(
             "text_split_into_chunks",
@@ -1184,7 +1180,7 @@ class ChunkingService:
         groups_skipped = 0
         if analysis_depth == "quick":
             # Quick: evenly-distributed sample (cap from settings, default 5)
-            sample_size = min(self.quick_mode_max_groups, len(all_groups))
+            sample_size = min(self.quick_sample_size, len(all_groups))
             groups_skipped = max(0, len(all_groups) - sample_size)
             if sample_size >= len(all_groups):
                 selected_groups = all_groups
@@ -1255,7 +1251,7 @@ class ChunkingService:
 
         if analysis_depth == "quick":
             # Quick: evenly-distributed sample (cap from settings, default 5)
-            sample_size = min(self.quick_mode_max_groups, len(all_groups))
+            sample_size = min(self.quick_sample_size, len(all_groups))
             if sample_size >= len(all_groups):
                 return all_groups
             return [all_groups[i] for i in evenly_spaced_indices(len(all_groups), sample_size)]

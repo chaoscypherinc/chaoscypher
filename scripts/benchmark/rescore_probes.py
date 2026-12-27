@@ -5,6 +5,7 @@
 
 Usage (from the repo root):
     uv run python scripts/benchmark/rescore_probes.py [--reparse] [--queries FILE] [--allow-mixed] <results.json> <out.json> [SECTION]
+    uv run python scripts/benchmark/rescore_probes.py --check <results.json>...
 
 A sweep loads the probe fixture once at launch, so a checker fix or a re-tier
 made while it runs is not reflected in its verdicts. Rows carry the raw
@@ -13,12 +14,33 @@ re-applied in seconds instead of re-running the models for hours. With
 SECTION (e.g. ``H``) only that section is scored; otherwise the probes the
 run selected (``extras["selected_ids"]``), or all of them.
 
+``--check`` rescores and writes nothing: it exits 1 and names the
+extraction-probe rows an older scorer graded, whose verdicts a rescore would
+move (``rebuild_board.sh`` asks before it regrades them).
+
 With ``--reparse`` each extraction-probe record is first re-derived from its
 saved ``raw_llm_response`` with the current line parser and entity filters
 (``AIEntityExtractor.parse_harvest_outputs``), so a parser fix is reflected
 without re-running the models. The raw text is the two passes joined by
 ``format_raw_harvest_response``; a record whose text does not split back
-into exactly two passes keeps its saved entities.
+into exactly two passes cannot be reparsed.
+
+An extraction-probe row scored before scorer version
+:data:`REPARSE_BEFORE_VERSION` is refused without ``--reparse``, and so is one
+with a record that cannot be reparsed (nothing is written then): its saved entities lack the ones the
+pipeline of that time deleted, so the current checks on them would stamp a
+version on verdicts it did not produce. A reparsed row records it
+(``extras["reparsed"]``).
+
+**No rescore makes up for a changed prompt.** The replies answered the prompt
+of their run. Rows from before 2026-12-23 answered one without the packs'
+guidance, exclusions and strict-type line, and stay "unrecorded"
+(``results.probe_comparability``) next to a row that records its prompt: the
+leaderboard warns and the exporter refuses to mix them. The same holds for the
+output guard (``extras["probe_guard"]``, recorded since 2026-12-24): a reply the
+guard of its time cut stays cut. Two more things a reparse cannot restore: the
+relationships of an entity the old pipeline never listed in pass 2 were never
+asked for, and an entity dropped then and kept now has none.
 
 Every rescored row is stamped with the scorer's ``scorer_recipe`` (a hash of
 its verdicts on fixed samples) next to ``scorer_version``, and the script
@@ -43,6 +65,7 @@ rescored chat row records the content it was rescored with as
 
 import asyncio
 import logging
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -54,7 +77,21 @@ from chaoscypher_cli.benchmark.discovery import discover_datasets
 from chaoscypher_cli.benchmark.probe_dataset import ProbeDataset, completion_counters
 from chaoscypher_cli.benchmark.results import dump_results, load_results
 from chaoscypher_cli.benchmark.scorers.probes import PROBE_SCORER_VERSION, rescore
+from chaoscypher_core.benchmark.probes import (
+    probe_chunk_kwargs,
+    probe_harvest_limits,
+    probe_parse_kwargs,
+    probe_stack_inputs,
+)
+from chaoscypher_core.benchmark.results import (
+    PROBE_PROMPT_KEY,
+    current_app_version,
+    is_probe_row,
+)
 
+
+REPARSE_BEFORE_VERSION = 2
+"""Extraction-probe rows scored under this version are rescored from their raw replies only."""
 
 _PASS1_HEADER = "=== PASS 1 (Entities) ===\n"
 _PASS2_SEPARATOR = "\n\n=== PASS 2 (Relationships) ===\n"
@@ -74,33 +111,112 @@ def split_raw_harvest_response(raw: str) -> tuple[str, str] | None:
     return pass1, pass2
 
 
-async def reparse_record(rec: dict[str, Any], probe: Any, extractor: Any, limits: Any) -> bool:
+_INDEXED_LINE = re.compile(r"^(\s*(?:(?:[-*+]|\d+[.)])\s*)?R\|)([^|]*)\|([^|]*)\|")
+
+
+def _shown_to_current(
+    shown: list[dict[str, Any]], current: list[dict[str, Any]]
+) -> dict[int, int | None]:
+    """Where each entity pass 2 was shown stands in the reparsed list; None when it is gone.
+
+    Both lists come from the same ``E|`` lines in the same order, so an
+    entity is found by what its line said: the description and sentence, else
+    the name, each current entity taken once.
+    """
+
+    def said(e: dict[str, Any]) -> tuple[str, str]:
+        return str(e.get("description") or ""), str(e.get("sent_ref") or "")
+
+    def name(e: dict[str, Any]) -> str:
+        return str(e.get("name") or "").casefold()
+
+    where: dict[int, int | None] = dict.fromkeys(range(len(shown)))
+    free = set(range(len(current)))
+    same_line = (
+        lambda a, b: name(a) == name(b) and said(a) == said(b),
+        lambda a, b: said(a)[0] != "" and said(a) == said(b),
+        lambda a, b: name(a) == name(b),
+    )
+    for same in same_line:
+        for i, entity in enumerate(shown):
+            if where[i] is None:
+                match = next((j for j in sorted(free) if same(entity, current[j])), None)
+                if match is not None:
+                    where[i] = match
+                    free.discard(match)
+    return where
+
+
+def reindex_pass2(
+    pass2: str, shown: list[dict[str, Any]], current: list[dict[str, Any]]
+) -> tuple[str, int]:
+    """Pass 2's ``R|`` lines renumbered from the list the model saw to the reparsed one.
+
+    The model wrote its indices against the entities the pipeline of its run
+    kept; the current filters keep others (a doubted entity is flagged, not
+    deleted), so the same number names another entity. An index outside the
+    shown list stays outside. A line naming an entity that is gone is left
+    out. Returns the text and the count of lines left out.
+    """
+    where = _shown_to_current(shown, current)
+    beyond = len(current)
+    kept: list[str] = []
+    lost = 0
+    for line in pass2.splitlines():
+        match = _INDEXED_LINE.match(line)
+        fields = [f.strip() for f in match.groups()[1:]] if match else []
+        if match is None or not all(f.isdigit() for f in fields):
+            kept.append(line)
+            continue
+        ends = [where[i] if i < len(shown) else beyond + i - len(shown) for i in map(int, fields)]
+        if None in ends:
+            lost += 1
+            continue
+        kept.append(f"{match[1]}{ends[0]}|{ends[1]}|{line[match.end() :]}")
+    return "\n".join(kept), lost
+
+
+async def reparse_record(
+    rec: dict[str, Any],
+    probe: Any,
+    extractor: Any,
+    limits: Any,
+    stack_inputs: dict[str, Any],
+) -> bool:
     """Re-derive a probe record's parsed fields from its raw response, in place.
 
     Updates ``entities``, ``relationships``, ``parser_lines_dropped`` and
     ``invalid_relationship_count`` with the probe's own exclusions and type
-    constraints, as the probe runner passes them. Returns False (record
-    untouched) when the record has no usable raw text.
+    constraints and the probe plan's check inputs (``probe_chunk_kwargs``,
+    ``probe_parse_kwargs``, ``limits`` from ``probe_harvest_limits``), as the
+    probe runner passes them.
+    The entities pass 2 was shown (the record's own until its first reparse)
+    are kept as ``pass2_entities``: the indices of its ``R|`` lines count
+    them, not the reparsed list (:func:`reindex_pass2`). Lines that name an
+    entity the current filters drop are counted as ``pass2_lines_lost``.
+    Returns False (record untouched) when the record has no usable raw text.
     """
     split = split_raw_harvest_response(str(rec.get("raw_llm_response") or ""))
     sentences = rec.get("sentences")
     if split is None or not isinstance(sentences, list):
         return False
-    from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
-        ExclusionRule,
-    )
+    kw = probe_chunk_kwargs(probe, stack_inputs)
 
-    parsed = await extractor.parse_harvest_outputs(
-        split[0],
-        split[1],
-        sentences=sentences,
-        chunk_content=" ".join(sentences),
-        numbered_text="",
-        edge_templates_formatted="",
-        limits=limits,
-        entity_exclusions=[ExclusionRule(**e) for e in probe.entity_exclusions] or None,
-        valid_entity_type_names=set(probe.entity_types) or None,
-    )
+    async def parse(pass2: str) -> Any:
+        return await extractor.parse_harvest_outputs(
+            split[0],
+            pass2,
+            sentences=sentences,
+            chunk_content=" ".join(sentences),
+            numbered_text="",
+            edge_templates_formatted="",
+            limits=limits,
+            **probe_parse_kwargs(kw),
+        )
+
+    shown = rec.setdefault("pass2_entities", rec.get("entities") or [])
+    pass2, rec["pass2_lines_lost"] = reindex_pass2(split[1], shown, (await parse("")).entities)
+    parsed = await parse(pass2)
     rec["entities"] = parsed.entities
     rec["relationships"] = parsed.relationships
     rec["parser_lines_dropped"] = parsed.parser_lines_dropped
@@ -108,27 +224,41 @@ async def reparse_record(rec: dict[str, Any], probe: Any, extractor: Any, limits
     return True
 
 
-async def reparse_rows(rows: list[Any], probes_by_id: dict[str, Any]) -> None:
-    """Reparse every extraction-probe record and print per-model entity-count changes."""
+async def reparse_rows(
+    rows: list[Any], probes_by_id: dict[str, Any], packs: tuple[str, ...]
+) -> None:
+    """Reparse every extraction-probe record and print per-model entity-count changes.
+
+    ``packs`` are the probe dataset's (``ProbeDataset.packs``): the checks
+    read the vocabularies of the stack the probe prompt was built from.
+    """
+    from chaoscypher_core.services.sources.engine.extraction.domains.factory import (
+        get_domain_registry,
+    )
+    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
     from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
         AIEntityExtractor,
     )
     from chaoscypher_core.settings import EngineSettings
 
-    extractor = AIEntityExtractor(settings=EngineSettings())
-    limits = extractor.resolve_harvest_limits()
+    settings = EngineSettings()
+    registry = get_domain_registry(settings, settings.current_database)
+    stack_inputs = probe_stack_inputs(DomainStack.resolve(registry, packs), settings)
+    extractor = AIEntityExtractor(settings=settings)
+    limits = probe_harvest_limits(extractor, stack_inputs)
     for row in rows:
         records = (row.extras or {}).get("probes") or []
         tally: Counter[str] = Counter()
         for rec in records:
             probe = probes_by_id.get(str(rec.get("id")))
-            if probe is None or "raw_llm_response" not in rec:
-                continue
+            if probe is None or rec.get("error"):
+                continue  # not graded, or no reply to read: it fails either way
             before = len(rec.get("entities") or [])
-            if not await reparse_record(rec, probe, extractor, limits):
+            if not await reparse_record(rec, probe, extractor, limits, stack_inputs):
                 tally["unsplittable"] += 1
                 continue
             tally["reparsed"] += 1
+            tally["lines_lost"] += rec["pass2_lines_lost"]
             after = len(rec["entities"])
             if after != before:
                 tally["changed"] += 1
@@ -137,13 +267,100 @@ async def reparse_rows(rows: list[Any], probes_by_id: dict[str, Any]) -> None:
             print(
                 f"{row.model_label}: reparsed {tally['reparsed']}, entity count changed in "
                 f"{tally['changed']} (+{tally['gained']} / {tally['lost']} entities), "
-                f"unsplittable {tally['unsplittable']}"
+                f"unsplittable {tally['unsplittable']}, relationship lines whose entity is gone "
+                f"{tally['lines_lost']}"
             )
+            row.extras["reparsed"] = {
+                "app_version": current_app_version(),
+                "records": tally["reparsed"],
+                "unsplittable": tally["unsplittable"],
+                "from_scorer_version": (row.extras.get("reparsed") or {}).get(
+                    "from_scorer_version", row.scorer_version
+                ),
+            }
+
+
+def refuse_unreparsed(rows: list[Any]) -> None:
+    """Stop when an extraction-probe row may not be given the current scorer version.
+
+    A row scored before :data:`REPARSE_BEFORE_VERSION` needs every reply
+    reparsed in this run (see the module docstring).
+
+    Raises:
+        SystemExit: Naming the rows, and what stands in the way: no reparse, or replies it
+            could not read.
+    """
+    old = [
+        row
+        for row in rows
+        if row.dataset_kind == "probes"
+        and (row.extras or {}).get("probes")
+        and row.scorer_version < REPARSE_BEFORE_VERSION
+        and (row.extras.get("reparsed") or {}).get("unsplittable", 1)
+    ]
+    if not old:
+        return
+    unread = {
+        r.model_label: r.extras["reparsed"]["unsplittable"] for r in old if r.extras.get("reparsed")
+    }
+    why = f"scored before probe scorer v{REPARSE_BEFORE_VERSION}, and "
+    if unread:
+        why += (
+            "--reparse could not split every reply into its two passes ("
+            + ", ".join(f"{model}: {n}" for model, n in sorted(unread.items()))
+            + "). Such a row cannot be brought to the current scorer: take it out of the file"
+        )
+    else:
+        why += "its raw replies must be read again: pass --reparse"
+    msg = f"{', '.join(sorted({r.model_label for r in old}))}: {why}. Nothing was written"
+    raise SystemExit(msg)
+
+
+def check_scorer_versions(paths: list[Path]) -> None:
+    """``--check``: stop when an older scorer graded an extraction-probe row of ``paths``.
+
+    Raises:
+        SystemExit: Naming each file and the scorer versions in it.
+    """
+    old = [
+        f"{path.name} (v{', v'.join(str(v) for v in sorted(versions))})"
+        for path in paths
+        if (
+            versions := {
+                r.scorer_version
+                for r in load_results(path)
+                if is_probe_row(r) and r.scorer_version < PROBE_SCORER_VERSION
+            }
+        )
+    ]
+    if old:
+        msg = f"graded before probe scorer v{PROBE_SCORER_VERSION}: {', '.join(old)}"
+        raise SystemExit(msg)
+
+
+def warn_old_prompts(rows: list[Any]) -> None:
+    """Say which rescored rows answered a prompt nobody recorded: a rescore does not change that."""
+    old = sorted(
+        {
+            r.model_label
+            for r in rows
+            if is_probe_row(r) and not (r.extras or {}).get(PROBE_PROMPT_KEY)
+        }
+    )
+    if old:
+        print(
+            "WARNING answered the probe prompt from before 2026-12-23 (no pack guidance, "
+            "exclusions or strict-type line): not comparable with a newer run, whatever scorer "
+            f"graded them ({', '.join(old)})"
+        )
 
 
 def main() -> None:
     """Rescore every row of the results file and write the updated copy."""
     args = sys.argv[1:]
+    if args[:1] == ["--check"]:
+        check_scorer_versions([Path(a) for a in args[1:]])
+        return
     do_reparse = "--reparse" in args
     allow_mixed = "--allow-mixed" in args
     args = [a for a in args if a not in ("--reparse", "--allow-mixed")]
@@ -160,7 +377,8 @@ def main() -> None:
         # The parser and filters log every line and drop; thousands of
         # records would bury the per-model summary.
         structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.ERROR))
-        asyncio.run(reparse_rows(rows, {p.id: p for p in dataset.probes}))
+        asyncio.run(reparse_rows(rows, {p.id: p for p in dataset.probes}, dataset.packs))
+    refuse_unreparsed(rows)
     changed = 0
     chat_recipes: set[str] = set()
     chat_rows = [r for r in rows if r.dataset_kind == "chat" and (r.extras or {}).get("per_query")]
@@ -202,6 +420,7 @@ def main() -> None:
         row.scorer_recipe = result.metrics.get("scorer_recipe")
         row.chunks_truncated, row.chunks_aborted_by_loop = completion_counters(extras["probes"])
     dump_results(rows, out)
+    warn_old_prompts(rows)
     print(f"rescored {len(rows)} rows ({changed} changed) -> {out}")
     if chat_recipes:
         # the behaviour that produced the new verdicts, not only the hand-bumped number

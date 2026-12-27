@@ -4,9 +4,10 @@
 import { useQuery } from '@tanstack/react-query';
 import { eventsApi, type SystemEvent } from '../../services/api/events';
 import { useQueueStats, useQueueTasks } from '../../services/api/useQueue';
-import { useLLMStats } from '../../services/api/useDashboard';
+import { useLlmStats } from '../../services/api/useLlm';
 import { POLLING_INTERVALS } from '../../constants/config';
 import type { ActivityEntry } from './types';
+import { parseServerTime } from '../../utils/formatters';
 
 const ACTIVITY_EVENTS_QUERY_KEY = ['dashboard', 'activity-events'] as const;
 
@@ -35,7 +36,7 @@ export interface ProgressSummary {
 }
 
 function formatEventTime(timestamp: string): string {
-  const date = new Date(timestamp);
+  const date = parseServerTime(timestamp);
   if (isNaN(date.getTime())) return '';
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
@@ -83,7 +84,7 @@ export function useActivityLog(limit: number = 5): {
     { page: 1, page_size: 50 },
     { refetchInterval: pollInterval },
   );
-  const llmStatsQuery = useLLMStats({ refetchInterval: pollInterval });
+  const llmStatsQuery = useLlmStats({ refetchInterval: pollInterval });
 
   const eventsQuery = useQuery({
     queryKey: [...ACTIVITY_EVENTS_QUERY_KEY, limit],
@@ -129,7 +130,7 @@ export function useActivityLog(limit: number = 5): {
     message: e.action,
   }));
 
-  const totalCostUsd = llmStatsQuery.data?.data?.total_cost_usd ?? 0;
+  const totalCostUsd = llmStatsQuery.data?.total_cost_usd ?? 0;
 
   return {
     entries,

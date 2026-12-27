@@ -1,14 +1,45 @@
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+
+// These put their own object in the place of `window.location`, which the real window of a VM
+// context refuses ("Cannot redefine property: location"); a process of its own allows it.
+const REPLACES_LOCATION = [
+  'src/hooks/__tests__/useDatabaseSelector.test.tsx',
+  'src/pages/__tests__/MaintenancePage.test.tsx'
+];
 
 export default defineConfig({
   plugins: [react()],
   test: {
+    // A process that stays keeps the memory of every page it ran (3.5 GB by the end); past this it
+    // is replaced after its file. Vitest's own limit is a share of the whole machine's memory, which
+    // a container may not have: the kernel then ends the process mid-file. Vitest reads this here,
+    // not in a project below.
+    vmMemoryLimit: '1GB',
     globals: true,
     environment: 'jsdom',
-    setupFiles: ['./src/test/setup.ts'],
-    css: true,
+    setupFiles: ['./vitest.streams.ts', './src/test/setup.ts'],
+    // No stylesheet is read: the theme styles through JS, no test asks what a .css file says.
+    css: false,
+    // Each file still gets a fresh page and fresh modules, in a VM context of a process that
+    // stays, instead of a process of its own: starting jsdom and loading React and MUI was
+    // most of the time of a run.
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'page',
+          pool: 'vmForks',
+          exclude: [...configDefaults.exclude, ...REPLACES_LOCATION]
+        }
+      },
+      { extends: true, test: { name: 'location', pool: 'forks', include: REPLACES_LOCATION } }
+    ],
+    // A test that waits ends when its element comes, so these only bound a failure; they must
+    // be longer than a busy machine needs (src/test/setup.ts gives each wait 10 s).
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
     // Node 25+ ships a global `localStorage` (Web Storage) that is undefined-backed
     // unless `--localstorage-file` is given, and it shadows jsdom's, so tests that
     // touch storage throw. Turning it off lets jsdom's apply; on Node 22-24, where
@@ -18,7 +49,17 @@ export default defineConfig({
     // bare directory import of react-transition-group/TransitionGroupContext that
     // Node's native ESM resolver rejects under vitest. Inlining both packages
     // routes them through vite's transform so the import resolves. See PR #212.
-    server: { deps: { inline: ['@mui/material', 'react-transition-group'] } },
+    // react-syntax-highlighter goes through vite too, as its ES build, the one the app bundles:
+    // its CommonJS build requires an ES module, which a VM context cannot load that way.
+    server: {
+      deps: { inline: ['@mui/material', 'react-transition-group', 'react-syntax-highlighter'] }
+    },
+    alias: [
+      {
+        find: /^react-syntax-highlighter$/,
+        replacement: 'react-syntax-highlighter/dist/esm/index.js'
+      }
+    ],
     coverage: {
       // v8 provider: faster than istanbul, no babel transform required.
       // Run via `npm run test:coverage` or `make test-cov-interface`.

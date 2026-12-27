@@ -9,13 +9,10 @@ Covers:
 - ChunkingService.create_chunks with matching original_text -> exact.
 - ChunkingService.create_chunks where cleaner modified text -> fuzzy.
 - ChunkingService.create_chunks where content unrecognizable -> none.
-- _persist_original_text writes original.txt when toggle on.
-- _persist_original_text skips write when toggle off.
+- _original_text: which text the offsets are worked out against.
 """
 
 from __future__ import annotations
-
-from pathlib import Path
 
 import pytest
 
@@ -499,116 +496,26 @@ class TestCreateChunksWithOriginalText:
 
 
 # ---------------------------------------------------------------------------
-# _persist_original_text integration tests
+# Which text the offsets are worked out against
 # ---------------------------------------------------------------------------
 
 
-class TestPersistOriginalText:
-    """Tests for _persist_original_text and the preserve toggle."""
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        ([], None),
+        ([""], None),
+        (["Raw loader text."], "Raw loader text."),
+        (["First document.", "Second document."], "First document."),
+    ],
+)
+def test_the_original_text_is_the_first_documents(
+    contents: list[str], expected: str | None
+) -> None:
+    from chaoscypher_core.operations.importing.indexing_handler import _original_text
 
-    def test_writes_original_txt_when_toggle_on(self, tmp_path: Path) -> None:
-        """With preserve_original_text_for_citations=True, original.txt is written."""
-        from chaoscypher_core.operations.importing.indexing_handler import _persist_original_text
-        from chaoscypher_core.services.sources.management.paths import get_original_text_path
-
-        docs = [{"content": "Raw loader text content.", "metadata": {}}]
-        result = _persist_original_text(
-            documents=docs,
-            source_id="src_toggle_on",
-            data_dir=tmp_path,
-        )
-
-        expected_path = get_original_text_path("src_toggle_on", tmp_path)
-        assert expected_path.exists(), "original.txt should exist"
-        assert expected_path.read_text(encoding="utf-8") == "Raw loader text content."
-        assert result == "Raw loader text content."
-
-    def test_does_not_write_when_documents_empty(self, tmp_path: Path) -> None:
-        """Empty documents list -> no file written, returns None."""
-        from chaoscypher_core.operations.importing.indexing_handler import _persist_original_text
-
-        result = _persist_original_text(
-            documents=[],
-            source_id="src_empty",
-            data_dir=tmp_path,
-        )
-
-        assert result is None
-        dest = tmp_path / "sources" / "src_empty" / "original.txt"
-        assert not dest.exists()
-
-    def test_does_not_write_when_first_doc_empty_content(self, tmp_path: Path) -> None:
-        """First document has empty content -> no file written."""
-        from chaoscypher_core.operations.importing.indexing_handler import _persist_original_text
-
-        result = _persist_original_text(
-            documents=[{"content": "", "metadata": {}}],
-            source_id="src_empty_content",
-            data_dir=tmp_path,
-        )
-
-        assert result is None
-
-    def test_toggle_off_skips_write(self, tmp_path: Path) -> None:
-        """Setting preserve_original_text_for_citations=False -> _persist_original_text
-        is never called; original.txt is not written.
-        """
-        # Simulate the indexing handler's toggle check by only calling the helper
-        # when the toggle is on. This test verifies the integration contract.
-        from chaoscypher_core.settings import ChunkingSettings
-
-        settings = ChunkingSettings(preserve_original_text_for_citations=False)
-        assert not settings.preserve_original_text_for_citations
-
-        # In the indexing handler: if not toggle, original_text_for_citations = None
-        # so no write happens. Verify the path is absent.
-        dest = tmp_path / "sources" / "src_toggle_off" / "original.txt"
-        assert not dest.exists()
-
-    def test_multi_doc_only_writes_first(self, tmp_path: Path) -> None:
-        """For multi-document loaders, only the first doc's content is written."""
-        from chaoscypher_core.operations.importing.indexing_handler import _persist_original_text
-
-        docs = [
-            {"content": "First document text.", "metadata": {}},
-            {"content": "Second document text.", "metadata": {}},
-        ]
-        result = _persist_original_text(
-            documents=docs,
-            source_id="src_multi",
-            data_dir=tmp_path,
-        )
-
-        dest = tmp_path / "sources" / "src_multi" / "original.txt"
-        assert dest.exists()
-        content = dest.read_text(encoding="utf-8")
-        assert content == "First document text."
-        assert "Second" not in content
-        assert result == "First document text."
-
-    def test_path_helper_returns_correct_layout(self, tmp_path: Path) -> None:
-        """get_original_text_path returns <data_dir>/sources/<source_id>/original.txt."""
-        from chaoscypher_core.services.sources.management.paths import get_original_text_path
-
-        p = get_original_text_path("abc123", tmp_path)
-        assert p == tmp_path / "sources" / "abc123" / "original.txt"
-
-    def test_write_creates_parent_directory(self, tmp_path: Path) -> None:
-        """Parent directory is created automatically if it doesn't exist."""
-        from chaoscypher_core.operations.importing.indexing_handler import _persist_original_text
-
-        source_id = "brand_new_source"
-        dest_dir = tmp_path / "sources" / source_id
-        assert not dest_dir.exists()
-
-        _persist_original_text(
-            documents=[{"content": "Some content.", "metadata": {}}],
-            source_id=source_id,
-            data_dir=tmp_path,
-        )
-
-        assert dest_dir.exists()
-        assert (dest_dir / "original.txt").exists()
+    documents = [{"content": content, "metadata": {}} for content in contents]
+    assert _original_text(documents, "src") == expected
 
 
 # ---------------------------------------------------------------------------

@@ -1,8 +1,9 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { Routes, Route } from 'react-router';
 import { installApiClientMock } from '../../test/mocks/apiClient';
 import { fakeSettings, makeWrapper } from '../../test/renderWithProviders';
@@ -13,7 +14,13 @@ import {
   llmStepHasMinimumInput,
 } from '../SetupPage/wizardHelpers';
 import type { Settings } from '../../types';
-import { settingsApi } from '../../services/api/settings';
+import { authApi } from '../../services/api/auth';
+import { settingsApi, type AccessHint } from '../../services/api/settings';
+import {
+  forgetSetupCode,
+  setupCodeFromAddress,
+  takeSetupCodeFromAddress,
+} from '../../utils/setupCode';
 
 vi.mock('../../services/api/client', () => installApiClientMock());
 
@@ -166,15 +173,15 @@ describe('embeddingStepHasMinimumInput', () => {
     ).toBe(false);
   });
 
-  it.each(['openai', 'gemini'] as const)('%s: requires api_key', (provider) => {
+  it.each(['openai', 'gemini'] as const)('%s: requires its own key', (provider) => {
     expect(
       embeddingStepHasMinimumInput(
-        withEmbed({ provider, model: 'text-embedding-3-small', api_key: null }),
+        withEmbed({ provider, model: 'text-embedding-3-small' }),
       ),
     ).toBe(false);
     expect(
       embeddingStepHasMinimumInput(
-        withEmbed({ provider, model: 'text-embedding-3-small', api_key: 'sk-x' }),
+        withEmbed({ provider, model: 'text-embedding-3-small', [`${provider}_api_key`]: 'sk-x' }),
       ),
     ).toBe(true);
   });
@@ -188,46 +195,181 @@ describe('embeddingStepHasMinimumInput', () => {
   });
 });
 
-describe('AccountStep — Network access section', () => {
-  it('defaults the switch to OFF when the access hint reports loopback', async () => {
-    const spy = vi
-      .spyOn(settingsApi, 'getAccessHint')
-      .mockResolvedValueOnce({ request_host: 'localhost', is_loopback: true });
-    try {
-      render(<AccountStep onComplete={vi.fn()} />, { wrapper: makeWrapper() });
-      const checkbox = await screen.findByLabelText(/allow access from other devices/i);
-      await waitFor(() => expect(checkbox).not.toBeChecked());
-    } finally {
-      spy.mockRestore();
+const BOX = /let other computers on my home network/i;
+const HERE: AccessHint = {
+  request_host: 'localhost',
+  is_loopback: true,
+  in_container: false,
+  published_on: 'unknown',
+  would_lose_access: false,
+};
+
+describe('AccountStep: who may reach the installation', () => {
+  const setup = vi.spyOn(authApi, 'setup');
+  const hint = vi.spyOn(settingsApi, 'getAccessHint');
+  const status = vi.spyOn(authApi, 'getStatus');
+
+  beforeEach(() => {
+    setup.mockReset().mockResolvedValue({ username: 'admin' });
+    hint.mockReset().mockResolvedValue(HERE);
+    status.mockReset().mockResolvedValue({
+      setup_needed: true,
+      setup_code_needed: false,
+      authenticated: false,
+      username: null,
+    });
+  });
+  afterEach(() => forgetSetupCode());
+
+  async function open(over: Partial<AccessHint> = {}, codeNeeded = false) {
+    hint.mockResolvedValue({ ...HERE, ...over });
+    status.mockResolvedValue({
+      setup_needed: true,
+      setup_code_needed: codeNeeded,
+      authenticated: false,
+      username: null,
+    });
+    const onComplete = vi.fn();
+    render(<AccountStep onComplete={onComplete} />, { wrapper: makeWrapper() });
+    await screen.findByLabelText(/^username/i);
+    await waitFor(() => expect(hint).toHaveBeenCalled());
+    return onComplete;
+  }
+
+  function fill() {
+    fireEvent.change(screen.getByLabelText(/^username/i), { target: { value: 'admin' } });
+    for (const label of [/^password/i, /confirm password/i]) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value: 'a-Password-1' } });
     }
+  }
+
+  const refuse = (error: string) =>
+    Object.assign(new Error(error), { response: { status: 403, data: { error, message: error } } });
+
+  it('is not ticked, also for a person on another device', async () => {
+    await open({ request_host: '192.168.1.5', is_loopback: false, would_lose_access: true });
+    expect(await screen.findByText(/you are on another device/i)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: BOX })).not.toBeChecked();
   });
 
-  it('defaults the switch to ON when the access hint reports non-loopback', async () => {
-    const spy = vi
-      .spyOn(settingsApi, 'getAccessHint')
-      .mockResolvedValueOnce({ request_host: '192.168.1.20', is_loopback: false });
-    try {
-      render(<AccountStep onComplete={vi.fn()} />, { wrapper: makeWrapper() });
-      const checkbox = await screen.findByLabelText(/allow access from other devices/i);
-      await waitFor(() => expect(checkbox).toBeChecked());
-    } finally {
-      spy.mockRestore();
-    }
+  it('sends the answer with the account', async () => {
+    const onComplete = await open();
+    fill();
+    fireEvent.click(screen.getByRole('button', { name: /create account/i }));
+    await waitFor(() => expect(onComplete).toHaveBeenCalled());
+    expect(setup).toHaveBeenCalledWith({
+      username: 'admin',
+      password: 'a-Password-1', // pragma: allowlist secret
+      network_access: 'this_computer',
+    });
   });
 
-  it('reveals the advanced chip-input when expanded', async () => {
-    const spy = vi
-      .spyOn(settingsApi, 'getAccessHint')
-      .mockResolvedValueOnce({ request_host: 'localhost', is_loopback: true });
-    try {
-      render(<AccountStep onComplete={vi.fn()} />, { wrapper: makeWrapper() });
-      const advanced = await screen.findByText(/advanced: allow specific hosts only/i);
-      fireEvent.click(advanced);
-      await waitFor(() => {
-        expect(screen.getByPlaceholderText(/add host/i)).toBeInTheDocument();
-      });
-    } finally {
-      spy.mockRestore();
-    }
+  it('works with the keyboard alone', async () => {
+    const user = userEvent.setup();
+    const onComplete = await open();
+    await user.click(screen.getByLabelText(/^username/i));
+    await user.keyboard('admin');
+    await user.tab();
+    await user.keyboard('a-Password-1');
+    await user.tab();
+    await user.keyboard('a-Password-1');
+    await user.tab();
+    const box = screen.getByRole('checkbox', { name: BOX });
+    expect(box).toHaveFocus();
+    expect(box).toHaveAccessibleDescription(/only the computer chaos cypher runs on/i);
+    await user.keyboard(' ');
+    expect(box).toBeChecked();
+    await user.tab();
+    expect(screen.getByRole('button', { name: /create account/i })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(onComplete).toHaveBeenCalled());
+    expect(setup.mock.calls[0]?.[0].network_access).toBe('home_network');
+  });
+
+  it('asks a second time before it locks this device out, and then says where to go on', async () => {
+    const user = userEvent.setup();
+    const onComplete = await open({ would_lose_access: true });
+    fill();
+    await screen.findByText(/you are on another device/i);
+    await user.click(screen.getByRole('button', { name: /create account/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('cc-cortex network-access home-network');
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(setup).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: /create account/i }));
+    await user.click(await screen.findByRole('button', { name: /lock out this device/i }));
+    expect(await screen.findByText(/go on with the setup there/i)).toBeInTheDocument();
+    expect(setup.mock.calls[0]?.[0].accept_losing_access).toBe(true);
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it('asks for the setup code where one is needed', async () => {
+    const onComplete = await open({}, true);
+    const field = await screen.findByLabelText(/setup code/i);
+    fill();
+    expect(screen.getByRole('button', { name: /create account/i })).toBeDisabled();
+    fireEvent.change(field, { target: { value: ' abcde-12345 ' } });
+    fireEvent.click(screen.getByRole('button', { name: /create account/i }));
+    await waitFor(() => expect(onComplete).toHaveBeenCalled());
+    expect(setup.mock.calls[0]?.[0].setup_code).toBe('abcde-12345');
+  });
+
+  it('brings the field up when the server asks for the code after all', async () => {
+    await open();
+    setup.mockRejectedValueOnce(refuse('SETUP_CODE_NEEDED'));
+    fill();
+    fireEvent.click(screen.getByRole('button', { name: /create account/i }));
+    expect(await screen.findByLabelText(/setup code/i)).toBeInTheDocument();
+  });
+
+  it.each([
+    // [ticked, where the port is published, what the note says]
+    [true, 'this_computer', /open to this computer only/i],
+    [false, 'network', /port is open to your network\./i],
+    [false, 'unknown', /does not say where the port is published/i],
+  ] as const)('ticked %s with the port on %s shows the change', async (ticked, on, says) => {
+    await open({ in_container: true, published_on: on });
+    if (ticked) fireEvent.click(screen.getByRole('checkbox', { name: BOX }));
+    const note = (await screen.findByText(says)).closest('[role="status"]');
+    expect(note).toHaveTextContent('-p 127.0.0.1:80:80 -p 127.0.0.1:443:443');
+    expect(note).toHaveTextContent('-p 80:80 -p 443:443');
+    expect(note).toHaveTextContent('-e CHAOSCYPHER_PUBLISHED_ON=127.0.0.1');
+    expect(note).toHaveTextContent(`CHAOSCYPHER_BIND=${ticked ? '0.0.0.0' : '127.0.0.1'}`);
+  });
+
+  it.each([
+    [true, 'network'],
+    [false, 'this_computer'],
+  ] as const)('ticked %s with the port on %s fits and says nothing', async (ticked, on) => {
+    await open({ in_container: true, published_on: on });
+    if (ticked) fireEvent.click(screen.getByRole('checkbox', { name: BOX }));
+    await waitFor(() => expect(screen.queryByText(/start the container again/i)).toBeNull());
+  });
+});
+
+describe('the setup code in the address', () => {
+  it('is taken out before anything can keep it', () => {
+    window.history.replaceState(null, '', '/setup?cc-boot=1#code=ABCDE-12345');
+    takeSetupCodeFromAddress();
+    expect(setupCodeFromAddress()).toBe('ABCDE-12345');
+    expect(window.location.href).not.toContain('ABCDE');
+    expect(window.location.search).toBe('?cc-boot=1');
+    expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain('ABCDE');
+    forgetSetupCode();
+    expect(setupCodeFromAddress()).toBe('');
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('leaves another fragment and a broken code alone', () => {
+    window.history.replaceState(null, '', '/x#section');
+    takeSetupCodeFromAddress();
+    expect(window.location.hash).toBe('#section');
+    window.history.replaceState(null, '', '/x#code=%E0%A4%A');
+    takeSetupCodeFromAddress();
+    expect(setupCodeFromAddress()).toBe('');
+    expect(window.location.hash).toBe('');
+    window.history.replaceState(null, '', '/');
   });
 });

@@ -86,14 +86,14 @@ def configure_cli_logging(log_level: str | None = None, stream: IO[str] | None =
 
     Args:
         log_level: The level; ``LOG_LEVEL`` (default ``WARNING``) when None.
-        stream: Where logs go; stdout when None. ``mcp`` and ``mount`` pass stderr,
-            since their stdout carries JSON-RPC.
+        stream: Where logs go; stderr when None: stdout is for what a command was asked
+            for, and may be JSON or, for ``mcp`` and ``mount``, a protocol.
     """
     from chaoscypher_core.utils.logging import configure_logging
 
     level = log_level or os.getenv("LOG_LEVEL") or "WARNING"
     extra = () if level.upper() == "DEBUG" else (plain_database_errors,)
-    configure_logging(log_level=level, stream=stream, extra_processors=extra)
+    configure_logging(log_level=level, stream=stream or sys.stderr, extra_processors=extra)
 
 
 __all__ = ["configure_cli_logging", "plain_database_errors"]

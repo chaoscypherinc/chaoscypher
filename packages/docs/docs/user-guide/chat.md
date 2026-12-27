@@ -6,16 +6,13 @@ description: Ask questions about your documents using RAG-powered AI chat in Cha
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 
 # Chat
 
 Chat lets you ask questions about your documents using retrieval-augmented generation (RAG). The AI searches your indexed content, retrieves relevant passages, and generates answers grounded in your actual documents.
 
-:::note[API port]
-
-The `curl` examples on this page use `http://localhost:8080`, which is the API port for the multi-container development stack. The all-in-one container (the primary install) serves the API on port **80** instead — use `http://localhost/api/v1/...` there.
-
-:::
+<CallingTheApi />
 
 ## Conversations
 
@@ -64,7 +61,7 @@ asyncio.run(main())
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/chats \
+curl -X POST http://localhost/api/v1/chats \
   -H "Content-Type: application/json" \
   -d '{"title": "Research Questions"}'
 ```
@@ -142,15 +139,15 @@ asyncio.run(main())
 
 ```bash
 # Submit a message for background processing
-curl -X POST http://localhost:8080/api/v1/chats/{chat_id}/send \
+curl -X POST http://localhost/api/v1/chats/{chat_id}/send \
   -H "Content-Type: application/json" \
   -d '{"content": "How are the entities connected?"}'
 
 # Watch the live response (SSE); the answer persists even if you disconnect
-curl -N http://localhost:8080/api/v1/chats/{chat_id}/events
+curl -N http://localhost/api/v1/chats/{chat_id}/events
 
 # Add a message to the history without generating a response
-curl -X POST http://localhost:8080/api/v1/chats/{chat_id}/messages \
+curl -X POST http://localhost/api/v1/chats/{chat_id}/messages \
   -H "Content-Type: application/json" \
   -d '{"content": "How are the entities connected?", "role": "user"}'
 ```
@@ -161,14 +158,17 @@ curl -X POST http://localhost:8080/api/v1/chats/{chat_id}/messages \
 
 ### AI Tools
 
-The chat assistant has access to several tools for retrieving information:
+The chat assistant has tools for retrieving information:
 
 | Tool | Description |
 |------|-------------|
 | **GraphRAG Search** | Graph-enhanced retrieval that fuses knowledge graph traversal with vector search. Automatically prioritized when your database has extracted entities. Best for multi-hop questions spanning multiple documents. |
 | **Semantic Search** | Vector similarity search across document chunks. Used for direct content retrieval. |
 | **Graph Search** | Search for specific nodes and relationships in the knowledge graph. |
+| **List Documents** | Lists the documents the chat can search, with their tags and one-line summaries, and the tags in use (the 200 most used, and how many more there are). |
 | **Summarize** | Retrieves document chunks, clusters them for representative selection, and generates a compressed summary using the LLM. Useful for condensing long documents or sets of sources. |
+
+It can also read one entity with its connections, follow paths through the graph, analyze its structure, and create or change entities and relationships when you ask for it (see [Tool Approval](#tool-approval)). The [CLI reference](../reference/cli/chat.md) lists every tool.
 
 The system automatically selects the best tool based on your question and the available data. When a knowledge graph with entities exists, GraphRAG is prioritized for richer, more connected answers.
 
@@ -211,7 +211,7 @@ chaoscypher chat -s "source-1" -s "source-2" "Compare these papers"
 
 
 ```bash
-curl -X PATCH http://localhost:8080/api/v1/chats/{chat_id}/scope \
+curl -X PATCH http://localhost/api/v1/chats/{chat_id}/scope \
   -H "Content-Type: application/json" \
   -d '{"source_ids": ["source-id-123"]}'
 ```
@@ -242,7 +242,7 @@ chaoscypher chat -s "source-1" -t "notes" "Find connections"
 
 
 ```bash
-curl -X PATCH http://localhost:8080/api/v1/chats/{chat_id}/scope \
+curl -X PATCH http://localhost/api/v1/chats/{chat_id}/scope \
   -H "Content-Type: application/json" \
   -d '{"tag_ids": ["tag-id-1", "tag-id-2"]}'
 ```
@@ -253,13 +253,13 @@ curl -X PATCH http://localhost:8080/api/v1/chats/{chat_id}/scope \
 
 ### Combining Scopes
 
-You can combine source IDs and tag IDs — the system merges them with deduplication.
+Everything you name adds up: with two tags, the chat searches the documents carrying either one, and sources you name are added to them.
 
 A tag scope never widens to every document. If the chosen tags carry no document and no source IDs are given, creating or re-scoping the chat is refused with a 400 error ("No document carries the chosen tags, so the chat would search nothing; choose other tags or add sources."), the same as `chaoscypher chat --tag` refusing to chat unscoped; a refused re-scope keeps the chat's current scope. With source IDs too, the chat is scoped to those sources. Tags are resolved to their documents when you set the scope: if those documents are deleted later, the chat stays scoped to them and finds nothing, rather than searching everything.
 
 ### Tags the Assistant Picks
 
-The assistant's two search tools, GraphRAG Search and Semantic Search, also take `tags` and `match` (`any` or `all`), the same as the [MCP search tools](mcp.md#documents-tags-and-summaries). When you ask about documents with a given tag ("what do my `harbour` notes say about the lantern?"), the assistant can search only the documents carrying it. Tag names follow the [tag rule](sources.md#tags); a name the rule refuses comes back to the assistant as a tool error it can read.
+The assistant's two search tools, GraphRAG Search and Semantic Search, also take `tags` and `match` (`any` or `all`), the same as the [MCP search tools](mcp.md#documents-tags-and-summaries). When you ask about documents with a given tag ("what do my `harbour` notes say about the lantern?"), the assistant can search only the documents carrying it. It finds out which tags exist with List Documents, which in a scoped chat shows only that chat's documents and their tags. Tag names follow the [tag rule](sources.md#tags); a name the rule refuses comes back to the assistant as a tool error it can read.
 
 A tag the assistant picks only ever narrows the search:
 
@@ -306,7 +306,7 @@ Chat responses use Server-Sent Events (`GET /chats/{id}/events`) for real-time s
 | `tool_start` | A single tool began executing |
 | `tool_result` | Results from tool calls (with per-tool duration) |
 | `tool_approval_required` | A tool call is paused waiting for your approval decision |
-| `tool_rejected` | A gated tool call was denied (rejection or timeout) |
+| `tool_rejected` | A tool call was not run: you rejected it, nobody answered in time, its arguments were not valid JSON, or it named no tool |
 | `warning` | Non-fatal notice (answer truncated, context overflow, spend cap, tool limit, stopped by user) |
 | `done` | Response complete (includes the final content, citations, and entity references; `status` is `cancelled` when you stopped the turn) |
 | `error` | Error during generation |
@@ -349,7 +349,7 @@ By default the assistant runs its tools automatically. **Settings → Models →
 - **ask-on-write** — read-only tools (search, traversal) run freely; mutating tools (create/update/delete nodes and edges, document changes) pause and ask for your confirmation.
 - **always-ask** — every tool call asks first.
 
-When a gated tool call occurs, an approval dialog appears in the chat. Approving runs the tool and the answer continues; rejecting tells the model the call was denied so it can answer without it. An unanswered request is automatically denied after the configured timeout (`chat.tool_approval_timeout_seconds`, default 120 seconds) — tools never run without an explicit yes.
+When a gated tool call occurs, an approval dialog appears in the chat. It shows the tool and every argument; hidden characters appear as escapes such as `\u202e`, and a call too long for the dialog can be approved once you have scrolled to its end. Approving runs the tool and the answer continues; rejecting tells the model the call was denied so it can answer without it. An unanswered request is automatically denied after the configured timeout (`chat.tool_approval_timeout_seconds`, default 120 seconds) — tools never run without an explicit yes.
 
 ## Answer Quality Checks
 

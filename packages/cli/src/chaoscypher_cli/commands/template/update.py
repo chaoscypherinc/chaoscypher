@@ -3,11 +3,15 @@
 
 """Update command - Modify an existing template."""
 
+from __future__ import annotations
+
+import asyncio
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli.commands.template.utils import parse_property
 from chaoscypher_cli.context import get_context
@@ -15,7 +19,55 @@ from chaoscypher_cli.utils.console import print_caught_error
 from chaoscypher_core.exceptions import NotFoundError
 
 
+if TYPE_CHECKING:
+    from chaoscypher_cli.context import CLIContext
+
+
 console = Console()
+
+
+def _embed_new_words(ctx: CLIContext, template_ids: list[str]) -> None:
+    """Give templates with new words a vector of them: the command line has no queue to do it.
+
+    The save stands if no model is set up or it does not answer; keyword search
+    finds the template then. Nothing to do with vector search off.
+    """
+    if not template_ids:
+        return
+    try:
+        provider = ctx.embedding_service
+    except Exception:  # a cloud provider without its key, or an unknown provider
+        console.print(
+            "[yellow]The embedding model is not set up, so only keyword search finds "
+            "this template by its new words.[/yellow]"
+        )
+        return
+    if provider is None:
+        return
+    from chaoscypher_core.services.graph.management.embedding import (
+        TemplateEmbeddingService,
+        embed_template,
+    )
+
+    embeddings = TemplateEmbeddingService(provider)
+    for template_id in template_ids:
+        template = ctx.graph_repository.get_template(template_id)
+        if template is None:
+            continue
+        try:
+            asyncio.run(
+                embed_template(
+                    template,
+                    embeddings,
+                    graph=ctx.graph_repository,
+                    search=ctx.search_repository,
+                )
+            )
+        except Exception:
+            console.print(
+                "[yellow]The embedding model did not answer, so only keyword search finds "
+                "this template by its new words.[/yellow]"
+            )
 
 
 @click.command()
@@ -81,9 +133,9 @@ def update(
                 for prop_name in remove_property:
                     if prop_name in property_names:
                         properties = [p for p in properties if p.get("name") != prop_name]
-                        console.print(f"  [dim]Removing property:[/dim] {prop_name}")
+                        console.print(f"  [dim]Removing property:[/dim] {escape(prop_name)}")
                     else:
-                        console.print(f"[yellow]Property not found:[/yellow] {prop_name}")
+                        console.print(f"[yellow]Property not found:[/yellow] {escape(prop_name)}")
 
             # Add new properties
             for prop_str in add_property:
@@ -91,11 +143,14 @@ def update(
                     prop = parse_property(prop_str)
                     # Check for duplicates
                     if any(p.get("name") == prop["name"] for p in properties):
-                        console.print(f"[yellow]Property already exists:[/yellow] {prop['name']}")
+                        console.print(
+                            f"[yellow]Property already exists:[/yellow] {escape(prop['name'])}"
+                        )
                         continue
                     properties.append(prop)
                     console.print(
-                        f"  [dim]Adding property:[/dim] {prop['name']} ({prop['property_type']})"
+                        f"  [dim]Adding property:[/dim] {escape(prop['name'])} "
+                        f"({prop['property_type']})"
                     )
                 except ValueError as e:
                     print_caught_error(e, console=console)
@@ -110,7 +165,7 @@ def update(
         # Apply updates - import models here to avoid slow startup
         from chaoscypher_core.models import PropertyDefinition, PropertyType, TemplateUpdate
 
-        console.print(f"[cyan]Updating template:[/cyan] {template_id}")
+        console.print(f"[cyan]Updating template:[/cyan] {escape(template_id)}")
 
         # Convert properties to PropertyDefinition if present
         property_defs = None
@@ -135,15 +190,16 @@ def update(
         ctx.template_service.update_template(template_id, template_update)
 
         console.print("[green]✓ Template updated successfully![/green]")
+        _embed_new_words(ctx, ctx.template_service.take_reworded())
 
         if name:
-            console.print(f"  [dim]Name:[/dim] {name}")
+            console.print(f"  [dim]Name:[/dim] {escape(name)}")
 
         if description is not None:
-            console.print(f"  [dim]Description:[/dim] {description}")
+            console.print(f"  [dim]Description:[/dim] {escape(description)}")
 
     except NotFoundError:
-        console.print(f"[red]Template not found:[/red] {template_id}")
+        console.print(f"[red]Template not found:[/red] {escape(template_id)}")
         sys.exit(1)
     except Exception as e:
         print_caught_error(e, console=console)

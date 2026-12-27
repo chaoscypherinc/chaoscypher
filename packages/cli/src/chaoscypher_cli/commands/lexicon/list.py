@@ -4,14 +4,13 @@
 """List command - List installed/cached packages."""
 
 import click
-from rich.console import Console
 from rich.table import Table
 
-from chaoscypher_cli.utils.console import print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_json
 from chaoscypher_cli.utils.paths import get_packages_dir
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command(name="list")
@@ -27,8 +26,8 @@ console = Console()
 def list_packages(show_all: bool, output_format: str) -> None:
     """List locally installed/cached packages.
 
-    Shows packages that have been pulled from the Lexicon Hub
-    or loaded from local .ccx files.
+    Shows the .ccx files in the packages directory: what `pull` and `mount`
+    downloaded from the Lexicon Hub, and any file put there by hand.
 
     Example:
         chaoscypher lexicon list
@@ -41,21 +40,19 @@ def list_packages(show_all: bool, output_format: str) -> None:
     console.print(f"[dim]Packages directory:[/dim] {packages_dir}\n")
 
     # Check if packages directory exists
-    if not packages_dir.exists():
+    if output_format != "json" and not packages_dir.exists():
         console.print(f"[dim]No packages installed yet in {packages_dir}.[/dim]")
         console.print("\nTo install packages:")
         console.print("  chaoscypher pull <package>")
-        console.print("  chaoscypher graph package load <file.ccx>")
         return
 
     # Find .ccx files in packages directory
-    packages = list(packages_dir.glob("**/*.ccx"))
+    packages = sorted(packages_dir.glob("**/*.ccx"))
 
-    if not packages:
+    if not packages and output_format != "json":
         console.print(f"[dim]No packages found in {packages_dir}.[/dim]")
         console.print("\nTo install packages:")
         console.print("  chaoscypher pull <package>")
-        console.print("  chaoscypher graph package load <file.ccx>")
         return
 
     if output_format == "simple":

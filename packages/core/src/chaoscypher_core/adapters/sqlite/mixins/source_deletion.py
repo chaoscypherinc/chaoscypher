@@ -13,11 +13,19 @@ All sibling deletes run through ``_maybe_commit()`` so a surrounding
 siblings flush but never commit mid-cascade.
 """
 
+from typing import TYPE_CHECKING, cast
+
 import structlog
 
+from chaoscypher_core.adapters.sqlite.erasure import owe
 from chaoscypher_core.adapters.sqlite.mixin_base import SqliteMixinBase
 from chaoscypher_core.adapters.sqlite.models import SourceRow
+from chaoscypher_core.adapters.sqlite.repos.graph_snapshot import GraphSnapshotRepository
+from chaoscypher_core.models import MEMORY_SOURCE_TYPE
 
+
+if TYPE_CHECKING:
+    from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 
 logger = structlog.get_logger(__name__)
 
@@ -47,7 +55,11 @@ class SourceDeletionMixin(SqliteMixinBase):
         4. SourceEntityEmbedding (owned by SourceIndexingMixin)
         5. ChunkExtractionTask (owned by SourceChunkTasksMixin — child of jobs)
         6. ChunkExtractionJob (owned by SourceExtractionJobsMixin)
-        7. SourceRow itself (owned by SourcesMixin)
+        7. What it said in edges held to be drawn again (owned by the graph repository)
+        8. SourceRow itself (owned by SourcesMixin)
+
+        With a memory go the stored graph snapshot, which lists node names, and a
+        record that its words are still to be cleared from the file (:func:`owe`).
 
         Args:
             source_id: ID of the source to delete
@@ -77,7 +89,19 @@ class SourceDeletionMixin(SqliteMixinBase):
         # Flush before deleting the source row (FK constraints).
         self.session.flush()
 
+        # Here and not in the callers: no way of deleting a source leaves its words behind.
+        # Lazy: the factory's module imports the adapter this mixin is part of.
+        from chaoscypher_core.repo_factories import get_transaction_graph_repository
+
+        get_transaction_graph_repository(
+            cast("SqliteAdapter", self), database_name
+        ).forget_in_held_edges(source_id)
+
+        private = source.source_type == MEMORY_SOURCE_TYPE
         self.session.delete(source)
+        if private:
+            GraphSnapshotRepository.drop(self.session, database_name)
+            owe(self.session.connection())
         self._maybe_commit()
 
         logger.info("source_db_deleted", source_id=source_id)

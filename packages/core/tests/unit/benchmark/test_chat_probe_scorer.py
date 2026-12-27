@@ -835,6 +835,18 @@ def test_cited_chunks_parses_the_shapes_models_actually_use() -> None:
         assert cp.cited_chunks(answer) == expected, answer
 
 
+def test_a_cited_range_stops_at_the_last_chunk_the_context_has() -> None:
+    """``C0-C999`` over four chunks cites those four, and the end it names itself."""
+    assert cp.cited_chunks("(chunks C0-C999)", last_chunk=3) == ["C0", "C1", "C2", "C3", "C999"]
+    # A range past the context is still a citation, a wrong one.
+    assert cp.cited_chunks("(chunks C50-C60)", last_chunk=3) == ["C50", "C60"]
+    q = _q(band="factual_single_hop", answer_terms=["Fëdorovna"])
+    _, why = cp.cites_the_answer(_book_rec("Empress Márya Fëdorovna (chunks C0-C999)."), q)
+    assert why.startswith("cited=['C0', 'C1', 'C2', 'C3', 'C999'],")
+    ok, why = cp.cites_the_answer(_book_rec("Empress Márya Fëdorovna (chunks C50-C60)."), q)
+    assert ok is False and why.startswith("cited=['C50', 'C60'],")
+
+
 def test_context_chunks_splits_the_rendered_context_by_header() -> None:
     chunks = cp.context_chunks(BOOK_CONTEXT)
     assert list(chunks) == ["C0", "C1", "C2", "C3"]
@@ -1865,11 +1877,15 @@ def test_a_month_named_from_a_context_date_is_supported() -> None:
     assert not ok and "March" in why
 
 
-def test_the_benchmark_reference_names_the_current_scorer_version() -> None:
-    """The public reference's 'currently N' follows the constant (it said 8 under v10)."""
+def test_the_benchmark_reference_copies_no_scorer_version() -> None:
+    """Three scorers have versions of their own; the page once said 8 under v10."""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[5]
     doc = root / "packages/docs/docs/reference/extraction-benchmark.md"
-    line = f"- `scorer_version` — currently `{cp.CHAT_PROBE_SCORER_VERSION}`."
-    assert line in doc.read_text(encoding="utf-8").splitlines()
+    [line] = [
+        line
+        for line in doc.read_text(encoding="utf-8").splitlines()
+        if line.startswith("- `scorer_version`")
+    ]
+    assert not any(character.isdigit() for character in line)

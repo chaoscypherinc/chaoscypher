@@ -5,8 +5,8 @@
  * Workflow Builder Orchestration Hook
  *
  * Thin composition root that wires together the lower-level hooks
- * (persistence, undo/redo, canvas interactions, upstream fields,
- * tool schemas) and layers on keyboard shortcuts.
+ * (persistence, undo/redo, canvas interactions, properties panel,
+ * upstream fields, tool schemas) and layers on keyboard shortcuts.
  */
 
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
@@ -19,10 +19,11 @@ import {
   type EdgeChange,
   type Connection,
 } from '@xyflow/react';
-import { useToolSchemas } from './useToolSchemas';
+import { systemToolIdOf, useToolSchemas } from './useToolSchemas';
 import { useUndoRedo } from './useUndoRedo';
 import { useCanvasInteractions } from './useCanvasInteractions';
 import { useUpstreamFields, type UpstreamField } from './useUpstreamFields';
+import { usePropertyPanelState, type PropertyPanelState } from './usePropertyPanelState';
 import { useWorkflowPersistence } from './useWorkflowPersistence';
 import type {
   WorkflowStepNodeData,
@@ -58,10 +59,9 @@ interface UseWorkflowBuilderReturn {
   handlePaneClick: () => void;
 
   isPropertiesPanelOpen: boolean;
-  handleNodeUpdate: (nodeId: string, data: Partial<WorkflowStepNodeData>) => void;
+  propertyPanel: PropertyPanelState;
   deleteSelectedNode: () => void;
   deleteSelectedEdge: () => void;
-  handleSaveAsTemplate: (name: string, nodeData: WorkflowStepNodeData) => void;
   selectedToolSchema: Record<string, unknown> | null;
   selectedToolOutputSchema: FieldSchema[];
   upstreamFields: UpstreamField[];
@@ -82,6 +82,8 @@ interface UseWorkflowBuilderReturn {
   setIsTemplatesPanelOpen: (open: boolean) => void;
 
   isLoading: boolean;
+  loadError: unknown;
+  retryLoad: () => void;
   isSaving: boolean;
   error: string | null;
   setError: (error: string | null) => void;
@@ -142,6 +144,31 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
     persistence.markDirty,
   );
 
+  const {
+    selectedNode,
+    handleNodeClick: selectNode,
+    handleEdgeClick: selectEdge,
+    handlePaneClick: clearSelection,
+    onDrop: dropOnCanvas,
+  } = canvas;
+
+  // An undo can take the selected node away. An edit in its panel would then
+  // go nowhere while Save reports success, so the panel closes with it.
+  useEffect(() => {
+    if (selectedNode && !nodes.some((n) => n.id === selectedNode.id)) clearSelection();
+  }, [selectedNode, nodes, clearSelection]);
+
+  // -- Properties panel -----------------------------------------------------
+  const propertyPanel = usePropertyPanelState(
+    selectedNode,
+    canvas.handleNodeUpdate,
+    persistence.handleSaveAsTemplate,
+    persistence.markDirty,
+  );
+
+  /** Put what was typed in the panel on the canvas; the nodes with it. */
+  const applyPanelEdits = () => propertyPanel.handleApply() ?? nodes;
+
   // -- Tool schemas ---------------------------------------------------------
   const { getRawSchema, getOutputSchema } = useToolSchemas();
 
@@ -158,18 +185,16 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
     const node = canvas.selectedNode;
     if (!node) return null;
     if (node.type !== 'stepNode' && node.type !== 'multiPortStepNode') return null;
-    const data = node.data as WorkflowStepNodeData;
-    if (!data.toolId) return null;
-    return getRawSchema(data.toolId)?.input || null;
+    const toolId = systemToolIdOf(node.data as WorkflowStepNodeData);
+    return toolId ? getRawSchema(toolId)?.input || null : null;
   }, [canvas.selectedNode, getRawSchema]);
 
   const selectedToolOutputSchema = useMemo(() => {
     const node = canvas.selectedNode;
     if (!node) return [];
     if (node.type !== 'stepNode' && node.type !== 'multiPortStepNode') return [];
-    const data = node.data as WorkflowStepNodeData;
-    if (!data.toolId) return [];
-    return getOutputSchema(data.toolId);
+    const toolId = systemToolIdOf(node.data as WorkflowStepNodeData);
+    return toolId ? getOutputSchema(toolId) : [];
   }, [canvas.selectedNode, getOutputSchema]);
 
   // -- Template apply wrapper (binds pushUndoState) -------------------------
@@ -180,6 +205,13 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
     [persistence, pushUndoState],
   );
 
+  // -- Saves, with what is still only in the panel --------------------------
+  const handleSave = () => {
+    void persistence.handleSave(applyPanelEdits());
+  };
+  const handleSettingsSave = (settings: Partial<WorkflowMetadata>) =>
+    persistence.handleSettingsSave(settings, applyPanelEdits());
+
   // =========================================================================
   // Keyboard shortcuts
   // =========================================================================
@@ -187,9 +219,10 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
   // Keep the latest handlers/selection in a ref so the (mount-once) keydown
   // listener always reads current values without re-subscribing per render.
   const shortcutsRef = useRef({
+    applyPanelEdits,
     handleUndo,
     handleRedo,
-    handleSave: persistence.handleSave,
+    handleSave,
     selectedNode: canvas.selectedNode,
     selectedEdge: canvas.selectedEdge,
     deleteSelectedNode: canvas.deleteSelectedNode,
@@ -197,9 +230,10 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
   });
   useEffect(() => {
     shortcutsRef.current = {
+      applyPanelEdits,
       handleUndo,
       handleRedo,
-      handleSave: persistence.handleSave,
+      handleSave,
       selectedNode: canvas.selectedNode,
       selectedEdge: canvas.selectedEdge,
       deleteSelectedNode: canvas.deleteSelectedNode,
@@ -246,6 +280,37 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
   }, []);
 
   // =========================================================================
+  // Leaving the selected node keeps what was typed for it. The ref keeps these
+  // handlers stable, so typing and dragging do not re-render every node.
+  // =========================================================================
+
+  const handleNodeClick = useCallback(
+    (event: React.MouseEvent, node: Node) => {
+      const applied = shortcutsRef.current.applyPanelEdits();
+      selectNode(event, applied.find((n) => n.id === node.id) ?? node);
+    },
+    [selectNode],
+  );
+  const handleEdgeClick = useCallback(
+    (event: React.MouseEvent, edge: Edge) => {
+      shortcutsRef.current.applyPanelEdits();
+      selectEdge(event, edge);
+    },
+    [selectEdge],
+  );
+  const handlePaneClick = useCallback(() => {
+    shortcutsRef.current.applyPanelEdits();
+    clearSelection();
+  }, [clearSelection]);
+  const onDrop = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      shortcutsRef.current.applyPanelEdits();
+      dropOnCanvas(event);
+    },
+    [dropOnCanvas],
+  );
+
+  // =========================================================================
   // Return
   // =========================================================================
 
@@ -264,17 +329,16 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
     handleUndo,
     handleRedo,
 
-    selectedNode: canvas.selectedNode,
+    selectedNode,
     selectedEdge: canvas.selectedEdge,
-    handleNodeClick: canvas.handleNodeClick,
-    handleEdgeClick: canvas.handleEdgeClick,
-    handlePaneClick: canvas.handlePaneClick,
+    handleNodeClick,
+    handleEdgeClick,
+    handlePaneClick,
 
     isPropertiesPanelOpen: canvas.isPropertiesPanelOpen,
-    handleNodeUpdate: canvas.handleNodeUpdate,
+    propertyPanel,
     deleteSelectedNode: canvas.deleteSelectedNode,
     deleteSelectedEdge: canvas.deleteSelectedEdge,
-    handleSaveAsTemplate: persistence.handleSaveAsTemplate,
     selectedToolSchema,
     selectedToolOutputSchema,
     upstreamFields,
@@ -283,7 +347,7 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
     setIsPaletteOpen,
 
     isDragOver: canvas.isDragOver,
-    onDrop: canvas.onDrop,
+    onDrop,
     onDragOver: canvas.onDragOver,
     onDragLeave: canvas.onDragLeave,
 
@@ -295,6 +359,8 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
     setIsTemplatesPanelOpen: persistence.setIsTemplatesPanelOpen,
 
     isLoading: persistence.isLoading,
+    loadError: persistence.loadError,
+    retryLoad: persistence.retryLoad,
     isSaving: persistence.isSaving,
     error: persistence.error,
     setError: persistence.setError,
@@ -302,10 +368,10 @@ export function useWorkflowBuilder(): UseWorkflowBuilderReturn {
     setSuccessMessage: persistence.setSuccessMessage,
 
     handleBack: persistence.handleBack,
-    handleSave: persistence.handleSave,
+    handleSave,
     handleTestExecution: persistence.handleTestExecution,
     handleAutoLayout: persistence.handleAutoLayout,
-    handleSettingsSave: persistence.handleSettingsSave,
+    handleSettingsSave,
     handleApplyTemplate,
 
     confirmLeaveOpen: persistence.confirmLeaveOpen,

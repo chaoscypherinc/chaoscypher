@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import defer
 from sqlmodel import delete, select
 
 from chaoscypher_core.adapters.sqlite.mixin_base import SqliteMixinBase
@@ -28,19 +28,10 @@ class ToolsMixin(SqliteMixinBase, ToolStorageProtocol):
     def list_system_tools(
         self, category: str | None = None, is_active: bool | None = None
     ) -> list[dict[str, Any]]:
-        """List all system tools with optional filters."""
+        """List all system tools, without their input and output schemas."""
         self._ensure_connected()
         stmt = select(SystemTool).options(
-            load_only(
-                SystemTool.id,
-                SystemTool.category,
-                SystemTool.name,
-                SystemTool.description,
-                SystemTool.version,
-                SystemTool.is_active,
-                SystemTool.created_at,
-                SystemTool.updated_at,
-            )
+            defer(SystemTool.input_schema), defer(SystemTool.output_schema)
         )
 
         if category is not None:
@@ -90,27 +81,9 @@ class ToolsMixin(SqliteMixinBase, ToolStorageProtocol):
         system_tool_id: str | None = None,
         is_active: bool | None = None,
     ) -> list[dict[str, Any]]:
-        """List user tools for database with optional filters."""
+        """List user tools for database with optional filters, every column included."""
         self._ensure_connected()
-        stmt = (
-            select(UserTool)
-            .options(
-                load_only(
-                    UserTool.id,
-                    UserTool.database_name,
-                    UserTool.user_id,
-                    UserTool.name,
-                    UserTool.description,
-                    UserTool.system_tool_id,
-                    UserTool.tags,
-                    UserTool.is_active,
-                    UserTool.created_by,
-                    UserTool.created_at,
-                    UserTool.updated_at,
-                )
-            )
-            .where(UserTool.database_name == database_name)
-        )
+        stmt = select(UserTool).where(UserTool.database_name == database_name)
 
         if user_id is not None:
             stmt = stmt.where(UserTool.user_id == user_id)
@@ -213,18 +186,7 @@ class ToolsMixin(SqliteMixinBase, ToolStorageProtocol):
     def list_tool_statistics(self) -> list[dict[str, Any]]:
         """List all tool statistics."""
         self._ensure_connected()
-        stmt = select(ToolStatistics).options(
-            load_only(
-                ToolStatistics.tool_type,
-                ToolStatistics.tool_id,
-                ToolStatistics.total_calls,
-                ToolStatistics.successful_calls,
-                ToolStatistics.failed_calls,
-                ToolStatistics.avg_execution_ms,
-                ToolStatistics.last_called_at,
-                ToolStatistics.updated_at,
-            )
-        )
+        stmt = select(ToolStatistics)
         results = self.session.exec(stmt)
         return self._entities_to_dicts(results.all())
 

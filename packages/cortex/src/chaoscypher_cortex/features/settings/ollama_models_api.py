@@ -27,6 +27,7 @@ from chaoscypher_cortex.shared.api.responses import (
 logger = structlog.get_logger(__name__)
 
 from chaoscypher_core.app_config import Settings, get_settings
+from chaoscypher_core.utils.ollama_auth import ollama_auth
 from chaoscypher_cortex.features.settings.models import (
     OllamaModelPullRequest,
     OllamaModelRemoveRequest,
@@ -65,6 +66,7 @@ def get_ollama_models_service(
     return OllamaModelsService(
         instances=instance_dicts,
         timeout=settings.timeouts.ollama_http_request,
+        auth=ollama_auth(settings.llm),
     )
 
 

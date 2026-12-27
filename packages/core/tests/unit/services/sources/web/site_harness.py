@@ -41,13 +41,18 @@ BODY = "This page explains one part of the product in enough words to import. "
 
 @dataclass
 class _IndexingQueue:
-    """Records ``queue_import_indexing`` calls instead of enqueueing."""
+    """Records ``queue_import_indexing`` and ``queue_index_imported_nodes`` calls instead of enqueueing."""
 
     calls: list[dict[str, Any]] = field(default_factory=list)
+    node_calls: list[dict[str, Any]] = field(default_factory=list)
 
     async def queue_import_indexing(self, **kwargs: Any) -> dict[str, str]:
         self.calls.append(kwargs)
         return {"task_id": f"task-{len(self.calls)}", "status": "queued"}
+
+    async def queue_index_imported_nodes(self, node_ids: list[str], **kwargs: Any) -> str:
+        self.node_calls.append({"node_ids": node_ids, **kwargs})
+        return f"nodes-{len(self.node_calls)}"
 
 
 @dataclass

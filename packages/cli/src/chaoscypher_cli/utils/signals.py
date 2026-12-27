@@ -10,6 +10,10 @@ or SIGINT cancels the task that entered it, once: the cancellation runs every ``
 (the memory linker's close gives each claim back), a second signal during that cleanup is
 ignored, and the block ends quietly, telling the caller through :attr:`Termination.signal`.
 
+After a stop the signals stay ignored when the block ends, because the caller exits next
+with :attr:`Termination.exit_code`: putting their default back would let a further SIGTERM
+in that gap kill the process (-15) before it exits with its code (issue #953).
+
 Example:
     async with cancelled_by_signal() as stop:
         await serve()
@@ -78,8 +82,29 @@ async def cancelled_by_signal() -> AsyncIterator[Termination]:
         if stop.signal is None:
             raise
     finally:
-        for signum in installed:
-            loop.remove_signal_handler(signum)
+        _take_handlers_off(loop, installed, stopped=stop.signal is not None)
         if cancelled and task is not None and task.cancelling():
             # ours, whether it was delivered or is still pending after the block finished
             task.uncancel()
+
+
+def _take_handlers_off(
+    loop: asyncio.AbstractEventLoop, installed: list[int], *, stopped: bool
+) -> None:
+    """Remove the block's handlers; after a stop, leave those signals ignored instead.
+
+    Removing a handler puts the signal's default back (SIGTERM's ends the process at once).
+    With no stop that is right: the command carries on as before. After a stop the process
+    is about to exit with its code, so the signals are ignored from here on, and are held
+    (blocked) while the handlers change so none can land in between on the default action.
+    """
+    held = set(installed) if stopped and hasattr(signal, "pthread_sigmask") else set()
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, held) if held else None
+    try:
+        for signum in installed:
+            loop.remove_signal_handler(signum)
+            if stopped:
+                signal.signal(signum, signal.SIG_IGN)
+    finally:
+        if previous_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)

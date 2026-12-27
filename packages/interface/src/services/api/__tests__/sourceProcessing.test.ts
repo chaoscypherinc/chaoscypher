@@ -22,8 +22,7 @@ vi.mock('../../../utils/logger', () => ({
 }));
 
 import { apiClient } from '../client';
-import { logger } from '../../../utils/logger';
-import { sourceProcessingApi } from '../sourceProcessing';
+import { buildUrlImportOptions, sourceProcessingApi } from '../sourceProcessing';
 import type {
   SourceChunk,
   SourceChunkListResponse,
@@ -283,42 +282,26 @@ describe('sourceProcessingApi.listDomains', () => {
 describe('sourceProcessingApi.importUrl', () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it('posts to /sources/url with defaults and returns the queued fetch', async () => {
+  const CHOICES = {
+    extractEntities: false,
+    analysisDepth: 'quick' as const,
+    enableNormalization: true,
+    enableVision: false,
+    packs: ['science', 'legal'],
+    filteringMode: 'strict',
+    contentFiltering: false,
+    skipDuplicates: true,
+  };
+
+  it('posts every choice to /sources/url and returns the queued fetch', async () => {
     // The route answers 202 with the queued task, not a source: the worker
     // creates the source when it fetches the page.
     const queued = { task_id: 'task-1', url: 'https://example.com', status: 'queued' };
     mockPost.mockResolvedValue(makeResponse(queued));
 
-    const result = await sourceProcessingApi.importUrl('https://example.com');
-
-    expect(mockPost).toHaveBeenCalledWith('/sources/url', {
-      url: 'https://example.com',
-      extract_entities: true,
-      analysis_depth: 'full',
-      enable_normalization: false,
-      packs: null,
-      filtering_mode: null,
-      content_filtering: true,
-      skip_duplicates: false,
-      enable_vision: true,
-      auto_confirm: false,
-    });
-    expect(result).toEqual(queued);
-  });
-
-  it('uses provided packs and filteringMode when given', async () => {
-    const source = { id: 'src-2', status: 'pending' };
-    mockPost.mockResolvedValue(makeResponse(source));
-
-    await sourceProcessingApi.importUrl(
+    const result = await sourceProcessingApi.importUrl(
       'https://example.com',
-      false,
-      'quick',
-      true,
-      ['science', 'legal'],
-      'strict',
-      false,
-      true,
+      buildUrlImportOptions(CHOICES),
     );
 
     expect(mockPost).toHaveBeenCalledWith('/sources/url', {
@@ -330,22 +313,17 @@ describe('sourceProcessingApi.importUrl', () => {
       filtering_mode: 'strict',
       content_filtering: false,
       skip_duplicates: true,
-      enable_vision: true,
+      enable_vision: false,
       auto_confirm: false,
     });
+    expect(result).toEqual(queued);
   });
 
-  it('sends null packs (detection) and null filteringMode when absent; [] is the floor alone', async () => {
-    const source = { id: 'src-3', status: 'pending' };
-    mockPost.mockResolvedValue(makeResponse(source));
-
-    await sourceProcessingApi.importUrl('https://example.com', true, 'full', false, undefined, '');
-    const callArg = mockPost.mock.calls[0][1] as Record<string, unknown>;
-    expect(callArg.packs).toBeNull();
-    expect(callArg.filtering_mode).toBeNull();
-
-    await sourceProcessingApi.importUrl('https://example.com', true, 'full', false, [], '');
-    expect((mockPost.mock.calls[1][1] as Record<string, unknown>).packs).toEqual([]);
+  it('sends null packs (detection) and null filteringMode when absent; [] is the floor alone', () => {
+    const detected = buildUrlImportOptions({ ...CHOICES, packs: null, filteringMode: '' });
+    expect(detected.packs).toBeNull();
+    expect(detected.filtering_mode).toBeNull();
+    expect(buildUrlImportOptions({ ...CHOICES, packs: [] }).packs).toEqual([]);
   });
 });
 
@@ -503,26 +481,6 @@ describe('sourceProcessingApi.cancelProcessing', () => {
 });
 
 // ============================================================================
-// getExtraction
-// ============================================================================
-
-describe('sourceProcessingApi.getExtraction', () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it('calls GET /sources/{id}/extraction and returns response.data', async () => {
-    const status = {
-      timing: { estimated_remaining_seconds: 30, elapsed_seconds: 10, avg_chunk_time_seconds: 2 },
-    };
-    mockGet.mockResolvedValue(makeResponse(status));
-
-    const result = await sourceProcessingApi.getExtraction('src-1');
-
-    expect(mockGet).toHaveBeenCalledWith('/sources/src-1/extraction');
-    expect(result).toEqual(status);
-  });
-});
-
-// ============================================================================
 // getEntities
 // ============================================================================
 
@@ -619,7 +577,7 @@ describe('sourceProcessingApi.listUnified', () => {
 
     mockGet.mockResolvedValue(makeResponse(paginatedResponse));
 
-    const result = await sourceProcessingApi.listUnified();
+    const { sources: result } = await sourceProcessingApi.listUnified();
 
     expect(mockGet).toHaveBeenCalledWith('/sources', {
       params: {
@@ -641,7 +599,7 @@ describe('sourceProcessingApi.listUnified', () => {
 
     mockGet.mockResolvedValue(makeResponse(paginatedResponse));
 
-    const result = await sourceProcessingApi.listUnified();
+    const { sources: result } = await sourceProcessingApi.listUnified();
 
     expect(result[0].stage).toBe('active');
   });
@@ -655,7 +613,7 @@ describe('sourceProcessingApi.listUnified', () => {
 
     mockGet.mockResolvedValue(makeResponse(paginatedResponse));
 
-    const result = await sourceProcessingApi.listUnified();
+    const { sources: result } = await sourceProcessingApi.listUnified();
 
     expect(result[0].stage).toBe('processing');
   });
@@ -669,7 +627,7 @@ describe('sourceProcessingApi.listUnified', () => {
 
     mockGet.mockResolvedValue(makeResponse(paginatedResponse));
 
-    const result = await sourceProcessingApi.listUnified();
+    const { sources: result } = await sourceProcessingApi.listUnified();
 
     expect(result[0].stage).toBe('queued');
   });
@@ -684,7 +642,7 @@ describe('sourceProcessingApi.listUnified', () => {
 
     mockGet.mockResolvedValue(makeResponse(paginatedResponse));
 
-    const result = await sourceProcessingApi.listUnified({ stage: 'active' });
+    const { sources: result } = await sourceProcessingApi.listUnified({ stage: 'active' });
 
     expect(result).toHaveLength(1);
     expect(result[0].id).toBe('src-c');
@@ -700,7 +658,7 @@ describe('sourceProcessingApi.listUnified', () => {
 
     mockGet.mockResolvedValue(makeResponse(paginatedResponse));
 
-    const result = await sourceProcessingApi.listUnified({ stage: 'all' });
+    const { sources: result } = await sourceProcessingApi.listUnified({ stage: 'all' });
 
     expect(result).toHaveLength(2);
   });
@@ -744,14 +702,28 @@ describe('sourceProcessingApi.listUnified', () => {
     });
   });
 
-  it('returns empty array and calls logger.error when the request throws', async () => {
+  it('lets a failed request throw, so the page can say so', async () => {
     const err = new Error('Network failure');
     mockGet.mockRejectedValue(err);
 
-    const result = await sourceProcessingApi.listUnified();
+    await expect(sourceProcessingApi.listUnified()).rejects.toBe(err);
+  });
 
-    expect(result).toEqual([]);
-    expect(logger.error).toHaveBeenCalledWith('Failed to fetch sources:', err);
+  it('says how many sources there are past the ones it brought', async () => {
+    const committed = makeSourceSummary({ id: 'src-c', status: 'committed' });
+    const indexing = makeSourceSummary({ id: 'src-i', status: 'indexing' });
+    mockGet.mockResolvedValue(
+      makeResponse({ data: [committed, indexing], pagination: { total: 512 } }),
+    );
+
+    const list = await sourceProcessingApi.listUnified({ stage: 'active', page_size: 2 });
+
+    // The stage filter runs on the two that came, not on the 512.
+    expect(list.sources).toHaveLength(1);
+    expect(list).toMatchObject({ loaded: 2, total: 512 });
+    expect(mockGet).toHaveBeenCalledWith('/sources', {
+      params: expect.objectContaining({ page_size: 2 }),
+    });
   });
 
   it('populates active fields for committed source (isActive branch)', async () => {
@@ -764,7 +736,7 @@ describe('sourceProcessingApi.listUnified', () => {
     } as unknown as SourceSummary);
     mockGet.mockResolvedValue(makeResponse({ data: [committed], total: 1 }));
 
-    const [unified] = await sourceProcessingApi.listUnified();
+    const [unified] = (await sourceProcessingApi.listUnified()).sources;
 
     expect(unified.active).toBeDefined();
     expect(unified.ingestion).toBeUndefined();
@@ -774,7 +746,7 @@ describe('sourceProcessingApi.listUnified', () => {
     const indexing = makeSourceSummary({ id: 'src-i', status: 'indexing' });
     mockGet.mockResolvedValue(makeResponse({ data: [indexing], total: 1 }));
 
-    const [unified] = await sourceProcessingApi.listUnified();
+    const [unified] = (await sourceProcessingApi.listUnified()).sources;
 
     expect(unified.ingestion).toBeDefined();
     expect(unified.active).toBeUndefined();
@@ -852,24 +824,6 @@ describe('sourceProcessingApi.triggerExtraction', () => {
       filtering_mode: 'strict',
       content_filtering: false,
     });
-  });
-});
-
-// ============================================================================
-// getLlmStats
-// ============================================================================
-
-describe('sourceProcessingApi.getLlmStats', () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it('calls GET /llm/stats and returns response.data', async () => {
-    const stats = { data: { queue_depth: 5 } };
-    mockGet.mockResolvedValue(makeResponse(stats));
-
-    const result = await sourceProcessingApi.getLlmStats();
-
-    expect(mockGet).toHaveBeenCalledWith('/llm/stats');
-    expect(result).toEqual(stats);
   });
 });
 
@@ -1056,14 +1010,14 @@ describe('mapSourceToUnified — awaiting_confirmation', () => {
               { domain: 'science', score: 4.2 },
               { domain: 'general', score: 1.1 },
             ],
-            proposed_extraction_options: { analysis_depth: 'full', filtering_mode: 'balanced' },
+            proposed_extraction_options: { packs: ['science'], reason: 'one_pack_above_floor' },
           },
         ],
         pagination: { total: 1, page: 1, page_size: 50, total_pages: 1, has_next: false, has_prev: false },
       }),
     );
 
-    const sources = await sourceProcessingApi.listUnified();
+    const { sources } = await sourceProcessingApi.listUnified();
 
     expect(sources).toHaveLength(1);
     const s = sources[0];
@@ -1075,7 +1029,7 @@ describe('mapSourceToUnified — awaiting_confirmation', () => {
     expect(s.extraction_confirmed_at).toBeNull();
     expect(s.detection_confidence).toBe(0.82);
     expect(s.detection_ranking?.[0]).toEqual({ domain: 'science', score: 4.2 });
-    expect(s.proposed_extraction_options?.filtering_mode).toBe('balanced');
+    expect(s.proposed_extraction_options?.packs).toEqual(['science']);
   });
 
   it('flags low_confidence when ranking is empty / fallback', async () => {
@@ -1100,7 +1054,7 @@ describe('mapSourceToUnified — awaiting_confirmation', () => {
       }),
     );
 
-    const [s] = await sourceProcessingApi.listUnified();
+    const [s] = (await sourceProcessingApi.listUnified()).sources;
     expect(s.detection_low_confidence).toBe(true);
     expect(s.detection_ranking).toEqual([]);
   });

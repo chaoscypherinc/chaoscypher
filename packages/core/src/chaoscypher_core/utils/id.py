@@ -47,3 +47,15 @@ def generate_hex_id() -> str:
         str: 32 lowercase hex characters.
     """
     return uuid.uuid4().hex
+
+
+def generate_tool_call_id() -> str:
+    """Make the id of a chat tool call whose model server sent none.
+
+    ``call_`` and 32 hex characters: OpenAI refuses an id over 40 characters when
+    the call is sent back to it, so :func:`generate_id` with a prefix is too long.
+
+    Returns:
+        str: 37 characters of letters, digits and one underscore.
+    """
+    return f"call_{generate_hex_id()}"

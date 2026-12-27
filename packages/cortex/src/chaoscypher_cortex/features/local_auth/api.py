@@ -32,7 +32,7 @@ from chaoscypher_core.services.local_auth import (
 from chaoscypher_cortex.features.local_auth.bearer_throttle import (
     BEARER_BLOCK_SECONDS,
     BEARER_FAILURE_LIMIT,
-    BearerFailureThrottle,
+    FailureThrottle,
 )
 from chaoscypher_cortex.features.local_auth.models import (
     ApiKeyCreateRequest,
@@ -51,13 +51,17 @@ from chaoscypher_cortex.shared.api.responses import (
     CONFLICT_RESPONSE,
     NOT_FOUND_RESPONSE,
 )
+from chaoscypher_cortex.shared.auth.dependencies import encode_auth_user
 from chaoscypher_cortex.shared.utils.client_ip import client_ip
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from starlette.types import Scope
+
     from chaoscypher_cortex.features.local_auth.service import LocalAuthService
+    from chaoscypher_cortex.features.local_auth.setup_gate import SetupGate
 
 
 logger = structlog.get_logger(__name__)
@@ -70,6 +74,7 @@ def build_router(  # noqa: C901, PLR0915
     *,
     cookie_name: str,
     cookie_secure_provider: Callable[[], bool],
+    setup_gate: SetupGate,
 ) -> APIRouter:
     """Return the configured APIRouter for the local-auth feature.
 
@@ -84,7 +89,9 @@ def build_router(  # noqa: C901, PLR0915
             ``Secure`` (HTTPS-only). Called on every cookie write so that
             enabling TLS at runtime takes effect without an app rebuild
             (mirrors the ``settings_provider`` pattern used by
-            ``HostHeaderCheckMiddleware``).
+            ``NetworkAccessMiddleware``).
+        setup_gate: Decides who may create the account and saves the answer
+            about network access that comes with it.
 
     Returns:
         An ``APIRouter`` mounted at ``/api/v1/auth`` with all auth routes.
@@ -92,7 +99,9 @@ def build_router(  # noqa: C901, PLR0915
     router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
     # Per-router (so per-app) so tests and multi-mount setups stay isolated.
-    bearer_throttle = BearerFailureThrottle()
+    bearer_throttle = FailureThrottle()
+    # The gate lets one setup through at a time; waiting here keeps the threads free.
+    setup_lock = asyncio.Lock()
 
     def _set_cookie(response: Response, value: str) -> None:
         """Set the signed session cookie on the outgoing response."""
@@ -208,7 +217,36 @@ def build_router(  # noqa: C901, PLR0915
     async def get_status(request: Request) -> AuthStatusResponse:
         """Return setup/auth state for the current caller."""
         cookie = request.cookies.get(cookie_name)
-        return await asyncio.to_thread(service.status, session_cookie=cookie)
+        answer = await asyncio.to_thread(service.status, session_cookie=cookie)
+        if answer.setup_needed and setup_gate.code_needed(request.scope):
+            answer.setup_code_needed = True
+            # Also after a forgotten password: the credentials went while the server ran.
+            await asyncio.to_thread(setup_gate.show_code_once)
+        return answer
+
+    def _create_account(scope: Scope, req: SetupRequest) -> str:
+        """Save the answer and make the account, with no other setup in between.
+
+        Returns:
+            The session cookie of the new account.
+        """
+        given = req.setup_code.get_secret_value() if req.setup_code else None
+        with setup_gate.alone():
+            if service.has_account():
+                raise HTTPException(status_code=409, detail="already initialized")
+            setup_gate.check_code(scope, given)
+            setup_gate.check_answer(scope, req.network_access, accepted=req.accept_losing_access)
+            # The answer first: an account must never exist without it.
+            before = setup_gate.save_answer(scope, req.network_access)
+            try:
+                cookie = service.setup(req.username, req.password.get_secret_value())
+            except Exception as exc:
+                setup_gate.take_answer_back(before)
+                if isinstance(exc, CredentialsAlreadyInitialized):
+                    raise HTTPException(status_code=409, detail="already initialized") from exc
+                raise
+            setup_gate.forget_code()
+        return cookie
 
     @router.post(
         "/setup",
@@ -216,17 +254,19 @@ def build_router(  # noqa: C901, PLR0915
         status_code=status.HTTP_201_CREATED,
         responses={
             **COMMON_ERROR_RESPONSES,
+            **AUTH_ERROR_RESPONSES,
             **CONFLICT_RESPONSE,
         },
     )
-    async def setup(req: SetupRequest, response: Response) -> UserResponse:
-        """First-run admin bootstrap. Returns 409 if already initialized."""
-        try:
-            cookie = await asyncio.to_thread(
-                service.setup, req.username, req.password.get_secret_value()
-            )
-        except CredentialsAlreadyInitialized as exc:
-            raise HTTPException(status_code=409, detail="already initialized") from exc
+    async def setup(req: SetupRequest, request: Request, response: Response) -> UserResponse:
+        """First-run admin bootstrap, with the answer who may reach the installation.
+
+        403 without the setup code where one is needed, 429 after too many wrong ones; 409
+        if already initialized, if an environment variable wins over the answer, or if the
+        caller would lock itself out and has not said that this is meant.
+        """
+        async with setup_lock:
+            cookie = await asyncio.to_thread(_create_account, request.scope, req)
         _set_cookie(response, cookie)
         return UserResponse(username=req.username)
 
@@ -259,9 +299,19 @@ def build_router(  # noqa: C901, PLR0915
             **COMMON_ERROR_RESPONSES,
         },
     )
-    async def logout(response: Response) -> None:
-        """Clear the session cookie and invalidate every outstanding session."""
-        await asyncio.to_thread(service.logout)
+    async def logout(
+        request: Request,
+        response: Response,
+        bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    ) -> None:
+        """Clear the caller's session cookie; a signed-in caller also ends every session.
+
+        The route is public, so that a browser with an old cookie can drop it.
+        Ending the sessions is not: anyone on the network could otherwise keep
+        the person signed out.
+        """
+        if await _resolve_username(request, bearer) is not None:
+            await asyncio.to_thread(service.logout)
         _clear_cookie(response)
 
     @router.get(
@@ -280,7 +330,7 @@ def build_router(  # noqa: C901, PLR0915
         username = await _resolve_username(request, bearer)
         if username is None:
             raise HTTPException(status_code=401, detail="not authenticated")
-        response.headers["X-Auth-User"] = username
+        response.headers["X-Auth-User"] = encode_auth_user(username)
         response.status_code = 200
         return response
 

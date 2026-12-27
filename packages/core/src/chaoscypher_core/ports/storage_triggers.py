@@ -56,6 +56,16 @@ class TriggerStorageProtocol(Protocol):
         """Get recent executions for a trigger."""
         ...
 
+    def record_trigger_execution(
+        self, execution: dict[str, Any], *, workflow_id: str, keep: int
+    ) -> None:
+        """Add a run to a trigger's history and drop all but its newest ``keep``.
+
+        A run with no workflow execution yet (refused before it started, or a
+        workflow with no steps) gets one, ended, with the same outcome.
+        """
+        ...
+
     # ------------------------------------------------------------------
     # Bulk / reset operations (PR2a Task 10).
     # Consumed by the reset services moving into core in PR2b.

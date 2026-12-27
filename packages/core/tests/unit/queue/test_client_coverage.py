@@ -19,7 +19,7 @@ Covered surfaces:
 - ``_persist_cancellation_to_db`` — no-op without db, exception swallowed.
 - ``retry_task`` — ValueError when not failed, re-enqueue with retried_from.
 - ``task_exists_for_source`` — match + scan-exception re-raise.
-- ``in_flight_chunk_task_ids`` — populated set + empty-on-error.
+- ``in_flight_chunk_task_ids`` — populated set + re-raise on error.
 - ``in_flight_vision_page_ids`` — populated set + filtering + empty-on-error.
 - Heartbeat primitives — QueueUnavailableError when client None.
 - ``complete_task_atomic`` — lazy script_load → evalsha + SHA caching.
@@ -41,6 +41,7 @@ import pytest
 from chaoscypher_core.constants import OP_CHAT_BACKGROUND, QUEUE_LLM, QUEUE_OPERATIONS
 from chaoscypher_core.exceptions import QueueFullError
 from chaoscypher_core.queue.client import QueueClient, QueueUnavailableError
+from chaoscypher_core.testing.queue_fakes import serve_pipeline_hgetall
 
 
 # ---------------------------------------------------------------------------
@@ -73,13 +74,16 @@ def _bare_client() -> QueueClient:
     """Construct a QueueClient via __new__ with the manual attribute set."""
     client = QueueClient.__new__(QueueClient)
     client.client = None
+    client._reconnect_wanted = False
+    client._connect_error = None
+    client._reconnect_task = None
     client._connected = True
     client._enabled = True
     client._max_pending_queue_depth = 10000
     client._operations_result_ttl = 7200
     client._llm_result_ttl = 3600
     client._failed_result_ttl = 14 * 86_400
-    client._cancel_ttl = 300
+    client._worker_timeouts = {}
     client._atomic_complete_sha = None
     client._guarded_status_write_sha = None
     client._guarded_delete_sha = None
@@ -121,6 +125,7 @@ def _make_queue_client() -> tuple[QueueClient, MagicMock, list[dict[str, Any]]]:
     # ignores the return value entirely.
     valkey.evalsha = AsyncMock(return_value=b"__ok__")
 
+    serve_pipeline_hgetall(valkey)
     client.client = valkey
     return client, valkey, recorded
 
@@ -157,10 +162,12 @@ def _make_settings(*, enabled: bool = True) -> MagicMock:
     settings.queue.queue_password = None
     settings.queue.queue_ssl = False
     settings.queue.max_pending_queue_depth = 5000
+    settings.queue.task_scan_batch_size = 250
     settings.timeouts.operations_result_ttl = 1111
     settings.timeouts.llm_result_ttl = 2222
     settings.timeouts.failed_result_ttl = 3333
     settings.timeouts.llm_worker_default = 600
+    settings.timeouts.operations_worker_default = 900
     return settings
 
 
@@ -183,14 +190,15 @@ async def test_connect_disabled_via_settings_returns_false() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["ConnectionError", "TimeoutError"])
 async def test_connect_ping_failure_returns_false_and_nulls_client(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: str
 ) -> None:
-    """A connection error on ping leaves client=None and returns False."""
-    from valkey.exceptions import ConnectionError as ValkeyConnectionError
+    """A refused or silent Valkey leaves client=None and returns False."""
+    import valkey.exceptions
 
     fake_conn = MagicMock()
-    fake_conn.ping = AsyncMock(side_effect=ValkeyConnectionError("refused"))
+    fake_conn.ping = AsyncMock(side_effect=getattr(valkey.exceptions, error)("gone"))
 
     monkeypatch.setattr(
         "chaoscypher_core.queue.client.Valkey",
@@ -202,6 +210,14 @@ async def test_connect_ping_failure_returns_false_and_nulls_client(
 
     assert result is False
     assert client.client is None
+
+
+def test_the_default_address_is_this_computer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bare service name went to the network's name server when nobody set QUEUE_HOST."""
+    from chaoscypher_core.app_config import Settings
+
+    monkeypatch.delenv("QUEUE_HOST", raising=False)
+    assert Settings().queue.queue_host == "127.0.0.1"
 
 
 @pytest.mark.asyncio
@@ -228,8 +244,9 @@ async def test_connect_success_stores_settings(monkeypatch: pytest.MonkeyPatch) 
     assert client._operations_result_ttl == 1111
     assert client._llm_result_ttl == 2222
     assert client._failed_result_ttl == 3333
-    assert client._cancel_ttl == 600 + 300
+    assert client._worker_timeouts[QUEUE_LLM] == 600
     assert client._max_pending_queue_depth == 5000
+    assert client._task_scan_batch_size == 250
 
 
 # ---------------------------------------------------------------------------
@@ -846,8 +863,8 @@ async def test_in_flight_chunk_task_ids_collects_set() -> None:
 
 
 @pytest.mark.asyncio
-async def test_in_flight_chunk_task_ids_empty_on_error() -> None:
-    """Any scan exception yields an empty set (treated as 'no information')."""
+async def test_in_flight_chunk_task_ids_reraises_on_error() -> None:
+    """A failed scan is 'unknown', not 'nothing in flight'."""
     client, valkey, _ = _make_queue_client()
 
     def _boom_factory(*_a: Any, **_k: Any) -> Any:
@@ -859,16 +876,8 @@ async def test_in_flight_chunk_task_ids_empty_on_error() -> None:
 
     valkey.scan_iter = _boom_factory
 
-    ids = await client.in_flight_chunk_task_ids(source_id="s1", database_name="default")
-    assert ids == set()
-
-
-@pytest.mark.asyncio
-async def test_in_flight_chunk_task_ids_no_client_empty() -> None:
-    """No client → empty set."""
-    client = _bare_client()
-    ids = await client.in_flight_chunk_task_ids(source_id="s1", database_name="d")
-    assert ids == set()
+    with pytest.raises(RuntimeError, match="scan down"):
+        await client.in_flight_chunk_task_ids(source_id="s1", database_name="default")
 
 
 # ---------------------------------------------------------------------------
@@ -961,9 +970,7 @@ async def test_in_flight_vision_page_ids_ignores_other_ops_sources_and_databases
 async def test_in_flight_vision_page_ids_reraises_on_error() -> None:
     """A scan exception RE-RAISES (2026-08-15 review) instead of swallowing to an empty set.
 
-    Deliberate divergence from ``in_flight_chunk_task_ids`` (see
-    ``test_in_flight_chunk_task_ids_empty_on_error`` above, unchanged): a
-    vision page pays a billable LLM call before its CAS can reject a
+    A vision page pays a billable LLM call before its CAS can reject a
     duplicate, so this method's caller (``SourceRecovery.
     _classify_vision_pending``) needs the exception to actually reach its
     except-suppress-the-whole-dispatch handler. Swallowing here (the old
@@ -1107,7 +1114,7 @@ def test_decode_record_handles_bytes_keys() -> None:
         b"payload_version": b"1",
         b"started_at": b"2026-01-01T00:00:01Z",
         b"completed_at": b"2026-01-01T00:00:02Z",
-        b"error": b"some traceback",
+        b"error": b"model refused api_key=abcdef123456",
         b"error_type": b"permanent",
     }
     decoded = client._decode_record(record)
@@ -1116,8 +1123,8 @@ def test_decode_record_handles_bytes_keys() -> None:
     assert decoded["attempts"] == 2
     assert decoded["started_at"] == "2026-01-01T00:00:01Z"
     assert decoded["completed_at"] == "2026-01-01T00:00:02Z"
-    # error is masked to a generic string, never the raw traceback.
-    assert decoded["error"] == "Task failed"
+    # The reason is shown; a secret in it is not.
+    assert decoded["error"] == "model refused api_key=***"
     assert decoded["error_type"] == "permanent"
 
 

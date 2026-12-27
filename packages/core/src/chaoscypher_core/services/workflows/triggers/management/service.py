@@ -276,8 +276,11 @@ class TriggerService:
                 "workflow_inputs",
                 "enabled",
                 "priority",
+                "switched_off_by_update",
             ]
         }
+        if update_dict.get("enabled"):
+            update_dict["switched_off_by_update"] = False
         update_dict["updated_at"] = datetime.now(UTC)
 
         self.storage.update_trigger(trigger_id, update_dict)
@@ -322,6 +325,40 @@ class TriggerService:
         """
         return self.update_trigger(trigger_id, {"enabled": enabled})
 
+    def record_execution(
+        self,
+        trigger: TriggerDict,
+        *,
+        event_data: dict[str, Any],
+        workflow_execution_id: str,
+        error: str | None,
+        keep: int,
+    ) -> None:
+        """Add a run to a trigger's history, which keeps the newest ``keep``.
+
+        Args:
+            trigger: The trigger that fired.
+            event_data: The event it fired on.
+            workflow_execution_id: The run. One refused before it was recorded
+                is recorded here, so the workflow's own history shows it too.
+            error: Why it failed, or None when it succeeded.
+            keep: How many runs of this trigger to keep.
+
+        """
+        self.storage.record_trigger_execution(
+            {
+                "id": generate_id(),
+                "trigger_id": trigger["id"],
+                "workflow_execution_id": workflow_execution_id,
+                "event_data": event_data,
+                "status": "failed" if error else "success",
+                "error_message": error,
+                "executed_at": datetime.now(UTC),
+            },
+            workflow_id=trigger["workflow_id"],
+            keep=keep,
+        )
+
     def get_trigger_stats(self, trigger_id: str, *, history_limit: int = 1000) -> dict[str, Any]:
         """Compute aggregate statistics for a trigger from its execution history.
 
@@ -332,18 +369,23 @@ class TriggerService:
         Returns:
             Dict with ``total_executions``, ``successful_executions``,
             ``failed_executions``, ``success_rate`` (0.0-1.0), and
-            ``average_duration_ms`` (placeholder 0; per-execution duration is
-            not yet persisted on the trigger_executions row).
+            ``average_duration_ms`` of the runs that succeeded. The history
+            holds a trigger's newest runs only (``record_execution``).
         """
         executions = self.storage.get_executions(trigger_id, limit=history_limit)
         total = len(executions)
         successful = sum(1 for e in executions if e.get("status") == "success")
         failed = total - successful
+        durations = [
+            e["duration_ms"]
+            for e in executions
+            if e.get("status") == "success" and e.get("duration_ms") is not None
+        ]
         success_rate = (successful / total) if total else 0.0
         return {
             "total_executions": total,
             "successful_executions": successful,
             "failed_executions": failed,
             "success_rate": success_rate,
-            "average_duration_ms": 0,
+            "average_duration_ms": round(sum(durations) / len(durations)) if durations else 0,
         }

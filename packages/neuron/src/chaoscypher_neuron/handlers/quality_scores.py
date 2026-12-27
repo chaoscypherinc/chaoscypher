@@ -20,6 +20,7 @@ from chaoscypher_neuron.config import get_neuron_settings
 if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite import SqliteAdapter
     from chaoscypher_core.app_config import Settings
+    from chaoscypher_core.settings import EngineSettings
 
 logger = get_logger(__name__)
 
@@ -30,6 +31,7 @@ def register_quality_score_handler(
     storage_adapter: SqliteAdapter,
     current_database: str,
     settings: Settings,
+    engine_settings: EngineSettings,
 ) -> None:
     """Register quality score recalculation handler.
 
@@ -37,6 +39,7 @@ def register_quality_score_handler(
         storage_adapter: SqliteAdapter for database operations.
         current_database: Current database name.
         settings: Application settings (drives the batch yield cadence).
+        engine_settings: Engine settings: they name the folder of the user's own packs.
 
     """
     batch_size = settings.batching.quality_score_batch_size
@@ -98,8 +101,11 @@ def register_quality_score_handler(
             """Run one source's reads, scoring and write off the event loop.
 
             Returns ``("not_found", None)`` when the source is missing,
-            ``("skipped", None)`` when it has no entities, and
-            ``("ok", cached_scores)`` after a successful update.
+            ``("skipped", None)`` when it has no entities because its
+            extraction is not done, and ``("ok", cached_scores)`` after a
+            successful update. A finished extraction that found nothing is
+            scored (zeros, as the finalizer scores it): skipped, it stayed
+            outdated and was queued again at every start.
             """
             source = storage_adapter.get_source_extraction_metadata(source_id, database_name)
             if not source:
@@ -110,7 +116,7 @@ def register_quality_score_handler(
             entities = storage_adapter.list_source_entities(source_id, database_name)
             relationships = storage_adapter.list_source_relationships(source_id, database_name)
 
-            if not entities:
+            if not entities and not source.get("extraction_complete"):
                 return ("skipped", None)
 
             domain = source.get("extraction_domain")
@@ -118,7 +124,9 @@ def register_quality_score_handler(
                 quality_config_of,
             )
 
-            quality_config = quality_config_of(domain, database_name=database_name)
+            quality_config = quality_config_of(
+                domain, settings=engine_settings, database_name=database_name
+            )
 
             # Canonical chunk-mention map (handles the table rows'
             # ``source_chunk_indices`` key as well as the legacy aliases).

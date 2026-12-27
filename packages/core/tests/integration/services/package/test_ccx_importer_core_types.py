@@ -234,7 +234,7 @@ async def test_an_old_shape_bundle_imports_onto_the_core_types(
     assert after["edges"] == before["edges"]
 
     # The core templates carry the floor's visuals (the commit's builder).
-    floor = DomainStack.resolve(get_domain_registry(), []).get_templates()["node_templates"]
+    floor = DomainStack.resolve(get_domain_registry(None), []).get_templates()["node_templates"]
     floor_person = next(t for t in floor if t["name"] == "Person")
     assert integration_adapter.session is not None
     person = integration_adapter.session.exec(

@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from unittest.mock import MagicMock
 
 import pytest
+
+from chaoscypher_core.testing.waiting import SlowSyncCall, until
 
 
 @pytest.mark.asyncio
@@ -18,32 +19,21 @@ async def test_orphan_cleanup_does_not_block_event_loop() -> None:
     from chaoscypher_neuron.worker import _orphan_task_cleanup_loop
 
     adapter = MagicMock()
-
-    def slow_cleanup(older_than_seconds: int) -> int:
-        time.sleep(0.5)  # simulate a slow DELETE
-        return 0
-
+    slow_cleanup = SlowSyncCall(returns=0)  # a slow DELETE
     adapter.cleanup_orphaned_chunk_tasks.side_effect = slow_cleanup
-
-    tick_count = 0
-
-    async def ticker() -> None:
-        nonlocal tick_count
-        for _ in range(20):
-            await asyncio.sleep(0.05)
-            tick_count += 1
 
     cleanup_task = asyncio.create_task(
         _orphan_task_cleanup_loop(
             adapter=adapter,
             retention_days=7,
             interval_seconds=0.01,
+            pass_timeout_seconds=60,
         )
     )
-    ticker_task = asyncio.create_task(ticker())
-
     try:
-        await asyncio.wait_for(ticker_task, timeout=2.0)
+        await until(slow_cleanup.entered.is_set)
+        slow_cleanup.release.set()  # only a loop that still runs gets here in time
+        await until(lambda: bool(slow_cleanup.released))
     finally:
         cleanup_task.cancel()
         try:
@@ -51,6 +41,4 @@ async def test_orphan_cleanup_does_not_block_event_loop() -> None:
         except asyncio.CancelledError:
             pass
 
-    # If the cleanup blocked the loop, tick_count would be near 1.
-    # With asyncio.to_thread, the ticker continues to advance.
-    assert tick_count >= 15, f"Event loop appears blocked: only {tick_count} ticks fired"
+    assert slow_cleanup.released[0], "the event loop stood still during the cleanup"

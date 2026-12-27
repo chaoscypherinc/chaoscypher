@@ -9,9 +9,9 @@ from chaoscypher_cli.commands.setup import VRAM_PRESETS, _get_vram_preset_settin
 
 
 EXPECTED_EXTRACTION = {
-    "vram_16gb": "qwen2.5:14b-instruct",
-    "vram_20gb": "qwen2.5:14b-instruct",
-    "vram_24gb": "gemma4:26b",
+    "vram_16gb": "gemma4:12b",
+    "vram_20gb": "gemma4:12b",
+    "vram_24gb": "muse-glimmer-1.5:30b",
     "vram_32gb": "gemma4:31b",
     "vram_48gb": "gemma4:31b",
     "vram_96gb": "gemma4:31b",

@@ -13,6 +13,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { edgeApi } from './edges';
+import { saveEdits, type Edits } from './edits';
 import type { Edge } from '../../types';
 
 const EDGES_QUERY_KEY = ['edges'] as const;
@@ -29,11 +30,13 @@ export function useEdge(edgeId: string | null | undefined) {
   });
 }
 
+/** Save a person's edits to an edge ({@link saveEdits}) and refresh every cached copy of it. */
 export function useUpdateEdge() {
   const qc = useQueryClient();
-  return useMutation<Edge, Error, { id: string; updates: Partial<Edge> }>({
-    mutationFn: ({ id, updates }) => edgeApi.update(id, updates),
+  return useMutation<Edge, Error, { id: string; edits: Edits }>({
+    mutationFn: ({ id, edits }) => saveEdits<Edge, Edits>(edgeApi, id, edits),
     onSuccess: (data) => {
+      qc.setQueryData<Edge>(edgeQueryKey(data.id), (old) => old && { ...old, ...data });
       void qc.invalidateQueries({ queryKey: edgeQueryKey(data.id) });
       void qc.invalidateQueries({ queryKey: EDGES_QUERY_KEY });
     },

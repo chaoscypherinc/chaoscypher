@@ -31,7 +31,7 @@ Example:
 
 Note:
     Workers require Valkey connection. Configure via environment:
-    - QUEUE_HOST: Valkey hostname (default: valkey)
+    - QUEUE_HOST: Valkey hostname (default: 127.0.0.1)
     - QUEUE_PORT: Valkey port (default: 6379)
 
 See Also:

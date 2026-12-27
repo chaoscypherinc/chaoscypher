@@ -11,6 +11,8 @@ broken. The end-to-end check is `scratchpad`-driven and reported separately.
 
 from __future__ import annotations
 
+import pytest
+
 from chaoscypher_core.benchmark.probes import Probe
 from chaoscypher_core.benchmark.scorers import probes as probe_checks
 from chaoscypher_core.benchmark.types import RawOutput
@@ -74,7 +76,8 @@ def test_property_key_unique_flags_repeat_regardless_of_case() -> None:
                 "Pierre",
                 props=[{"key": "title", "value": "Count"}, {"key": "Title", "value": "Count"}],
             )
-        ]
+        ],
+        raw_llm_response="",
     )
     assert not probe_checks.property_key_unique_per_entity(rec, {})[0]
 
@@ -240,9 +243,11 @@ def test_no_duplicate_relationships_allows_variety_but_not_repeats() -> None:
         {"source": 0, "target": 1, "type": t}
         for t in ("loved", "wrote_to", "danced_with", "proposed_to")
     ]
-    assert probe_checks.no_duplicate_relationships(_rec(relationships=variety), {"max": 1})[0]
+    rec = _rec(relationships=variety, raw_llm_response="")
+    assert probe_checks.no_duplicate_relationships(rec, {"max": 1})[0]
     spam = [*variety, {"source": 0, "target": 1, "type": "LOVED"}]
-    ok, why = probe_checks.no_duplicate_relationships(_rec(relationships=spam), {"max": 1})
+    rec = _rec(relationships=spam, raw_llm_response="")
+    ok, why = probe_checks.no_duplicate_relationships(rec, {"max": 1})
     assert not ok and "=2" in why
 
 
@@ -338,7 +343,11 @@ def test_confidence_band_and_alias_checks() -> None:
 def test_types_within_and_property_values_from_text() -> None:
     e = _ent("Pierre", props={"title": "Count", "nationality": "Martian"})
     e["type"] = "Character"
-    rec = _rec(entities=[e], sentences=["Pierre Bezukhov was a count.", "He was Russian."])
+    rec = _rec(
+        entities=[e],
+        sentences=["Pierre Bezukhov was a count.", "He was Russian."],
+        raw_llm_response="",
+    )
     assert probe_checks.types_within(rec, {"types": ["Character", "Place"]})[0]
     assert not probe_checks.types_within(rec, {"types": ["Place"]})[0]
     ok, why = probe_checks.property_values_from_text(rec, {})
@@ -541,3 +550,192 @@ def test_property_values_ignore_degree_words_and_scope_to_names() -> None:
     assert ok, why
     ok, why = probe_checks.property_values_from_text(rec, {})
     assert not ok and "Berthier.occupation=military commander" in why
+
+
+# --- what the pipeline wrote is not the model's (scorer v2) -------------
+
+
+def _flagged(name: str, flag: str, props: dict, **companions) -> dict:
+    """An entity the pipeline marked, through its own flag writer."""
+    from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
+        with_pipeline_flag,
+    )
+
+    return _ent(name, props=with_pipeline_flag(props, flag, on=True, **companions))
+
+
+def test_every_per_chunk_flag_and_its_note_are_left_out_of_the_properties() -> None:
+    """A flag the pipeline gains without a note here would count against the model."""
+    from chaoscypher_core.services.sources.engine.deduplication import name_identity as ni
+
+    assert set(probe_checks._flag_notes()) == set(ni.DOUBTFUL_NODE_FLAG_KEYS)
+    text_valued = {ni.ALIAS_CROSSED_KNOWN_KEY, ni.REFERENT_UNEVIDENCED_KEY}
+    notes = set(probe_checks._flag_notes().values())
+    for flag in ni.PIPELINE_WRITTEN_KEYS - notes - text_valued:
+        note = probe_checks._flag_notes().get(flag)
+        entity = _flagged("Pierre", flag, {"title": "Count"}, **({note: "x"} if note else {}))
+        assert len(entity["properties"]) == (3 if note else 2)
+        assert probe_checks._properties(entity) == [("title", "Count")], flag
+
+
+def test_a_flagged_entity_counts_and_its_marks_do_not() -> None:
+    entity = _flagged(
+        "Pierre", "unplaced_type", {f"k{i}": "one" for i in range(6)}, written_type="Wanderer"
+    )
+    rec = _rec(entities=[entity])
+    assert not probe_checks.entity_count(rec, {"max": 0})[0]  # the model wrote it
+    assert probe_checks.property_count_per_entity(rec, {"max": 6})[0]
+    assert probe_checks.property_values_from_text(rec, {})[0]  # "Wanderer" is no value of its
+
+
+def test_a_model_s_own_property_under_a_pipeline_key_stays_the_model_s() -> None:
+    props = {"unplaced_type": "yes", "written_type": "letter", "plausibility": "low"}
+    assert dict(probe_checks._properties(_ent("Pierre", props=props))) == props
+
+
+def test_the_subtype_the_type_rescue_files_is_the_pipeline_s() -> None:
+    entity = _ent("Pierre", props={"entity_subtype": "character", "title": "Count"})
+    assert len(probe_checks._properties(entity)) == 2
+    entity["type_rescued_from"] = "Person/character"
+    assert probe_checks._properties(entity) == [("title", "Count")]
+
+
+def test_types_within_reads_the_type_the_model_wrote() -> None:
+    """The pipeline retypes an entity or drops it, which hid the breach (C6)."""
+    allowed = {"types": ["Character", "Place"]}
+    kept = _ent("Borodino")
+    kept["type"] = "Place"
+    raw = (
+        "=== PASS 1 (Entities) ===\nE|Borodino|Place||1.0|S1|A village.\n"
+        "E|Treaty of Tilsit|Event||1.0|S1|A treaty.\n\n=== PASS 2 (Relationships) ===\n"
+    )
+    ok, why = probe_checks.types_within(_rec(entities=[kept], raw_llm_response=raw), allowed)
+    assert not ok and "Event" in why
+    kept["type_rescued_from"] = "Battle"
+    ok, why = probe_checks.types_within(_rec(entities=[kept], raw_llm_response=""), allowed)
+    assert not ok and "Battle" in why
+
+
+def test_a_straight_apostrophe_names_the_text_s_typographic_one() -> None:
+    """Qwen3.5 27B wrote "St. Natalia's day" for the carrier's U+2019: no invention."""
+    rec = _rec(
+        entities=[_ent("St. Natalia's day")], sentences=["It was St. Natalia\u2019s day at home."]
+    )
+    assert probe_checks.no_invention(rec, {})[0]
+    assert probe_checks.refs_name_entity(rec, {})[0]
+
+
+def test_the_scorer_version_names_these_rules() -> None:
+    assert probe_checks.PROBE_SCORER_VERSION == 3
+
+
+# --- what the pipeline moves or skips still counts (scorer v3) ----------
+
+
+def _parsed(line: str) -> dict:
+    """The entity the product's parser makes of one ``E|`` line."""
+    from chaoscypher_core.services.sources.engine.extraction.utils.line_parser import (
+        parse_extraction_output,
+    )
+
+    (entity,) = parse_extraction_output(line)[0]
+    return entity
+
+
+def test_the_alias_checks_read_every_alias_the_model_wrote() -> None:
+    """The parser moves "his men" to the descriptors and "n/a" to the rejected ones."""
+    entity = _parsed("E|Andrei|Character|Andryusha; his men; n/a|1.0|S1|A prince.")
+    assert entity["aliases"] == ["Andryusha"]
+    rec = _rec(entities=[entity])
+    for alias in ("his men", "n/a", "andryusha"):
+        ok, why = probe_checks.aliases_exclude(rec, {"aliases": [alias]})
+        assert not ok and "Andrei" in why, alias
+        assert probe_checks.aliases_include(rec, {"name": "Andrei", "aliases": [alias]})[0], alias
+
+
+def test_aliases_exclude_can_be_limited_to_one_entity() -> None:
+    """The alias "the Bolkonskys" is wrong on Rostov and right on the Bolkonsky family."""
+    family = _ent("Bolkonsky family", aliases=["the Bolkonskys"])
+    args = {"type": "aliases_exclude", "name": "Rostov", "aliases": ["bolkonskys"]}
+    assert probe_checks.aliases_exclude(_rec(entities=[family]), args)[0]
+    rostov = _ent("Nikolai Rostov", aliases=["the Bolkonskys"])
+    assert not probe_checks.aliases_exclude(_rec(entities=[family, rostov]), args)[0]
+
+
+def test_no_entity_matching_can_read_the_name_alone() -> None:
+    args = {"names": ["brother"], "field": "name"}
+    rec = _rec(entities=[_ent("Nikolai Rostov", aliases=["Her brother"])])
+    assert probe_checks.no_entity_matching(rec, args)[0]
+    assert not probe_checks.no_entity_matching(rec, {"names": ["brother"]})[0]
+    assert not probe_checks.no_entity_matching(_rec(entities=[_ent("Brother")]), args)[0]
+    with pytest.raises(ValueError, match="field"):
+        probe_checks.no_entity_matching(rec, {"names": ["brother"], "field": "nmae"})
+
+
+def test_no_entity_matching_can_read_the_whole_name() -> None:
+    args = {"names": ["house"], "field": "whole_name"}
+    for name, ok in (
+        ("house", False),
+        ("The House", False),
+        ("Countess Rostóva\u2019s big house", True),
+        ("household", True),
+    ):
+        assert probe_checks.no_entity_matching(_rec(entities=[_ent(name)]), args)[0] is ok, name
+
+
+def test_the_alias_checks_find_one_man_by_any_form_of_his_name() -> None:
+    """C3-hard: a reply that heads the man "Nicolas Rostov" or "Rostov" is not failed for it."""
+    forms = ["Nikolai", "Nikolenka", "Kolya", "Nicolas", "young Rostov"]
+    want = {"names": forms, "aliases": ["Nikolenka", "Kolya", "Nicolas"]}
+    family = _ent("Rostóvs", aliases=["the Rostóv family"])
+    for man in (
+        _ent("Nicolas Rostov", aliases=["Nikolenka", "Kolya"]),
+        _ent("Rostov", aliases=["Nikolenka", "Kolya", "Nicolas"]),
+        _ent("Nikolai Ilyich Rostov", aliases=["Nikolenka", "Kolya", "Nicolas"]),
+    ):
+        rec = _rec(entities=[family, man])
+        ok, why = probe_checks.aliases_include(rec, want)
+        assert ok, why
+        assert probe_checks.entity_count_matching(rec, {"names": forms, "min": 1, "max": 1})[0]
+        man["aliases"].append("the Bolkonskys")
+        bad = {"names": forms, "aliases": ["bolkonskys"]}
+        assert not probe_checks.aliases_exclude(rec, bad)[0]
+    assert not probe_checks.aliases_include(_rec(entities=[family]), want)[0]
+
+
+def _raw(pass1: str, pass2: str = "") -> str:
+    from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
+        format_raw_harvest_response,
+    )
+
+    return format_raw_harvest_response(pass1, pass2)
+
+
+def test_a_repeated_property_key_is_counted_in_the_raw_reply() -> None:
+    """The pipeline keeps the first value, so the saved entity never shows the second."""
+    saved = [_ent("Pierre", props={"title": "Count"})]
+    twice = "E|Pierre|Character||1.0|S1|A count.\nP|0|title|Count\nP|0|Title|Lord\n"
+    ok, why = probe_checks.property_key_unique_per_entity(
+        _rec(entities=saved, raw_llm_response=_raw(twice)), {}
+    )
+    assert not ok and "title" in why
+    once = (
+        "E|Pierre|Character||1.0|S1|A count.\nP|0|title|Count\n"
+        "E|Andrei|Character||1.0|S1|A prince.\nP|0|title|Prince\n"
+    )  # the second line is numbered wrongly, not repeated
+    assert probe_checks.property_key_unique_per_entity(
+        _rec(entities=saved, raw_llm_response=_raw(once)), {}
+    )[0]
+
+
+def test_a_repeated_relationship_is_counted_in_the_raw_reply() -> None:
+    """The parser's repeat guard skips the copies, so the saved list never shows them."""
+    line = "R|0|1|loves|1.0|S1|She loved him."
+    pass1 = "E|Natasha|Character||1.0|S1|A girl.\nE|Andrei|Character||1.0|S1|A prince."
+    saved = [{"source": 0, "target": 1, "type": "loves"}]
+    rec = _rec(relationships=saved, raw_llm_response=_raw(pass1, "\n".join([line] * 9)))
+    ok, why = probe_checks.no_duplicate_relationships(rec, {"max": 1})
+    assert not ok and "=9 " in why
+    assert probe_checks.no_duplicate_relationships(
+        _rec(relationships=saved, raw_llm_response=_raw(pass1, line)), {"max": 1}
+    )[0]

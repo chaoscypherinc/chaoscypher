@@ -31,21 +31,18 @@ import { ExtractionOptions } from './upload/ExtractionOptions';
 import { useAppConfig } from '../contexts/useAppConfig';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useSitePreview } from '../services/api/useSitePreview';
+import { useUploadFormats } from '../services/api/useSources';
 import { getApiErrorMessage } from '../utils/errors';
+import { PackSelect } from './upload/LazyPackSelect';
+import type { AnalysisDepth } from '../types';
 
-// PackSelect brings MUI Autocomplete (~7 kB brotlied). This dialog renders
-// from Layout, so a static import puts it in the entry chunk and over the
-// .size-limit.json budget; loaded lazily it arrives when a file is picked.
-const PackSelect = lazy(() =>
-  import('./upload/PackSelect').then((m) => ({ default: m.PackSelect })),
-);
-// The site offer (radio choice, page list) is lazy for the same budget: it
-// arrives once an address has been checked.
+// The site offer (radio choice, page list) is lazy to keep the entry chunk
+// inside its budget: it arrives once an address has been checked.
 const SiteImportOffer = lazy(() =>
   import('./upload/SiteImportOffer').then((m) => ({ default: m.SiteImportOffer })),
 );
 
-const NORMALIZATION_FILE_TYPES = new Set(['pdf', 'docx', 'doc', 'html', 'htm', 'odt', 'rtf', 'epub']);
+const NORMALIZATION_FILE_TYPES = new Set(['pdf', 'docx', 'html', 'htm', 'epub']);
 
 /** Whether `value` is an absolute http(s) address worth checking for a site. */
 function isWebAddress(value: string): boolean {
@@ -63,21 +60,19 @@ interface SiteChoice {
   exclude: string[];
 }
 
-const ACCEPTED_EXTENSIONS = '.txt,.md,.log,.pdf,.csv,.json,.jsonl,.html,.htm,.docx,.doc,.odt,.rtf,.epub,.ttl,.rdf,.nt,.zip,.tar.gz,.tgz,.jpg,.jpeg,.png,.gif,.webp,.tiff,.tif,.bmp,.mp3,.wav,.m4a,.flac,.ogg,.wma,.aac,.mp4,.mkv,.avi,.mov,.webm,.wmv,.flv';
-
 // ── Component ─────────────────────────────────────────────────────────────
 
 interface UploadDialogProps {
   open: boolean;
   onClose: () => void;
   selectedFiles: File[];
-  analysisDepth: 'quick' | 'full';
+  analysisDepth: AnalysisDepth;
   enableNormalization: boolean;
   /** The chosen packs; `null` leaves them to detection (confirmed after upload). */
   selectedPacks: string[] | null;
   availableDomains: ExtractionDomain[];
   onFilesSelected: (files: File[]) => void;
-  onAnalysisDepthChange: (value: 'quick' | 'full') => void;
+  onAnalysisDepthChange: (value: AnalysisDepth) => void;
   onNormalizationChange: (value: boolean) => void;
   onPacksChange: (packs: string[] | null) => void;
   onConfirm: () => void;
@@ -147,6 +142,8 @@ export function UploadDialog({
   const [urlInput, setUrlInput] = useState('');
   const [urlError, setUrlError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // What the server takes; the file chooser is unfiltered until that is known.
+  const formats = useUploadFormats(open);
 
   // Site check: the address, once typing pauses, if it is a web address.
   const {
@@ -231,7 +228,7 @@ export function UploadDialog({
       ref={fileInputRef}
       type="file"
       multiple
-      accept={ACCEPTED_EXTENSIONS}
+      accept={formats?.join(',')}
       onChange={handleInputChange}
       style={{ display: 'none' }}
       aria-label="Upload files"
@@ -255,6 +252,7 @@ export function UploadDialog({
             gap: 2
           }}>
           <FileDropZone
+            formats={formats}
             hasFiles={hasFiles}
             hasUrl={hasUrl}
             urlInput={urlInput}
@@ -290,19 +288,17 @@ export function UploadDialog({
           />
 
           {showOptions && extractEntities && availableDomains.length > 0 && (
-            <Suspense fallback={null}>
-              <PackSelect
-                value={selectedPacks}
-                availableDomains={availableDomains}
-                onChange={onPacksChange}
-                allowAuto
-                proposalReviewed={!importsSite}
-                contextWindow={contextWindow}
-                groupSize={groupSize}
-                inputPerChunk={inputPerChunk}
-                outputPerChunk={outputPerChunk}
-              />
-            </Suspense>
+            <PackSelect
+              value={selectedPacks}
+              availableDomains={availableDomains}
+              onChange={onPacksChange}
+              allowAuto
+              proposalReviewed={!importsSite}
+              contextWindow={contextWindow}
+              groupSize={groupSize}
+              inputPerChunk={inputPerChunk}
+              outputPerChunk={outputPerChunk}
+            />
           )}
 
           {showOptions && (

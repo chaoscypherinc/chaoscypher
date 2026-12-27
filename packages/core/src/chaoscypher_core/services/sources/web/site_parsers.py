@@ -36,6 +36,9 @@ _GZIP_MAGIC = b"\x1f\x8b"
 #: Media types whose body is Markdown (an llms.txt link's ``.md`` page).
 MARKDOWN_TYPES = frozenset({"text/markdown", "text/x-markdown"})
 
+#: Media types of a web page, whose text is extracted (every other textual type is kept verbatim).
+HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 
 

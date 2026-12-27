@@ -4,23 +4,37 @@
 import React from 'react';
 import { HighlightColor } from '../theme/colors';
 
+/** The backend's `MAX_SENT_REF_SENTENCES`: a reference citing more is unreadable. */
+const MAX_SENT_REF_SENTENCES = 10_000;
+
+/** The backend's `is_sent_ref`: sentences and ranges in a list, the `S` needed on the first only. */
+const SENT_REF_PATTERN = /^S[0-9]{1,9}(?:\s*[-,;]\s*S?[0-9]{1,9})*$/;
+
 /**
- * Parse a sent_ref string (e.g., "S2,S5" or "S3-S5") into 0-based sentence indices.
+ * The 0-based sentences a sent_ref ("S2,S5", "S3-S5", "S1;2") cites among a
+ * chunk's `sentenceCount`, sorted, each once; `[]` when it is not a reference.
+ *
+ * Reads what the backend's `parse_sent_ref` reads (`sentRefSamples.json` tests
+ * both). The reference can come from a link (`?sentence=`), so its numbers are
+ * never walked past the chunk.
  */
-export function parseSentRef(sentRef: string): number[] {
-  const indices: number[] = [];
-  const parts = sentRef.split(',').map((s) => s.trim());
-  for (const part of parts) {
-    const rangeMatch = part.match(/^S(\d+)(?:-S?(\d+))?$/i);
-    if (rangeMatch) {
-      const start = parseInt(rangeMatch[1], 10);
-      const end = rangeMatch[2] ? parseInt(rangeMatch[2], 10) : start;
-      for (let i = start; i <= end; i++) {
-        indices.push(i - 1); // Convert to 0-based
-      }
+export function parseSentRef(sentRef: string, sentenceCount: number): number[] {
+  const ref = sentRef.trim();
+  if (!SENT_REF_PATTERN.test(ref)) return [];
+  const indices = new Set<number>();
+  let cited = 0;
+  for (const part of ref.split(/[,;]/)) {
+    let start = Infinity;
+    let end = 0;
+    for (const [numeral] of part.matchAll(/[0-9]+/g)) {
+      start = Math.min(start, Number(numeral));
+      end = Math.max(end, Number(numeral));
     }
+    cited += end - start + 1;
+    if (start < 1 || cited > MAX_SENT_REF_SENTENCES) return [];
+    for (let n = start; n <= Math.min(end, sentenceCount); n++) indices.add(n - 1);
   }
-  return indices;
+  return [...indices].sort((a, b) => a - b);
 }
 
 /**
@@ -39,12 +53,7 @@ export function renderChunkWithHighlights(
     | undefined;
   if (!offsets || offsets.length === 0) return content;
 
-  const indices = parseSentRef(sentRef);
-  if (indices.length === 0) return content;
-
-  const highlightRanges = indices
-    .filter((i) => i >= 0 && i < offsets.length)
-    .map((i) => offsets[i]);
+  const highlightRanges = parseSentRef(sentRef, offsets.length).map((i) => offsets[i]);
 
   if (highlightRanges.length === 0) return content;
 

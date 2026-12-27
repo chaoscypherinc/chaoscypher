@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { Fragment, type JSX } from "react";
 import Layout from "@theme/Layout";
 import Link from "@docusaurus/Link";
 import useDocusaurusContext from "@docusaurus/useDocusaurusContext";
@@ -324,8 +324,11 @@ services:
     image: ghcr.io/chaoscypherinc/chaoscypher:latest
     container_name: chaoscypher
     ports:
-      - "80:80"
-      - "443:443"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    environment:
+      # Tells the setup where the ports above are published
+      - CHAOSCYPHER_PUBLISHED_ON=127.0.0.1
     volumes:
       - chaoscypher-data:/data
     extra_hosts:

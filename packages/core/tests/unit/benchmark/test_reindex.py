@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from chaoscypher_core.benchmark.reindex import reindex_graph
+from chaoscypher_core.cache.call_site import current_call_site
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.testing.session_fakes import empty_session_scope
 
@@ -109,11 +110,18 @@ async def test_nodes_are_batch_embedded_and_indexed() -> None:
     ]
     target = _target(nodes, [])
     provider = MagicMock()
-    provider.batch_embed = AsyncMock(return_value=SimpleNamespace(embeddings=[[0.1], [0.2]]))
+    sites: list[str] = []
+
+    async def batch_embed(_texts: list[str]) -> SimpleNamespace:
+        sites.append(current_call_site())
+        return SimpleNamespace(embeddings=[[0.1], [0.2]])
+
+    provider.batch_embed = AsyncMock(side_effect=batch_embed)
     settings = SimpleNamespace(batching=SimpleNamespace(chunk_fetch_limit=500))
 
     await reindex_graph(target, provider, settings=settings, node_limit=7)
 
+    assert sites == ["embeddings.index"]  # whoever calls it
     target.graph_repository.list_nodes.assert_called_once_with(limit=7)
     (texts,), _ = provider.batch_embed.call_args
     assert texts == ["Alpha | first", "Beta"]

@@ -78,6 +78,7 @@ async def test_run_records_ranks_and_skips_out_of_scope():
     )
     indexed = MagicMock()
     indexed.ctx = fake_ctx
+    indexed.builds = {"embedder_build": "b", "index_embedder_build": "unrecorded"}
 
     @asynccontextmanager
     async def fake_indexed_graph(*, embedder):
@@ -105,6 +106,7 @@ async def test_run_records_ranks_and_skips_out_of_scope():
     assert per_query[0]["query_id"] == "q1"
     assert per_query[0]["ranks"]["ARPA"] == 1
     assert per_query[0]["skipped"] is False
+    assert {k: out.extras[k] for k in indexed.builds} == indexed.builds
 
 
 @pytest.mark.asyncio

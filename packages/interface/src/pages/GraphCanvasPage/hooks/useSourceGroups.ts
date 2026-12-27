@@ -5,7 +5,7 @@
  * Source group state management for the graph canvas.
  *
  * Manages virtual source group nodes: loading from API, expand/collapse
- * behavior, external edge detection, and visibility toggling.
+ * behavior, and visibility toggling.
  *
  * Visibility is driven by the node/edge reducers (not graph mutations)
  * so toggling is O(1) regardless of member count.
@@ -21,12 +21,11 @@ import {
   addProvenanceEdges,
 } from '../utils/transformers';
 import type { NodeAttributes, EdgeAttributes } from '../types';
-import { SOURCE_GROUP_PREFIX, isSyntheticNode } from '../types';
+import { SOURCE_GROUP_PREFIX, isSourceGroupNode } from '../types';
 
 export interface SourceGroupState {
   group: SourceGroup;
   memberNodeIds: string[];
-  externalNodeIds: Set<string>;
   expanded: boolean;
 }
 
@@ -37,35 +36,14 @@ interface UseSourceGroupsReturn {
   /** Set of source IDs that are currently collapsed. */
   collapsedSourceIds: Set<string>;
   loadSourceGroups: (graph: Graph<NodeAttributes, EdgeAttributes>) => Promise<void>;
-  toggleGroup: (graph: Graph<NodeAttributes, EdgeAttributes>, sourceId: string) => void;
-  expandAll: (graph: Graph<NodeAttributes, EdgeAttributes>) => void;
-  collapseAll: (graph: Graph<NodeAttributes, EdgeAttributes>) => void;
+  toggleGroup: (sourceId: string) => void;
+  expandAll: () => void;
+  collapseAll: () => void;
+  /** Open every collapsed group that hides a node: those it is in, and `sourceId`'s. */
+  openGroupsOf: (nodeId: string, sourceId: string | null) => void;
+  /** The group a node belongs to; for a group's own node, that group. */
   getNodeSourceGroup: (nodeId: string) => SourceGroupState | undefined;
   loading: boolean;
-}
-
-/**
- * Detect which member nodes have edges connecting to nodes outside the group.
- */
-function detectExternalNodes(
-  graph: Graph<NodeAttributes, EdgeAttributes>,
-  memberNodeIds: string[],
-): Set<string> {
-  const memberSet = new Set(memberNodeIds);
-  const external = new Set<string>();
-
-  for (const nodeId of memberNodeIds) {
-    if (!graph.hasNode(nodeId)) continue;
-
-    const neighbors = graph.neighbors(nodeId);
-    for (const neighbor of neighbors) {
-      if (memberSet.has(neighbor) || isSyntheticNode(neighbor)) continue;
-      external.add(nodeId);
-      break;
-    }
-  }
-
-  return external;
 }
 
 export function useSourceGroups(): UseSourceGroupsReturn {
@@ -106,12 +84,9 @@ export function useSourceGroups(): UseSourceGroupsReturn {
         const memberNodeIds = addSourceGroupNode(graph, group);
         if (memberNodeIds.length === 0) continue;
 
-        const externalNodeIds = detectExternalNodes(graph, memberNodeIds);
-
         const state: SourceGroupState = {
           group,
           memberNodeIds,
-          externalNodeIds,
           expanded: true,
         };
 
@@ -129,76 +104,42 @@ export function useSourceGroups(): UseSourceGroupsReturn {
     }
   }, []);
 
+  // Flip state only: the reducer handles visibility, the graph is not touched
+  const setExpanded = useCallback(
+    (pick: (sourceId: string, state: SourceGroupState) => boolean, expanded: boolean) => {
+      setGroups((current) => {
+        const flips = [...current].filter(([id, s]) => s.expanded !== expanded && pick(id, s));
+        if (flips.length === 0) return current;
+        const next = new Map(current);
+        for (const [sourceId, state] of flips) next.set(sourceId, { ...state, expanded });
+        return next;
+      });
+    },
+    [],
+  );
+
   const toggleGroup = useCallback(
-    (graph: Graph<NodeAttributes, EdgeAttributes>, sourceId: string) => {
+    (sourceId: string) => {
       const state = groupsRef.current.get(sourceId);
-      if (!state) return;
-
-      const newState = { ...state, expanded: !state.expanded };
-
-      // Update the group node label to show count when collapsed
-      const groupNodeId = `${SOURCE_GROUP_PREFIX}${sourceId}`;
-      if (graph.hasNode(groupNodeId)) {
-        graph.setNodeAttribute(
-          groupNodeId,
-          'label',
-          newState.expanded
-            ? state.group.title
-            : `${state.group.title} (${state.memberNodeIds.length})`,
-        );
-      }
-
-      // Flip state — the reducer handles visibility, no graph mutations needed
-      const newGroups = new Map(groupsRef.current);
-      newGroups.set(sourceId, newState);
-      setGroups(newGroups);
+      if (state) setExpanded((id) => id === sourceId, !state.expanded);
     },
-    [],
+    [setExpanded],
   );
 
-  const expandAll = useCallback(
-    (graph: Graph<NodeAttributes, EdgeAttributes>) => {
-      const newGroups = new Map(groupsRef.current);
-      for (const [sourceId, state] of newGroups) {
-        if (!state.expanded) {
-          const newState = { ...state, expanded: true };
-          newGroups.set(sourceId, newState);
+  const expandAll = useCallback(() => setExpanded(() => true, true), [setExpanded]);
 
-          const groupNodeId = `${SOURCE_GROUP_PREFIX}${sourceId}`;
-          if (graph.hasNode(groupNodeId)) {
-            graph.setNodeAttribute(groupNodeId, 'label', state.group.title);
-          }
-        }
-      }
-      setGroups(newGroups);
-    },
-    [],
-  );
+  const collapseAll = useCallback(() => setExpanded(() => true, false), [setExpanded]);
 
-  const collapseAll = useCallback(
-    (graph: Graph<NodeAttributes, EdgeAttributes>) => {
-      const newGroups = new Map(groupsRef.current);
-      for (const [sourceId, state] of newGroups) {
-        if (state.expanded) {
-          const newState = { ...state, expanded: false };
-          newGroups.set(sourceId, newState);
-
-          const groupNodeId = `${SOURCE_GROUP_PREFIX}${sourceId}`;
-          if (graph.hasNode(groupNodeId)) {
-            graph.setNodeAttribute(
-              groupNodeId,
-              'label',
-              `${state.group.title} (${state.memberNodeIds.length})`,
-            );
-          }
-        }
-      }
-      setGroups(newGroups);
-    },
-    [],
+  const openGroupsOf = useCallback(
+    (nodeId: string, sourceId: string | null) =>
+      setExpanded((id, state) => id === sourceId || state.memberNodeIds.includes(nodeId), true),
+    [setExpanded],
   );
 
   const getNodeSourceGroup = useCallback((nodeId: string) => {
+    if (isSourceGroupNode(nodeId)) {
+      return groupsRef.current.get(nodeId.slice(SOURCE_GROUP_PREFIX.length));
+    }
     for (const state of groupsRef.current.values()) {
       if (state.memberNodeIds.includes(nodeId)) return state;
     }
@@ -213,6 +154,7 @@ export function useSourceGroups(): UseSourceGroupsReturn {
     toggleGroup,
     expandAll,
     collapseAll,
+    openGroupsOf,
     getNodeSourceGroup,
     loading,
   };

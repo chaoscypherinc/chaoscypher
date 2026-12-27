@@ -289,6 +289,24 @@ def test_update_chunk_embeddings_batch(adapter: SqliteAdapter) -> None:
         assert found["embedding_dimensions"] == 384
         assert found["status"] == "indexed"
         assert found["embedding"] in (payload.encode("utf-8"), payload)
+        assert found["embedded_at"] is not None
+    assert adapter.count_unembedded_chunks(source_id="src-1", database_name="test") == 0
+
+
+def test_an_unstamped_batch_leaves_the_chunks_unembedded(adapter: SqliteAdapter) -> None:
+    """``stamp=False``: the queue stage marks its wave itself, after the source's dimension."""
+    _seed_source(adapter)
+    _add_chunk(adapter, "c-1")
+
+    adapter.update_chunk_embeddings_batch(
+        {"c-1": "vec-one"},
+        embedding_model="model-x",
+        embedding_dimensions=384,
+        status="indexed",
+        stamp=False,
+    )
+
+    assert adapter.count_unembedded_chunks(source_id="src-1", database_name="test") == 1
 
 
 def test_update_chunk_embeddings_batch_empty_is_noop(adapter: SqliteAdapter) -> None:
@@ -552,6 +570,17 @@ def test_create_dynamic_hierarchical_groups_no_chunks(adapter: SqliteAdapter) ->
 # ---------------------------------------------------------------------------
 
 
+def test_get_chunks_by_ids_keeps_to_the_source_asked_for(adapter: SqliteAdapter) -> None:
+    _seed_source(adapter, "src-1")
+    _seed_source(adapter, "src-2")
+    _add_chunk(adapter, "mine", "src-1")
+    _add_chunk(adapter, "other", "src-2", content="another document")
+
+    rows = adapter.get_chunks_by_ids(["mine", "other"], "test", source_id="src-1")
+
+    assert [r["id"] for r in rows] == ["mine"]
+
+
 def test_get_chunks_by_ids(adapter: SqliteAdapter) -> None:
     _seed_source(adapter)
     _add_chunk(adapter, "c-0", chunk_index=0, content="a")
@@ -610,3 +639,16 @@ def test_chunk_exists_agrees_with_get_chunk(adapter: SqliteAdapter) -> None:
         assert adapter.chunk_exists(chunk_id, database) == (
             adapter.get_chunk(chunk_id, database) is not None
         )
+
+
+def test_more_chunk_vectors_than_sqlite_binds_are_stored(adapter: SqliteAdapter) -> None:
+    """SQLite binds at most 32,766 values in one statement; a package can bring more vectors."""
+    _seed_source(adapter)
+    _add_chunk(adapter, "first")
+    _add_chunk(adapter, "last", chunk_index=1)
+    vectors = {"first": "AAAA", **{f"gone-{i}": "AAAA" for i in range(33_000)}, "last": "AAAA"}
+    missing = adapter.update_chunk_embeddings_batch(
+        vectors, embedding_model="m", embedding_dimensions=1, status=None
+    )
+    assert missing == [i for i in vectors if i.startswith("gone-")]
+    assert not adapter.list_chunks_without_embedding(database_name="test", after_id=None, limit=5)

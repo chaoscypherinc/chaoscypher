@@ -13,14 +13,43 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, TypedDict
 
 import httpx
 import structlog
 
 from chaoscypher_core.exceptions import LLMError
+from chaoscypher_core.utils.url_safety import AddressNotAllowedError
+
+
+if TYPE_CHECKING:
+    from chaoscypher_core.settings import EngineSettings
 
 
 logger = structlog.get_logger(__name__)
+
+PROBE_ERRORS = (httpx.HTTPError, httpx.InvalidURL, ValueError)
+"""What a health probe can meet that means "not healthy": no or a broken answer,
+an address that is none, a body that is not JSON (``JSONDecodeError`` is a ``ValueError``)."""
+
+
+class RetryArgs(TypedDict, total=False):
+    """The retry arguments of :func:`request_with_retry`; one left out takes the class default."""
+
+    max_retries: int
+    initial_backoff: float
+    exponential_multiplier: float
+    max_backoff: float
+
+
+def retry_args(settings: EngineSettings) -> RetryArgs:
+    """The retry arguments the ``retries`` and ``backoff`` settings ask for."""
+    return RetryArgs(
+        max_retries=settings.retries.embedding_max_retries,
+        initial_backoff=settings.retries.embedding_initial_backoff_seconds,
+        exponential_multiplier=settings.backoff.exponential_multiplier,
+        max_backoff=settings.backoff.max_seconds,
+    )
 
 
 def _get_retry_defaults() -> tuple[int, float]:
@@ -92,6 +121,7 @@ async def request_with_retry(
     initial_backoff: float | None = None,
     exponential_multiplier: float | None = None,
     max_backoff: float | None = None,
+    is_final: Callable[[httpx.Response], bool] | None = None,
 ) -> httpx.Response:
     """Execute an HTTP request with exponential-backoff retry.
 
@@ -104,7 +134,8 @@ async def request_with_retry(
         provider: Provider name for structured logging (e.g. "openai").
         auth_error_codes: HTTP status codes that should raise ``LLMError``
             immediately without retry (e.g. ``(401, 403)``).
-        max_retries: Maximum retry attempts. ``None`` (default) resolves to
+        max_retries: Attempts in all, the first one included (0 counts as 1).
+            ``None`` (default) resolves to
             ``RetrySettings().embedding_max_retries`` (the class default).
         initial_backoff: Initial backoff in seconds; multiplied by
             ``exponential_multiplier ** attempt`` each attempt. ``None``
@@ -115,6 +146,8 @@ async def request_with_retry(
         max_backoff: Upper bound (seconds) on any single sleep, including a
             ``Retry-After`` header value. ``None`` (default) resolves to
             ``BackoffSettings().max_seconds``.
+        is_final: Tells an answer that asking again cannot change, whatever its
+            status: it is returned at once.
 
     Returns:
         The successful HTTP response (status not in retryable set).
@@ -136,9 +169,13 @@ async def request_with_retry(
     backoff_multiplier = exponential_multiplier
     last_error: Exception | None = None
 
-    for attempt in range(max_retries):
+    attempts = max(1, max_retries)
+    for attempt in range(attempts):
         try:
             response = await request_fn()
+
+            if is_final is not None and is_final(response):
+                return response
 
             if response.status_code in auth_error_codes:
                 msg = f"{provider} authentication failed ({response.status_code}): {response.text}"
@@ -156,13 +193,18 @@ async def request_with_retry(
                 )
                 wait = _resolve_retry_wait(
                     response.headers.get("Retry-After"),
-                    fallback=initial_backoff * (backoff_multiplier**attempt),
+                    fallback=_jittered_backoff(
+                        attempt, initial_backoff, backoff_multiplier, max_backoff
+                    ),
                     max_backoff=max_backoff,
                 )
                 await asyncio.sleep(wait)
                 continue
 
             return response
+
+        except AddressNotAllowedError as e:
+            raise LLMError(str(e)) from e
 
         except httpx.ConnectError as e:
             last_error = e
@@ -195,5 +237,5 @@ async def request_with_retry(
             msg = f"{provider} HTTP error: {e}"
             raise LLMError(msg) from e
 
-    msg = f"{provider} request failed after {max_retries} retries: {last_error}"
+    msg = f"{provider} request failed after {attempts} attempts: {last_error}"
     raise LLMError(msg) from last_error

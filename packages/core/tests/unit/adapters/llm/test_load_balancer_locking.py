@@ -17,6 +17,7 @@ import inspect
 import pytest
 
 from chaoscypher_core.adapters.llm.load_balancer import OllamaLoadBalancer
+from chaoscypher_core.testing.waiting import WAIT_SECONDS
 
 
 def test_select_instance_is_coroutine() -> None:
@@ -47,7 +48,7 @@ async def test_select_instance_blocks_while_lock_is_held() -> None:
         await asyncio.sleep(0.05)
         assert not select_task.done(), "_select_instance returned without acquiring the lock"
 
-    result = await asyncio.wait_for(select_task, timeout=1.0)
+    result = await asyncio.wait_for(select_task, timeout=WAIT_SECONDS)
     assert result in {"a", "b"}
 
 
@@ -62,5 +63,5 @@ async def test_mark_instance_unhealthy_blocks_while_lock_is_held() -> None:
         await asyncio.sleep(0.05)
         assert not mark_task.done(), "mark_instance_unhealthy returned without acquiring the lock"
 
-    await asyncio.wait_for(mark_task, timeout=1.0)
+    await asyncio.wait_for(mark_task, timeout=WAIT_SECONDS)
     assert balancer._instances["a"]["healthy"] is False

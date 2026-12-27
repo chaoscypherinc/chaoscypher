@@ -286,6 +286,18 @@ class TestChunkAndCommit:
         with pytest.raises(NotFoundError):
             await engine.commit("missing_source")
 
+    @pytest.mark.asyncio
+    async def test_commit_extracts_with_the_engines_own_provider(self, engine):
+        """No second provider (a second model load, for a local model)."""
+        engine.chunking_service.get_small_chunks = MagicMock(return_value=[{"content": "text"}])
+        engine.chunking_service.process = AsyncMock(side_effect=InterruptedError)
+
+        with pytest.raises(InterruptedError):
+            await engine.commit("src")
+
+        passed = engine.chunking_service.process.await_args.kwargs["embedding_service"]
+        assert passed is engine.embedding_service is not None
+
 
 # ------------------------------------------------------------------ #
 #  _ensure_source_row

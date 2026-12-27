@@ -64,6 +64,7 @@ from chaoscypher_core.mcp.benchmark.errors import (
 )
 from chaoscypher_core.mcp.benchmark.suites import SUITES, SuiteContext
 from chaoscypher_core.mcp.benchmark.suites.probes import PROBE_PACK_DIR
+from chaoscypher_core.utils.closers import run_closers
 from chaoscypher_core.utils.id import generate_id
 
 
@@ -258,6 +259,11 @@ class BenchmarkBridge:
         # a pack exported later is seen.
         return self._suites.setdefault((name, built.reference, built.retrieval), built)
 
+    async def aclose(self) -> None:
+        """Close what the suites hold open (a pack's engine); the next call opens it again."""
+        async with self._lock:
+            await run_closers([suite.aclose for suite in self._suites.values()])
+
     def _run_suite(self, state: dict[str, Any]) -> BenchmarkSuite:
         """The suite a loaded run belongs to."""
         return self.suite(state["suite"], state.get("reference"), state.get("retrieval"))
@@ -373,6 +379,9 @@ class BenchmarkBridge:
                 "sessions": {},
                 "finished_at": None,
             }
+            # Saved once the first prompt is built (it may cache its retrieval): when that
+            # fails, the client gets no run_id, so nothing may stay behind either.
+            nxt = await self._next(state, runner)
             self._save(state)
             logger.info(
                 "mcp_benchmark_started",
@@ -382,8 +391,6 @@ class BenchmarkBridge:
                 retrieval=runner.retrieval,
                 total=len(selected),
             )
-            nxt = await self._next(state, runner)
-            self._save(state)  # the first prompt may have cached work (retrieval)
             return {
                 "success": True,
                 "run_id": run_id,

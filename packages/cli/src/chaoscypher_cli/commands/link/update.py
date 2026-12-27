@@ -8,6 +8,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.utils.console import print_caught_error
@@ -41,17 +42,8 @@ def update(
     try:
         ctx = get_context(database_name=database)
 
-        # First, get the existing link
+        # First, get the existing link (raises NotFoundError if missing)
         existing = ctx.edge_service.get_edge(link_id)
-        if not existing:
-            console.print(f"[red]Link not found:[/red] {link_id}")
-            sys.exit(1)
-
-        # Convert to dict if needed
-        if hasattr(existing, "model_dump"):
-            existing_dict = existing.model_dump()
-        else:
-            existing_dict = dict(existing) if not isinstance(existing, dict) else existing
 
         # Build updates
         updates: dict[str, Any] = {}
@@ -61,7 +53,7 @@ def update(
 
         # Handle property updates
         if set_property or unset:
-            properties = dict(existing_dict.get("properties", {}))
+            properties = dict(existing.get("properties", {}))
 
             # Set new properties
             for prop in set_property:
@@ -69,7 +61,7 @@ def update(
                     key, value = prop.split("=", 1)
                     properties[key] = value
                 else:
-                    console.print(f"[red]Invalid property format:[/red] {prop}")
+                    console.print(f"[red]Invalid property format:[/red] {escape(str(prop))}")
                     console.print("  Use: --set key=value")
                     sys.exit(1)
 
@@ -78,7 +70,7 @@ def update(
                 if key in properties:
                     del properties[key]
                 else:
-                    console.print(f"[yellow]Property not found:[/yellow] {key}")
+                    console.print(f"[yellow]Property not found:[/yellow] {escape(str(key))}")
 
             updates["properties"] = properties
 
@@ -89,7 +81,7 @@ def update(
         # Apply updates - import model here to avoid slow startup
         from chaoscypher_core.models import EdgeUpdate
 
-        console.print(f"[cyan]Updating link:[/cyan] {link_id}")
+        console.print(f"[cyan]Updating link:[/cyan] {escape(str(link_id))}")
 
         # EdgeUpdate only supports label and properties
         edge_update = EdgeUpdate(
@@ -101,13 +93,13 @@ def update(
         console.print("[green]✓ Link updated successfully![/green]")
 
         if label:
-            console.print(f"  [dim]Label:[/dim] {label}")
+            console.print(f"  [dim]Label:[/dim] {escape(str(label))}")
 
         if set_property:
-            console.print(f"  [dim]Properties set:[/dim] {', '.join(set_property)}")
+            console.print(f"  [dim]Properties set:[/dim] {escape(', '.join(set_property))}")
 
         if unset:
-            console.print(f"  [dim]Properties removed:[/dim] {', '.join(unset)}")
+            console.print(f"  [dim]Properties removed:[/dim] {escape(', '.join(unset))}")
 
     except Exception as e:
         print_caught_error(e, console=console)

@@ -436,3 +436,100 @@ def test_statistics_graph_knowledge_only_omits_extra_stats(
 
     types = {m["@type"] for m in _statistics_members(pkg)}
     assert types == {"chaoscypher:KnowledgeStats", "chaoscypher:TemplateStats"}
+
+
+# ---------------------------------------------------------------------------
+# chaoscypher.workflows — trigger-store failure is reported, not silent
+# ---------------------------------------------------------------------------
+
+
+class _TriggerStore:
+    """Minimal ``workflow_db`` stand-in: ``list_triggers`` returns rows or raises."""
+
+    def __init__(self, rows: list[dict] | None = None, error: Exception | None = None) -> None:
+        self.rows = rows or []
+        self.error = error
+
+    def list_triggers(self, database_name: str) -> list[dict]:
+        if self.error is not None:
+            raise self.error
+        return list(self.rows)
+
+
+def _workflows_graph_members(pkg: ccx.CCXPackage) -> list[dict]:
+    """Return the member objects of the ``chaoscypher.workflows`` named graph."""
+    graph = next(
+        g for g in pkg.graph_documents() if g.namespace == "chaoscypher" and g.name == "workflows"
+    )
+    return graph.doc["@graph"]
+
+
+def _workflow_exporter(adapter: SqliteAdapter, store: _TriggerStore) -> CcxExporter:
+    assert adapter.session is not None
+    return CcxExporter(
+        graph_repository=GraphRepository(adapter.session, "default"),
+        sources_repository=adapter,
+        settings=build_engine_settings(get_settings()),
+        workflow_db=store,
+    )
+
+
+def test_export_with_readable_triggers_ships_them_without_warnings(
+    integration_adapter: SqliteAdapter,
+) -> None:
+    """Trigger store OK → triggers land in the workflows graph and no warning."""
+    _seed_small_graph(integration_adapter)
+    trigger = {"id": "trig_1", "workflow_id": "wf_1", "event_type": "source_added"}
+    exporter = _workflow_exporter(integration_adapter, _TriggerStore(rows=[trigger]))
+
+    data = exporter.export(include_embeddings=False, include_workflows=True)
+    pkg = ccx.open_package(data)
+    assert pkg.validate().ok, pkg.validate().errors
+
+    assert _workflows_graph_members(pkg) == [trigger]
+    assert exporter.warnings == []
+    by_type = {m["@type"]: m for m in _statistics_members(pkg)}
+    assert by_type["chaoscypher:WorkflowStats"]["trigger_count"] == 1
+
+
+def test_export_with_unreadable_triggers_reports_the_omission(
+    integration_adapter: SqliteAdapter,
+) -> None:
+    """Trigger store raises → export still succeeds, but records a warning.
+
+    Without the warning a failed trigger read is indistinguishable from a
+    database that has no triggers (chaoscypher/chaoscypher#32).
+    """
+    _seed_small_graph(integration_adapter)
+    exporter = _workflow_exporter(
+        integration_adapter, _TriggerStore(error=RuntimeError("trigger store offline"))
+    )
+
+    data = exporter.export(include_embeddings=False, include_workflows=True)
+    pkg = ccx.open_package(data)
+    assert pkg.validate().ok, pkg.validate().errors
+
+    assert _workflows_graph_members(pkg) == []
+    assert len(exporter.warnings) == 1
+    warning = exporter.warnings[0]
+    assert "triggers could not be read" in warning
+    assert "RuntimeError" in warning
+    # The exception's own text can hold paths or SQL: it is in the log only.
+    assert "trigger store offline" not in warning
+    assert "See the server log" in warning
+
+
+def test_export_warnings_reset_between_exports(
+    integration_adapter: SqliteAdapter,
+) -> None:
+    """A warning from one export does not leak into the next one's result."""
+    _seed_small_graph(integration_adapter)
+    store = _TriggerStore(error=RuntimeError("boom"))
+    exporter = _workflow_exporter(integration_adapter, store)
+
+    exporter.export(include_embeddings=False, include_workflows=True)
+    assert len(exporter.warnings) == 1
+
+    store.error = None
+    exporter.export(include_embeddings=False, include_workflows=True)
+    assert exporter.warnings == []

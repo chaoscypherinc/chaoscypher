@@ -76,7 +76,9 @@ async def test_an_answer_in_another_format_climbs_the_ladder(answer: str) -> Non
     """Nothing parsed and nothing dropped: requeued one rung up, its output not stored."""
     adapter = await _run(_FakeProvider(_answer(_OTHER_FORMATS[answer])), retry_count=0)
     assert _requeued(adapter)
-    assert adapter.update_chunk_task.call_args.args[1]["decode_fallback"] == {"step": 1}
+    assert adapter.requeue_chunk_task.call_args.kwargs["updates"] == {
+        "decode_fallback": {"step": 1}
+    }
     adapter.complete_chunk_task_with_output.assert_not_called()
 
 

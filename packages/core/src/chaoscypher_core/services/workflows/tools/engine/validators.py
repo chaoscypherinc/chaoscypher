@@ -46,16 +46,11 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import structlog
+from jsonschema import ValidationError
 
+from chaoscypher_core.exceptions import InvalidSchemaError
+from chaoscypher_core.utils.json_schema import check_json
 
-try:
-    import jsonschema
-    from jsonschema import ValidationError
-
-    JSONSCHEMA_AVAILABLE = True
-except ImportError:
-    JSONSCHEMA_AVAILABLE = False
-    ValidationError = Exception
 
 logger = structlog.get_logger(__name__)
 
@@ -89,12 +84,9 @@ class ValidationResult:
 def validate_inputs(inputs: dict[str, Any], schema: dict[str, Any]) -> ValidationResult:
     """Validate tool inputs against JSON schema.
 
-    Uses jsonschema library to validate inputs. If jsonschema not available,
-    logs warning and returns valid (permissive mode).
-
     Args:
         inputs: Input parameters to validate
-        schema: JSON schema (Draft 7) to validate against
+        schema: JSON schema to validate against (:func:`check_json`)
 
     Returns:
         ValidationResult with success/failure and error messages
@@ -119,20 +111,8 @@ def validate_inputs(inputs: dict[str, Any], schema: dict[str, Any]) -> Validatio
             pass
 
     """
-    if not JSONSCHEMA_AVAILABLE:
-        logger.warning(
-            "jsonschema_not_available",
-            note="Install jsonschema for input validation: pip install jsonschema",
-        )
-        return ValidationResult(
-            is_valid=True,
-            errors=[],
-            warnings=["jsonschema library not available - validation skipped"],
-        )
-
     try:
-        # Validate against schema
-        jsonschema.validate(instance=inputs, schema=schema)
+        check_json(inputs, schema)
 
         logger.debug("inputs_validated", input_keys=list(inputs.keys()))
 
@@ -146,10 +126,15 @@ def validate_inputs(inputs: dict[str, Any], schema: dict[str, Any]) -> Validatio
             "input_validation_failed",
             error=error_msg,
             path=list(e.absolute_path) if hasattr(e, "absolute_path") else [],
-            inputs=inputs,
+            input_names=sorted(inputs),
         )
 
         return ValidationResult(is_valid=False, errors=[error_msg])
+
+    except InvalidSchemaError as e:
+        logger.warning("input_schema_invalid", error=e.message)
+
+        return ValidationResult(is_valid=False, errors=[e.message])
 
     except Exception as e:
         # Unexpected validation error

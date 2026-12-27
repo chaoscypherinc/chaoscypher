@@ -22,13 +22,25 @@ Decoding is pinned by default: temperature 0 and a fixed seed (see
 the input, so serving it again is the same as asking again. Embeddings are always deterministic.
 
 An entry is keyed on everything that changes the answer: the exact model build (for Ollama, the
-model's digest, so an `ollama pull` that changes the weights starts fresh), the messages, the
-decoding and the tools. Anything else bypasses the cache and goes to the model:
+model's digest, so an `ollama pull` that changes the weights starts fresh within a minute, and the new
+model's answers are never kept under the old digest; for
+another OpenAI-compatible server, its URL), the messages, the decoding and the tools. Anything else bypasses the cache and goes to the model:
 
 - **Sampled decoding.** A raised `ai_temperature`, or a regeneration, which samples on purpose.
 - **Ollama without a seed.** At temperature 0 with no seed the answer can still vary.
-- **Cut-off answers.** An answer stopped by the loop guard, the token limit or an error is never
-  stored.
+- **Memories.** A [memory's](../user-guide/memory.md) prompts, answers and vectors are never
+  stored, so forgetting it leaves nothing of it here. To hold to that, a cache file this version
+  has opened ignores what an older version tries to store: if you go back to an older version,
+  delete the cache files.
+- **Cut-off answers.** An answer that was stopped for repeating itself, or cut off by the token limit or
+  an error, is never stored.
+
+A served answer is marked `cached: true`. It keeps the token counts of the original call. In a chat,
+only the calls that reach the model add to the cost and to the daily token cap. An
+extraction does count its cached answers toward its token total and the cap.
+
+If an Ollama server is too busy to say which build it serves within `cache.model_build_timeout`
+(5 seconds in all), the call goes to the model and its answer is not stored. Raise it for a loaded server.
 
 ## Hosted providers
 

@@ -76,7 +76,7 @@ def judge_boards(
     done = subprocess.run(  # noqa: S603 - node on the page's own modules
         ["node", str(tmp_path / "judge.mts"), str(tmp_path / "boards.json")],  # noqa: S607
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=False,
     )
     if done.returncode != 0:

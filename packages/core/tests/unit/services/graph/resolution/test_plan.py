@@ -153,6 +153,20 @@ def test_family_edges_are_flagged_from_their_justification_never_deleted() -> No
     assert [f.edge for f in plan.flags] == ["e1"] and not plan.merges and not plan.alias_drops
 
 
+@pytest.mark.parametrize(("sister", "flagged"), [("Anna Pávlovna", []), ("Sónya", ["e1"])])
+def test_a_doubt_the_plans_own_merge_answers_is_not_flagged(
+    sister: str, flagged: list[str]
+) -> None:
+    """The sentence names the end by its twin's name: once they are one node, it names it."""
+    nodes = [_n("a", "Anna Pávlovna", aliases=["Annette"]), _n("c", "Annette"), _n("n", "Nicholas")]
+    said = f"{sister} and Pétya are Nicholas's sister and brother."
+    edges = [_e("e1", "c", "n", "sibling_of", justification=said)]
+    assert [f.edge for f in plan_flags(nodes, edges, conventions=LITERARY)] == ["e1"]
+    plan = plan_resolution(nodes, edges, conventions=LITERARY)
+    assert len(plan.merges) == 1
+    assert [f.edge for f in plan.flags] == flagged
+
+
 def test_an_empty_graph_plans_nothing() -> None:
     assert plan_resolution([], []).empty
 

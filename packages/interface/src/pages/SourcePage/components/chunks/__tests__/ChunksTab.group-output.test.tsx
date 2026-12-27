@@ -1,13 +1,14 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router';
 import { describe, it, expect, vi } from 'vitest';
 import type { ReactElement } from 'react';
 import { ChunksTab } from '../../ChunksTab';
+import { sourcesApi } from '../../../../../services/api/sources';
 import type { Source } from '../../../../../types';
 
 vi.mock('../ChunkOverviewBand', () => ({ ChunkOverviewBand: () => null }));
@@ -135,11 +136,15 @@ describe('ChunksTab — per-group INPUT/OUTPUT (Separate mode)', () => {
   it('OUTPUT shows the group entities, token usage, and the "Show filtered" switch — while INPUT text stays visible', async () => {
     render(wrap(<ChunksTab source={{ id: 's1', status: 'indexed', upload_options: { enable_vision: false } } as unknown as Source} />));
     await screen.findByText('First chunk text.');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'OUTPUT' })).toBeEnabled());
+    // The source's whole lists are not fetched until an OUTPUT is opened.
+    expect(sourcesApi.getEntities).not.toHaveBeenCalled();
+    expect(sourcesApi.getRelationships).not.toHaveBeenCalled();
 
     await userEvent.click(screen.getByRole('button', { name: 'OUTPUT' }));
 
     // Group-level extraction output for the whole group.
-    expect(screen.getByText(/ENTITIES KEPT \(1\)/)).toBeInTheDocument();
+    expect(await screen.findByText(/ENTITIES KEPT \(1\)/)).toBeInTheDocument();
     expect(screen.getByText('Acme Corp')).toBeInTheDocument();
     // Token usage surfaced from the matched task.
     expect(screen.getByText(/Tokens:\s*1,234 in · 567 out/)).toBeInTheDocument();
@@ -147,5 +152,28 @@ describe('ChunksTab — per-group INPUT/OUTPUT (Separate mode)', () => {
     expect(screen.getByRole('switch', { name: /show filtered/i })).toBeInTheDocument();
     // "Input + output": the member chunk text remains visible.
     expect(screen.getByText('First chunk text.')).toBeInTheDocument();
+  });
+
+  it('says when the output could not be loaded, instead of "ENTITIES KEPT (0)"', async () => {
+    vi.mocked(sourcesApi.getEntities).mockRejectedValueOnce(new Error('no connection'));
+    render(wrap(<ChunksTab source={{ id: 's1', status: 'indexed', upload_options: { enable_vision: false } } as unknown as Source} />));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'OUTPUT' })).toBeEnabled());
+
+    await userEvent.click(screen.getByRole('button', { name: 'OUTPUT' }));
+
+    expect(await screen.findByText(/Could not load the extraction output/)).toBeInTheDocument();
+    expect(screen.queryByText(/ENTITIES KEPT/)).not.toBeInTheDocument();
+
+    let answer = () => {};
+    vi.mocked(sourcesApi.getRelationships).mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { answer = resolve; });
+      return { relationships: [] } as unknown as Awaited<ReturnType<typeof sourcesApi.getRelationships>>;
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    // While it tries again it says so, in place of the old error.
+    expect(await screen.findByText(/Loading the extraction output/)).toBeInTheDocument();
+    expect(screen.queryByText(/Could not load/)).not.toBeInTheDocument();
+    answer();
+    expect(await screen.findByText(/ENTITIES KEPT \(1\)/)).toBeInTheDocument();
   });
 });

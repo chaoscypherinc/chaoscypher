@@ -24,10 +24,11 @@ from chaoscypher_cortex.features.local_auth import service as service_module
 from chaoscypher_cortex.features.local_auth.api import build_router
 from chaoscypher_cortex.features.local_auth.bearer_throttle import BEARER_FAILURE_LIMIT
 from chaoscypher_cortex.features.local_auth.service import LocalAuthService
+from chaoscypher_cortex.features.local_auth.setup_gate import SetupGate  # noqa: TC001
 
 
 @pytest.fixture
-def app(tmp_path: Path) -> FastAPI:
+def app(tmp_path: Path, open_gate: SetupGate) -> FastAPI:
     """FastAPI app wired with a fresh LocalAuthService per test."""
     fastapi_app = FastAPI()
     service = LocalAuthService(
@@ -36,7 +37,12 @@ def app(tmp_path: Path) -> FastAPI:
         cookie_ttl_seconds=60,
     )
     fastapi_app.include_router(
-        build_router(service, cookie_name="cc_session", cookie_secure_provider=lambda: False)
+        build_router(
+            service,
+            cookie_name="cc_session",
+            cookie_secure_provider=lambda: False,
+            setup_gate=open_gate,
+        )
     )
     return fastapi_app
 
@@ -55,6 +61,7 @@ def test_status_before_setup(client: TestClient) -> None:
         "setup_needed": True,
         "authenticated": False,
         "username": None,
+        "setup_code_needed": False,
     }
 
 
@@ -62,7 +69,11 @@ def test_setup_rejects_password_under_8_chars(client: TestClient) -> None:
     """Passwords under 8 chars must be rejected (422 validation error)."""
     r = client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "Short1"},  # 6 chars
+        json={
+            "username": "admin",
+            "password": "Short1",
+            "network_access": "this_computer",
+        },  # 6 chars
     )
     assert r.status_code == 422
 
@@ -71,7 +82,11 @@ def test_setup_creates_session(client: TestClient) -> None:
     """POST /setup returns 201 and sets the session cookie."""
     r = client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     assert r.status_code == 201
     assert "cc_session" in r.cookies
@@ -81,12 +96,20 @@ def test_setup_twice_409(client: TestClient) -> None:
     """Second /setup call must return 409 Conflict."""
     first = client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     assert first.status_code == 201
     r = client.post(
         "/api/v1/auth/setup",
-        json={"username": "second", "password": "PasswordPassword2"},
+        json={
+            "username": "second",
+            "password": "PasswordPassword2",
+            "network_access": "this_computer",
+        },
     )
     assert r.status_code == 409
 
@@ -95,7 +118,11 @@ def test_login_happy_path(client: TestClient) -> None:
     """POST /login with correct credentials issues a session cookie."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     client.cookies.clear()
     r = client.post(
@@ -110,7 +137,11 @@ def test_login_wrong_password_401(client: TestClient) -> None:
     """Wrong password must return 401."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     client.cookies.clear()
     r = client.post(
@@ -124,7 +155,11 @@ def test_login_wrong_username_401(client: TestClient) -> None:
     """Wrong username must return 401."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     client.cookies.clear()
     r = client.post(
@@ -147,7 +182,11 @@ def test_verify_200_with_valid_cookie(client: TestClient) -> None:
     """/verify returns 200 + X-Auth-User header with a valid cookie."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     r = client.get("/api/v1/auth/verify")
     assert r.status_code == 200
@@ -164,7 +203,11 @@ def test_verify_with_api_key(client: TestClient) -> None:
     """/verify accepts a valid Authorization: Bearer <api-key> header."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     r = client.post("/api/v1/auth/keys", json={"name": "CLI"})
     key = r.json()["key"]
@@ -178,7 +221,11 @@ def test_verify_with_bad_api_key_401(client: TestClient) -> None:
     """/verify rejects an invalid bearer token."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     client.cookies.clear()
     r = client.get(
@@ -192,7 +239,11 @@ def test_logout_clears_cookie(client: TestClient) -> None:
     """POST /logout returns 204 and subsequent /verify fails."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     r = client.post("/api/v1/auth/logout")
     assert r.status_code == 204
@@ -204,7 +255,11 @@ def test_me_returns_username(client: TestClient) -> None:
     """GET /me returns the authenticated username."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     r = client.get("/api/v1/auth/me")
     assert r.status_code == 200
@@ -221,7 +276,11 @@ def test_create_and_list_keys(client: TestClient) -> None:
     """Create two API keys and list them without exposing secret material."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     client.post("/api/v1/auth/keys", json={"name": "one"})
     client.post("/api/v1/auth/keys", json={"name": "two"})
@@ -238,7 +297,11 @@ def test_revoke_key(client: TestClient) -> None:
     """Revoked keys immediately stop authenticating."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     create = client.post("/api/v1/auth/keys", json={"name": "tmp"})
     key_id = create.json()["id"]
@@ -254,7 +317,11 @@ def test_revoke_unknown_key_404(client: TestClient) -> None:
     """Revoking an unknown key id returns 404."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     r = client.delete("/api/v1/auth/keys/k_doesnotexist")
     assert r.status_code == 404
@@ -264,7 +331,11 @@ def test_password_change_invalidates_old_session(client: TestClient) -> None:
     """Password change bumps session epoch, invalidating outstanding cookies."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "OldPassword123456"},
+        json={
+            "username": "admin",
+            "password": "OldPassword123456",
+            "network_access": "this_computer",
+        },
     )
     r = client.post(
         "/api/v1/auth/password",
@@ -281,7 +352,11 @@ def test_password_change_wrong_old_403(client: TestClient) -> None:
     """Supplying the wrong old password returns 403."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "OldPassword123456"},
+        json={
+            "username": "admin",
+            "password": "OldPassword123456",
+            "network_access": "this_computer",
+        },
     )
     r = client.post(
         "/api/v1/auth/password",
@@ -294,7 +369,11 @@ def test_username_change_issues_new_cookie(client: TestClient) -> None:
     """Renaming the admin account issues a fresh cookie bound to new name."""
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     r = client.post(
         "/api/v1/auth/username",
@@ -307,7 +386,7 @@ def test_username_change_issues_new_cookie(client: TestClient) -> None:
     assert r.json() == {"username": "newname"}
 
 
-def test_cookie_secure_provider_resolved_per_request(tmp_path: Path) -> None:
+def test_cookie_secure_provider_resolved_per_request(tmp_path: Path, open_gate: SetupGate) -> None:
     """Flipping the provider's return flips the Secure cookie attribute.
 
     The router must call the provider on every cookie write instead of
@@ -326,13 +405,18 @@ def test_cookie_secure_provider_resolved_per_request(tmp_path: Path) -> None:
             service,
             cookie_name="cc_session",
             cookie_secure_provider=lambda: secure_flag["value"],
+            setup_gate=open_gate,
         )
     )
     client = TestClient(fastapi_app)
 
     r = client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     assert r.status_code == 201
     assert "secure" not in r.headers["set-cookie"].lower()
@@ -369,7 +453,7 @@ def test_session_cookie_is_httponly_and_samesite_strict(client: TestClient) -> N
     clear must mirror both or browsers ignore the deletion.
     """
     creds = {"username": "admin", "password": "PasswordPassword1"}
-    r = client.post("/api/v1/auth/setup", json=creds)
+    r = client.post("/api/v1/auth/setup", json={**creds, "network_access": "this_computer"})
     assert r.status_code == 201
     headers = [r.headers["set-cookie"]]
     client.cookies.clear()
@@ -400,7 +484,11 @@ def test_logout_invalidates_existing_session_cookie(app: FastAPI) -> None:
     # Bootstrap: setup creates a session cookie.
     client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
 
     # Capture the raw cookie value while it still works.
@@ -422,6 +510,45 @@ def test_logout_invalidates_existing_session_cookie(app: FastAPI) -> None:
     # The old cookie must now be rejected because the epoch advanced.
     me_after = client.get("/api/v1/auth/me")
     assert me_after.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Cookie": "cc_session=forged"}, {"Authorization": "Bearer nope"}],
+    ids=["nobody", "forged-cookie", "wrong-key"],
+)
+def test_a_strangers_logout_signs_nobody_else_out(app: FastAPI, headers: dict[str, str]) -> None:
+    """Anyone on the network could keep the person signed out by calling it in a loop."""
+    person = TestClient(app)
+    person.post(
+        "/api/v1/auth/setup",
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
+    )
+
+    r = TestClient(app).post("/api/v1/auth/logout", headers=headers)
+
+    assert r.status_code == 204
+    assert r.headers["set-cookie"].startswith('cc_session="";')  # their own cookie still goes
+    assert person.get("/api/v1/auth/me").status_code == 200
+
+
+def test_an_old_cookies_logout_does_not_end_the_newer_sessions(app: FastAPI) -> None:
+    creds = {"username": "admin", "password": "PasswordPassword1"}
+    old = TestClient(app)
+    old.post("/api/v1/auth/setup", json={**creds, "network_access": "this_computer"})
+    stale = old.cookies.get("cc_session")
+    old.post("/api/v1/auth/logout")
+    person = TestClient(app)
+    person.post("/api/v1/auth/login", json=creds)
+
+    old.cookies.set("cc_session", stale)
+    assert old.post("/api/v1/auth/logout").status_code == 204
+
+    assert person.get("/api/v1/auth/me").status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -467,7 +594,11 @@ def test_bearer_throttle_short_circuits_after_five_failures(
     """The 6th bad bearer from one client is refused without a key lookup."""
     edge_client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     edge_client.cookies.clear()
 
@@ -492,7 +623,11 @@ def test_bearer_throttle_is_per_client(edge_client: TestClient) -> None:
     """Blocking one address must not block another."""
     edge_client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     key = edge_client.post("/api/v1/auth/keys", json={"name": "CLI"}).json()["key"]
     edge_client.cookies.clear()
@@ -511,7 +646,11 @@ def test_bearer_throttle_never_affects_the_cookie_path(edge_client: TestClient) 
     """A blocked bearer client can still authenticate with a session cookie."""
     edge_client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     cookie = edge_client.cookies.get("cc_session")
     assert cookie is not None
@@ -530,7 +669,11 @@ def test_valid_key_still_works_below_the_limit(edge_client: TestClient) -> None:
     """Four failures then a good key: the good key must be accepted."""
     edge_client.post(
         "/api/v1/auth/setup",
-        json={"username": "admin", "password": "PasswordPassword1"},
+        json={
+            "username": "admin",
+            "password": "PasswordPassword1",
+            "network_access": "this_computer",
+        },
     )
     key = edge_client.post("/api/v1/auth/keys", json={"name": "CLI"}).json()["key"]
     edge_client.cookies.clear()
@@ -557,7 +700,7 @@ _CONCURRENT_ATTEMPTS = 30
 
 @pytest.mark.asyncio
 async def test_concurrent_bad_bearers_from_one_client_are_bounded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, open_gate: SetupGate
 ) -> None:
     """Concurrent wrong bearers must not each get a full bcrypt pass.
 
@@ -587,7 +730,12 @@ async def test_concurrent_bad_bearers_from_one_client_are_bounded(
     service = LocalAuthService(credentials=creds, session_secret=b"y" * 32, cookie_ttl_seconds=60)
     app = FastAPI()
     app.include_router(
-        build_router(service, cookie_name="cc_session", cookie_secure_provider=lambda: False)
+        build_router(
+            service,
+            cookie_name="cc_session",
+            cookie_secure_provider=lambda: False,
+            setup_gate=open_gate,
+        )
     )
 
     calls = {"bcrypt": 0}

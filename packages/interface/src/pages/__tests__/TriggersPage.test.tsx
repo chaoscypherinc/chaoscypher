@@ -14,6 +14,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { render, waitFor, fireEvent, screen } from '@testing-library/react';
 import { Routes, Route } from 'react-router';
 import { installApiClientMock } from '../../test/mocks/apiClient';
+import { pageOf, rowsOf } from '../../test/mocks/listEndpoint';
 import { makeWrapper } from '../../test/renderWithProviders';
 import TriggersPage from '../TriggersPage';
 import { apiClient } from '../../services/api/client';
@@ -162,6 +163,39 @@ describe('TriggersPage', () => {
     });
   });
 
+  it('shows a toggle failure again after the same message was dismissed', async () => {
+    const trigger = makeFakeTrigger({ enabled: false });
+    mockedApiClient.get.mockImplementation((url: string) => {
+      if (url === '/triggers') {
+        return Promise.resolve({ data: { data: [trigger] } });
+      }
+      if (url === '/workflows') {
+        return Promise.resolve({ data: { data: [{ id: 'wf1', name: 'My Workflow' }] } });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    mockedApiClient.patch.mockRejectedValue(new Error('Server boom'));
+
+    render(
+      <Routes>
+        <Route path="/triggers" element={<TriggersPage />} />
+      </Routes>,
+      { wrapper: makeWrapper({ initialEntries: ['/triggers'] }) },
+    );
+
+    fireEvent.click(await screen.findByRole('switch'));
+    await screen.findByText(/server boom/i);
+    fireEvent.click(screen.getByRole('button', { name: /close/i }));
+    await waitFor(() => {
+      expect(screen.queryByText(/server boom/i)).toBeNull();
+    });
+
+    // The second failure has the same message. It was compared with the
+    // dismissed one and suppressed: the switch rolled back with no word why.
+    fireEvent.click(screen.getByRole('switch'));
+    await screen.findByText(/server boom/i);
+  });
+
   it('keeps a dismissed query-sourced error dismissed on re-render', async () => {
     mockedApiClient.get.mockImplementation((url: string) => {
       if (url === '/triggers') {
@@ -197,5 +231,31 @@ describe('TriggersPage', () => {
       target: { value: 'abc' },
     });
     expect(screen.queryByText(/trigger list boom/i)).toBeNull();
+  });
+
+  it('shows and names a trigger and a workflow past the first page of each list', async () => {
+    const workflows = rowsOf(120, (n) => ({ id: `wf${n}`, name: `Workflow number ${n}` }));
+    const triggers = rowsOf(120, (n) =>
+      makeFakeTrigger({ id: `t${n}`, name: `Trigger number ${n}`, workflow_id: 'wf119' }),
+    );
+    mockedApiClient.get.mockImplementation((url: string, config?: { params?: { page?: number } }) => {
+      if (url === '/triggers') return Promise.resolve(pageOf(triggers, config?.params));
+      if (url === '/workflows') return Promise.resolve(pageOf(workflows, config?.params));
+      return Promise.resolve({ data: {} });
+    });
+
+    render(
+      <Routes>
+        <Route path="/triggers" element={<TriggersPage />} />
+      </Routes>,
+      { wrapper: makeWrapper({ initialEntries: ['/triggers'] }) },
+    );
+    // Searched while the list loads: 120 rows are slow to draw in jsdom.
+    fireEvent.change(screen.getByLabelText(/search triggers/i), {
+      target: { value: 'Trigger number 119' },
+    });
+
+    expect(await screen.findByText('Trigger number 119')).toBeTruthy();
+    expect(await screen.findByText(/Workflow number 119/)).toBeTruthy();
   });
 });

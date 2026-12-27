@@ -16,8 +16,12 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
+import pytest
+from structlog.testing import capture_logs
+
 from chaoscypher_core.adapters.sqlite.engine import get_engine
 from chaoscypher_core.adapters.sqlite.repos import SearchRepository
+from chaoscypher_core.database import engine as engine_mod
 from chaoscypher_core.database.engine import get_db_path, init_database
 from chaoscypher_core.database.migrations import startup as startup_mod
 from chaoscypher_core.database.migrations.runner import (
@@ -31,14 +35,13 @@ from chaoscypher_core.database.migrations.runner import (
 from chaoscypher_core.database.migrations.startup import run_startup_migrations
 from chaoscypher_core.database.migrations.state import UpgradeState, get_upgrade_state
 from chaoscypher_core.database.migrations.upgrade import UpgradeService
-from chaoscypher_core.utils.filelock import lock_file, unlock_file
+from chaoscypher_core.exceptions import UnsupportedDatabaseLineageError
+from chaoscypher_core.utils.filelock import held_lock, lock_file, unlock_file
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-    import pytest
 
 
 NAME = "racy"
@@ -136,6 +139,14 @@ def _waiter_after(holder_work: Callable[[], None]) -> None:
         unlock_file(held)
     thread.join(60)
     assert errors == []
+
+
+def test_waiting_for_another_processs_start_is_a_warning() -> None:
+    """The CLI and a stdio server show nothing below a warning: a long wait looked hung."""
+    with capture_logs() as logs:
+        _waiter_after(lambda: None)
+    [waited] = [e for e in logs if e["event"] == "waiting_for_another_process_initialization"]
+    assert waited["log_level"] == "warning"
 
 
 def test_a_waiter_after_a_killed_first_build_gets_a_built_database() -> None:
@@ -280,3 +291,149 @@ def test_apply_after_an_earlier_upgrade_takes_its_own_backup() -> None:
     assert result.backup_path is not None
     assert result.backup_path != earlier
     assert get_upgrade_state(db).last_backup == result.backup_path
+
+
+def _runs_at_once(monkeypatch: pytest.MonkeyPatch, opens: list[Callable[[], object]]) -> int:
+    """The most database preparations that ran at the same time over ``opens``.
+
+    The second open starts while the first prepares, so it waits on the first one's
+    lock file; the third starts once the second is preparing.
+    """
+    guard = threading.Lock()
+    running = 0
+    most = 0
+    begun = [threading.Event() for _ in opens]
+    calls = 0
+    real_prepare = engine_mod.prepare_database
+
+    def slow_prepare(*args: object, **kwargs: object) -> bool:
+        nonlocal running, most, calls
+        with guard:
+            running += 1
+            most = max(most, running)
+            begun[calls].set()
+            calls += 1
+        time.sleep(SETTLE_SECONDS * 2)
+        try:
+            return real_prepare(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            with guard:
+                running -= 1
+
+    monkeypatch.setattr(engine_mod, "prepare_database", slow_prepare)
+    started = []
+    for index, target in enumerate(opens):
+        started.append(_in_thread(target))
+        if index != 0 or len(opens) == 2:
+            continue
+        assert begun[0].wait(30)
+        started.append(_in_thread(opens[1]))
+        assert begun[1].wait(30)
+        started.append(_in_thread(opens[2]))
+        break
+    for thread, errors in started:
+        thread.join(60)
+        assert errors == []
+    return most
+
+
+def test_three_processes_starting_together_never_prepare_one_database_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first finishes while the second waits, then a third starts: still one at a time.
+
+    ``init_database`` once removed its lock file at the end. ``flock`` holds the inode, so
+    the waiter then held the removed file and the newcomer a fresh one, both "locked".
+    """
+    assert _runs_at_once(monkeypatch, [lambda: init_database(NAME)] * 3) == 1
+    assert (get_db_path(NAME).parent / ".init.lock").exists()
+
+
+def test_a_database_opened_by_two_names_takes_one_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A database file reached through a link and by its own path is prepared once at a time."""
+    real = get_db_path(NAME)
+    real.parent.mkdir(parents=True)
+    real.touch()
+    linked = get_db_path("linked")
+    linked.parent.mkdir(parents=True)
+    linked.symlink_to(real)
+
+    opens: list[Callable[[], object]] = [
+        lambda: init_database(NAME),
+        lambda: init_database("linked"),
+    ]
+    assert _runs_at_once(monkeypatch, opens) == 1
+
+
+def test_two_upgrades_of_a_database_under_two_names_run_one_at_a_time(tmp_path: Path) -> None:
+    real = tmp_path / "real" / "app.db"
+    real.parent.mkdir()
+    real.touch()
+    linked = tmp_path / "app.db"
+    linked.symlink_to(real)
+
+    with startup_mod.upgrade_lock(real):
+        entered = threading.Event()
+
+        def open_linked() -> None:
+            with startup_mod.upgrade_lock(linked):
+                entered.set()
+
+        thread, errors = _in_thread(open_linked)
+        assert not entered.wait(SETTLE_SECONDS), "both held the upgrade lock"
+    thread.join(30)
+    assert errors == []
+    assert entered.is_set()
+
+
+def test_a_waiter_whose_lock_file_was_deleted_takes_the_new_one(tmp_path: Path) -> None:
+    """Deleting a database folder takes its lock files: whoever waited must not hold a ghost."""
+    lock_path = tmp_path / "db" / ".init.lock"
+    entered = threading.Event()
+    leave = threading.Event()
+
+    def wait_for_it() -> None:
+        with held_lock(lock_path):
+            entered.set()
+            assert leave.wait(30)
+
+    with held_lock(lock_path):
+        thread, errors = _in_thread(wait_for_it)
+        time.sleep(SETTLE_SECONDS)
+        lock_path.unlink()
+    assert entered.wait(30)
+    with open(lock_path, "w") as newcomer, pytest.raises(BlockingIOError):
+        lock_file(newcomer, blocking=False)
+    leave.set()
+    thread.join(30)
+    assert errors == []
+
+
+def test_rows_in_tables_this_version_does_not_know_are_refused() -> None:
+    """A database with no version row whose only data sits under old table names.
+
+    It was classed as an unfinished first build and built again beside its data.
+    """
+    db = get_db_path(NAME)
+    _unfinished(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE knowledge_nodes (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO knowledge_nodes VALUES ('n1')")
+    with pytest.raises(UnsupportedDatabaseLineageError, match="knowledge_nodes"):
+        run_startup_migrations(db)
+    with pytest.raises(UnsupportedDatabaseLineageError, match="knowledge_nodes"):
+        UpgradeService(NAME).apply()
+    assert pending_revisions(db)[0] == "0001"
+
+
+def test_an_unfinished_build_with_a_filled_search_index_is_still_built(tmp_path: Path) -> None:
+    """The search index's own tables are not unknown data, whatever they hold."""
+    db = tmp_path / "searched.db"
+    _unfinished(db)
+    SearchRepository(engine=get_engine(db), vector_dim=8, embedding_model="test")
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO search_metadata (key, value) VALUES ('k', 'v')")
+    run_startup_migrations(db)
+    assert current_revision(db) == head_revision()

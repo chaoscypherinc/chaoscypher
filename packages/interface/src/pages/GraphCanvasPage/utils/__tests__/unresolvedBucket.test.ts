@@ -105,6 +105,14 @@ describe('syncUnresolvedBuckets (no known source)', () => {
     expect(graph.getNodeAttribute(NO_SOURCE_HUB, 'y')).toBe(30);
   });
 
+  it('starts the hub of a single node beside it, not on top of it', () => {
+    const graph = new Graph<NodeAttributes, EdgeAttributes>({ type: 'directed' });
+    graph.addNode('orphan', attrs('orphan', { orphan: true }, 10, 20));
+    syncUnresolvedBuckets(graph);
+    const hub = graph.getNodeAttributes(NO_SOURCE_HUB);
+    expect(Math.hypot(hub.x - 10, hub.y - 20)).toBeGreaterThan(UNRESOLVED_HUB_SIZE + 5);
+  });
+
   it('links each member to the hub with one synthetic edge', () => {
     const graph = makeGraph();
     syncUnresolvedBuckets(graph);

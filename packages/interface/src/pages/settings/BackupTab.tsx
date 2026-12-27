@@ -40,7 +40,9 @@ import {
   useDeleteBackup,
   useDownloadBackup,
 } from './hooks/useBackups';
+import type { BackupInfo, BackupRef } from '../../services/api/backup';
 import type { Settings } from '../../types';
+import { getApiErrorMessage } from '../../utils/errors';
 import {
   ghostButtonSx,
   ghostCancelBtnSx,
@@ -59,6 +61,8 @@ interface BackupTabProps {
   setSettings: (settings: Settings) => void;
 }
 
+const CLOSED = { open: false, database: '', filename: '' };
+
 function formatDate(dateStr: string): string {
   // Backend returns "YYYYMMDD_HHMMSS" stamped in UTC (BackupService names
   // files from datetime.now(UTC)); mark it as UTC so the viewer's local
@@ -66,6 +70,7 @@ function formatDate(dateStr: string): string {
   const match = dateStr.match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$/);
   if (!match) return dateStr;
   const [, y, mo, d, h, mi, s] = match;
+  // eslint-disable-next-line no-restricted-syntax -- built with its zone
   const date = new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}Z`);
   return date.toLocaleString();
 }
@@ -88,18 +93,12 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
   const deleting = deleteBackup.isPending;
 
   // Restore dialog state
-  const [restoreDialog, setRestoreDialog] = useState<{
-    open: boolean;
-    filename: string;
-  }>({ open: false, filename: '' });
+  const [restoreDialog, setRestoreDialog] = useState<{ open: boolean } & BackupRef>(CLOSED);
   const [restoreChecked, setRestoreChecked] = useState(false);
   const [restoreText, setRestoreText] = useState('');
 
   // Delete dialog state
-  const [deleteDialog, setDeleteDialog] = useState<{
-    open: boolean;
-    filename: string;
-  }>({ open: false, filename: '' });
+  const [deleteDialog, setDeleteDialog] = useState<{ open: boolean } & BackupRef>(CLOSED);
 
   const handleCreate = async () => {
     setSuccess(null);
@@ -112,10 +111,10 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
     }
   };
 
-  const handleDownload = async (filename: string) => {
+  const handleDownload = async ({ database, filename }: BackupInfo) => {
     setActionError(null);
     try {
-      await downloadBackup.mutateAsync(filename);
+      await downloadBackup.mutateAsync({ database, filename });
     } catch {
       setActionError(`Failed to download ${filename}`);
     }
@@ -123,25 +122,29 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
 
   const handleRestoreConfirm = async () => {
     setActionError(null);
-    const filename = restoreDialog.filename;
+    const { database, filename } = restoreDialog;
     try {
-      const result = await restoreBackup.mutateAsync(filename);
-      setSuccess(`Database restored from ${result.restored_from}. Reload the page to see changes.`);
-      setRestoreDialog({ open: false, filename: '' });
+      const result = await restoreBackup.mutateAsync({ database, filename });
+      setSuccess(
+        `Database ${result.database} restored from ${result.restored_from}. Reload the page to see changes.`,
+      );
+      setRestoreDialog(CLOSED);
       setRestoreChecked(false);
       setRestoreText('');
-    } catch {
-      setActionError(`Failed to restore from ${filename}`);
+    } catch (err) {
+      setActionError(
+        `Failed to restore from ${filename}: ${getApiErrorMessage(err)}`,
+      );
     }
   };
 
   const handleDeleteConfirm = async () => {
     setActionError(null);
-    const filename = deleteDialog.filename;
+    const { database, filename } = deleteDialog;
     try {
-      await deleteBackup.mutateAsync(filename);
+      await deleteBackup.mutateAsync({ database, filename });
       setSuccess(`Deleted ${filename}`);
-      setDeleteDialog({ open: false, filename: '' });
+      setDeleteDialog(CLOSED);
     } catch {
       setActionError(`Failed to delete ${filename}`);
     }
@@ -180,6 +183,11 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
           }}>
           <BackupIcon sx={{ fontSize: 18, color: 'primary.main' }} />
           Scheduled Backups
+        </Typography>
+        <Typography variant="body2" sx={{ color: 'text.secondary', mb: 1.5 }}>
+          Every database is backed up on this schedule, and Keep Last counts for each one
+          separately. Backups you make yourself are not counted and are never deleted by the
+          schedule. The list below shows the backups of the active database.
         </Typography>
         <Box sx={{ display: 'flex', gap: 3, alignItems: 'center', flexWrap: 'wrap' }}>
           <FormControlLabel
@@ -343,6 +351,9 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
                   <TableCell sx={{ color: 'text.secondary', fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: 0.5 }}>
                     Created
                   </TableCell>
+                  <TableCell sx={{ color: 'text.secondary', fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: 0.5 }}>
+                    Kind
+                  </TableCell>
                   <TableCell align="right" sx={{ color: 'text.secondary', fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: 0.5 }}>
                     Actions
                   </TableCell>
@@ -360,9 +371,12 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
                     <TableCell sx={{ color: 'text.secondary' }}>
                       {formatDate(backup.created_at)}
                     </TableCell>
+                    <TableCell sx={{ color: 'text.secondary' }}>
+                      {backup.scheduled ? 'Scheduled' : 'Manual'}
+                    </TableCell>
                     <TableCell align="right">
                       <Tooltip title="Download">
-                        <IconButton aria-label="Download" size="small" onClick={() => handleDownload(backup.filename)} sx={{ color: 'primary.main' }}>
+                        <IconButton aria-label="Download" size="small" onClick={() => handleDownload(backup)} sx={{ color: 'primary.main' }}>
                           <DownloadIcon fontSize="small" />
                         </IconButton>
                       </Tooltip>
@@ -370,7 +384,7 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
                         <IconButton
                           aria-label="Restore"
                           size="small"
-                          onClick={() => setRestoreDialog({ open: true, filename: backup.filename })}
+                          onClick={() => setRestoreDialog({ open: true, database: backup.database, filename: backup.filename })}
                           sx={{ color: 'warning.main' }}
                         >
                           <RestoreIcon fontSize="small" />
@@ -380,7 +394,7 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
                         <IconButton
                           aria-label="Delete backup"
                           size="small"
-                          onClick={() => setDeleteDialog({ open: true, filename: backup.filename })}
+                          onClick={() => setDeleteDialog({ open: true, database: backup.database, filename: backup.filename })}
                           sx={{ color: 'error.main' }}
                         >
                           <DeleteIcon fontSize="small" />
@@ -396,13 +410,13 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
       </Box>
       {/* Safety Warning */}
       <Alert severity="info" icon={<InfoOutlinedIcon />} sx={ghostInfoAlertSx}>
-        Restoring a backup replaces the current database. A safety backup is automatically created before restore.
+        Restoring a backup replaces the active database only. A safety backup is automatically created before restore.
       </Alert>
       {/* Restore Confirmation Dialog */}
       <Dialog
         open={restoreDialog.open}
         onClose={() => {
-          setRestoreDialog({ open: false, filename: '' });
+          setRestoreDialog(CLOSED);
           setRestoreChecked(false);
           setRestoreText('');
         }}
@@ -425,8 +439,9 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
         </DialogTitle>
         <DialogContent>
           <Typography variant="body1" gutterBottom>
-            This will replace the current database with <strong>{restoreDialog.filename}</strong>.
-            All current data will be overwritten.
+            This will replace the database <strong>{restoreDialog.database}</strong> with{' '}
+            <strong>{restoreDialog.filename}</strong>. All its current data will be overwritten.
+            Other databases are not touched.
           </Typography>
           <Alert severity="info" sx={{ my: 2, ...ghostInfoAlertSx }}>
             A safety backup of the current database will be created automatically before restoring.
@@ -441,7 +456,7 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
                   onChange={(e) => setRestoreChecked(e.target.checked)}
                 />
               }
-              label="I understand this will replace the current database"
+              label={`I understand this will replace the database ${restoreDialog.database}`}
             />
           </Box>
           <TextField
@@ -458,7 +473,7 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
         <DialogActions>
           <Button
             onClick={() => {
-              setRestoreDialog({ open: false, filename: '' });
+              setRestoreDialog(CLOSED);
               setRestoreChecked(false);
               setRestoreText('');
             }}
@@ -480,7 +495,7 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
       {/* Delete Confirmation Dialog */}
       <Dialog
         open={deleteDialog.open}
-        onClose={() => setDeleteDialog({ open: false, filename: '' })}
+        onClose={() => setDeleteDialog(CLOSED)}
         maxWidth="xs"
         fullWidth
         slotProps={{
@@ -500,11 +515,12 @@ export default function BackupTab({ settings, setSettings }: BackupTabProps) {
         </DialogTitle>
         <DialogContent>
           <Typography>
-            Delete <strong>{deleteDialog.filename}</strong>? This cannot be undone.
+            Delete <strong>{deleteDialog.filename}</strong> of the database{' '}
+            <strong>{deleteDialog.database}</strong>? This cannot be undone.
           </Typography>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setDeleteDialog({ open: false, filename: '' })} sx={ghostCancelBtnSx}>
+          <Button onClick={() => setDeleteDialog(CLOSED)} sx={ghostCancelBtnSx}>
             Cancel
           </Button>
           <Button

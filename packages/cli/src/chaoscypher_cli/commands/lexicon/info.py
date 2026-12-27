@@ -20,6 +20,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from chaoscypher_cli.commands.lexicon.login import get_auth_config, get_lexicon_url
@@ -72,7 +73,7 @@ def _show_local_info(package: str, console: Console) -> None:
     if package_path.suffix.lower() != ".ccx":
         console.print("[yellow]Warning:[/yellow] File doesn't have .ccx extension")
 
-    console.print(f"[cyan]Package:[/cyan] {package_path.name}\n")
+    console.print(f"[cyan]Package:[/cyan] {escape(package_path.name)}\n")
 
     try:
         # Use core archive inspection
@@ -81,7 +82,7 @@ def _show_local_info(package: str, console: Console) -> None:
         # Show basic info
         console.print(
             Panel(
-                f"[bold]{package_path.name}[/bold]\n"
+                f"[bold]{escape(package_path.name)}[/bold]\n"
                 f"Compressed: {archive_info.compressed_size_formatted}\n"
                 f"Uncompressed: {archive_info.uncompressed_size_formatted}",
                 title="Package Info",
@@ -92,7 +93,7 @@ def _show_local_info(package: str, console: Console) -> None:
         # Show contents
         console.print(f"\n[cyan]Files:[/cyan] ({archive_info.file_count} total)")
         for f in archive_info.contents[:10]:
-            console.print(f"  - {f}")
+            console.print(f"  - {escape(f)}")
         if archive_info.file_count > 10:
             console.print(f"  ... and {archive_info.file_count - 10} more")
 
@@ -106,10 +107,10 @@ def _show_local_info(package: str, console: Console) -> None:
 
 def _show_hub_info(package: str, version: str | None, console: Console) -> None:
     """Show info for hub package."""
-    console.print(f"[cyan]Package:[/cyan] {package}")
+    console.print(f"[cyan]Package:[/cyan] {escape(package)}")
 
     if version:
-        console.print(f"[dim]Version:[/dim] {version}")
+        console.print(f"[dim]Version:[/dim] {escape(version)}")
 
     console.print()
 
@@ -135,10 +136,10 @@ def _show_hub_info(package: str, version: str | None, console: Console) -> None:
         # Show package info
         console.print(
             Panel(
-                f"[bold]{pkg_info.name}[/bold]\n"
-                f"Version: {pkg_info.version}\n"
-                f"Owner: {pkg_info.owner_username}\n"
-                f"[dim]{pkg_info.description or 'No description'}[/dim]",
+                f"[bold]{escape(pkg_info.name)}[/bold]\n"
+                f"Version: {escape(pkg_info.version)}\n"
+                f"Owner: {escape(pkg_info.owner_username)}\n"
+                f"[dim]{escape(pkg_info.description or 'No description')}[/dim]",
                 title="Package Info",
                 border_style="cyan",
             )
@@ -147,7 +148,7 @@ def _show_hub_info(package: str, version: str | None, console: Console) -> None:
         # Show metadata
         console.print("\n[cyan]Details:[/cyan]")
         if pkg_info.conformance_classes:
-            console.print(f"  Conformance: {', '.join(pkg_info.conformance_classes)}")
+            console.print(f"  Conformance: {escape(', '.join(pkg_info.conformance_classes))}")
         if pkg_info.is_signed is not None:
             console.print(f"  Signed: {'yes' if pkg_info.is_signed else 'no'}")
         console.print(f"  Downloads: {pkg_info.download_count:,}")
@@ -161,7 +162,7 @@ def _show_hub_info(package: str, version: str | None, console: Console) -> None:
 
         # Show install command
         console.print("\n[dim]To install:[/dim]")
-        console.print(f"  chaoscypher pull {package}")
+        console.print(f"  chaoscypher pull {escape(package)}")
 
     except LexiconClientError as e:
         if e.status_code == 404:

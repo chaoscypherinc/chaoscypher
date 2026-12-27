@@ -23,6 +23,8 @@ from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import get_engine
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.services.chat import ChatService
+from chaoscypher_core.streaming.chat.messages import build_messages_for_llm
+from chaoscypher_core.testing.prompt_attacks import HOSTILE_NAMES, MARKER
 from chaoscypher_cortex.features.chats.models import ChatCreate, ChatScopeUpdate
 from chaoscypher_cortex.features.chats.repository import (
     NO_DOCUMENT_CARRIES_THE_TAGS,
@@ -53,12 +55,13 @@ def service(adapter: SqliteAdapter) -> ChatFeatureService:
     )
 
 
-def _seed_source(adapter: SqliteAdapter, source_id: str) -> None:
+def _seed_source(adapter: SqliteAdapter, source_id: str, title: str | None = None) -> None:
     adapter.create_source(
         {
             "id": source_id,
             "database_name": DB_NAME,
             "filename": f"{source_id}.pdf",
+            "title": title,
             "filepath": f"/tmp/{source_id}.pdf",
             "file_type": "pdf",
             "file_size": 100,
@@ -108,6 +111,21 @@ def test_update_scope_unions_tag_sources_persists_and_announces(
     assert msg.startswith("Source scope updated. Now scoped to: ")
     assert "s1.pdf" in msg and "s2.pdf" in msg
     assert "s3.pdf" not in msg
+
+
+@pytest.mark.parametrize("title", HOSTILE_NAMES.values(), ids=HOSTILE_NAMES.keys())
+def test_the_model_never_reads_a_title_from_the_stored_scope_note(
+    adapter: SqliteAdapter, service: ChatFeatureService, title: str
+) -> None:
+    """The note names the documents to the person; its replay to the model does not."""
+    _seed_source(adapter, "s1", title=title)
+    chat = service.update_scope_with_message(_new_chat(service), ChatScopeUpdate(source_ids=["s1"]))
+    assert chat is not None
+    assert MARKER in str(_system_messages(chat))
+
+    sent = build_messages_for_llm(chat, "chat-1").messages_for_llm
+    assert len(sent) == 2
+    assert MARKER not in str(sent)
 
 
 def test_clear_scope_after_set_removes_scope_and_announces(

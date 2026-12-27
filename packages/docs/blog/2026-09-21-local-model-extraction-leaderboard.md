@@ -14,6 +14,8 @@ So the [leaderboard](/leaderboard) scores both, for 22 local models pulled from 
 
 <!-- truncate -->
 
+*24 December 2026: the board's extraction scores have since been replaced by a new run with a longer prompt, so the rankings described below are not the ones it shows now. [What changed](/docs/reference/extraction-benchmark#probe-scorer-versions).*
+
 ## What is being measured
 
 The board has two columns of work and one blend.

@@ -27,8 +27,8 @@ import DeleteIcon from '@mui/icons-material/Delete';
 import EditIcon from '@mui/icons-material/Edit';
 import TemplateIcon from '../../components/TemplateIcon';
 import { InfoTooltip } from '../../components/InfoTooltip';
+import { rowActionSx } from '../../theme/ghostStyles';
 import { formatDate } from '../../utils/formatters';
-import type { ChangeEvent } from 'react';
 import type { Template } from '../../types';
 
 /** Thin wrapper preserving the small-circle preview sizing (32px container, 18px icon). */
@@ -48,7 +48,7 @@ interface TemplateTableProps {
   selectableCount: number;
   selectedTemplates: Set<string>;
   showSystemTemplates: boolean;
-  onSelectAll: (event: ChangeEvent<HTMLInputElement>) => void;
+  onSelectAll: () => void;
   onSelectTemplate: (id: string) => void;
   onEdit: (template: Template) => void;
   onDelete: (template: Template) => void;
@@ -176,7 +176,7 @@ export function TemplateTable({
                         aria-label="Edit template"
                         size="small"
                         onClick={() => onEdit(template)}
-                        sx={{ color: 'rgba(255,255,255,0.25)', '&:hover': { color: 'primary.main' }, transition: 'color 0.15s' }}
+                        sx={rowActionSx('primary.main')}
                       >
                         <EditIcon fontSize="small" />
                       </IconButton>
@@ -184,7 +184,7 @@ export function TemplateTable({
                         aria-label="Delete template"
                         size="small"
                         onClick={() => onDelete(template)}
-                        sx={{ color: 'rgba(255,255,255,0.25)', '&:hover': { color: 'error.main' }, transition: 'color 0.15s' }}
+                        sx={rowActionSx('error.main')}
                       >
                         <DeleteIcon fontSize="small" />
                       </IconButton>

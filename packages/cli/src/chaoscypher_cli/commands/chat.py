@@ -26,6 +26,7 @@ import asyncio
 import json
 import re
 import sys
+from functools import partial
 from typing import Any
 
 import click
@@ -36,7 +37,7 @@ from rich.panel import Panel
 from rich.prompt import Prompt
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error
+from chaoscypher_cli.utils.console import print_caught_error, without_controls
 from chaoscypher_cli.utils.event_loops import cancel_pending_tasks, run_to_completion
 
 
@@ -45,7 +46,7 @@ console = Console()
 
 # Maximum characters of context text injected into the system prompt.
 # Prevents oversized prompts when documents are large.
-_MAX_SYSTEM_PROMPT_CONTEXT_CHARS = 4000
+_MAX_CONTEXT_CHARS = 4000
 
 
 class ChatTurnError(RuntimeError):
@@ -57,7 +58,11 @@ class ChatTurnError(RuntimeError):
 @click.option("--context", "-c", "context_id", help="Node or document ID to use as context")
 @click.option("--source", "-s", "sources", multiple=True, help="Scope to source ID (repeatable)")
 @click.option(
-    "--tag", "-t", "tags", multiple=True, help="Scope to all sources with this tag (repeatable)"
+    "--tag",
+    "-t",
+    "tags",
+    multiple=True,
+    help="Scope to all sources with this tag; repeat it to add more (repeatable)",
 )
 @click.option("--system", "-S", help="Custom system prompt")
 @click.option("--database", "-d", default="default", help="Database name")
@@ -119,15 +124,17 @@ def chat(
         if context_id:
             context_text = _get_context_text(ctx, context_id)
             if context_text:
-                console.print(f"[dim]Using context from: {context_id}[/dim]\n")
+                console.print(f"[dim]Using context from: {escape(context_id)}[/dim]\n")
             else:
-                console.print(f"[yellow]Warning:[/yellow] Could not find context: {context_id}")
+                console.print(
+                    f"[yellow]Warning:[/yellow] Could not find context: {escape(context_id)}"
+                )
 
-        # Resolve source names for system prompt
+        # Resolve source names for the scope note
         source_names = _get_source_names(ctx, source_ids) if source_ids else None
 
-        # Build system prompt and tools
-        system_prompt = _build_system_prompt(context_text, system, source_names=source_names)
+        # Build the opening messages and tools
+        opening = _build_opening(context_text, system, source_names=source_names)
         chat_provider, tool_executor, tools = _create_tool_infrastructure(
             ctx, source_ids=source_ids
         )
@@ -140,13 +147,11 @@ def chat(
         loop = asyncio.new_event_loop()
         try:
             if message:
-                _send_message(
-                    ctx, message, system_prompt, chat_provider, tools, tool_executor, loop
-                )
+                _send_message(ctx, message, opening, chat_provider, tools, tool_executor, loop)
             else:
                 _interactive_chat(
                     ctx,
-                    system_prompt,
+                    opening,
                     chat_provider,
                     tools,
                     tool_executor,
@@ -237,7 +242,7 @@ def _resolve_tag_ids(ctx: Any, tags: tuple[str, ...]) -> list[str]:
 
     if unknown:
         console.print(f"[red]Error:[/red] Unknown tag(s): {escape(', '.join(unknown))}")
-        console.print(f"[dim]{_available_tags_hint(ctx)}[/dim]")
+        console.print(f"[dim]{escape(_available_tags_hint(ctx))}[/dim]")
         sys.exit(1)
     return resolved
 
@@ -264,7 +269,7 @@ def _get_source_names(ctx: Any, source_ids: list[str]) -> list[str]:
     for sid in source_ids:
         source = ctx.storage_adapter.get_source(sid, ctx.database_name)
         if source:
-            names.append(source.get("title", source.get("filename", sid)))
+            names.append(source.get("title") or source.get("filename") or sid)
         else:
             names.append(sid)
     return names
@@ -310,12 +315,15 @@ def _get_context_text(ctx: Any, context_id: str) -> str | None:
     return None
 
 
-def _build_system_prompt(
+def _build_opening(
     context_text: str | None = None,
     custom: str | None = None,
     source_names: list[str] | None = None,
-) -> str:
-    """Build the system prompt for the chat.
+) -> tuple[str, list[str]]:
+    """Build what every conversation of this session starts with.
+
+    The system prompt holds only our own words or the user's ``--system`` text.
+    Document text and document names go in notes for the user's first message.
 
     Args:
         context_text: Optional context text to include
@@ -323,22 +331,34 @@ def _build_system_prompt(
         source_names: Optional list of source names for scope info
 
     Returns:
-        System prompt string
+        The system prompt, and one note per kind of outside text
     """
     from chaoscypher_core.services.chat.engine.constants import SYSTEM_PROMPT
+    from chaoscypher_core.services.chat.engine.outside_text import outside_note
 
-    base = custom or SYSTEM_PROMPT
+    system_prompt = custom or SYSTEM_PROMPT
+    notes: list[str] = []
     if context_text:
-        base = f"{base}\n\nAdditional context:\n---\n{context_text[:_MAX_SYSTEM_PROMPT_CONTEXT_CHARS]}\n---"
-    if source_names:
-        scope_section = (
-            "\n\nSOURCE SCOPE\n"
-            "This conversation is scoped to the following sources. "
-            "Only use information from these sources when answering:\n"
-            + "\n".join(f"- {name}" for name in source_names)
+        notes.append(
+            outside_note(
+                "Text from the graph entry or document the user chose as context.",
+                context_text[:_MAX_CONTEXT_CHARS],
+            )
         )
-        base = f"{base}{scope_section}"
-    return base
+    if source_names:
+        system_prompt += (
+            "\n\nSOURCE SCOPE\n"
+            "This conversation is scoped to a set of sources, named in a note at the top of the "
+            "user's first message. "
+            "Only use information from these sources when answering."
+        )
+        notes.append(
+            outside_note(
+                "The names of the sources this conversation is limited to.",
+                "\n".join(f"- {' '.join(name.split())}" for name in source_names),
+            )
+        )
+    return system_prompt, notes
 
 
 def _create_tool_infrastructure(
@@ -362,12 +382,18 @@ def _create_tool_infrastructure(
         provider_chat_callback,
     )
     from chaoscypher_core.streaming.chat import setup_chat_providers
+    from chaoscypher_core.streaming.chat.metering import MeteredProvider
 
     settings = get_settings()
 
     # Tool LLM callbacks (e.g. the summarize tool) call the provider
-    # directly — the CLI has no queue to route through.
+    # directly — the CLI has no queue to route through. Their calls are
+    # checked and counted like the turn's.
     llm_provider = ctx.llm_provider
+    if llm_provider:
+        llm_provider = MeteredProvider(
+            llm_provider, partial(_record_call_spend, ctx), _make_spend_guard(ctx)
+        )
 
     chat_provider, tool_executor, tools = setup_chat_providers(
         settings,
@@ -421,23 +447,22 @@ async def _run_chat_turn(
     from chaoscypher_core.app_config import get_settings
     from chaoscypher_core.streaming.chat.loop import ChatLoopDeps, run_chat_tool_loop
 
-    sink = RichConsoleSink(console, messages)
+    settings = get_settings()
+    sink = RichConsoleSink(console, messages, mutating_tools=settings.chat.mutating_tools)
     deps = ChatLoopDeps(
         chat_id="cli",
         provider=chat_provider,
         tool_executor=tool_executor,
         chat_service=CliMessageBuilder(),
-        settings=get_settings(),
+        settings=settings,
         sink=sink,
         approval=PromptApprovalBroker(console),
         tools=tools,
         spend_guard=_make_spend_guard(ctx),
+        spend_record=partial(_record_call_spend, ctx),
     )
     result = await run_chat_tool_loop(messages, deps)
     sink.finish()
-
-    # Record before the error check — tokens were spent even on a failed turn.
-    _record_chat_spend(ctx, messages, result.content)
 
     if result.error_occurred:
         msg = f"The chat turn failed during {result.error_stage or 'chat'} (see output above)."
@@ -474,33 +499,24 @@ def _make_spend_guard(ctx: Any) -> Any:
     return _spend_guard
 
 
-def _record_chat_spend(ctx: Any, messages: list[dict[str, Any]], content: str) -> None:
-    """Record this turn's estimated tokens against the persisted daily cap.
+async def _record_call_spend(ctx: Any, tokens: int) -> None:
+    """Record one model call of the turn against the persisted daily cap.
 
-    Streaming responses carry no exact usage, so tokens are estimated the
-    same way the worker's background-chat path does. Best-effort: a tracking
-    failure never breaks the just-completed chat.
+    The loop calls this as each call ends (finished, failed or stopped), the
+    way the worker's background chat does.
 
     Args:
         ctx: CLI context
-        messages: Conversation messages after the loop (includes tool traffic)
-        content: Final assistant content
+        tokens: The call's tokens (the provider's count, or an estimate)
     """
-    try:
-        from chaoscypher_core.services.llm.spend import get_llm_spend_tracker
-        from chaoscypher_core.utils.tokens import estimate_message_tokens, estimate_tokens
+    from chaoscypher_core.services.llm.spend import get_llm_spend_tracker
 
-        total = estimate_message_tokens(messages) + estimate_tokens(content or "")
-        if total <= 0:
-            return
-        get_llm_spend_tracker().record(
-            None,
-            total,
-            adapter=ctx.storage_adapter,
-            database_name=ctx.database_name,
-        )
-    except Exception:
-        logger.warning("cli_chat_spend_record_failed", exc_info=True)
+    get_llm_spend_tracker().record(
+        None,
+        tokens,
+        adapter=ctx.storage_adapter,
+        database_name=ctx.database_name,
+    )
 
 
 # Matches [[node:ID|Label]] and [[edge:ID|Label]] entity references
@@ -595,7 +611,7 @@ def _resolve_citation_text(
     if not chunk:
         return None, "source"
 
-    filename = chunk.get("filename", "source")
+    filename = without_controls(str(chunk.get("filename") or "source"))
     offsets = chunk.get("sentence_offsets", [])
     original = chunk.get("original_content", "")
     if not (offsets and original):
@@ -607,7 +623,7 @@ def _resolve_citation_text(
         for idx in indices
         if 0 <= idx < len(offsets)
     ]
-    return (" ".join(sentences) if sentences else None), filename
+    return (without_controls(" ".join(sentences)) if sentences else None), filename
 
 
 class _StreamWriter:
@@ -632,7 +648,8 @@ class _StreamWriter:
         Args:
             delta: Text chunk from the LLM stream
         """
-        self._buffer += delta
+        # the model's escape sequences could hide or cut what is printed after them
+        self._buffer += without_controls(delta)
         self._flush_safe()
 
     def close(self) -> None:
@@ -739,24 +756,26 @@ def _write_raw(text: str) -> None:
     console.file.flush()
 
 
-def _summarize_args(args: dict) -> str:
+def _summarize_args(args: dict) -> tuple[str, bool]:
     """Summarize tool call arguments for display.
 
     Args:
         args: Tool call arguments dict
 
     Returns:
-        Short summary string
+        Short summary string, and whether it leaves something out
     """
-    if not args:
-        return ""
     parts = []
+    shortened = len(args) > 3
     for key, value in list(args.items())[:3]:
         v = str(value)
         if len(v) > 40:
             v = v[:37] + "..."
+            shortened = True
         parts.append(f"{key}={v}")
-    return ", ".join(parts)
+    if len(args) > 3:
+        parts.append("...")
+    return ", ".join(parts), shortened
 
 
 def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
@@ -777,7 +796,7 @@ def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
 def _send_message(
     ctx: Any,
     message: str,
-    system_prompt: str,
+    opening: tuple[str, list[str]],
     chat_provider: Any,
     tools: list[Any],
     tool_executor: Any,
@@ -788,7 +807,7 @@ def _send_message(
     Args:
         ctx: CLI context
         message: User message
-        system_prompt: System prompt
+        opening: The system prompt, and the notes for the first user message
         chat_provider: Streaming chat provider
         tools: Tool schemas
         tool_executor: ToolExecutorService instance
@@ -797,22 +816,20 @@ def _send_message(
     Raises:
         ChatTurnError: The turn errored (caller exits non-zero).
     """
-    messages = [
+    from chaoscypher_core.services.chat.engine.outside_text import with_notes
+
+    system_prompt, notes = opening
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": message},
+        {"role": "user", "content": with_notes(notes, message)},
     ]
 
-    content = loop.run_until_complete(
-        _run_chat_turn(ctx, chat_provider, tool_executor, tools, messages)
-    )
-
-    if not content:
-        console.print("[dim]No response received.[/dim]")
+    loop.run_until_complete(_run_chat_turn(ctx, chat_provider, tool_executor, tools, messages))
 
 
 def _interactive_chat(
     ctx: Any,
-    system_prompt: str,
+    opening: tuple[str, list[str]],
     chat_provider: Any,
     tools: list[Any],
     tool_executor: Any,
@@ -823,13 +840,16 @@ def _interactive_chat(
 
     Args:
         ctx: CLI context
-        system_prompt: System prompt
+        opening: The system prompt, and the notes for the first user message
         chat_provider: Streaming chat provider
         tools: Tool schemas
         tool_executor: ToolExecutorService instance
         loop: Session event loop (reused across turns)
         source_ids: Optional source scope filter
     """
+    from chaoscypher_core.services.chat.engine.outside_text import with_notes
+    from chaoscypher_core.streaming.chat.messages import without_our_line
+
     scope_hint = ""
     if source_ids:
         scope_hint = "\nType '/scope' to view current source scope.\n"
@@ -845,7 +865,8 @@ def _interactive_chat(
         )
     )
 
-    messages: list[dict] = [{"role": "system", "content": system_prompt}]
+    system_prompt, notes = opening
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
     while True:
         try:
@@ -868,7 +889,7 @@ def _interactive_chat(
                     names = _get_source_names(ctx, source_ids)
                     console.print("\n[dim]Current scope:[/dim]")
                     for name in names:
-                        console.print(f"  [dim]- {name}[/dim]")
+                        console.print(f"  [dim]- {escape(name)}[/dim]")
                 else:
                     console.print("[dim]No source scope — all sources accessible.[/dim]")
                 continue
@@ -884,8 +905,9 @@ def _interactive_chat(
                 )
                 continue
 
-            # Add user message
-            messages.append({"role": "user", "content": user_input})
+            # Add user message; the first of a conversation carries the notes
+            content = with_notes(notes if len(messages) == 1 else [], user_input)
+            messages.append({"role": "user", "content": content})
 
             # Get response with tool calling
             console.print("\n[bold green]Assistant[/bold green]")
@@ -894,11 +916,10 @@ def _interactive_chat(
                 _run_chat_turn(ctx, chat_provider, tool_executor, tools, messages)
             )
 
-            if not content:
-                console.print("[dim]No response received.[/dim]")
-
-            # Add assistant message to history (without tool call details)
-            messages.append({"role": "assistant", "content": content or ""})
+            # Add assistant message to history (without tool call details); our own
+            # line about an answer that was not written is not for the model
+            if written := without_our_line(content):
+                messages.append({"role": "assistant", "content": written})
 
         except KeyboardInterrupt:
             console.print("\n[dim]Chat ended.[/dim]")

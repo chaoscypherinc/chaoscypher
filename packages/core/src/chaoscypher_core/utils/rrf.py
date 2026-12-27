@@ -8,7 +8,7 @@ retrieval systems without requiring score normalization. It uses only
 the rank position of each result, making it robust across different
 scoring scales.
 
-Reference: Cormack, Clarke & Butt (2009) - "Reciprocal Rank Fusion
+Reference: Cormack, Clarke & Buettcher (2009) - "Reciprocal Rank Fusion
 outperforms Condorcet and individual Rank Learning Methods"
 """
 

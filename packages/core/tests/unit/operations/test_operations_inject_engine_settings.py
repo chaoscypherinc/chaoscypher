@@ -147,11 +147,6 @@ def _run_indexing_with_spies(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(indexing_handler, "_apply_vision_processing", _fake_vision)
     monkeypatch.setattr(indexing_handler, "queue_embed_chunks", AsyncMock(return_value="tsk_e1"))
     monkeypatch.setattr(indexing_handler, "event_bus", MagicMock())
-    monkeypatch.setattr(
-        indexing_handler,
-        "_persist_original_text",
-        lambda **kw: captured.setdefault("persist_data_dir", kw.get("data_dir")) or None,
-    )
 
     return captured
 
@@ -236,7 +231,7 @@ async def test_indexing_eager_detection_uses_engine_settings_not_app(monkeypatch
 
 @pytest.mark.asyncio
 async def test_indexing_data_dir_comes_from_engine_paths(monkeypatch) -> None:
-    """``data_dir`` threaded into vision/persist comes from engine_settings.paths, not app."""
+    """``data_dir`` threaded into vision comes from engine_settings.paths, not app."""
     from chaoscypher_core.operations.importing import indexing_handler
 
     captured = _run_indexing_with_spies(monkeypatch)
@@ -255,7 +250,6 @@ async def test_indexing_data_dir_comes_from_engine_paths(monkeypatch) -> None:
 
     engine_settings = EngineSettings(current_database="engine-db")
     engine_settings.paths.data_dir = "/ENGINE_DATA_DIR"
-    # preserve_original_text_for_citations defaults True → _persist_original_text runs.
 
     app_settings = _indexing_settings()
 
@@ -273,10 +267,9 @@ async def test_indexing_data_dir_comes_from_engine_paths(monkeypatch) -> None:
         database_name="engine-db",
     )
 
-    # Both the vision hand-off and the original-text persistence must source
-    # data_dir from engine_settings.paths.data_dir, NOT the app singleton.
+    # The vision hand-off must source data_dir from
+    # engine_settings.paths.data_dir, NOT the app singleton.
     assert captured.get("vision_data_dir") == "/ENGINE_DATA_DIR"
-    assert captured.get("persist_data_dir") == "/ENGINE_DATA_DIR"
 
 
 # ===========================================================================
@@ -391,7 +384,7 @@ async def test_commit_search_repository_built_from_engine_settings(monkeypatch) 
 
 @pytest.mark.asyncio
 async def test_commit_reuses_worker_embedding_provider(monkeypatch) -> None:
-    """The commit service gets the worker-cached provider instead of building its own.
+    """The commit service gets the worker-cached provider; unfinished name merging is said.
 
     A per-task provider reloads the local embedding model on every commit
     that creates templates; the IndexingService's provider is built once per
@@ -409,7 +402,9 @@ async def test_commit_reuses_worker_embedding_provider(monkeypatch) -> None:
     service.search_repository = MagicMock()
 
     commit_service = MagicMock()
-    commit_service.commit = AsyncMock(return_value={"created_nodes": [], "created_edges": []})
+    commit_service.commit = AsyncMock(
+        return_value={"created_nodes": [], "created_edges": [], "followups_complete": False}
+    )
     commit_service_cls = MagicMock(return_value=commit_service)
 
     class _NullCtx:
@@ -419,6 +414,8 @@ async def test_commit_reuses_worker_embedding_provider(monkeypatch) -> None:
         async def __aexit__(self, *a: Any) -> None:
             return None
 
+    events = MagicMock()
+    monkeypatch.setattr(import_service, "event_bus", events)
     monkeypatch.setattr(import_service, "source_heartbeat", lambda **kw: _NullCtx())
 
     app_settings = MagicMock(name="app_settings")
@@ -448,3 +445,6 @@ async def test_commit_reuses_worker_embedding_provider(monkeypatch) -> None:
     assert commit_service_cls.call_args.kwargs["embedding_provider"] is worker_provider
     # the worker's per-dispatch session lets the whole-graph identity pass leave the loop
     assert commit_service_cls.call_args.kwargs["identity_pass_in_thread"] is True
+    assert events.emit.call_args.kwargs["action"] == (
+        "Committed to graph: doc.txt (merging names with the rest of the graph did not finish)"
+    )

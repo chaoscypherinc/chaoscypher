@@ -36,7 +36,7 @@ def _dict_merge[K, V](left: dict[K, V], right: dict[K, V]) -> dict[K, V]:
 
 
 def _keep_error(left: str | None, right: str | None) -> str | None:
-    """LangGraph channel reducer: sticky first error.
+    """LangGraph channel reducer: sticky first error (and the step it came from).
 
     The first non-``None`` error wins and a later ``None`` never clears it.
     This is mandatory (not ``_take_last``): a concurrent *successful* sibling
@@ -96,6 +96,10 @@ class WorkflowState(BaseModel):
     status: Annotated[str, _keep_failed] = Field(default="running", description="Workflow status")
     error: Annotated[str | None, _keep_error] = Field(
         None, description="Global error if workflow failed"
+    )
+
+    failed_step: Annotated[str | None, _keep_error] = Field(
+        None, description="The step that failed the run"
     )
 
     # Timestamps

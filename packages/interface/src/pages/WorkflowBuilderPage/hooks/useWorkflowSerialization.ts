@@ -8,31 +8,26 @@
  * saving workflows, and loading existing workflows.
  */
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import type { Node, Edge } from '@xyflow/react';
 import { workflowsApi } from '../../../services/api/workflows';
 import { triggersApi } from '../../../services/api/triggers';
-import { serializeWorkflowSteps, deserializeWorkflow, validateWorkflow } from '../utils/serialization';
-import type { ValidationError, WorkflowMetadata, EventTriggerNodeData } from '../types';
-
-/** A canvas-node-to-server-step id assignment made during a save. */
-export interface StepIdAssignment {
-  /** Canvas node id the step was created from. */
-  nodeId: string;
-  /** Server-assigned step id. */
-  stepId: string;
-}
+import {
+  serializeWorkflowSteps,
+  deserializeWorkflow,
+  validateWorkflow,
+  withServerIds,
+} from '../utils/serialization';
+import type {
+  ValidationError,
+  WorkflowMetadata,
+  WorkflowStepNodeData,
+  EventTriggerNodeData,
+} from '../types';
 
 interface UseWorkflowSerializationOptions {
   onSuccess?: (message: string) => void;
   onError?: (error: string) => void;
-  /**
-   * Called after a save creates new steps, with the server-assigned ids so
-   * the caller can write them back onto the canvas nodes (`data.stepId`).
-   * Without this write-back, unchanged steps get deleted and recreated on
-   * every subsequent save.
-   */
-  onStepIdsAssigned?: (assignments: StepIdAssignment[]) => void;
 }
 
 interface UseWorkflowSerializationResult {
@@ -45,12 +40,9 @@ interface UseWorkflowSerializationResult {
 
   // Actions
   loadWorkflow: (workflowId: string) => Promise<{ nodes: Node[]; edges: Edge[] } | null>;
+  /** Write the canvas to a workflow that exists on the server. */
   saveWorkflow: (
-    nodes: Node[],
-    edges: Edge[],
-    metadata: Partial<WorkflowMetadata>
-  ) => Promise<string | null>;
-  createWorkflow: (
+    workflowId: string,
     nodes: Node[],
     edges: Edge[],
     metadata: Partial<WorkflowMetadata>
@@ -61,13 +53,18 @@ interface UseWorkflowSerializationResult {
 export function useWorkflowSerialization(
   options: UseWorkflowSerializationOptions = {}
 ): UseWorkflowSerializationResult {
-  const { onSuccess, onError, onStepIdsAssigned } = options;
+  const { onSuccess, onError } = options;
 
   const [workflow, setWorkflow] = useState<WorkflowMetadata | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<ValidationError[]>([]);
+
+  // The step or trigger each canvas node was created as, for the life of the
+  // page. It is not kept on the nodes: undo puts back nodes from before a save,
+  // and the next save then deleted and recreated their steps.
+  const createdIds = useRef(new Map<string, string>());
 
   /**
    * Load an existing workflow from the API
@@ -82,7 +79,10 @@ export function useWorkflowSerialization(
         const [workflowData, steps, triggers] = await Promise.all([
           workflowsApi.get(workflowId),
           workflowsApi.listSteps(workflowId),
-          workflowsApi.listTriggers(workflowId).catch(() => []), // Gracefully handle if triggers fail
+          // A failed trigger fetch fails the load. Read as "no triggers", it put
+          // no trigger nodes on the canvas, and the next save deleted every
+          // trigger the server had for this workflow.
+          workflowsApi.listTriggers(workflowId),
         ]);
 
         setWorkflow(workflowData as WorkflowMetadata);
@@ -108,21 +108,15 @@ export function useWorkflowSerialization(
   );
 
   /**
-   * Save an existing workflow
+   * Save the canvas to an existing workflow
    */
   const saveWorkflow = useCallback(
     async (
+      workflowId: string,
       nodes: Node[],
       edges: Edge[],
       metadata: Partial<WorkflowMetadata>
     ): Promise<string | null> => {
-      if (!workflow?.id) {
-        const message = 'No workflow loaded';
-        setError(message);
-        onError?.(message);
-        return null;
-      }
-
       // Validate first
       const errors = validateWorkflow(nodes, edges);
       setValidationErrors(errors);
@@ -137,106 +131,104 @@ export function useWorkflowSerialization(
       setError(null);
 
       try {
+        // Read what the server holds before writing anything. A failed trigger
+        // fetch fails the save: read as "no triggers", it created every trigger
+        // on the canvas a second time.
+        const [existingSteps, existingTriggers] = await Promise.all([
+          workflowsApi.listSteps(workflowId),
+          workflowsApi.listTriggers(workflowId),
+        ]);
+
         // Update workflow metadata
-        await workflowsApi.update(workflow.id, {
+        await workflowsApi.update(workflowId, {
           name: metadata.name,
           description: metadata.description,
           category: metadata.category,
           tags: metadata.tags,
         });
 
-        // Get existing steps
-        const existingSteps = await workflowsApi.listSteps(workflow.id);
+        // Every canvas node with the server id it already has, if any.
+        const serverIds = new Map<string, string>();
+        for (const node of nodes) {
+          const { stepId, triggerId } = node.data as Partial<
+            WorkflowStepNodeData & EventTriggerNodeData
+          >;
+          const id = createdIds.current.get(node.id) ?? stepId ?? triggerId;
+          if (id) serverIds.set(node.id, id);
+        }
+        const assignId = (nodeId: string, id: string) => {
+          createdIds.current.set(nodeId, id);
+          serverIds.set(nodeId, id);
+        };
         const existingStepIds = new Set(existingSteps.map((s) => s.id));
 
-        // Serialize canvas to steps, keeping each step correlated with the
-        // canvas node (and existing stepId) it was serialized from.
-        const serializedSteps = serializeWorkflowSteps(nodes, edges);
-
-        // Delete removed steps
-        for (const existingStep of existingSteps) {
-          const stillExists = nodes.some(
-            (n) => (n.data as { stepId?: string }).stepId === existingStep.id
-          );
-          if (!stillExists) {
-            await workflowsApi.deleteStep(workflow.id, existingStep.id);
-          }
-        }
-
-        // Create or update steps — each serialized step is matched against
-        // its own originating node's stepId.
-        const stepIdAssignments: StepIdAssignment[] = [];
-        for (const { nodeId, stepId, step } of serializedSteps) {
+        // Create or update steps. They come in dependency order, so the steps a
+        // step names have their server ids by the time it is written. Each new
+        // id is kept at once: a save that fails half-way does not create the
+        // same steps again next time.
+        for (const { nodeId, step } of serializeWorkflowSteps(nodes, edges)) {
+          const payload = withServerIds(step, (id) => serverIds.get(id) ?? id);
+          const stepId = serverIds.get(nodeId);
           if (stepId && existingStepIds.has(stepId)) {
-            // Update the step belonging to this node
-            await workflowsApi.updateStep(workflow.id, stepId, step);
+            await workflowsApi.updateStep(workflowId, stepId, payload);
           } else {
-            // Create new step and remember the server-assigned id so the
-            // caller can write it back onto the node.
-            const created = await workflowsApi.createStep(workflow.id, step);
-            if (created?.id) {
-              stepIdAssignments.push({ nodeId, stepId: created.id });
-            }
+            const created = await workflowsApi.createStep(workflowId, payload);
+            assignId(nodeId, created.id);
           }
         }
-        if (stepIdAssignments.length > 0) {
-          onStepIdsAssigned?.(stepIdAssignments);
+
+        // Remove steps that left the canvas, last: nothing is lost if a write above fails
+        const keptIds = new Set(serverIds.values());
+        for (const existingStep of existingSteps) {
+          if (!keptIds.has(existingStep.id)) {
+            await workflowsApi.deleteStep(workflowId, existingStep.id);
+          }
         }
 
         // Reorder steps
-        const updatedSteps = await workflowsApi.listSteps(workflow.id);
+        const updatedSteps = await workflowsApi.listSteps(workflowId);
         const stepOrder = updatedSteps
           .sort((a, b) => a.step_number - b.step_number)
           .map((s) => s.id);
-        await workflowsApi.reorderSteps(workflow.id, stepOrder);
+        await workflowsApi.reorderSteps(workflowId, stepOrder);
 
         // Handle triggers - sync EventTriggerNodes with backend
-        const existingTriggers = await workflowsApi.listTriggers(workflow.id).catch(() => []);
         const existingTriggerIds = new Set(existingTriggers.map((t) => t.id));
 
         // Get all trigger nodes from canvas
         const triggerNodes = nodes.filter((n) => n.type === 'eventTriggerNode');
 
+        // Create or update triggers
+        for (const triggerNode of triggerNodes) {
+          const data = triggerNode.data as EventTriggerNodeData;
+          const payload = {
+            name: data.name,
+            event_source: data.eventSource,
+            filters: data.filters,
+            workflow_inputs: data.workflowInputs || undefined,
+            enabled: data.enabled,
+            priority: data.priority,
+          };
+          const triggerId = serverIds.get(triggerNode.id);
+
+          if (triggerId && existingTriggerIds.has(triggerId)) {
+            await triggersApi.update(triggerId, payload);
+          } else {
+            const created = await triggersApi.create({ ...payload, workflow_id: workflowId });
+            assignId(triggerNode.id, created.id);
+          }
+        }
+
         // Delete removed triggers
+        const keptTriggerIds = new Set(triggerNodes.map((n) => serverIds.get(n.id)));
         for (const existingTrigger of existingTriggers) {
-          const stillExists = triggerNodes.some(
-            (n) => (n.data as EventTriggerNodeData).triggerId === existingTrigger.id
-          );
-          if (!stillExists) {
+          if (!keptTriggerIds.has(existingTrigger.id)) {
             await triggersApi.delete(existingTrigger.id);
           }
         }
 
-        // Create or update triggers
-        for (const triggerNode of triggerNodes) {
-          const data = triggerNode.data as EventTriggerNodeData;
-
-          if (data.triggerId && existingTriggerIds.has(data.triggerId)) {
-            // Update existing trigger
-            await triggersApi.update(data.triggerId, {
-              name: data.name,
-              event_source: data.eventSource,
-              filters: data.filters,
-              workflow_inputs: data.workflowInputs || undefined,
-              enabled: data.enabled,
-              priority: data.priority,
-            });
-          } else {
-            // Create new trigger
-            await triggersApi.create({
-              name: data.name,
-              event_source: data.eventSource,
-              workflow_id: workflow.id,
-              filters: data.filters,
-              workflow_inputs: data.workflowInputs || undefined,
-              enabled: data.enabled,
-              priority: data.priority,
-            });
-          }
-        }
-
         onSuccess?.('Workflow saved successfully');
-        return workflow.id;
+        return workflowId;
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to save workflow';
         setError(message);
@@ -246,85 +238,7 @@ export function useWorkflowSerialization(
         setIsSaving(false);
       }
     },
-    [workflow, onSuccess, onError, onStepIdsAssigned]
-  );
-
-  /**
-   * Create a new workflow
-   */
-  const createWorkflow = useCallback(
-    async (
-      nodes: Node[],
-      edges: Edge[],
-      metadata: Partial<WorkflowMetadata>
-    ): Promise<string | null> => {
-      // Validate first
-      const errors = validateWorkflow(nodes, edges);
-      setValidationErrors(errors);
-      if (errors.length > 0) {
-        const message = `Validation failed: ${errors[0].message}`;
-        setError(message);
-        onError?.(message);
-        return null;
-      }
-
-      setIsSaving(true);
-      setError(null);
-
-      try {
-        // Create workflow
-        const newWorkflow = await workflowsApi.create({
-          name: metadata.name || 'New Workflow',
-          description: metadata.description,
-          category: metadata.category,
-          tags: metadata.tags,
-          input_schema: metadata.input_schema,
-          output_schema: metadata.output_schema,
-        });
-
-        setWorkflow(newWorkflow as WorkflowMetadata);
-
-        // Serialize and create steps, writing server-assigned ids back to
-        // the caller so later saves update instead of delete+recreate.
-        const serializedSteps = serializeWorkflowSteps(nodes, edges);
-        const stepIdAssignments: StepIdAssignment[] = [];
-        for (const { nodeId, step } of serializedSteps) {
-          const created = await workflowsApi.createStep(newWorkflow.id, step);
-          if (created?.id) {
-            stepIdAssignments.push({ nodeId, stepId: created.id });
-          }
-        }
-        if (stepIdAssignments.length > 0) {
-          onStepIdsAssigned?.(stepIdAssignments);
-        }
-
-        // Create triggers from EventTriggerNodes
-        const triggerNodes = nodes.filter((n) => n.type === 'eventTriggerNode');
-        for (const triggerNode of triggerNodes) {
-          const data = triggerNode.data as EventTriggerNodeData;
-          await triggersApi.create({
-            name: data.name,
-            event_source: data.eventSource,
-            workflow_id: newWorkflow.id,
-            filters: data.filters,
-            workflow_inputs: data.workflowInputs || undefined,
-            enabled: data.enabled,
-            priority: data.priority,
-          });
-        }
-
-        onSuccess?.('Workflow created successfully');
-        return newWorkflow.id;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Failed to create workflow';
-        setError(message);
-        onError?.(message);
-        return null;
-      } finally {
-        setIsSaving(false);
-      }
-    },
-    [onSuccess, onError, onStepIdsAssigned]
+    [onSuccess, onError]
   );
 
   /**
@@ -344,7 +258,6 @@ export function useWorkflowSerialization(
     validationErrors,
     loadWorkflow,
     saveWorkflow,
-    createWorkflow,
     validate,
   };
 }

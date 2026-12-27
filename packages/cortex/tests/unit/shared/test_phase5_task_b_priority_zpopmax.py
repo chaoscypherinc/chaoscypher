@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fakeredis import aioredis
 
 from chaoscypher_core.app_config import PrioritySettings
 from chaoscypher_core.constants import QUEUE_OPERATIONS
@@ -107,6 +108,9 @@ class _FakeValkey:
         self.zpopmax_calls: list[tuple[str, int]] = []
         self._counters: dict[str, int] = {}
         self._hashes: dict[str, dict[str, str]] = {}
+
+    def register_script(self, _text: str) -> None:
+        """The worker's claim script; nothing here polls through this fake."""
 
     def pipeline(self) -> _FakePipeline:
         return _FakePipeline(self)
@@ -163,9 +167,9 @@ class _FakeValkey:
         return True
 
 
-def _make_queue_client(backend: _FakeValkey) -> QueueClient:
+def _make_queue_client(backend: Any) -> QueueClient:
     client = QueueClient()
-    client.client = backend  # type: ignore[assignment]
+    client.client = backend
     client._connected = True
     return client
 
@@ -464,7 +468,7 @@ async def test_retry_task_rejoins_at_the_current_tail_of_its_tier() -> None:
     something else, and confirm the retry pops strictly between the two.
 
     Eligibility (whether a popped-but-not-yet-due task is actually
-    dispatched) is a SEPARATE mechanism (`_get_retry_after` / the
+    dispatched) is a SEPARATE mechanism (`claim_due.lua` / the
     `retry_after` hash field) and is unaffected by this change — this
     test only checks queue POSITION, not dispatch timing.
     """
@@ -500,41 +504,9 @@ async def test_retry_task_rejoins_at_the_current_tail_of_its_tier() -> None:
 
 
 @pytest.mark.asyncio
-async def test_worker_poll_pops_with_zpopmax() -> None:
-    """``_poll_queue`` reaches the pending set via ZPOPMAX, never ZPOPMIN.
-
-    The fake raises on ``zpopmin``, so moving the real pop into a helper
-    that calls it fails here even if a dead ``self.client.zpopmax(`` is
-    left behind in the module text.
-    """
-    backend = _FakeValkey()
-    config = {"concurrency": 1, "max_tries": 3, "timeout": 60}
-    worker = QueueWorker(
-        client=backend,  # type: ignore[arg-type]
-        queues_config={QUEUE_OPERATIONS: config},
-        handlers={QUEUE_OPERATIONS: {}},
-        poll_interval=0,
-    )
-    worker._running = True
-
-    real_zpopmax = backend.zpopmax
-
-    async def _stop_after_one_poll(key: str, count: int = 1) -> list[tuple[bytes, float]]:
-        worker._running = False
-        return await real_zpopmax(key, count)
-
-    backend.zpopmax = _stop_after_one_poll  # type: ignore[method-assign]
-
-    await asyncio.wait_for(worker._poll_queue(QUEUE_OPERATIONS, config), timeout=5.0)
-
-    assert backend.zpopmax_calls, "_poll_queue never popped the pending set"
-    assert backend.zpopmax_calls[0][0] == _PENDING_KEY
-
-
-@pytest.mark.asyncio
 async def test_worker_poll_takes_the_highest_scored_task_first() -> None:
-    """End to end: the task the client scored highest is the one the worker pops."""
-    backend = _FakeValkey()
+    """End to end: the task the client scored highest is the one the worker takes."""
+    backend = aioredis.FakeRedis()  # runs the poller's real claim script
     client = _make_queue_client(backend)
 
     low = await client.enqueue(QUEUE_OPERATIONS, "test_op", {}, priority=1)
@@ -542,28 +514,24 @@ async def test_worker_poll_takes_the_highest_scored_task_first() -> None:
 
     config = {"concurrency": 1, "max_tries": 3, "timeout": 60}
     worker = QueueWorker(
-        client=backend,  # type: ignore[arg-type]
+        client=backend,
         queues_config={QUEUE_OPERATIONS: config},
         handlers={QUEUE_OPERATIONS: {}},
         poll_interval=0,
     )
     worker._running = True
+    taken: list[str] = []
 
-    popped: list[str] = []
-    real_zpopmax = backend.zpopmax
-
-    async def _record_then_stop(key: str, count: int = 1) -> list[tuple[bytes, float]]:
-        items = await real_zpopmax(key, count)
-        popped.extend(member.decode() for member, _ in items)
+    async def _record_then_stop(task_id: str, *_args: Any) -> None:
+        taken.append(task_id)
         worker._running = False
-        return items
 
-    backend.zpopmax = _record_then_stop  # type: ignore[method-assign]
+    worker._process_task = _record_then_stop  # type: ignore[method-assign]
 
     await asyncio.wait_for(worker._poll_queue(QUEUE_OPERATIONS, config), timeout=5.0)
 
-    assert popped[:1] == [high], f"worker took {popped[:1]} before the priority-100 task {high}"
-    assert low in backend.zsets[_PENDING_KEY], "the low-priority task should still be pending"
+    assert taken == [high], f"worker took {taken} before the priority-100 task {high}"
+    assert await backend.zrange(_PENDING_KEY, 0, -1) == [low.encode()]
 
 
 # ---------------------------------------------------------------------------

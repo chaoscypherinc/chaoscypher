@@ -86,7 +86,7 @@ def _embed_handler_path(adapter: SqliteAdapter) -> Indexer:
             )
         )
         session.commit()
-        indexing_service = SimpleNamespace(settings=EngineSettings())
+        indexing_service = SimpleNamespace(settings=EngineSettings(), embedding_service=object())
         handler = "chaoscypher_core.operations.importing.embedding_handler"
         with (
             patch(f"{handler}._embed_unembedded_chunks", new=AsyncMock(return_value=1)),

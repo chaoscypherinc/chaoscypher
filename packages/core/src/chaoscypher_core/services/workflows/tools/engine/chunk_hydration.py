@@ -9,7 +9,11 @@ metadata cleaning.  Shared by the node tool handlers and the GraphRAG
 handler so the formatting logic lives in exactly one place.
 """
 
+import re
+import unicodedata
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Mapping
+from itertools import accumulate
 from typing import Any
 
 from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter import (
@@ -19,26 +23,75 @@ from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter
 
 UNTRUSTED_FENCE_OPEN = "<untrusted_document>"
 UNTRUSTED_FENCE_CLOSE = "</untrusted_document>"
-_DEFANGED_FENCE_CLOSE = "<\\/untrusted_document>"
+# A tag up to its name, whatever its case, spacing or slashes, and whatever follows: a model may
+# read it as the tag even with no ">". A longer name is another tag.
+_FENCE_TAG = re.compile(r"<\s*(?:(/+)\s*)?(untrusted_document)(?![\w-])", re.IGNORECASE)
+
+
+class _PlainLetters(dict[int, str]):
+    """``str.translate`` table: each character as its plain form, invisible ones and marks as "".
+
+    ``NFKD`` turns full-width and other compatibility forms into the plain
+    character. Filled as characters are met.
+    """
+
+    # Blank on screen, yet letters by their Unicode category.
+    _BLANK_LETTERS = frozenset("\u115f\u1160\u3164\uffa0")
+
+    def __missing__(self, code: int) -> str:
+        """Work out one character's plain form and remember it."""
+        char = chr(code)
+        plain = (
+            ""
+            if char in self._BLANK_LETTERS
+            else "".join(
+                part
+                for part in unicodedata.normalize("NFKD", char)
+                if part.isspace() or unicodedata.category(part) not in ("Cc", "Cf", "Mn", "Me")
+            )
+        )
+        self[code] = plain
+        return plain
+
+
+_PLAIN_LETTERS = _PlainLetters()
 
 
 def neutralize_untrusted_fence(text: str) -> str:
-    r"""Defang literal closing fence tags inside document-derived text.
+    r"""Defang fence tags inside document-derived text.
 
     A document that itself contains the literal ``</untrusted_document>``
-    string could otherwise terminate the fence early, letting the rest of
-    its text read as out-of-band content. Replaces every occurrence with
-    a defanged form (``<\\/untrusted_document>``) so exactly one closing
-    fence — the one appended by the wrapper — survives.
+    string could otherwise terminate the fence early, letting the rest of its
+    text read as out-of-band content; an opening tag could pass a part of it
+    off as a second document. Both are found in any case or spacing, with
+    attributes, doubled slashes or no ``>``, in full-width characters, and with
+    invisible characters or accents inside, since a model may read all of those
+    as the tag. Each starts in a defanged form (``<\\/untrusted_document``,
+    ``<\\untrusted_document``) from then on, so only the wrapper's own tags
+    survive. The rest of the text, a tag's attributes among it, is left as it is.
 
     Args:
         text: Document-derived text about to be fenced.
 
     Returns:
-        ``text`` with all literal closing fence tags defanged.
+        ``text`` with all fence tags defanged.
 
     """
-    return text.replace(UNTRUSTED_FENCE_CLOSE, _DEFANGED_FENCE_CLOSE)
+    plain = text.translate(_PLAIN_LETTERS)
+    tags = list(_FENCE_TAG.finditer(plain))
+    if not tags:
+        return text
+
+    # Where each character of ``text`` starts in ``plain``, and so where a tag lies in ``text``.
+    starts = [0, *accumulate(len(_PLAIN_LETTERS[ord(char)]) for char in text)]
+    result: list[str] = []
+    position = 0
+    for tag in tags:
+        first = bisect_right(starts, tag.start()) - 1
+        last = bisect_left(starts, tag.end())
+        result += [text[position:first], f"<\\{tag[1] or ''}{tag[2]}"]
+        position = last
+    return "".join([*result, text[position:]])
 
 
 def format_chunk_content(content: str, filename: str, alias: str) -> tuple[str, int]:
@@ -187,6 +240,11 @@ def clean_chunk_metadata(chunk_metadata: dict[str, Any] | None) -> dict[str, Any
     return cleaned
 
 
+def fence_untrusted(text: str) -> str:
+    """Wrap outside text in the untrusted-document fence, its own closing tags defanged."""
+    return f"{UNTRUSTED_FENCE_OPEN}\n{neutralize_untrusted_fence(text)}\n{UNTRUSTED_FENCE_CLOSE}"
+
+
 __all__: list[str] = [
     "UNTRUSTED_FENCE_CLOSE",
     "UNTRUSTED_FENCE_OPEN",
@@ -194,6 +252,7 @@ __all__: list[str] = [
     "chunk_source_filenames",
     "chunk_source_titles",
     "clean_chunk_metadata",
+    "fence_untrusted",
     "format_chunk_content",
     "neutralize_untrusted_fence",
 ]

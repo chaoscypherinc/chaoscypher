@@ -52,7 +52,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Callable, Coroutine, Iterator
 
     from sqlalchemy.engine import Engine
 
@@ -1063,6 +1063,10 @@ def _store_world(engine: Engine) -> None:
             )
             for n in _nodes()
         )
+        # the membership a node written through the repository has: the graph's sources are read off it
+        session.add_all(
+            models.GraphNodeSource(node_id=n.id, source_id=n.source_id) for n in _nodes()
+        )
         session.add_all(
             models.GraphEdge(
                 id=e.id,
@@ -1419,8 +1423,8 @@ def _canonical_hybrid(handlers: Any, question: str, scope: list[str] | None) -> 
     return repr([*chunks, sorted(hybrid["retrieval_stats"].items())])
 
 
-def sample_retrievals(wrap: Callable[[str, Any], Any] | None = None) -> list[str]:
-    """Every sample question retrieved in every run (:data:`RUNS`), as canonical text.
+def sample_retrievals(wrap: Callable[[str, Any], Any] | None = None) -> Iterator[str]:
+    """Every sample question retrieved in every run (:data:`RUNS`), as canonical text, one at a time.
 
     Per run and question: the full ``graphrag_search`` result
     (:func:`_canonical_graphrag`) and the hybrid arm alone
@@ -1445,7 +1449,6 @@ def sample_retrievals(wrap: Callable[[str, Any], Any] | None = None) -> list[str
     from chaoscypher_core.repo_factories import get_transaction_graph_repository
 
     engine = _memory_engine()
-    out: list[str] = []
     try:
         _store_world(engine)
         search = _search_repository(engine)
@@ -1458,16 +1461,15 @@ def sample_retrievals(wrap: Callable[[str, Any], Any] | None = None) -> list[str
             scope = list(run.scope) if run.scope else None
             for question in SAMPLE_QUESTIONS:
                 full = run_without_loop(handlers.graphrag_search(query=question, source_ids=scope))
-                out.append(_canonical_graphrag(full))
-                out.append(_canonical_hybrid(handlers, question, scope))
+                yield _canonical_graphrag(full)
+                yield _canonical_hybrid(handlers, question, scope)
         _set_disabled(engine, ())
         for question in SAMPLE_QUESTIONS:
             for item_type in ("node", "chunk", None):
                 ranked = search.keyword_search(question, limit=20, item_type=item_type)
-                out.append(repr([item_id for item_id, _ in ranked]))
+                yield repr([item_id for item_id, _ in ranked])
     finally:
         engine.dispose()
-    return out
 
 
 __all__ = [

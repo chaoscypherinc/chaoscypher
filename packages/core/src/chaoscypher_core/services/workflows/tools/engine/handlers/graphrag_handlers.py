@@ -90,6 +90,7 @@ from chaoscypher_core.utils.retrieval_faults import (
     SCOPE_SHORT,
     collect_retrieval_faults,
     record_retrieval_fault,
+    retrieval_fault_recorded,
 )
 from chaoscypher_core.utils.rrf import reciprocal_rank_fusion
 
@@ -658,9 +659,6 @@ def _annotate_evidence(result: dict[str, Any], conventions: NameConventions) -> 
 
 HYBRID_MODE = "hybrid"
 """The ``retrieval_stats["mode"]`` of :meth:`GraphRAGToolHandlers.hybrid_retrieval`."""
-
-_SOURCE_PAGE = 1000
-"""Source rows read for the database's domain (:attr:`GraphRAGToolHandlers.name_conventions`)."""
 
 HYBRID_OVERFETCH = 2
 """The hybrid arm asks the search for ``limit * HYBRID_OVERFETCH`` chunks per arm (``k``)."""
@@ -1286,30 +1284,29 @@ class GraphRAGToolHandlers:
         the union of its sources' packs
         (:func:`~chaoscypher_core.services.sources.engine.extraction.domain_resolver.source_packs`),
         through the rule the post-commit identity resolver applies
-        (:func:`~chaoscypher_core.services.sources.engine.extraction.domain_resolver.conventions_of_sources`).
+        (:func:`~chaoscypher_core.services.sources.engine.extraction.domain_resolver.conventions_of_packs`
+        of :func:`~chaoscypher_core.services.graph.management.release.graph_packs`,
+        the sources with nodes in the graph).
         Sources that chose different packs read by every pack's tables
-        together; sources naming no pack read by the floor's. When no source
-        listing can be read, the universal fallback
-        (:data:`~chaoscypher_core.services.sources.engine.deduplication.name_identity.DEFAULT_NAME_CONVENTIONS`).
-        Read once per handler. Until 2026-10-06 the matcher used a title list of
+        together; sources naming no pack read by the floor's. When the packs
+        or their tables cannot be read, the universal fallback
+        (:data:`~chaoscypher_core.services.sources.engine.deduplication.name_identity.DEFAULT_NAME_CONVENTIONS`),
+        with the retrieval fault ``name_conventions``.
+        Read once per handler; a failed reading is tried again by the next
+        retrieval (:meth:`_pack_tables`). Until 2026-10-06 the matcher used a title list of
         its own (``name_identity.UNIVERSAL_TITLE_WORDS``), not the domain's (audit wave 3);
         until 2026-10-07 sources naming several domains fell back to the
         universal conventions.
         """
         if self._name_conventions is None:
-            self._name_conventions = self._read_name_conventions()
-        return self._name_conventions
+            from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
+                conventions_of_packs,
+            )
 
-    def _read_name_conventions(self) -> NameConventions:
-        """The conventions of the packs the database's source rows name (see :attr:`name_conventions`)."""
-        from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
-            conventions_of_sources,
-        )
-
-        rows = self._source_rows("name_conventions")
-        if rows is None:
-            return DEFAULT_NAME_CONVENTIONS
-        return conventions_of_sources(rows, self._settings)
+            self._name_conventions = self._pack_tables(
+                "name_conventions", conventions_of_packs, DEFAULT_NAME_CONVENTIONS
+            )
+        return self._name_conventions or DEFAULT_NAME_CONVENTIONS
 
     @property
     def relation_vocabulary(self) -> RelationVocabulary:
@@ -1317,60 +1314,49 @@ class GraphRAGToolHandlers:
 
         The floor's and the sources' packs' together, from the stack
         :attr:`name_conventions` reads names by
-        (:func:`~chaoscypher_core.services.sources.engine.extraction.domain_resolver.vocabulary_of_sources`);
-        the universal vocabulary when no source listing can be read, or when
-        reading it fails or the sources' packs cannot be built (the retrieval
-        fault ``relation_vocabulary``). The
+        (:func:`~chaoscypher_core.services.sources.engine.extraction.domain_resolver.vocabulary_of_packs`);
+        the universal vocabulary, with the retrieval fault
+        ``relation_vocabulary``, when the packs or their stack cannot be read. The
         shape router reads the relation words a question uses from it
-        (:meth:`_question_relations`). Read once per handler.
+        (:meth:`_question_relations`). Read as :attr:`name_conventions` is.
         """
         if self._relation_vocabulary is None:
-            self._relation_vocabulary = self._read_relation_vocabulary()
-        return self._relation_vocabulary
+            from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
+                vocabulary_of_packs,
+            )
 
-    def _read_relation_vocabulary(self) -> RelationVocabulary:
-        """The vocabulary of the packs the database's source rows name (see :attr:`relation_vocabulary`)."""
-        from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
-            vocabulary_of_sources,
-        )
+            self._relation_vocabulary = self._pack_tables(
+                "relation_vocabulary", vocabulary_of_packs, UNIVERSAL_VOCABULARY
+            )
+        return self._relation_vocabulary or UNIVERSAL_VOCABULARY
 
-        rows = self._source_rows("relation_vocabulary")
-        if rows is None:
-            return UNIVERSAL_VOCABULARY
-        try:
-            vocabulary = vocabulary_of_sources(rows, self._settings)
-        except Exception:
-            logger.warning("graphrag_relation_vocabulary_unreadable", exc_info=True)
-            vocabulary = None
-        else:
-            if vocabulary is None:
-                logger.warning("graphrag_relation_vocabulary_packs_unbuilt")
-        if vocabulary is None:
-            record_retrieval_fault("relation_vocabulary")
-            return UNIVERSAL_VOCABULARY
-        return vocabulary
+    def _pack_tables[T](self, stage: str, read: Callable[..., T | None], universal: T) -> T | None:
+        """``read`` of the graph's packs (``release.graph_packs``), or None when it failed.
 
-    def _source_rows(self, fault: str) -> list[Any] | None:
-        """The database's source rows, from the first store that lists them; None when none does.
-
-        A listing that raises records ``fault`` (the reading that needed the
-        rows: ``name_conventions``, ``relation_vocabulary``) and is None too,
-        so the reader falls back to its universal tables, loudly.
+        A failure is the retrieval's fault ``stage``, recorded once and not read
+        again in that retrieval; it is never kept, so the next retrieval reads
+        again and says so again. ``universal`` when no store holds sources.
         """
-        for store in (self.source_storage, self.indexing):
-            list_sources = getattr(store, "list_sources", None)
-            if not callable(list_sources):
-                continue
-            try:
-                listed = list_sources(page=1, page_size=_SOURCE_PAGE)
-            except Exception:
-                logger.warning("graphrag_source_domains_unreadable", reading=fault, exc_info=True)
-                record_retrieval_fault(fault)
-                return None
-            if not (isinstance(listed, tuple) and listed and isinstance(listed[0], list)):
-                continue  # not a source store (a test double)
-            return listed[0]
-        return None
+        from chaoscypher_core.services.graph.management.release import graph_packs
+
+        if retrieval_fault_recorded(stage):
+            return None
+        stores: tuple[Any, ...] = (self.source_storage, self.indexing)
+        store = next((s for s in stores if hasattr(s, "get_source_pack_rows")), None)
+        if store is None or not hasattr(self.graph, "member_source_ids"):
+            return universal
+        try:
+            packs = graph_packs(self.graph, store, self.database_name)
+            tables = read(packs, self._settings, database_name=self.database_name)
+        except Exception:
+            logger.warning("graphrag_pack_tables_unreadable", reading=stage, exc_info=True)
+            tables = None
+        else:
+            if tables is None:
+                logger.warning("graphrag_pack_tables_unbuilt", reading=stage, packs=list(packs))
+        if tables is None:
+            record_retrieval_fault(stage)
+        return tables
 
     def _named_seed_count(self, query: str, nodes: Iterable[Any]) -> int:
         """How many things the question names among the seeds: its mentions that name a seed, not the seeds they match.
@@ -1467,7 +1453,7 @@ class GraphRAGToolHandlers:
                 return result.get("embedding")
             return None
         except Exception:
-            logger.warning("graphrag_embed_query_failed", query=query, exc_info=True)
+            logger.warning("graphrag_embed_query_failed", query_length=len(query), exc_info=True)
             record_retrieval_fault("embed_query")
             return None
 
@@ -2690,7 +2676,9 @@ class GraphRAGToolHandlers:
                 self._check_scope_filled(len(chunks), limit, search_results)
             return chunks
         except Exception:
-            logger.warning("graphrag_vector_retrieval_failed", query=query, exc_info=True)
+            logger.warning(
+                "graphrag_vector_retrieval_failed", query_length=len(query), exc_info=True
+            )
             record_retrieval_fault("vector_chunks")
             return []
 
@@ -3035,7 +3023,7 @@ class GraphRAGToolHandlers:
         top = [dict(c) for c in found][:limit]
         assign_chunk_aliases(top)
         if faults:
-            logger.warning("hybrid_search_degraded", query=query, faults=list(faults))
+            logger.warning("hybrid_search_degraded", query_length=len(query), faults=list(faults))
         return {
             "success": True,
             "chunks": top,
@@ -3219,7 +3207,7 @@ class GraphRAGToolHandlers:
             )
         result["retrieval_stats"]["faults"] = list(faults)
         if faults:
-            logger.warning("graphrag_search_degraded", query=query, faults=list(faults))
+            logger.warning("graphrag_search_degraded", query_length=len(query), faults=list(faults))
         return result
 
     async def _pipeline_steps(
@@ -3337,7 +3325,7 @@ class GraphRAGToolHandlers:
 
         logger.info(
             "graphrag_search_completed",
-            query=query,
+            query_length=len(query),
             mode=stats["mode"],
             seeds=stats["seed_entities_found"],
             chunks=stats["total_chunks_returned"],

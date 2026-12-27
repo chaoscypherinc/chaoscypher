@@ -1,7 +1,7 @@
 ---
 id: building-tools
 title: Building Tool Plugins
-description: Extend Chaos Cypher's workflow engine with custom tool plugins — self-contained units with validated inputs, service access via execution context, and structured outputs.
+description: Extend Chaos Cypher's workflow engine with tool plugins — self-contained units with validated inputs, service access via execution context, and structured outputs.
 ---
 
 # Building Tool Plugins
@@ -64,7 +64,7 @@ class MyPlugin:
 | `name` | `property` | Human-readable name shown in the workflow builder (e.g., `"Text Summarizer"`). |
 | `description` | `property` | One-sentence description of the tool's purpose. |
 | `input_schema` | `property` | JSON Schema (Draft 7) defining the tool's input parameters, types, and validation rules. |
-| `output_schema` | `property` (optional) | JSON Schema (Draft 7) describing the structure of the returned dictionary. The registry's duck-typing check does not require it, but defining it helps workflow validation and UI documentation. |
+| `output_schema` | `property` (optional) | JSON Schema (Draft 7) describing the structure of the returned dictionary. The registry's duck-typing check does not require it, but defining it helps workflow validation and UI documentation, and a `success` of `false` fails the step only when `success` is declared here. |
 | `execute(inputs, context)` | `async method` | Core logic. Receives pre-validated inputs and a `ToolExecutionContext` with access to platform services. Must return a dictionary. |
 
 ### The Execution Context
@@ -181,14 +181,7 @@ You can also define an `output_schema` property (same format as `input_schema`) 
 
 ### 2. Place the file
 
-You have two options:
-
-| Location | Scope | Survives updates |
-|----------|-------|------------------|
-| `data/plugins/tools/text_summarize_plugin.py` | User plugin directory | Yes |
-| `packages/core/src/chaoscypher_core/services/workflows/tools/plugins/text_summarize_plugin.py` | Built-in | No (overwritten on upgrade) |
-
-For custom tools, use the **user plugin directory**: `data/plugins/tools/`.
+Put it with the built-in tools, in `packages/core/src/chaoscypher_core/services/workflows/tools/plugins/`. A tool plugin is part of the source tree: see [Custom Tools](../user-guide/tool-plugins.md#custom-tools).
 
 ### 3. Restart the application
 
@@ -201,27 +194,18 @@ make docker-dev   # Restart services
 Your tool will appear in the logs:
 
 ```
-tool_registered  tool_id=text.summarize  category=text  name=Text Summarizer  path_type=user
+tool_registered  tool_id=text.summarize  category=text  name=Text Summarizer  path_type=builtin
 ```
 
 ## Plugin Discovery and Registration
 
 The `ToolRegistry` (defined in `packages/core/src/chaoscypher_core/services/workflows/tools/engine/registry.py`) discovers tools through this process:
 
-1. **Scan built-in directory** -- `packages/core/src/chaoscypher_core/services/workflows/tools/plugins/` for files matching `*_plugin.py`.
-2. **Scan user plugin directory** -- `data/plugins/tools/` for files matching `*_plugin.py`.
-3. **Import each file** -- Built-in plugins use standard Python imports; user plugins use `importlib.util.spec_from_file_location`.
-4. **Find plugin class** -- For each class defined in the module (not imported classes), check for the required attributes: `tool_id`, `category`, `name`, `description`, `input_schema`, and `execute`.
-5. **Instantiate** -- Create an instance with no arguments (tools use a parameterless constructor).
-6. **Register by `tool_id`** -- The tool is registered under its `tool_id` for O(1) lookup.
-
-:::warning[User plugins override built-in plugins]
-
-If a user plugin has the same `tool_id` as a built-in plugin, the user plugin takes precedence. This lets you replace or customize any built-in tool.
-
-Overriding a built-in is the only permitted collision: if **two user plugins** claim the same `tool_id`, registration raises `DuplicatePluginError`. Discovery order is non-deterministic across operating systems, so silently letting one win would make behavior platform-dependent -- rename one of the plugins instead.
-
-:::
+1. **Scan the plugin directory** -- `packages/core/src/chaoscypher_core/services/workflows/tools/plugins/` for files matching `*_plugin.py`.
+2. **Import each file**.
+3. **Find plugin class** -- For each class defined in the module (not imported classes), check for the required attributes: `tool_id`, `category`, `name`, `description`, `input_schema`, and `execute`.
+4. **Instantiate** -- Create an instance with no arguments (tools use a parameterless constructor).
+5. **Register by `tool_id`** -- The tool is registered under its `tool_id` for O(1) lookup.
 
 ### File Naming Rules
 
@@ -316,7 +300,7 @@ class TestSummarizePlugin:
 
 - **Return consistent output.** Always return a dictionary matching your `output_schema`. Include metadata fields (like `model` or processing time) that help with debugging and monitoring.
 
-- **Handle errors gracefully.** Catch expected exceptions and return meaningful error information rather than letting raw exceptions propagate. For unexpected failures, let them raise so the workflow engine can handle retries.
+- **Handle errors gracefully.** Catch expected exceptions and return meaningful error information rather than letting raw exceptions propagate. For unexpected failures, let them raise so the workflow engine can handle retries. A tool can also fail its step by answering `"success": false` with the reason in `error`, but only when its `output_schema` declares `success` under `properties`. Without that the key is data like any other, since a tool may pass on an answer that holds one.
 
 - **Use `TYPE_CHECKING` for context imports.** Import `ToolExecutionContext` under `if TYPE_CHECKING:` to avoid circular import issues:
 

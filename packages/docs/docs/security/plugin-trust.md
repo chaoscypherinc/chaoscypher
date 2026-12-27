@@ -5,7 +5,7 @@ description: How user-installed plugins are trusted, how to disable them, and wh
 
 # Plugin trust model
 
-User-installed plugins (loaders, tool plugins, domains) run **in-process with full Python privileges** — they can read your data dir, make outbound network calls, and load arbitrary code.
+User-installed plugins (loaders, cleaners, archive handlers, domains) run **in-process with full Python privileges** — they can read your data dir, make outbound network calls, and load arbitrary code.
 
 ## Default policy
 
@@ -27,7 +27,6 @@ CHAOSCYPHER_ALLOW_USER_PLUGINS=0 docker compose up -d
 ## Where plugins live
 
 - `{data-dir}/plugins/loaders/` — source loaders (run at `*_loader.py` files)
-- `{data-dir}/plugins/tools/` — tool plugins (run at `*_plugin.py` files)
 - `{data-dir}/plugins/domains/` — domain definitions (`.jsonld` data files)
 - `{data-dir}/plugins/cleaners/` — data cleaners (run at `*.py` files)
 - `{data-dir}/plugins/archive_handlers/` — archive handlers (run at `*.py` files)

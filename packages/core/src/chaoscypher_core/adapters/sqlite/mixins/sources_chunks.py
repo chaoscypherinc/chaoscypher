@@ -9,7 +9,8 @@ Part of the unified SourceStorageProtocol implementation.
 """
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -20,6 +21,7 @@ from sqlmodel import col, delete, select, update
 
 from chaoscypher_core.adapters.sqlite.mixin_base import SqliteMixinBase
 from chaoscypher_core.adapters.sqlite.models import DocumentChunk
+from chaoscypher_core.adapters.sqlite.utils import id_batches
 from chaoscypher_core.exceptions import NotFoundError
 from chaoscypher_core.ports.storage_chunks import ChunkStorageProtocol
 
@@ -384,15 +386,20 @@ class SourceChunksMixin(SqliteMixinBase, ChunkStorageProtocol):
 
     def update_chunk_embeddings_batch(
         self,
-        embeddings_by_chunk: dict[str, str],
+        embeddings_by_chunk: Mapping[str, str | None],
         *,
         embedding_model: str,
         embedding_dimensions: int,
         status: str | None,
+        stamp: bool = True,
     ) -> list[str]:
         """Batch form of update_chunk_embedding — one UPDATE, one commit.
 
-        ``status`` None leaves each chunk's status as it is.
+        A chunk whose embedding is None loses its vector (its text is too long for the
+        model). ``status`` None leaves each chunk's status as it is. ``stamp`` sets
+        ``embedded_at`` with the vector, so a chunk that has one never reads
+        as unembedded; False for a caller that marks its chunks itself
+        (:meth:`mark_chunks_embedded`).
 
         An embedding wave is up to ``batching.embedding_wave_size`` (default
         2,000) chunks; the single-row method costs one full-row SELECT (the
@@ -407,9 +414,13 @@ class SourceChunksMixin(SqliteMixinBase, ChunkStorageProtocol):
             return []
         self._ensure_connected()
         ids = list(embeddings_by_chunk)
-        existing = set(
-            self.session.exec(select(DocumentChunk.id).where(col(DocumentChunk.id).in_(ids))).all()
-        )
+        existing = {
+            found
+            for batch in id_batches(ids)
+            for found in self.session.exec(
+                select(DocumentChunk.id).where(col(DocumentChunk.id).in_(batch))
+            )
+        }
         params = [
             {
                 "b_id": chunk_id,
@@ -431,6 +442,8 @@ class SourceChunksMixin(SqliteMixinBase, ChunkStorageProtocol):
             }
             if status is not None:
                 values["status"] = status
+            if stamp:
+                values["embedded_at"] = datetime.now(UTC)
             statement = (
                 update(chunk_table).where(chunk_table.c.id == bindparam("b_id")).values(**values)
             )
@@ -449,7 +462,7 @@ class SourceChunksMixin(SqliteMixinBase, ChunkStorageProtocol):
 
         Backs ``rebuild-search --embed-missing``: chunks written while vector
         search was off. Selects on the vector itself, not ``embedded_at``,
-        which only the queue's embedding stage stamps. Keyset-paginated on
+        which chunks embedded by an older release may lack. Keyset-paginated on
         ``id`` (``id > after_id``) so a caller advancing the cursor never
         reads a row twice in one run, whether or not the row got its vector.
 
@@ -1000,6 +1013,8 @@ class SourceChunksMixin(SqliteMixinBase, ChunkStorageProtocol):
         self,
         chunk_ids: list[str],
         database_name: str,
+        *,
+        source_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch multiple chunks by ID in a single query.
 
@@ -1022,6 +1037,7 @@ class SourceChunksMixin(SqliteMixinBase, ChunkStorageProtocol):
         Args:
             chunk_ids: List of chunk UUIDs to fetch.
             database_name: Database scope.
+            source_id: Only this source's chunks; None for any source's.
 
         Returns:
             List of chunk dicts with keys ``id``, ``chunk_index``,
@@ -1048,6 +1064,8 @@ class SourceChunksMixin(SqliteMixinBase, ChunkStorageProtocol):
             )
             .order_by(DocumentChunk.chunk_index)
         )
+        if source_id is not None:
+            statement = statement.where(DocumentChunk.source_id == source_id)
         results = self.session.scalars(statement).all()
         return [
             {

@@ -17,13 +17,14 @@ from chaoscypher_core.testing.repo_files import repo_root
 
 
 def _python_sources() -> list[Path]:
-    """Every shipped Python module, plus the reference-pack installer (tests excluded)."""
+    """Every shipped Python module, plus the reference packs' own tools (tests excluded)."""
     root = repo_root()
     files = sorted(root.glob("packages/*/src/**/*.py"))
-    installer = root / "internal" / "benchmarks" / "reference" / "install.py"
-    if installer.is_file():  # not in the Docker test image or the public export
-        files.append(installer)
-    return files
+    benchmarks = root / "internal" / "benchmarks"
+    # sync_pack_fixture.py is stdlib only, by its docstring, so it hashes for itself
+    tools = ("reference/install.py", "tools/resolve_pack.py", "tools/pin_retrieval.py")
+    files += [benchmarks / name for name in tools if (benchmarks / name).is_file()]
+    return files  # without the tools in the Docker test image and the public export
 
 
 def _definitions(pattern: str) -> list[str]:
@@ -39,11 +40,15 @@ def _definitions(pattern: str) -> list[str]:
 
 
 def test_file_sha256_has_one_definition() -> None:
-    """``chaoscypher_core.cache.export.file_sha256``; the benchmark's copies call it."""
-    found = _definitions(r"^\s*def (file_sha256|_file_sha256|_sha256)\(")
-    assert len(found) == 1 and found[0].startswith(
-        "packages/core/src/chaoscypher_core/cache/export.py:"
-    ), found
+    """``chaoscypher_core.utils.file_hash.file_sha256``: no other module names one or hashes a file's bytes."""
+    found = _definitions(
+        r"^\s*def (file_sha256|_file_sha256|_sha256|sha256)\(path"
+        r"|sha256\(.*read_bytes\(\)|\bfile_digest\("
+    )
+    # the scorer stamps its own source with it, and may not change: the stamp is on every row
+    scorer = "packages/core/src/chaoscypher_core/benchmark/scorers/extraction_facts.py:"
+    home = "packages/core/src/chaoscypher_core/utils/file_hash.py:"
+    assert {line.split(":")[0] + ":" for line in found} == {scorer, home}, found
 
 
 def test_seed_honouring_providers_has_one_definition() -> None:

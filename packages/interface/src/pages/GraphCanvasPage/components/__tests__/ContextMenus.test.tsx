@@ -66,6 +66,21 @@ describe('NodeContextMenu', () => {
     expect(screen.getByRole('menuitem', { name: 'Hide Unresolved Nodes' })).toBeInTheDocument();
   });
 
+  it('offers the source document only for a node that has a home source', () => {
+    const handlers = { onEdit: vi.fn(), onDelete: vi.fn(), onDuplicate: vi.fn(), onCopyId: vi.fn(), onViewSourceDocument: vi.fn() };
+    const withSource = openMenu('n1');
+    withSource.state.props!.data.sourceDocumentId = 'src-1';
+    const { unmount } = render(<NodeContextMenu {...handlers} menuState={withSource} />);
+    const item = screen.getByRole('menuitem', { name: 'View Source Document' });
+    expect(item).not.toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(item);
+    expect(handlers.onViewSourceDocument).toHaveBeenCalledWith('n1', withSource.state.props!.data);
+    unmount();
+
+    render(<NodeContextMenu {...handlers} menuState={openMenu('n2')} />);
+    expect(screen.getByRole('menuitem', { name: 'View Source Document' })).toHaveAttribute('aria-disabled', 'true');
+  });
+
   it('keeps the full menu for a real node', () => {
     renderMenu('n1');
     expect(screen.getByRole('menuitem', { name: 'Edit Properties' })).toBeInTheDocument();

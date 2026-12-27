@@ -79,6 +79,8 @@ class EdgeFlag:
 
     edge: str
     why: str
+    said: str = ""
+    """The justification in doubt; the flag is for an edge that still leads with it."""
 
 
 @dataclass
@@ -305,7 +307,9 @@ def plan_flags(
         if named_other:
             out.append(
                 EdgeFlag(
-                    e["id"], f"{head} {', '.join(named_other[:2])} and not {', '.join(missing)}"
+                    e["id"],
+                    f"{head} {', '.join(named_other[:2])} and not {', '.join(missing)}",
+                    said=raw,
                 )
             )
         elif unknown:
@@ -313,6 +317,7 @@ def plan_flags(
                 EdgeFlag(
                     e["id"],
                     f"{head} {', '.join(unknown[:2])}, no node of the graph, and not {', '.join(missing)}",
+                    said=raw,
                 )
             )
     return out
@@ -385,7 +390,8 @@ def plan_resolution(
     commit wrote): the plan is made over the whole graph, so every guard
     counts every holder, and keeps only what touches those nodes or a node
     sharing evidence with them (:func:`resolution_scope`); its alias drops
-    stay on the scope's own nodes.
+    stay on the scope's own nodes. A flag one of the plan's own merges answers
+    is left out (:func:`_still_doubted`).
     """
     conv = as_conventions(conventions, titles)
     plan = ResolutionPlan(
@@ -393,10 +399,39 @@ def plan_resolution(
         alias_drops=plan_alias_drops(nodes, conventions=conv),
         flags=plan_flags(nodes, edges, conventions=conv),
     )
-    if scope is None:
-        return plan
-    seeds = set(scope)
-    return _within(plan, resolution_scope(nodes, seeds, conventions=conv), edges, seeds)
+    if scope is not None:
+        seeds = set(scope)
+        plan = _within(plan, resolution_scope(nodes, seeds, conventions=conv), edges, seeds)
+    plan.flags = _still_doubted(plan, nodes, edges, conv)
+    return plan
+
+
+def _still_doubted(
+    plan: ResolutionPlan,
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    conv: NameConventions,
+) -> list[EdgeFlag]:
+    """``plan``'s flags that hold once its merges are applied.
+
+    A justification that leaves "Mlle Schérer" unnamed and names "Anna Pávlovna" names both
+    ends as soon as the two are one node.
+    """
+    if not (plan.flags and plan.merges):
+        return plan.flags
+    kept = {m.drop: m.keep for m in plan.merges}
+    named: dict[str, set[str]] = defaultdict(set)  # every name word of a node's merge group
+    for n in nodes:
+        named[kept.get(n["id"], n["id"])] |= name_words(n["label"], conv.titles)
+    by_id = {e["id"]: e for e in edges}
+
+    def doubted(flag: EdgeFlag) -> bool:
+        edge = by_id[flag.edge]
+        said = set(fold(flag.said).split())
+        ends = (named[kept.get(edge[side], edge[side])] for side in ("source", "target"))
+        return any(words and not (words & said) for words in ends)
+
+    return [f for f in plan.flags if doubted(f)]
 
 
 __all__ = [

@@ -16,7 +16,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from chaoscypher_core.app_config import LocalAuthSettings, Settings, TLSSettings
+import pytest
+import yaml
+
+from chaoscypher_core.app_config import (
+    DERIVED_LOCAL_AUTH_FIELDS,
+    LocalAuthSettings,
+    Settings,
+    TLSSettings,
+)
+from chaoscypher_core.app_config.manager import ConfigManager
 
 
 # ============================================================================
@@ -141,6 +150,79 @@ class TestCookieSecureAutoToggle:
             )
         )
         assert isinstance(s.local_auth.cookie_secure, bool)
+
+
+class TestDerivedValuesAreNotStored:
+    """A settings save keeps following the certificates and the data directory.
+
+    It wrote the resolved ``cookie_secure`` and credential paths into settings.yaml,
+    where they read as a choice: turning HTTPS on later never secured the cookie.
+    """
+
+    @staticmethod
+    def _manager(tmp_path: Path, local_auth: dict[str, object] | None = None) -> ConfigManager:
+        path = tmp_path / "settings.yaml"
+        content = {
+            "tls": {"cert_dir": str(tmp_path / "tls")},
+            "paths": {"data_dir": str(tmp_path / "data")},
+            **({"local_auth": local_auth} if local_auth else {}),
+        }
+        path.write_text(yaml.safe_dump(content), encoding="utf-8")
+        return ConfigManager(settings_path=str(path))
+
+    @staticmethod
+    def _add_certificate(tmp_path: Path) -> None:
+        tls = TLSSettings()
+        (tmp_path / "tls").mkdir()
+        (tmp_path / "tls" / tls.cert_filename).write_text("cert", encoding="utf-8")
+        (tmp_path / "tls" / tls.key_filename).write_text("key", encoding="utf-8")
+
+    @pytest.fixture(autouse=True)
+    def _no_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in ("CHAOSCYPHER_DATA_DIR", "DATA_DIR"):
+            monkeypatch.delenv(name, raising=False)
+
+    def test_https_turned_on_after_a_save_secures_the_cookie(self, tmp_path: Path) -> None:
+        manager = self._manager(tmp_path)
+        manager.update_settings({"chat": {"max_tool_iterations": 7}})
+        # The web page sends every setting back, the resolved ones included.
+        whole = manager.get_settings().model_dump(mode="json")
+        manager.update_settings({"local_auth": whole["local_auth"]})
+        assert manager.get_settings().local_auth.cookie_secure is False
+
+        self._add_certificate(tmp_path)
+        assert manager.load_settings().local_auth.cookie_secure is True
+
+    def test_nothing_derived_reaches_the_file(self, tmp_path: Path) -> None:
+        self._add_certificate(tmp_path)
+        manager = self._manager(tmp_path)
+        manager.update_settings({"chat": {"max_tool_iterations": 7}})
+        stored = yaml.safe_load(Path(manager.settings_path).read_text(encoding="utf-8"))
+        assert not set(DERIVED_LOCAL_AUTH_FIELDS) & set(stored.get("local_auth", {}))
+        credentials = manager.get_settings().local_auth.credentials_path
+        assert credentials == tmp_path / "data" / "credentials.json"
+
+    @pytest.mark.parametrize("choice", [True, False])
+    def test_a_choice_in_the_file_survives_a_save(self, tmp_path: Path, choice: bool) -> None:
+        manager = self._manager(tmp_path, {"cookie_secure": choice, "credentials_path": "/x/c"})
+        manager.update_settings({"chat": {"max_tool_iterations": 7}})
+        reloaded = manager.load_settings().local_auth
+        assert reloaded.cookie_secure is choice
+        assert str(reloaded.credentials_path) == "/x/c"
+
+    def test_a_path_an_older_save_stored_still_follows_the_data_directory(
+        self, tmp_path: Path
+    ) -> None:
+        stored = str(tmp_path / "data" / "credentials.json")
+        manager = self._manager(tmp_path, {"credentials_path": stored})
+        manager.update_settings({"paths": {"data_dir": str(tmp_path / "moved")}})
+        reloaded = manager.load_settings().local_auth
+        assert reloaded.credentials_path == tmp_path / "moved" / "credentials.json"
+
+    def test_a_changed_value_in_an_update_is_a_choice(self, tmp_path: Path) -> None:
+        manager = self._manager(tmp_path)
+        manager.update_settings({"local_auth": {"cookie_secure": True}})
+        assert manager.load_settings().local_auth.cookie_secure is True
 
 
 # ============================================================================

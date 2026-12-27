@@ -48,7 +48,7 @@ class BackupFeatureService:
         """
         return self._service.list_backups(database_name)
 
-    def restore_backup(self, database_name: str, filename: str) -> dict[str, str]:
+    def restore_backup(self, database_name: str, filename: str) -> dict[str, str | None]:
         """Restore from a backup.
 
         Args:

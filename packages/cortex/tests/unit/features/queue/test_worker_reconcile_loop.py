@@ -11,6 +11,7 @@ import pytest
 
 from chaoscypher_core.queue.reconciler import ReconcileStats
 from chaoscypher_core.queue.worker import QueueWorker
+from chaoscypher_core.testing.waiting import WAIT_SECONDS
 
 
 def _build_worker() -> QueueWorker:
@@ -62,7 +63,7 @@ async def test_reconcile_loop_calls_reconciler_periodically(
     loop_task = asyncio.create_task(worker._reconcile_loop())
     try:
         # Generous timeout guards against a genuine hang on any runner.
-        await asyncio.wait_for(reached_target.wait(), timeout=5.0)
+        await asyncio.wait_for(reached_target.wait(), timeout=WAIT_SECONDS)
     finally:
         worker._running = False
         loop_task.cancel()
@@ -83,7 +84,7 @@ async def test_reconcile_loop_skipped_when_queue_client_missing() -> None:
     worker._running = True
 
     # Should return immediately without error
-    await asyncio.wait_for(worker._reconcile_loop(), timeout=0.5)
+    await asyncio.wait_for(worker._reconcile_loop(), timeout=WAIT_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -124,7 +125,7 @@ async def test_reconcile_loop_survives_errors(monkeypatch) -> None:
     try:
         # Wait for the loop to survive both errors and complete the success
         # call. Generous timeout guards against a genuine hang on any runner.
-        await asyncio.wait_for(reached_target.wait(), timeout=5.0)
+        await asyncio.wait_for(reached_target.wait(), timeout=WAIT_SECONDS)
     finally:
         worker._running = False
         loop_task.cancel()

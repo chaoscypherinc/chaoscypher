@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from chaoscypher_core.mcp.extraction import ExtractionOrchestrator
+from chaoscypher_core.services.sources.engine.extraction.domains.registry import DomainRegistry
 from chaoscypher_core.services.sources.engine.extraction.extraction_plan import ExtractionPlan
 from chaoscypher_core.settings import EngineSettings
 from tests.unit.mcp.conftest import install_chunk_indices_shortcut
@@ -178,7 +179,10 @@ async def test_get_tasks_reads_filtering_mode_from_source_row() -> None:
             "chaoscypher_core.services.sources.engine.extraction.orchestration.build_extraction_groups",
             return_value=[],
         ),
-        patch("chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry"),
+        patch(  # the shipped floor
+            "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
+            return_value=DomainRegistry(),
+        ),
         patch(
             "chaoscypher_core.services.sources.engine.extraction.orchestration.detect_extraction_domain",
             return_value={

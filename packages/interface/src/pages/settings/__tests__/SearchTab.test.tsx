@@ -46,7 +46,7 @@ function makeStatus(over: Partial<IndexStatus> = {}): IndexStatus {
 
 function makeSettings(over: Partial<Settings> = {}): Settings {
   return {
-    embedding: { provider: 'ollama', model: 'nomic-embed-text', ollama_instance_id: '', max_text_length: 0 },
+    embedding: { provider: 'ollama', model: 'nomic-embed-text', ollama_instance_id: '' },
     search: {
       max_search_results: 20,
       enable_vector_search: false,
@@ -88,7 +88,7 @@ describe('SearchTab', () => {
 
   it('detects a local mismatch when the settings model differs from the index model', async () => {
     getIndexStatus.mockResolvedValue(makeStatus({ embedding_model: 'old-model', vector_dimensions: 768 }));
-    renderTab(makeSettings({ embedding: { provider: 'ollama', model: 'new-model', ollama_instance_id: '', max_text_length: 0 } } as Partial<Settings>));
+    renderTab(makeSettings({ embedding: { provider: 'ollama', model: 'new-model', ollama_instance_id: '' } } as Partial<Settings>));
     await waitFor(() => expect(screen.getByText('mismatch detected')).toBeInTheDocument());
   });
 

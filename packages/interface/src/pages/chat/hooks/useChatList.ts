@@ -41,8 +41,8 @@ interface UseChatListReturn {
   handleRenameChat: (chatId: string, newTitle: string) => Promise<void>;
   /** Delete a chat (optimistic); navigates away if it was the current chat */
   handleDeleteChat: (chatId: string, currentChatId: string | undefined) => Promise<void>;
-  /** Export a chat as JSON */
-  handleExportChat: (chatId: string) => Promise<void>;
+  /** Export a chat as JSON (default) or Markdown */
+  handleExportChat: (chatId: string, format?: 'json' | 'markdown') => Promise<void>;
   /** Delete all chats (optimistic) */
   handleClearAllChats: (callbacks: { clearPendingScope: () => void }) => Promise<void>;
 }

@@ -128,12 +128,23 @@ async def recover_orphaned_extraction_tasks(
                 last_error_type=task.get("error_type"),
                 database_name=task.get("database_name"),
             )
-            adapter.fail_chunk_task(task_id, "Max retries exceeded during recovery", "max_retries")
+            if (
+                adapter.fail_chunk_task(
+                    task_id,
+                    "Max retries exceeded during recovery",
+                    "max_retries",
+                    attempt=retry_count,
+                )
+                == 0
+            ):
+                skipped += 1  # another delivery ended this attempt and counts it
+                continue
             adapter.increment_job_completed_and_check(
                 job_id=job_id,
                 database_name=task.get("database_name") or "default",
                 outcome="failed",
             )
+            job_cache.pop(job_id, None)  # its last chunk may have ended the job
             failed += 1
             continue
 
@@ -149,7 +160,6 @@ async def recover_orphaned_extraction_tasks(
                 job_id=job_id,
             )
         except Exception as e:
-            failed += 1
             logger.exception(
                 "recovery_task_failed",
                 task_id=task_id,
@@ -160,8 +170,20 @@ async def recover_orphaned_extraction_tasks(
                 error=str(e),
                 error_type=type(e).__name__,
             )
+            failed_rows = None
             with contextlib.suppress(Exception):
-                adapter.fail_chunk_task(task_id, f"Recovery failed: {e}", "recovery_error")
+                # The requeue may have moved the row to its next attempt before it failed.
+                row = adapter.get_chunk_task(task_id) or task
+                failed_rows = adapter.fail_chunk_task(
+                    task_id,
+                    f"Recovery failed: {e}",
+                    "recovery_error",
+                    attempt=row.get("retry_count", 0),
+                )
+            if failed_rows == 0:
+                skipped += 1  # another delivery ended this attempt and counts it
+                continue
+            failed += 1
             # Mirror the max-retries branch above: a chunk task that can no
             # longer be requeued is terminal, so its job-completion counter
             # must advance or the parent job never reaches its terminal check
@@ -173,6 +195,7 @@ async def recover_orphaned_extraction_tasks(
                     database_name=task.get("database_name") or "default",
                     outcome="failed",
                 )
+            job_cache.pop(job_id, None)
 
     return {"recovered": recovered, "skipped": skipped, "failed": failed}
 

@@ -13,6 +13,10 @@ works reasonably well for English text across different tokenizers.
 from typing import Any
 
 
+# Prose: most English text averages about four characters per token.
+CHARS_PER_TOKEN = 4
+
+
 def estimate_tokens(text: str) -> int:
     """Estimate tokens using simple heuristic (4 chars per token).
 
@@ -35,7 +39,7 @@ def estimate_tokens(text: str) -> int:
     """
     if not text:
         return 0
-    return max(1, len(text) // 4)
+    return max(1, len(text) // CHARS_PER_TOKEN)
 
 
 # JSON-like content (tool results, tool-call arguments) tokenizes denser
@@ -93,6 +97,7 @@ def estimate_message_tokens(messages: list[dict[str, Any]]) -> int:
 
 
 __all__ = [
+    "CHARS_PER_TOKEN",
     "DENSE_CHARS_PER_TOKEN",
     "estimate_message_tokens",
     "estimate_tokens",

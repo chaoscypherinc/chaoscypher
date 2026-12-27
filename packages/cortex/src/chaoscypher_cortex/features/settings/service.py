@@ -11,13 +11,17 @@ SRP REFACTORED: Now focuses on core settings CRUD.
 - Reset operations → ResetService (already delegated)
 """
 
-from collections.abc import Iterable
+import asyncio
+from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_core.app_config import is_masked_value, mask_settings_dict
 from chaoscypher_core.services.reset import ResetOperations
-from chaoscypher_core.utils.url_safety import validate_url_safety
+from chaoscypher_core.utils.checked_http import checked_client
+from chaoscypher_core.utils.ollama_auth import OllamaKeyNotSentError, ollama_auth
+from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING, why_not_allowed
 from chaoscypher_cortex.features.settings.models import (
     ApplyPresetResponse,
     LoggingLevelResponse,
@@ -37,6 +41,45 @@ if TYPE_CHECKING:
     from chaoscypher_cortex.features.settings.logging_service import LoggingService
 
 logger = structlog.get_logger(__name__)
+
+
+def changed_sections(update: Mapping[str, Any], old: Settings, new: Settings) -> set[str]:
+    """The sections a save touched, with those another process had changed in the file.
+
+    A save loads the file again, so it also brings in what e.g. the CLI wrote
+    meanwhile; whatever is built from those sections must follow.
+    """
+    return set(update) | {
+        name for name in type(new).model_fields if getattr(old, name) != getattr(new, name)
+    }
+
+
+def _value_at(settings: dict[str, Any], name: str) -> Any:
+    """The value at a dotted name, or None."""
+    value: Any = settings
+    for part in name.split("."):
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
+
+
+def _changed_fields(name: str, sent: Any, current: Any) -> Iterator[str]:
+    """The dotted names below ``name`` whose sent value is not the current one."""
+    if isinstance(sent, dict) and isinstance(current, dict):
+        for key, value in sent.items():
+            yield from _changed_fields(f"{name}.{key}", value, current.get(key))
+    elif sent is not None and sent != current and not is_masked_value(sent):
+        yield name
+
+
+def _why_preset_name_is_left_out(saved: Settings) -> str | None:
+    """What to tell somebody whose save left out the name of a VRAM preset, or None."""
+    name = saved.preset_name_left_out
+    if name is None:
+        return None
+    return (
+        f"The preset {name} is not shown as selected: the batch size "
+        f"{saved.llm.ollama_num_batch} is not the one it has now (512). The batch size is kept."
+    )
 
 
 class SettingsService:
@@ -166,7 +209,7 @@ class SettingsService:
                 logger.warning("auto_embedding_trigger_sync_failed", exc_info=True)
 
         # Reload LLM services if settings might have changed
-        if "llm" in settings_update:
+        if "llm" in changed_sections(settings_update, old_settings, updated_settings):
             await self._maybe_reload_load_balancer(updated_settings)
             self._reload_llm_services()
             # Note: Worker notification is handled by the async API endpoint
@@ -233,7 +276,86 @@ class SettingsService:
                     )
                 )
 
+        if (
+            new_settings.search.enable_vector_search
+            and not old_settings.search.enable_vector_search
+        ):
+            warnings.append(
+                SettingsWarning(
+                    field="search.enable_vector_search",
+                    message=(
+                        "Vector search is on again. Passages and nodes added while it was off "
+                        "have no embeddings, so only keyword search finds them. To embed them, "
+                        "run: chaoscypher source rebuild-search --embed-missing"
+                    ),
+                    severity="warning",
+                )
+            )
+
         return warnings
+
+    @staticmethod
+    def get_environment_warnings(updated: Settings) -> list[SettingsWarning]:
+        """Name every value a save stored that the environment overrides."""
+        return [
+            SettingsWarning(
+                field=field,
+                message=(
+                    f"{field} was saved, but the environment's value is used "
+                    f"for as long as it sets one."
+                ),
+            )
+            for field in updated.overridden_by_environment
+        ]
+
+    @staticmethod
+    def get_preset_warnings(updated: Settings) -> list[SettingsWarning]:
+        """Say why a save left out the name of a VRAM preset."""
+        reason = _why_preset_name_is_left_out(updated)
+        return [SettingsWarning(field="llm.ollama_quick_preset", message=reason)] if reason else []
+
+    @staticmethod
+    def get_retired_warnings(retired: list[str]) -> list[SettingsWarning]:
+        """Name in one warning the settings that were sent and no longer exist."""
+        if not retired:
+            return []
+        return [
+            SettingsWarning(
+                field=retired[0],
+                message=(
+                    f"These settings no longer exist and were left out: {', '.join(retired)}."
+                ),
+            )
+        ]
+
+    def get_ignored_warnings(
+        self, ignored: dict[str, Any], settings: Settings
+    ) -> list[SettingsWarning]:
+        """Name every protected setting that was sent with another value than it has.
+
+        The app sends all settings back on every save, so a value equal to the one in
+        force, or a masked secret, is no attempt to change it.
+
+        Args:
+            ignored: What the request left out, by dotted name.
+            settings: The settings in force.
+
+        Returns:
+            One warning per setting that kept its value.
+
+        """
+        current = mask_settings_dict(settings.model_dump(mode="json"))
+        return [
+            SettingsWarning(
+                field=field,
+                message=(
+                    f"{field} was not changed: it belongs to the deployment. "
+                    f"Set it in settings.yaml or the environment."
+                ),
+            )
+            for name, value in ignored.items()
+            for field in _changed_fields(name, value, _value_at(current, name))
+        ]
 
     async def _maybe_reload_load_balancer(self, settings: Settings) -> None:
         """Reload load balancer if Ollama is configured with instances.
@@ -326,17 +448,19 @@ class SettingsService:
         # Normalize URL (remove trailing slash)
         url = url.rstrip("/")
 
-        if not validate_url_safety(url):
+        if reason := await asyncio.to_thread(why_not_allowed, url, OLLAMA_URL_SETTING):
             return {
                 "success": False,
-                "message": "URL is not allowed (blocked scheme or cloud metadata endpoint)",
+                "message": reason,
                 "error_type": "blocked_url",
             }
 
         start_time = time.perf_counter()
 
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            # A saved key goes along only when it belongs to the address typed here.
+            auth = ollama_auth(self.settings_manager.get_settings().llm)
+            async with checked_client(OLLAMA_URL_SETTING, timeout=timeout, auth=auth) as client:
                 # First, check root endpoint for basic connectivity
                 root_response = await client.get(url)
                 root_text = root_response.text.strip()
@@ -393,6 +517,8 @@ class SettingsService:
                     "response_time_ms": elapsed_ms,
                 }
 
+        except OllamaKeyNotSentError as exc:
+            return {"success": False, "message": str(exc), "error_type": "plain_http"}
         except httpx.ConnectError:
             logger.warning("ollama_url_connection_refused", url=url)
             return {
@@ -584,7 +710,11 @@ class SettingsService:
         updates["ollama_quick_preset"] = preset_id
 
         # Apply to settings.yaml via ConfigManager (nested under "llm")
-        self.settings_manager.update_settings({"llm": updates})
+        saved = self.settings_manager.update_settings({"llm": updates})
+        message = f"Applied {preset.display_name} preset successfully"
+        if reason := _why_preset_name_is_left_out(saved):
+            del updates["ollama_quick_preset"]
+            message = f"Applied the settings of {preset.display_name}. {reason}"
 
         # Reload LLM services to apply new model/settings immediately
         self._reload_llm_services()
@@ -601,5 +731,5 @@ class SettingsService:
             preset_id=preset_id,
             preset_name=preset.display_name,
             settings_updated=updates,
-            message=f"Applied {preset.display_name} preset successfully",
+            message=message,
         )

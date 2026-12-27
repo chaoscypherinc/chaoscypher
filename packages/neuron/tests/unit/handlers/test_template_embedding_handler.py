@@ -8,16 +8,15 @@ Exercises ``register_template_embedding_handler``'s inner
 
 - no templates short-circuits to ``{"success": True, "count": 0, ...}``;
 - templates with embeddings update the graph + search repositories;
-- ``engine_settings=None`` falls back to ``build_engine_settings``;
+- the process's one embedder (``get_embedding_service``) does the embedding;
 - a falsy embedding for a template is skipped (not counted, not indexed);
 - an exception inside the loop is logged and re-raised;
 - crossing the batch boundary emits a progress log and yields.
 
 The handler is obtained by calling ``register_template_embedding_handler`` and
 pulling the recorded closure off the ``worker_harness`` recording queue.
-Lazily-imported deps (``create_embedding_provider``,
-``TemplateEmbeddingService``, ``build_engine_settings``) are patched at
-their source module path.
+Lazily-imported deps (``get_embedding_service``,
+``TemplateEmbeddingService``) are patched at their source module path.
 """
 
 from __future__ import annotations
@@ -65,8 +64,6 @@ def _register_handler(
     graph_repository: MagicMock,
     search_repository: MagicMock,
     settings: MagicMock,
-    engine_settings: Any = None,
-    storage_adapter: MagicMock | None = None,
 ) -> Any:
     """Register the handler and return the recorded closure."""
     from chaoscypher_neuron.handlers.template_embedding import (
@@ -78,8 +75,6 @@ def _register_handler(
         search_repository,
         settings,
         "test_db",
-        engine_settings=engine_settings,
-        storage_adapter=storage_adapter or MagicMock(name="storage_adapter"),
     )
     handler = harness.queue.registered_on("llm")[_TMPL_OP]
     return getattr(handler, "handler", handler)
@@ -96,7 +91,7 @@ def _patch_embedding_seams(
     Pass ``embedding_return`` for a fixed per-call vector, or
     ``embedding_side_effect`` for a per-call sequence of vectors.
 
-    Returns (create_embedding_provider_patch, TemplateEmbeddingService_patch,
+    Returns (get_embedding_service_patch, TemplateEmbeddingService_patch,
     template_service_instance).
     """
     service_instance = MagicMock(name="template_service")
@@ -108,11 +103,11 @@ def _patch_embedding_seams(
 
     service_cls = MagicMock(name="TemplateEmbeddingService", return_value=service_instance)
     provider_factory = MagicMock(
-        name="create_embedding_provider", return_value=MagicMock(name="provider")
+        name="get_embedding_service", return_value=MagicMock(name="provider")
     )
 
     create_patch = patch(
-        "chaoscypher_core.adapters.embedding.create_embedding_provider",
+        "chaoscypher_core.repo_factories.get_embedding_service",
         provider_factory,
     )
     service_patch = patch(
@@ -136,7 +131,6 @@ async def test_no_templates_short_circuits(
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(),
-        engine_settings=MagicMock(name="engine_settings"),
     )
 
     result = await handler({"database_name": "test_db"})
@@ -165,7 +159,6 @@ async def test_lists_templates_including_disabled_sources(
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(),
-        engine_settings=MagicMock(name="engine_settings"),
     )
 
     await handler({"database_name": "test_db"})
@@ -189,13 +182,11 @@ async def test_templates_embedded_update_and_index(
     vector = [0.1, 0.2, 0.3]
     create_patch, service_patch, _ = _patch_embedding_seams(embedding_return=vector)
 
-    # Non-None engine_settings: build_engine_settings must NOT be called.
     handler = _register_handler(
         worker_harness,
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(),
-        engine_settings=MagicMock(name="cached_engine_settings"),
     )
 
     with create_patch, service_patch:
@@ -217,42 +208,84 @@ async def test_templates_embedded_update_and_index(
 
 
 @pytest.mark.asyncio
-async def test_engine_settings_none_triggers_conversion(
-    worker_harness: WorkerHarness,
-) -> None:
-    """engine_settings=None falls back to build_engine_settings(settings)."""
-    templates = [_make_template("t1", "Alpha", "first")]
+async def test_only_the_named_templates_are_embedded(worker_harness: WorkerHarness) -> None:
+    """A rename asks for one template, not for the whole database; a deleted one gets no row."""
     graph_repo = MagicMock(name="graph_repository")
-    graph_repo.list_templates.return_value = templates
+    graph_repo.list_templates.return_value = [
+        _make_template(tid, tid, "text") for tid in ("t1", "t2", "t3")
+    ]
+    graph_repo.update_template.side_effect = lambda tid, _data: None if tid == "t3" else tid
     search_repo = MagicMock(name="search_repository")
-    settings = _make_settings()
-
-    create_patch, service_patch, _ = _patch_embedding_seams(embedding_return=[0.5, 0.6])
-    converted = MagicMock(name="converted_engine_settings")
-    build = MagicMock(name="build_engine_settings", return_value=converted)
-
+    get_patch, service_patch, _ = _patch_embedding_seams(embedding_return=[0.1])
     handler = _register_handler(
         worker_harness,
         graph_repository=graph_repo,
         search_repository=search_repo,
-        settings=settings,
-        engine_settings=None,
+        settings=_make_settings(),
     )
 
-    with (
-        create_patch as create_provider,
-        service_patch,
-        patch(
-            "chaoscypher_core.app_config.engine_factory.build_engine_settings",
-            build,
-        ),
-    ):
+    with get_patch, service_patch:
+        result = await handler({"database_name": "test_db", "template_ids": ["t2", "t3", "gone"]})
+
+    assert (result["count"], result["total"]) == (1, 2)
+    search_repo.index_template.assert_called_once_with("t2", [0.1], session=graph_repo.session)
+
+
+@pytest.mark.asyncio
+async def test_templates_are_embedded_by_the_process_embedder(
+    worker_harness: WorkerHarness,
+) -> None:
+    """The handler takes the worker's one embedder; it used to load a model of its own per task."""
+    graph_repo = MagicMock(name="graph_repository")
+    graph_repo.list_templates.return_value = [_make_template("t1", "Alpha", "first")]
+    get_patch, service_patch, _ = _patch_embedding_seams(embedding_return=[0.5, 0.6])
+
+    handler = _register_handler(
+        worker_harness,
+        graph_repository=graph_repo,
+        search_repository=MagicMock(name="search_repository"),
+        settings=_make_settings(),
+    )
+
+    with get_patch as get_service, service_patch as service_cls:
         result = await handler({"database_name": "test_db"})
 
-    build.assert_called_once_with(settings)
-    # The converted settings flowed into the provider factory.
-    create_provider.assert_called_once_with(converted)
+    service_cls.assert_called_once_with(get_service.return_value)
     assert result["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_vector_search_off_embeds_nothing_and_says_so(
+    worker_harness: WorkerHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the switch off no model is built; the task answers instead of raising (no retry)."""
+    from chaoscypher_core import app_config
+    from chaoscypher_core.repo_factories import embedding_factory
+
+    settings = app_config.Settings()
+    settings.search.enable_vector_search = False
+    monkeypatch.setattr(app_config, "get_settings", lambda: settings)
+    monkeypatch.setattr(embedding_factory, "_embedding_service", None)
+    monkeypatch.setattr(embedding_factory, "_built_from", None)
+    graph_repo = MagicMock(name="graph_repository")
+    graph_repo.list_templates.return_value = [_make_template("t1", "Alpha", "first")]
+    search_repo = MagicMock(name="search_repository")
+    handler = _register_handler(
+        worker_harness,
+        graph_repository=graph_repo,
+        search_repository=search_repo,
+        settings=_make_settings(),
+    )
+
+    with patch(
+        "chaoscypher_core.adapters.embedding.factory._build_embedding_provider"
+    ) as build_provider:
+        result = await handler({"database_name": "test_db"})
+
+    build_provider.assert_not_called()
+    assert result["success"] is False
+    assert "vector search is off" in result["message"]
+    graph_repo.update_template.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -276,7 +309,6 @@ async def test_falsy_embedding_skips_template(
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(),
-        engine_settings=MagicMock(name="engine_settings"),
     )
 
     with create_patch, service_patch:
@@ -312,12 +344,11 @@ async def test_exception_inside_loop_logs_and_reraises(
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(),
-        engine_settings=MagicMock(name="engine_settings"),
     )
 
     with (
         patch(
-            "chaoscypher_core.adapters.embedding.create_embedding_provider",
+            "chaoscypher_core.repo_factories.get_embedding_service",
             provider_factory,
         ),
         patch(
@@ -353,7 +384,6 @@ async def test_batch_boundary_yields_to_event_loop(
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(batch_size=2),
-        engine_settings=MagicMock(name="engine_settings"),
     )
 
     with create_patch, service_patch, capture_logs() as captured:
@@ -398,7 +428,6 @@ async def test_one_bad_template_is_isolated_not_batch_fatal(
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(),
-        engine_settings=MagicMock(name="engine_settings"),
     )
 
     with create_patch, service_patch, capture_logs() as captured:
@@ -437,7 +466,6 @@ async def test_all_templates_failing_reraises_original_error(
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(),
-        engine_settings=MagicMock(name="engine_settings"),
     )
 
     with create_patch, service_patch, pytest.raises(ConnectionError, match="provider down"):
@@ -450,7 +478,7 @@ async def test_all_templates_failing_reraises_original_error(
 async def test_update_and_index_share_one_transaction(
     worker_harness: WorkerHarness,
 ) -> None:
-    """Each template's graph update + search index run inside adapter.transaction().
+    """Each template's graph update + search index run inside one ``write_locked()``.
 
     The pair used to be two independently-committing writes; a search-index
     failure after the graph commit left a permanent graph/search mismatch
@@ -463,7 +491,6 @@ async def test_update_and_index_share_one_transaction(
     graph_repo = MagicMock(name="graph_repository")
     graph_repo.list_templates.return_value = templates
     search_repo = MagicMock(name="search_repository")
-    storage_adapter = MagicMock(name="storage_adapter")
 
     create_patch, service_patch, _ = _patch_embedding_seams(embedding_return=[0.7])
 
@@ -472,13 +499,11 @@ async def test_update_and_index_share_one_transaction(
         graph_repository=graph_repo,
         search_repository=search_repo,
         settings=_make_settings(),
-        engine_settings=MagicMock(name="engine_settings"),
-        storage_adapter=storage_adapter,
     )
 
     with create_patch, service_patch:
         result = await handler({"database_name": "test_db"})
 
     assert result["count"] == 1
-    storage_adapter.transaction.assert_called_once_with()
+    graph_repo.write_locked.assert_called_once_with()
     search_repo.index_template.assert_called_once_with("t1", [0.7], session=graph_repo.session)

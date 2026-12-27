@@ -8,7 +8,7 @@
  * functionality. Supports search and filtering.
  */
 
-import React, { useMemo, useState, useCallback, DragEvent } from 'react';
+import React, { useState, useCallback, DragEvent } from 'react';
 import {
   Box,
   Typography,
@@ -23,7 +23,6 @@ import {
   IconButton,
   Tooltip,
   CircularProgress,
-  Alert,
   InputAdornment,
 } from '@mui/material';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
@@ -37,9 +36,10 @@ import HttpIcon from '@mui/icons-material/Http';
 import BuildIcon from '@mui/icons-material/Build';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import BoltIcon from '@mui/icons-material/Bolt';
+import { LoadFailed } from '../../../../components/LoadFailed';
 import { useSystemTools } from '../../../../services/api/useTools';
 import type { SystemTool } from '../../types';
-import { getEventSourcesByCategory } from '../../constants/eventSchemas';
+import { EVENT_SOURCES } from '../../constants/eventSchemas';
 import { CategoryColors } from '../../../../theme/colors';
 import { CardColors } from '../../../../theme/cardStyles';
 import { ghostInputSx } from '../../../../theme/ghostStyles';
@@ -77,15 +77,8 @@ export const ToolPalette: React.FC<ToolPaletteProps> = ({ onClose }) => {
   const [expandedCategories, setExpandedCategories] = useState<string[]>([]);
   const [triggersExpanded, setTriggersExpanded] = useState(true);
 
-  const { data, isLoading: loading, isError } = useSystemTools();
-
-  // On load failure fall back to sample tools (development affordance) and
-  // surface a warning, mirroring the pre-TanStack behaviour.
-  const error = isError ? 'Failed to load tools' : null;
-  const tools = useMemo<SystemTool[]>(
-    () => (isError ? getSampleTools() : (data ?? [])),
-    [isError, data],
-  );
+  const { data, isLoading: loading, error, refetch } = useSystemTools();
+  const tools: SystemTool[] = data ?? [];
 
   // Group tools by category
   const toolsByCategory = tools.reduce<Record<string, SystemTool[]>>((acc, tool) => {
@@ -186,19 +179,10 @@ export const ToolPalette: React.FC<ToolPaletteProps> = ({ onClose }) => {
         />
       </Box>
       {/* Error alert */}
-      {error && (
-        <Alert
-          severity="warning"
-          sx={{
-            m: 1,
-            bgcolor: 'rgba(255, 171, 0, 0.08)',
-            border: '1px solid rgba(255, 171, 0, 0.2)',
-            color: 'warning.main',
-            '& .MuiAlert-icon': { color: 'warning.main' },
-          }}
-        >
-          {error}
-        </Alert>
+      {error != null && (
+        <Box sx={{ m: 1 }}>
+          <LoadFailed what="tools" error={error} onRetry={() => void refetch()} />
+        </Box>
       )}
       {/* Scrollable content */}
       <Box sx={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
@@ -268,117 +252,40 @@ export const ToolPalette: React.FC<ToolPaletteProps> = ({ onClose }) => {
               </Tooltip>
 
               {/* Event Triggers */}
-              {(() => {
-                const eventsByCategory = getEventSourcesByCategory();
-                return (
-                  <>
-                    {/* Graph Events Sub-section */}
-                    <ListItem sx={{ bgcolor: 'rgba(0, 0, 0, 0.15)', py: 0.5 }}>
-                      <ListItemIcon sx={{ minWidth: 24 }}>
-                        <AccountTreeIcon sx={{ fontSize: 14, color: 'text.secondary' }} />
-                      </ListItemIcon>
-                      <ListItemText
-                        primary={
-                          <Typography
-                            variant="caption"
-                            sx={{
-                              fontWeight: 600,
-                              color: "text.secondary"
-                            }}>
-                            Graph Events
-                          </Typography>
-                        }
-                      />
-                    </ListItem>
-                    {eventsByCategory.graph.map((info) => (
-                      <Tooltip
-                        key={info.id}
-                        title={info.description}
-                        placement="right"
-                      >
-                        <ListItem
-                          draggable
-                          onDragStart={(e) => {
-                            e.dataTransfer.setData('application/workflow-trigger', JSON.stringify({
-                              type: 'event-trigger',
-                              eventSource: info.id,
-                              name: info.label,
-                            }));
-                            e.dataTransfer.effectAllowed = 'move';
-                          }}
-                          sx={{
-                            cursor: 'grab',
-                            borderLeft: `3px solid ${CardColors.warning}`,
-                            '&:hover': { bgcolor: 'rgba(0, 229, 255, 0.04)' },
-                            '&:active': { cursor: 'grabbing' },
-                          }}
-                        >
-                          <ListItemIcon sx={{ minWidth: 32 }}>
-                            <BoltIcon fontSize="small" sx={{ color: 'warning.main' }} />
-                          </ListItemIcon>
-                          <ListItemText
-                            primary={<Typography variant="body2" sx={{
-                              fontWeight: 500
-                            }}>{info.label}</Typography>}
-                          />
-                        </ListItem>
-                      </Tooltip>
-                    ))}
-                    {/* File Events Sub-section */}
-                    <ListItem sx={{ bgcolor: 'rgba(0, 0, 0, 0.15)', py: 0.5 }}>
-                      <ListItemIcon sx={{ minWidth: 24 }}>
-                        <StorageIcon sx={{ fontSize: 14, color: 'text.secondary' }} />
-                      </ListItemIcon>
-                      <ListItemText
-                        primary={
-                          <Typography
-                            variant="caption"
-                            sx={{
-                              fontWeight: 600,
-                              color: "text.secondary"
-                            }}>
-                            File Events
-                          </Typography>
-                        }
-                      />
-                    </ListItem>
-                    {eventsByCategory.file.map((info) => (
-                      <Tooltip
-                        key={info.id}
-                        title={info.description}
-                        placement="right"
-                      >
-                        <ListItem
-                          draggable
-                          onDragStart={(e) => {
-                            e.dataTransfer.setData('application/workflow-trigger', JSON.stringify({
-                              type: 'event-trigger',
-                              eventSource: info.id,
-                              name: info.label,
-                            }));
-                            e.dataTransfer.effectAllowed = 'move';
-                          }}
-                          sx={{
-                            cursor: 'grab',
-                            borderLeft: `3px solid ${CardColors.primary}`,
-                            '&:hover': { bgcolor: 'rgba(0, 229, 255, 0.04)' },
-                            '&:active': { cursor: 'grabbing' },
-                          }}
-                        >
-                          <ListItemIcon sx={{ minWidth: 32 }}>
-                            <BoltIcon fontSize="small" sx={{ color: 'primary.main' }} />
-                          </ListItemIcon>
-                          <ListItemText
-                            primary={<Typography variant="body2" sx={{
-                              fontWeight: 500
-                            }}>{info.label}</Typography>}
-                          />
-                        </ListItem>
-                      </Tooltip>
-                    ))}
-                  </>
-                );
-              })()}
+              {EVENT_SOURCES.map((info) => (
+                <Tooltip
+                  key={info.id}
+                  title={info.description}
+                  placement="right"
+                >
+                  <ListItem
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData('application/workflow-trigger', JSON.stringify({
+                        type: 'event-trigger',
+                        eventSource: info.id,
+                        name: info.label,
+                      }));
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    sx={{
+                      cursor: 'grab',
+                      borderLeft: `3px solid ${CardColors.warning}`,
+                      '&:hover': { bgcolor: 'rgba(0, 229, 255, 0.04)' },
+                      '&:active': { cursor: 'grabbing' },
+                    }}
+                  >
+                    <ListItemIcon sx={{ minWidth: 32 }}>
+                      <BoltIcon fontSize="small" sx={{ color: 'warning.main' }} />
+                    </ListItemIcon>
+                    <ListItemText
+                      primary={<Typography variant="body2" sx={{
+                        fontWeight: 500
+                      }}>{info.label}</Typography>}
+                    />
+                  </ListItem>
+                </Tooltip>
+              ))}
             </List>
           </AccordionDetails>
         </Accordion>
@@ -407,7 +314,7 @@ export const ToolPalette: React.FC<ToolPaletteProps> = ({ onClose }) => {
         })}
 
         {/* Empty state */}
-        {Object.keys(filteredToolsByCategory).length === 0 && (
+        {error == null && Object.keys(filteredToolsByCategory).length === 0 && (
           <Box sx={{ p: 3, textAlign: 'center' }}>
             <Typography variant="body2" sx={{
               color: "text.secondary"
@@ -428,99 +335,3 @@ export const ToolPalette: React.FC<ToolPaletteProps> = ({ onClose }) => {
     </Box>
   );
 };
-
-// Sample tools for development/fallback
-function getSampleTools(): SystemTool[] {
-  return [
-    {
-      id: 'ai.prompt',
-      category: 'ai',
-      name: 'AI Prompt',
-      description: 'Execute an AI prompt with optional context and return the response.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-    {
-      id: 'ai.extract_json',
-      category: 'ai',
-      name: 'Extract JSON',
-      description: 'Extract structured JSON data from unstructured text using AI.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-    {
-      id: 'ai.generate_embedding',
-      category: 'ai',
-      name: 'Generate Embedding',
-      description: 'Generate vector embeddings for text content.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-    {
-      id: 'ai.vector_search',
-      category: 'ai',
-      name: 'Vector Search',
-      description: 'Search for similar content using vector similarity.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-    {
-      id: 'graph.query',
-      category: 'graph',
-      name: 'Graph Query',
-      description: 'Execute a SPARQL query against the knowledge graph.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-    {
-      id: 'graph.create_node',
-      category: 'graph',
-      name: 'Create Node',
-      description: 'Create a new node in the knowledge graph.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-    {
-      id: 'logic.conditional',
-      category: 'logic',
-      name: 'Conditional',
-      description: 'Branch workflow execution based on a condition.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-    {
-      id: 'data.transform',
-      category: 'data',
-      name: 'Transform Data',
-      description: 'Transform and reshape data between steps.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-    {
-      id: 'external.http_request',
-      category: 'external',
-      name: 'HTTP Request',
-      description: 'Make an HTTP request to an external API.',
-      input_schema: {},
-      output_schema: {},
-      version: '1.0.0',
-      is_active: true,
-    },
-  ];
-}

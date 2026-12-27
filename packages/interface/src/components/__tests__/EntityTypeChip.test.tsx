@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { EntityTypeChip } from '../EntityTypeChip';
+import type { ExtractionDomain } from '../../services/api/sourceProcessing';
 import { entitySubtype, subtypeIcons, typeLabel } from '../../utils/entityTypes';
 
 describe('EntityTypeChip', () => {
@@ -18,12 +19,15 @@ describe('EntityTypeChip', () => {
     expect(chip).toHaveStyle({ color: '#d641b0' });
   });
 
-  it('reads the subtype off the properties and the icons off the packs', () => {
+  it('reads the subtype off the properties', () => {
     expect(entitySubtype({ entity_subtype: 'character' })).toBe('character');
     expect(entitySubtype({ entity_subtype: '' })).toBeUndefined();
     expect(entitySubtype(undefined)).toBeUndefined();
     expect(typeLabel('Person', 'character')).toBe('Person · Character');
-    const icons = subtypeIcons([
+  });
+
+  it("reads a subtype's icon off the source's own packs, whatever else is registered", () => {
+    const registered: ExtractionDomain[] = [
       {
         name: 'literary', description: '', builtin: true, role: 'pack',
         subtypes: [
@@ -35,7 +39,12 @@ describe('EntityTypeChip', () => {
         name: 'historical', description: '', builtin: true, role: 'pack',
         subtypes: [{ key: 'character', name: 'Character', of: 'Person', icon: 'Person' }],
       },
-    ]);
-    expect([...icons]).toEqual([['character', 'Face']]);
+    ];
+    const icons = (packs: string[] | null) => [...subtypeIcons(registered, packs)];
+    expect(icons(['historical'])).toEqual([['character', 'Person']]);
+    expect(icons(['historical', 'literary'])).toEqual([['character', 'Person']]);
+    expect(icons(['literary'])).toEqual([['character', 'Face']]);
+    expect(icons([])).toEqual([]);
+    expect(icons(null)).toEqual([]);
   });
 });

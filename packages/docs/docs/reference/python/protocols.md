@@ -4,7 +4,7 @@ title: "Protocols"
 
 # Protocols
 
-Port interfaces (Python Protocols) that define contracts for storage, graph, search, and other operations. These are the hexagonal architecture boundaries that adapters must implement.
+Port interfaces (Python Protocols) that define contracts for storage, graph, search, and other operations. These are the hexagonal architecture boundaries that adapters must implement. This page covers the ports most integrations need, not every one; the full set is in `chaoscypher_core.ports`.
 
 ## `chaoscypher_core.ports.chunk`
 
@@ -251,6 +251,7 @@ Protocol-based design allows any class with matching methods
 to satisfy this interface (structural typing).
 
 Implementations:
+    - LocalEmbeddingProvider: sentence-transformers in this process (the default)
     - OllamaEmbeddingProvider: Local Ollama server
     - OpenAIEmbeddingProvider: OpenAI API
     - GeminiEmbeddingProvider: Google Gemini API
@@ -311,7 +312,7 @@ Raises:
 **Attributes:**
 
 - `model_name`: `str` — The model identifier used by this provider.
-- `provider_type`: `str` — Return the provider type identifier (e.g., 'ollama', 'openai', 'gemini').
+- `provider_type`: `str` — Return the provider type identifier ('local', 'ollama', 'openai' or 'gemini').
 - `query_prefix`: `str` — Text the provider puts before a query when it embeds one; empty when it puts none.
 
 Part of what decides a query's vector besides its text, so the
@@ -325,6 +326,18 @@ Graph repository interface for chaoscypher-engine.
 
 Defines Protocol for graph data access (nodes, edges, templates).
 Main app implements this via an adapter class that wraps its GraphRepository.
+
+### `class GraphExportRecords`
+
+What `GraphRepositoryProtocol.export_graph_records` read, from one moment.
+
+**Bases:** `TypedDict`
+
+**Attributes:**
+
+- `edges`: `list[dict[str, Any]]`
+- `edges_dropped`: `int`
+- `nodes`: `list[dict[str, Any]]`
 
 ### `class GraphRepositoryProtocol`
 
@@ -469,14 +482,18 @@ Returns:
 |---|---|---|
 | `node_ids` | `list[str]` |  |
 
-#### `count_nodes(include_disabled_sources: bool = True) -> int`
+#### `count_nodes(include_disabled_sources: bool = True, *, template_id: str | None = None, source_ids: list[str] | None = None, search: str | None = None, exclude_template_ids: Sequence[str] = ()) -> int`
 
-Count total nodes.
+Count the nodes `list_nodes` would return for the same filters.
 
 Args:
     include_disabled_sources: When False, excludes nodes from disabled
         sources so the count matches `list_nodes` (used for pagination
         totals). Defaults True (true storage total).
+    template_id: Only nodes of this template
+    source_ids: Only nodes of these source documents
+    search: Only nodes whose label contains these words
+    exclude_template_ids: Leave out the nodes of these templates
 
 Returns:
     Count of nodes
@@ -484,23 +501,10 @@ Returns:
 | Parameter | Type | Description |
 |---|---|---|
 | `include_disabled_sources` | `bool` |  |
-
-#### `count_nodes_by_source(source_ids: list[str], include_disabled_sources: bool = True) -> int`
-
-Count nodes from specific source documents.
-
-Args:
-    source_ids: List of source document IDs
-    include_disabled_sources: When False, also drops nodes from disabled
-        sources (mirrors `list_nodes`).
-
-Returns:
-    Count of nodes from those sources
-
-| Parameter | Type | Description |
-|---|---|---|
-| `source_ids` | `list[str]` |  |
-| `include_disabled_sources` | `bool` |  |
+| `template_id` | `str \| None` |  |
+| `source_ids` | `list[str] \| None` |  |
+| `search` | `str \| None` |  |
+| `exclude_template_ids` | `Sequence[str]` |  |
 
 #### `count_nodes_by_template(template_ids: list[str], exclude: bool = False, include_disabled_sources: bool = True) -> int`
 
@@ -554,7 +558,7 @@ Returns:
 |---|---|---|
 | `is_system` | `bool` |  |
 
-#### `create_edge(edge_create: EdgeCreate, custom_id: str | None = None, *, person_made: bool = False) -> Edge`
+#### `create_edge(edge_create: EdgeCreate, custom_id: str | None = None, *, person_made: bool = False, by_person: bool = False) -> Edge`
 
 Create a new edge between two nodes.
 
@@ -564,6 +568,7 @@ Args:
     person_made: A person makes it (the create tools, the API, the SDK, the
         CLI): no release deletes or rewrites it (migration 0025). Never request
         input: only the person paths pass it.
+    by_person: A person, not an agent's tool, typed it in; see `create_node`.
 
 Returns:
     Created Edge object with generated ID
@@ -596,6 +601,7 @@ created_edge = graph_repo.create_edge(edge_create)
 | `edge_create` | `EdgeCreate` |  |
 | `custom_id` | `str \| None` |  |
 | `person_made` | `bool` |  |
+| `by_person` | `bool` |  |
 
 #### `create_edges_batch(edge_creates: list[EdgeCreate]) -> list[Edge]`
 
@@ -611,7 +617,7 @@ Returns:
 |---|---|---|
 | `edge_creates` | `list[EdgeCreate]` |  |
 
-#### `create_node(node_create: NodeCreate, custom_id: str | None = None, *, person_made: bool = False) -> Node`
+#### `create_node(node_create: NodeCreate, custom_id: str | None = None, *, person_made: bool = False, by_person: bool = False) -> Node`
 
 Create a new node in the graph.
 
@@ -621,6 +627,8 @@ Args:
     person_made: A person makes it (the create tools, the API, the SDK, the
         CLI): no release deletes or rewrites it (migration 0025). Never request
         input: only the person paths pass it.
+    by_person: A person, not an agent's tool, typed it in: its label and
+        properties are recorded as theirs, as `update_node`'s are.
 
 Returns:
     Created Node object with generated ID
@@ -652,6 +660,7 @@ print(f"Created node with ID: {created_node.id}")
 | `node_create` | `NodeCreate` |  |
 | `custom_id` | `str \| None` |  |
 | `person_made` | `bool` |  |
+| `by_person` | `bool` |  |
 
 #### `create_nodes_batch(node_creates: list[NodeCreate]) -> list[Node]`
 
@@ -760,6 +769,9 @@ Args:
 Returns:
     True if template was deleted, False if not found
 
+Raises:
+    ConflictError: If nodes or edges use it and `force` is not set
+
 | Parameter | Type | Description |
 |---|---|---|
 | `template_id` | `str` |  |
@@ -772,6 +784,14 @@ Delete GraphTemplate rows by ID list. Returns count.
 | Parameter | Type | Description |
 |---|---|---|
 | `template_ids` | `list[str]` |  |
+
+#### `deleting_takes_person_edits(node_id: str) -> bool`
+
+Whether a person typed in or changed this node, or an edge that would go with it.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `node_id` | `str` |  |
 
 #### `discard_failed_work() -> None`
 
@@ -796,6 +816,14 @@ Map source_id to the snapshot that source wrote for this edge.
 |---|---|---|
 | `edge_id` | `str` |  |
 
+#### `edge_person_edits(edge_id: str) -> dict[str, Any]`
+
+What a person changed on this edge; empty when nothing.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `edge_id` | `str` |  |
+
 #### `edges_closed_by(source_id: str) -> list[Edge]`
 
 The edges `source_id` closed (`closed_by_source_id`).
@@ -807,6 +835,15 @@ The edges `source_id` closed (`closed_by_source_id`).
 #### `edges_from(node_id: str, label: str) -> list[Edge]`
 
 Every edge from `node_id` with `label`, open or closed.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `node_id` | `str` |  |
+| `label` | `str` |  |
+
+#### `edges_into(node_id: str, label: str) -> list[Edge]`
+
+Every edge into `node_id` with `label`, open or closed.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -874,26 +911,27 @@ Returns:
 |---|---|---|
 | `max_items` | `int` |  |
 
-#### `export_graph_records(*, source_ids: list[str] | None = None, max_items: int = 100000) -> dict[str, list[dict[str, Any]]]`
+#### `export_graph_records(*, source_ids: list[str] | None = None, include_embeddings: bool = False) -> GraphExportRecords`
 
-Export graph nodes + edges as dicts carrying the persisted `ccx_iri`.
+Export every graph node + edge in scope as dicts carrying the persisted `ccx_iri`.
 
 Unlike `export_graph` (which returns Pydantic-model dumps that
-drop the `ccx_iri` stable-identity column), this projects the ORM
-rows directly so the CCX 3.0 exporter can key identity on `ccx_iri`.
+drop the `ccx_iri` stable-identity column), this carries what the
+CCX 3.0 exporter keys identity on. Nodes and edges are of one moment.
 
 Args:
-    source_ids: When given, restrict to nodes/edges of these sources;
-        edges survive only when BOTH endpoints survive the node filter.
-    max_items: Maximum nodes/edges to export per entity type.
+    source_ids: When given, restrict to nodes/edges of these sources.
+    include_embeddings: Carry each node's vector as `embedding`
+        (`embedding_dimensions` is there either way).
 
 Returns:
-    `{"nodes": [node dicts], "edges": [edge dicts]}` including `ccx_iri`.
+    The node and edge dicts; an edge survives only when BOTH endpoints
+    do, and `edges_dropped` counts the ones that did not.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `source_ids` | `list[str] \| None` |  |
-| `max_items` | `int` |  |
+| `include_embeddings` | `bool` |  |
 
 #### `find_orphaned_edges_by_source_node(*, database_name: str) -> list[str]`
 
@@ -1078,7 +1116,20 @@ Returns:
 |---|---|---|
 | `template_ids` | `list[str] \| None` |  |
 
-#### `list_edges(source_node_id: str | None = None, target_node_id: str | None = None, source_ids: list[str] | None = None, skip: int = 0, limit: int = 100, include_disabled_sources: bool = False, minimal: bool = False, with_nodes: bool = False, after_id: str | None = None) -> list[Edge] | list[EdgeWithNodes]`
+#### `hold_person_edits(source_id: str) -> None`
+
+Keep the edits on the rows a release of `source_id` deletes, for its next commit.
+
+Call before the release, in its transaction, when the source is to be read again.
+A person-made edge the release takes with one of its ends is held whole. What is
+held goes with the source when it is deleted, and so does what a deleted source
+called an end of an edge held for another one.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `source_id` | `str` |  |
+
+#### `list_edges(source_node_id: str | None = None, target_node_id: str | None = None, source_ids: list[str] | None = None, skip: int = 0, limit: int = 100, include_disabled_sources: bool = False, minimal: bool = False, with_nodes: bool = False, after_id: str | None = None, node_id: str | None = None, edge_types: list[str] | None = None, scope_source_ids: list[str] | None = None, *, sort_by: EdgeSort | None = None, descending: bool = False) -> list[Edge] | list[EdgeWithNodes]`
 
 List edges, optionally filtered by source/target node or source document.
 
@@ -1095,6 +1146,12 @@ Args:
     after_id: Keyset cursor: only edges whose id sorts after it (`""`
         for the first page). Pages are in id order; a read of every page
         goes through `pages_by_id`, never `skip`.
+    node_id: Optional node ID filter on either end
+    edge_types: Optional list of labels or template IDs, one of which the edge has
+    scope_source_ids: Optional source scope both end nodes must be in
+    sort_by: What the whole list is ordered by before it is paged by
+        `skip` (None: id order); not together with `after_id`
+    descending: Turn `sort_by`'s order round
 
 Returns:
     List of Edge objects, or EdgeWithNodes when with_nodes=True.
@@ -1110,6 +1167,11 @@ Returns:
 | `minimal` | `bool` |  |
 | `with_nodes` | `bool` |  |
 | `after_id` | `str \| None` |  |
+| `node_id` | `str \| None` |  |
+| `edge_types` | `list[str] \| None` |  |
+| `scope_source_ids` | `list[str] \| None` |  |
+| `sort_by` | `EdgeSort \| None` |  |
+| `descending` | `bool` |  |
 
 #### `list_edges_by_node(node_ids: Sequence[str], *, outgoing: bool, limit_per_node: int, include_disabled_sources: bool = False, with_members: bool = False) -> dict[str, list[Edge]]`
 
@@ -1131,13 +1193,14 @@ tag scope's filter reads them); without it they may stay `[]`.
 | `include_disabled_sources` | `bool` |  |
 | `with_members` | `bool` |  |
 
-#### `list_nodes(template_id: str | None = None, source_ids: list[str] | None = None, skip: int = 0, limit: int = 100, include_disabled_sources: bool = False, minimal: bool = False, include_embedding: bool = True, after_id: str | None = None) -> list[Node]`
+#### `list_nodes(template_id: str | None = None, source_ids: list[str] | None = None, skip: int = 0, limit: int = 100, include_disabled_sources: bool = False, minimal: bool = False, include_embedding: bool = True, after_id: str | None = None, search: str | None = None, *, exclude_template_ids: Sequence[str] = (), sort_by: NodeSort | None = None, descending: bool = False) -> list[Node]`
 
 List all nodes, optionally filtered by template, source, and enabled status.
 
 Args:
     template_id: Optional template ID to filter by (None = all nodes)
     source_ids: Optional list of source document IDs to filter by
+    search: Optional words the label must contain, in any case
     skip: Number of results to skip (for pagination)
     limit: Maximum number of results to return (default 100)
     include_disabled_sources: If False (default), excludes nodes from disabled sources
@@ -1148,6 +1211,10 @@ Args:
     after_id: Keyset cursor: only nodes whose id sorts after it (`""`
         for the first page). Pages are in id order; a read of every page
         goes through `pages_by_id`, never `skip`.
+    exclude_template_ids: Leave out the nodes of these templates
+    sort_by: What the whole list is ordered by before it is paged by
+        `skip` (None: id order); not together with `after_id`
+    descending: Turn `sort_by`'s order round
 
 Returns:
     List of Node objects (empty list if none found)
@@ -1175,6 +1242,10 @@ source_nodes = graph_repo.list_nodes(source_ids=["src_1", "src_2"])
 | `minimal` | `bool` |  |
 | `include_embedding` | `bool` |  |
 | `after_id` | `str \| None` |  |
+| `search` | `str \| None` |  |
+| `exclude_template_ids` | `Sequence[str]` |  |
+| `sort_by` | `NodeSort \| None` |  |
+| `descending` | `bool` |  |
 
 #### `list_nodes_without_embeddings(*, after_id: str | None = None, limit: int = 10000) -> list[Node]`
 
@@ -1219,6 +1290,19 @@ edge_templates = [t for t in templates if t.template_type == "edge"]
 | `skip` | `int` |  |
 | `limit` | `int \| None` |  |
 
+#### `list_templates_without_embeddings(*, after_id: str | None = None, limit: int = 10000) -> list[Template]`
+
+Templates with no embedding vector, ordered by id, after `after_id` when given.
+
+Args:
+    after_id: Keyset cursor: only ids after it; None starts at the beginning.
+    limit: Maximum number of results.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `after_id` | `str \| None` |  |
+| `limit` | `int` |  |
+
 #### `member_edge_ids(source_id: str) -> list[str]`
 
 The edges `source_id` attests, in membership order.
@@ -1247,6 +1331,16 @@ Each source's `source_type`, `memory_by`, `valid_from` (a date or None), `create
 |---|---|---|
 | `source_ids` | `Iterable[str]` |  |
 
+#### `node_ids_named(name: str) -> list[str]`
+
+The ids of the visible nodes whose label is `name`, case and accents folded, oldest first.
+
+Every node of that name, indexed for search or not. Reads every label.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `str` |  |
+
 #### `node_member_sources(node_ids: Iterable[str]) -> dict[str, set[str]]`
 
 Map each of `node_ids` that has members to the ids of its member sources.
@@ -1261,6 +1355,14 @@ who attests a set of nodes.
 #### `node_members(node_id: str) -> dict[str, dict[str, Any]]`
 
 Map source_id to the snapshot that source wrote for this node.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `node_id` | `str` |  |
+
+#### `node_person_edits(node_id: str) -> dict[str, Any]`
+
+What a person changed on this node (`resolution.person_edits`); empty when nothing.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -1309,6 +1411,14 @@ The edges from `node_id` with `label` whose `valid_to` is unset.
 |---|---|---|
 | `node_id` | `str` |  |
 | `label` | `str` |  |
+
+#### `own_session() -> AbstractContextManager[GraphRepositoryProtocol]`
+
+This repository on a new database session, for a worker thread.
+
+A long read moved off the event loop must not use the caller's session
+there: a session belongs to one thread. Enter this in the thread; it
+does not see what the caller has written and not committed.
 
 #### `reattest_edges(rows: Sequence[tuple[str, EdgeCreate]]) -> set[str]`
 
@@ -1407,6 +1517,19 @@ Raises:
 | `source_node_id` | `str` |  |
 | `target_node_id` | `str` |  |
 
+#### `restore_person_edits(source_id: str) -> RestoredEdits`
+
+Lay the edits held for `source_id` on the rows its commit wrote; what that changed.
+
+An item that did not come back loses its edits: nothing stays held. A held
+person-made edge is drawn again when both its ends are in the graph; when the
+missing one is another source's that is being read again too, it is held for that
+source instead. Joins the caller's transaction.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `source_id` | `str` |  |
+
 #### `set_edge_validity(edge_id: str, *, valid_from: date | None, valid_to: date | None, closed_by_source_id: str | None) -> None`
 
 Write an edge's validity window; joins the caller's transaction.
@@ -1426,13 +1549,15 @@ Each source's `valid_from` (a non-memory source maps to None).
 |---|---|---|
 | `source_ids` | `Iterable[str]` |  |
 
-#### `update_edge(edge_id: str, edge_update: EdgeUpdate) -> Edge | None`
+#### `update_edge(edge_id: str, edge_update: EdgeUpdate, *, by_person: bool = False, sources_say: tuple[str, dict[str, Any]] | None = None) -> Edge | None`
 
 Update an existing edge.
 
 Args:
     edge_id: Edge ID to update
     edge_update: Edge update data
+    by_person: A person makes this change; see `update_node`.
+    sources_say: What the edge's sources say, when known; see `update_node`.
 
 Returns:
     Updated Edge object or None if not found
@@ -1441,14 +1566,24 @@ Returns:
 |---|---|---|
 | `edge_id` | `str` |  |
 | `edge_update` | `EdgeUpdate` |  |
+| `by_person` | `bool` |  |
+| `sources_say` | `tuple[str, dict[str, Any]] \| None` |  |
 
-#### `update_node(node_id: str, node_update: NodeUpdate) -> Node | None`
+#### `update_node(node_id: str, node_update: NodeUpdate, *, by_person: bool = False, sources_say: tuple[str, dict[str, Any]] | None = None) -> Node | None`
 
 Update an existing node.
+
+The fields a person changed (`person_edits`, migration 0032) win over every write
+that is not a person's: a rebuild, a merge or an agent's update leaves them as the
+person set them.
 
 Args:
     node_id: Node ID to update
     node_update: Node update data
+    by_person: A person makes this change (the interface, the API, the CLI, the SDK):
+        the fields it changes are recorded as theirs.
+    sources_say: The label and properties the node's sources say, when known: a
+        field the person had changed and sets back to that follows the sources again.
 
 Returns:
     Updated Node object or None if not found
@@ -1457,6 +1592,8 @@ Returns:
 |---|---|---|
 | `node_id` | `str` |  |
 | `node_update` | `NodeUpdate` |  |
+| `by_person` | `bool` |  |
+| `sources_say` | `tuple[str, dict[str, Any]] \| None` |  |
 
 #### `update_node_embeddings_batch(embeddings: dict[str, list[float]]) -> int`
 
@@ -1489,13 +1626,16 @@ Returns:
 | `x` | `float` |  |
 | `y` | `float` |  |
 
-#### `update_template(template_id: str, template_update: TemplateUpdate) -> Template | None`
+#### `update_template(template_id: str, template_update: TemplateUpdate | dict[str, Any]) -> Template | None`
 
 Update an existing template.
 
+A new name or description drops the vector made from the old one.
+
 Args:
     template_id: Template ID to update
-    template_update: Template update data
+    template_update: Template update data; the embedding jobs pass a
+        dict with the vector, which TemplateUpdate does not carry
 
 Returns:
     Updated Template object or None if not found
@@ -1503,7 +1643,7 @@ Returns:
 | Parameter | Type | Description |
 |---|---|---|
 | `template_id` | `str` |  |
-| `template_update` | `TemplateUpdate` |  |
+| `template_update` | `TemplateUpdate \| dict[str, Any]` |  |
 
 #### `upsert_edge_by_ccx_iri(ccx_iri: str, edge_create: EdgeCreate, database_name: str, source_id: str | None = None) -> dict[str, Any]`
 
@@ -1651,6 +1791,10 @@ inside is the database as of the lock. Commits on a
 clean exit and rolls back on an exception; inside a caller's
 transaction it joins it (taking the lock now if the transaction has
 not written yet) and commits nothing.
+
+**Attributes:**
+
+- `session`: `TransactionalSession` — The session this repository writes on, for a search write in the same transaction.
 
 ### `pages_by_id(fetch: Callable[[str], Sequence[T]], page_size: int) -> Iterator[Sequence[T]]`
 
@@ -1832,17 +1976,19 @@ Deprecated:
 | `embedding_dimensions` | `int` |  |
 | `status` | `str` |  |
 
-#### `update_chunk_embeddings_batch(embeddings_by_chunk: dict[str, str], *, embedding_model: str, embedding_dimensions: int, status: str | None) -> list[str]`
+#### `update_chunk_embeddings_batch(embeddings_by_chunk: Mapping[str, str | None], *, embedding_model: str, embedding_dimensions: int, status: str | None, stamp: bool = True) -> list[str]`
 
 Batch form of `update_chunk_embedding` — one UPDATE, one commit.
 
 Args:
     embeddings_by_chunk: Mapping of chunk UUID → base64-encoded
-        embedding bytes.
+        embedding bytes; None clears the vector.
     embedding_model: Model name that generated the embeddings.
     embedding_dimensions: Vector dimensions (e.g., 1024).
     status: New status for every updated chunk, or None to leave
         each chunk's status as it is.
+    stamp: Set `embedded_at` in the same UPDATE. False for a
+        caller that marks its chunks itself, later.
 
 Returns:
     The subset of chunk ids that do not exist (skipped) — callers
@@ -1857,10 +2003,11 @@ Notes:
 
 | Parameter | Type | Description |
 |---|---|---|
-| `embeddings_by_chunk` | `dict[str, str]` |  |
+| `embeddings_by_chunk` | `Mapping[str, str \| None]` |  |
 | `embedding_model` | `str` |  |
 | `embedding_dimensions` | `int` |  |
 | `status` | `str \| None` |  |
+| `stamp` | `bool` |  |
 
 #### `update_chunk_source(chunk_id: str, source_id: str) -> None`
 
@@ -1925,6 +2072,19 @@ re-embedding.  Per-item dimension mismatches during indexing are queued
 via `schedule_reindex()` and flushed asynchronously by the caller.
 
 Main implementation: chaoscypher_core.adapters.sqlite.repos.SearchRepository
+
+### `class IndexCounts`
+
+What a full rebuild left in the indexes.
+
+**Bases:** `NamedTuple`
+
+**Attributes:**
+
+- `chunk_vectors`: `int`
+- `node_vectors`: `int`
+- `nodes`: `int`
+- `skipped`: `int` — Stored vectors left out: unreadable, or of another dimension.
 
 ### `class SearchHits`
 
@@ -2025,6 +2185,21 @@ Returns:
 |---|---|---|
 | `node_ids` | `list[str]` |  |
 | `session` | `TransactionalSession \| None` |  |
+
+#### `erase_deleted_text(*, wait_ms: int | None = None) -> tuple[str, ...]`
+
+Clear what deleted memories left in the search index and the log.
+
+Args:
+    wait_ms: How long to wait for other processes; the database's own waits when None.
+
+Returns:
+    What could not be cleared: `index`, `log`, or `free_space` (copies an
+    older version may have left in the database file).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `wait_ms` | `int \| None` |  |
 
 #### `flush_reindex(batch_embed_fn: Callable[[list[str]], Any], *, session: TransactionalSession | None = None) -> int`
 
@@ -2233,6 +2408,17 @@ Returns:
 | `tag_match` | `TagMatch` |  |
 | `attested_only` | `bool` |  |
 
+#### `rebuild_all_indices() -> IndexCounts`
+
+Rebuild the node full-text index and every vector table from the database, or change nothing.
+
+Atomic: readers see the old index until the new one is complete, a
+failure raises with the old one intact, and rows committed while it
+runs are indexed.
+
+Returns:
+    What the indexes hold afterwards.
+
 #### `rebuild_node_fulltext(nodes: Iterable[Node | Mapping[str, Any]] | None = None, *, session: TransactionalSession | None = None) -> int`
 
 Make the node full-text index hold exactly the graph's nodes (labels and current aliases).
@@ -2279,21 +2465,6 @@ Returns:
 | `node_ids` | `Iterable[str]` |  |
 | `session` | `TransactionalSession \| None` |  |
 
-#### `reindex_all_nodes(nodes: list[Node], *, session: TransactionalSession | None = None) -> None`
-
-Reindex all nodes (useful after bulk import or index corruption).
-
-See `index_node` for the `session` contract.
-
-Args:
-    nodes: List of all nodes to reindex
-    session: Optional caller session to share a transaction with.
-
-| Parameter | Type | Description |
-|---|---|---|
-| `nodes` | `list[Node]` |  |
-| `session` | `TransactionalSession \| None` |  |
-
 #### `remove_embedding(item_id: str, item_type: str, *, session: TransactionalSession | None = None) -> None`
 
 Remove an embedding from the per-type vector index.
@@ -2309,6 +2480,19 @@ Args:
 | Parameter | Type | Description |
 |---|---|---|
 | `item_id` | `str` |  |
+| `item_type` | `str` |  |
+| `session` | `TransactionalSession \| None` |  |
+
+#### `remove_embeddings_batch(item_ids: list[str], item_type: str, *, session: TransactionalSession | None = None) -> int`
+
+Remove several embeddings from the per-type vector index; how many went.
+
+See `remove_embedding` for the arguments and `index_node`
+for the `session` contract.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `item_ids` | `list[str]` |  |
 | `item_type` | `str` |  |
 | `session` | `TransactionalSession \| None` |  |
 
@@ -2435,6 +2619,7 @@ Notes:
 
 **Attributes:**
 
+- `erase_owed`: `bool` — Whether a deleted memory left words that are not cleared from disk yet.
 - `has_pending_reindex`: `bool` — Check if there are items queued for re-embedding.
 
 Returns:
@@ -2446,6 +2631,7 @@ re-embedded with the current model.
 
 Returns:
     True if a full reindex is needed.
+- `vector_dim`: `int` — The dimension of the vectors the index takes.
 
 ### `attesting_sources(item: object) -> list[str]`
 
@@ -2655,18 +2841,18 @@ Get chat by ID and database.
 | `chat_id` | `str` |  |
 | `database_name` | `str` |  |
 
-#### `get_messages(chat_id: str, limit: int = 500) -> list[MessageDict]`
+#### `get_messages(chat_id: str, limit: int | None = 500) -> list[MessageDict]`
 
 Get messages for a chat, ordered by timestamp.
 
 Args:
     chat_id: Chat ID to retrieve messages for.
-    limit: Maximum number of messages to return (most recent).
+    limit: Maximum number of messages to return (most recent), None for all.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `chat_id` | `str` |  |
-| `limit` | `int` |  |
+| `limit` | `int \| None` |  |
 
 #### `list_chats(database_name: str, user_id: int | None = None, status: str | None = None, limit: int = 100, offset: int = 0, scoped: bool | None = None, search: str | None = None) -> list[ChatDict]`
 
@@ -2897,13 +3083,18 @@ Return lightweight metadata (generated_at + counts) without deserializing the pa
 |---|---|---|
 | `database_name` | `str` |  |
 
-#### `upsert(breakdown: GraphBreakdown) -> None`
+#### `last_delete() -> str | None`
 
-Insert or replace the snapshot for `breakdown.database_name`.
+The token of the newest memory delete, read before the graph a snapshot is built from.
+
+#### `upsert(breakdown: GraphBreakdown, *, seen_delete: str | None = None) -> bool`
+
+Insert or replace the snapshot, unless a memory was deleted since `seen_delete`.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `breakdown` | `GraphBreakdown` |  |
+| `seen_delete` | `str \| None` |  |
 
 ### `class SnapshotStalenessInfo`
 
@@ -3201,6 +3392,21 @@ Args:
 |---|---|---|
 | `filepath` | `str \| None` |  |
 
+#### `document_tag_counts(database_name: str, *, source_ids: Sequence[str] | None = None, enabled_only: bool = False) -> list[DocumentTagCount]`
+
+The tags some document carries, most used first and then by name, with how many carry each.
+
+Args:
+    database_name: Database to read.
+    source_ids: Only these documents; None means every one.
+    enabled_only: Leave out the documents switched off.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `database_name` | `str` |  |
+| `source_ids` | `Sequence[str] \| None` |  |
+| `enabled_only` | `bool` |  |
+
 #### `fail_commit(source_id: str, error: str) -> None`
 
 Mark commit stage as failed.
@@ -3327,6 +3533,18 @@ Returns:
 | `source_id` | `str` |  |
 | `database_name` | `str` |  |
 
+#### `get_source_pack_rows(source_ids: list[str], database_name: str) -> list[dict[str, Any]]`
+
+What `domains.packs.source_packs` reads of each source, in narrow queries (missing ids absent).
+
+Keys: `id`, `forced_packs`, `forced_domain`, `extraction_packs`,
+`extraction_domain`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `source_ids` | `list[str]` |  |
+| `database_name` | `str` |  |
+
 #### `get_stats(database_name: str) -> dict[str, Any]`
 
 Get source statistics for database (counts by status).
@@ -3367,7 +3585,7 @@ Args:
 | `column` | `str` |  |
 | `n` | `int` |  |
 
-#### `list_documents(database_name: str, *, tags: Sequence[str] = (), match: TagMatch = TagMatch.ANY, limit: int, offset: int) -> tuple[list[DocumentListing], int]`
+#### `list_documents(database_name: str, *, tags: Sequence[str] = (), match: TagMatch = TagMatch.ANY, limit: int, offset: int, source_ids: Sequence[str] | None = None, enabled_only: bool = False) -> tuple[list[DocumentListing], int]`
 
 List the documents (every source but memories), newest first, then by id.
 
@@ -3377,6 +3595,8 @@ Args:
     match: `ANY` or `ALL` of `tags`.
     limit: Page size (applied in SQL).
     offset: Rows to skip (applied in SQL).
+    source_ids: Only these documents; None means every one.
+    enabled_only: Leave out the documents switched off.
 
 Returns:
     The page and the total number of matching documents.
@@ -3388,6 +3608,8 @@ Returns:
 | `match` | `TagMatch` |  |
 | `limit` | `int` |  |
 | `offset` | `int` |  |
+| `source_ids` | `Sequence[str] \| None` |  |
+| `enabled_only` | `bool` |  |
 
 #### `list_enabled_source_ids() -> set[str]`
 
@@ -3396,6 +3618,19 @@ Return the ids of all enabled sources in the active database.
 Single-column projection for hot per-request filters (the search
 engine calls this on every keyword/semantic/hybrid search). Must
 not hydrate stage progress or any wide columns.
+
+#### `list_source_scopes(source_type: str | None = None) -> list[dict[str, Any]]`
+
+What the memory tools pick by, of every source (of `source_type` when given).
+
+Each row has `id`, `source_type`, `memory_scope`, `memory_by`,
+`valid_from`, `created_at` (an ISO string, as `list_sources`
+writes it) and `enabled` only, newest first, then by id: one query,
+no paging, no stage progress.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `source_type` | `str \| None` |  |
 
 #### `list_sources(page: int = 1, page_size: int = 50, source_type: str | None = None, status: str | None = None, enabled: str | None = None, search: str | None = None, tag_id: str | None = None, site_id: str | None = None, in_site: bool | None = None, tags: Sequence[str] = (), match: TagMatch = TagMatch.ANY) -> tuple[list[dict[str, Any]], int]`
 
@@ -3407,7 +3642,7 @@ Args:
     source_type: Filter by type (document/url/note/etc)
     status: Filter by status (active/archived)
     enabled: Filter by enabled status ('enabled' or 'disabled')
-    search: Search in title/origin_url
+    search: Search in title/filename/origin_url
     tag_id: Filter by tag assignment
     site_id: Only the pages of this imported site
     in_site: True: only pages of imported sites; False: only sources
@@ -3465,6 +3700,15 @@ Returns:
 |---|---|---|
 | `database_name` | `str` |  |
 | `missing_only` | `bool` |  |
+
+#### `source_names_starting(prefix: str, database_name: str) -> set[str]`
+
+The titles and file names in the database that start with `prefix`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `prefix` | `str` |  |
+| `database_name` | `str` |  |
 
 #### `start_commit(source_id: str) -> None`
 
@@ -3856,6 +4100,19 @@ List triggers for database with optional filters.
 | `event_source` | `str \| None` |  |
 | `enabled` | `bool \| None` |  |
 
+#### `record_trigger_execution(execution: dict[str, Any], *, workflow_id: str, keep: int) -> None`
+
+Add a run to a trigger's history and drop all but its newest `keep`.
+
+A run with no workflow execution yet (refused before it started, or a
+workflow with no steps) gets one, ended, with the same outcome.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `execution` | `dict[str, Any]` |  |
+| `workflow_id` | `str` |  |
+| `keep` | `int` |  |
+
 #### `update_trigger(trigger_id: str, updates: dict[str, Any]) -> TriggerDict`
 
 Update trigger.
@@ -4243,26 +4500,16 @@ Get workflow by ID. Returns None if not found.
 |---|---|---|
 | `workflow_id` | `str` |  |
 
-#### `get_workflow_statistics(workflow_id: str) -> dict[str, Any] | None`
-
-Get statistics for a workflow.
-
-| Parameter | Type | Description |
-|---|---|---|
-| `workflow_id` | `str` |  |
-
 #### `get_workflow_statistics_totals(*, database_name: str) -> dict[str, int]`
 
-Sum execution counters across every workflow in one database.
+Count the recorded runs of every workflow in one database, by outcome.
 
-Single aggregate SELECT (SUM over total/successful/failed/cancelled
-executions). Use instead of per-workflow `get_workflow_statistics`
-round-trips when only the global totals are needed.
+One aggregate SELECT over the executions (the dashboard polls it).
 
 Returns:
     Dict with `total_executions`, `successful_executions`,
     `failed_executions`, `cancelled_executions` — all 0 when
-    the database has no statistics rows.
+    the database has no runs.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -4315,15 +4562,6 @@ Returns:
 #### `update_workflow(workflow_id: str, updates: dict[str, Any]) -> WorkflowDict`
 
 Update workflow. Returns updated workflow.
-
-| Parameter | Type | Description |
-|---|---|---|
-| `workflow_id` | `str` |  |
-| `updates` | `dict[str, Any]` |  |
-
-#### `update_workflow_statistics(workflow_id: str, updates: dict[str, Any]) -> dict[str, Any]`
-
-Update workflow statistics.
 
 | Parameter | Type | Description |
 |---|---|---|

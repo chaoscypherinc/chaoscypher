@@ -18,12 +18,20 @@ Covers:
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+import time
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 import structlog
+from sqlalchemy.exc import OperationalError
 
-from chaoscypher_core.exceptions import LLMSpendCapExceededError
+from chaoscypher_core.exceptions import LLMSpendCapExceededError, LLMSpendCheckError
+from chaoscypher_core.queue.service import classify_error
 from chaoscypher_core.services.llm.spend import (
     LLMSpendTracker,
     _reset_tracker_for_tests,
@@ -230,12 +238,136 @@ def test_record_keys_daily_total_by_utc_date() -> None:
     assert store.get_daily_token_spend(database_name="default", spend_date=_utc_today()) == 42
 
 
-def test_daily_read_failure_degrades_open() -> None:
-    """A storage read failure during the cap check must not block the LLM call."""
+class _FlakyStore(_FakeSpendStore):
+    """Fails the next ``failures`` storage calls, then works."""
+
+    def __init__(self, failures: int = 0, error: Exception | None = None) -> None:
+        super().__init__()
+        self.failures = failures
+        self.error = error or RuntimeError("db down")
+
+    def _maybe_fail(self) -> None:
+        if self.failures:
+            self.failures -= 1
+            raise self.error
+
+    def get_daily_token_spend(self, *, database_name: str, spend_date: str) -> int:
+        self._maybe_fail()
+        return super().get_daily_token_spend(database_name=database_name, spend_date=spend_date)
+
+    def add_daily_token_spend(self, *, database_name: str, spend_date: str, tokens: int) -> None:
+        self._maybe_fail()
+        super().add_daily_token_spend(
+            database_name=database_name, spend_date=spend_date, tokens=tokens
+        )
+
+
+def _locked() -> OperationalError:
+    return OperationalError("SELECT secret", {}, sqlite3.OperationalError("database is locked"))
+
+
+@pytest.mark.parametrize("adapter", [_BrokenSpendStore(), None])
+def test_an_unread_total_stops_the_call_when_a_daily_cap_is_set(adapter: object) -> None:
+    """None: the host could not open the database."""
     tracker = LLMSpendTracker()
-    broken = _BrokenSpendStore()
-    # Daily cap set, but the store read raises → treated as 0 → no raise.
-    tracker.check_and_raise("src-A", _settings(per_day=1), adapter=broken, database_name="default")
+    with pytest.raises(LLMSpendCheckError, match="db down|could not be opened") as exc:
+        tracker.check_and_raise(None, _settings(per_day=1), adapter=adapter, database_name="d")
+    assert classify_error(exc.value) == "transient"
+
+    # without a daily cap nothing is read
+    tracker.check_and_raise("s", _settings(), adapter=adapter, database_name="d")
+    tracker.check_and_raise("s", _settings(per_source=5), adapter=adapter, database_name="d")
+
+
+def test_a_passing_lock_is_waited_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("chaoscypher_core.utils.retry.time.sleep", lambda _s: None)
+    tracker = LLMSpendTracker()
+    passing = _FlakyStore(failures=2, error=_locked())
+    tracker.check_and_raise(None, _settings(per_day=1), adapter=passing, database_name="d")
+
+    staying = _FlakyStore(failures=99, error=_locked())
+    with pytest.raises(LLMSpendCheckError, match="database is locked") as exc:
+        tracker.check_and_raise(None, _settings(per_day=1), adapter=staying, database_name="d")
+    assert "SELECT" not in str(exc.value)
+
+
+def test_tokens_that_were_not_written_count_and_are_written_once() -> None:
+    tracker = LLMSpendTracker()
+    store = _FlakyStore(failures=1)
+    ctx = {"adapter": store, "database_name": "d"}
+    tracker.record(None, 60, **ctx)
+    tracker.record(None, 10, adapter=None, database_name="d")
+    tracker.record(None, 7, adapter=None, database_name="other")
+    assert store._totals == {}
+
+    store.failures = 1  # the write before the check fails again, the read works
+    with pytest.raises(LLMSpendCapExceededError) as exc:
+        tracker.check_and_raise(None, _settings(per_day=70), **ctx)
+    assert exc.value.consumed_tokens == 70
+
+    tracker.record(None, 5, **ctx)
+    tracker.record(None, 5, **ctx)
+    assert store._totals == {("d", _utc_today()): 80}
+
+
+def test_a_check_during_a_write_sees_the_amount_once() -> None:
+    """Neither missing while it moves from memory to the database, nor counted in both."""
+    tracker = LLMSpendTracker()
+    writing, go_on = threading.Event(), threading.Event()
+
+    class _SlowStore(_FakeSpendStore):
+        def add_daily_token_spend(self, **kwargs: Any) -> None:
+            writing.set()  # not in the table yet
+            assert go_on.wait(5)
+            super().add_daily_token_spend(**kwargs)
+            time.sleep(0.05)  # in the table, and still in memory
+
+    ctx = {"adapter": _SlowStore(), "database_name": "d"}
+    seen: list[int] = []
+    writer = threading.Thread(target=lambda: tracker.record(None, 60, **ctx))
+    reader = threading.Thread(target=lambda: seen.append(tracker.tokens_today(**ctx)))
+    writer.start()
+    assert writing.wait(5)
+    reader.start()
+    time.sleep(0.05)
+    go_on.set()
+    writer.join(5)
+    reader.join(5)
+    assert seen == [60]
+
+
+def test_a_failing_write_logs_one_traceback_until_it_works_again() -> None:
+    tracker = LLMSpendTracker()
+    store = _FlakyStore(failures=3)
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(4):
+            tracker.record(None, 1, adapter=store, database_name="d")
+        store.failures = 1
+        tracker.record(None, 1, adapter=store, database_name="d")
+    failed = [entry for entry in logs if entry["event"] == "llm_spend_daily_write_failed"]
+    assert [bool(entry["exc_info"]) for entry in failed] == [True, False, False, True]
+    assert {entry["error_message"] for entry in failed} == {"db down"}
+
+
+def test_a_failed_commit_leaves_nothing_behind_to_count_twice(tmp_path: Path) -> None:
+    """The insert ran; without a rollback the session's next commit would carry it along."""
+    from chaoscypher_core.adapters.sqlite import SqliteAdapter
+    from chaoscypher_core.database.migrations.runner import upgrade_to_head
+
+    path = tmp_path / "d" / "app.db"
+    path.parent.mkdir()
+    upgrade_to_head(path)
+    adapter = SqliteAdapter(str(path), database_name="d")
+    adapter.connect()
+    try:
+        tracker = LLMSpendTracker()
+        with patch.object(adapter.session, "commit", side_effect=RuntimeError("disk full")):
+            tracker.record(None, 60, adapter=adapter, database_name="d")
+        adapter.session.commit()
+        tracker.record(None, 5, adapter=adapter, database_name="d")
+        assert adapter.get_daily_token_spend(database_name="d", spend_date=_utc_today()) == 65
+    finally:
+        adapter.disconnect()
 
 
 def test_daily_write_failure_does_not_raise() -> None:

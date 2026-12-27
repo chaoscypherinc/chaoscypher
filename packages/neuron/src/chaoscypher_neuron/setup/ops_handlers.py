@@ -25,6 +25,7 @@ from chaoscypher_core.utils.logging.app_config import get_logger
 
 
 if TYPE_CHECKING:
+    from chaoscypher_core.app_config import Settings
     from chaoscypher_neuron.types import WorkerContext
 
 
@@ -35,6 +36,22 @@ __all__ = [
     "build_llm_handler_specs",
     "setup_operations_handlers",
 ]
+
+
+class _HandlerSettings:
+    """The config manager the upload path reads: the settings its handlers were built with.
+
+    The live one names the new database as soon as the user switches, while a
+    site import still writes its pages through the old database's adapter.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        """Hold the settings to hand out."""
+        self._settings = settings
+
+    def get_settings(self) -> Settings:
+        """The settings of the database the handlers are bound to."""
+        return self._settings
 
 
 def _register_fetch_url_handler(source_processing_service: object) -> None:
@@ -182,7 +199,6 @@ async def setup_operations_handlers(ctx: WorkerContext) -> None:  # noqa: PLR091
         ctx: Typed worker context with shared services.
 
     """
-    from chaoscypher_core.adapters.embedding import create_embedding_provider
     from chaoscypher_core.factories import (
         get_tool_service,
     )
@@ -208,6 +224,8 @@ async def setup_operations_handlers(ctx: WorkerContext) -> None:  # noqa: PLR091
         WorkflowOperationsService,
     )
     from chaoscypher_core.operations.workflows.orchestrator import execute_workflow_task
+    from chaoscypher_core.repo_factories import get_embedding_service
+    from chaoscypher_core.services.events import event_bus
     from chaoscypher_core.services.search.engine.index import IndexingService
     from chaoscypher_core.services.sources import SourceProcessingService
     from chaoscypher_core.services.workflows.triggers.engine.executor import TriggerExecutor
@@ -240,13 +258,15 @@ async def setup_operations_handlers(ctx: WorkerContext) -> None:  # noqa: PLR091
     source_processing_service = SourceProcessingService(
         source_manager=source_storage,
         operations_manager=None,  # Set after ImportOperationsService
-        config_manager=config_manager,
+        config_manager=_HandlerSettings(settings),
         validators=validators,
     )
 
     chunking_service = ChunkingService(engine_settings, repository=storage_adapter)
 
-    embedding_provider = create_embedding_provider(engine_settings)
+    # The process's one, for every database's handlers: a local model is over
+    # 1 GB. None with vector search off: the indexing service is then keyword-only.
+    embedding_provider = get_embedding_service()
     indexing_service = IndexingService(
         repository=storage_adapter,
         settings=engine_settings,
@@ -268,20 +288,27 @@ async def setup_operations_handlers(ctx: WorkerContext) -> None:  # noqa: PLR091
         execute_workflow_fn=execute_workflow_task,
         trigger_history_limit=settings.pagination.trigger_history_limit,
         graph_manager=graph_repository,
+        session_scope=storage_adapter.session_scope,
     )
     graph_repository.trigger_service = trigger_dispatcher
 
-    # Settings hot-reload re-runs this setup; stop and discard any prior
-    # dispatcher first so we don't leak its event-loop task + bounded queue.
-    previous_dispatcher = ctx.get("trigger_dispatcher")
+    # Settings hot-reload re-runs this setup. The new dispatcher goes on with the
+    # events of the one it replaces. One of another database (the active one was
+    # switched) keeps running for its own events until the worker stops or
+    # switches back.
+    dispatchers = ctx.setdefault("trigger_dispatchers", {})
+    previous_dispatcher = dispatchers.get(current_database)
     if previous_dispatcher is not None:
-        await previous_dispatcher.stop()
+        trigger_dispatcher.take_over(previous_dispatcher)
+    dispatchers[current_database] = trigger_dispatcher
 
     # Start the event-processing loop so published node/edge events are actually
     # consumed and matched against enabled triggers. Without this the dispatcher
     # is wired but inert: every event trigger silently never fires and the event
     # queue grows unbounded. Stored in ctx so run_worker() can stop it on shutdown.
-    await trigger_dispatcher.start()
+    # The loop writes its events to its own database, also after a switch.
+    with event_bus.writing_to(ctx["storage_adapter"]):
+        await trigger_dispatcher.start()
     ctx["trigger_dispatcher"] = trigger_dispatcher
 
     # Operations services
@@ -408,4 +435,4 @@ async def setup_operations_handlers(ctx: WorkerContext) -> None:  # noqa: PLR091
     )
 
     # Register quality score handler
-    register_quality_score_handler(storage_adapter, current_database, settings)
+    register_quality_score_handler(storage_adapter, current_database, settings, engine_settings)

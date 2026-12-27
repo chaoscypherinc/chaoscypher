@@ -3,10 +3,8 @@
 
 """Graph Traversal Operations (rustworkx-accelerated).
 
-Handles adjacency building, shortest path finding, and bridge detection.
-Uses rustworkx compiled Rust graph algorithms for graph construction and
-BFS traversal. Bridge detection uses Tarjan's O(V+E) algorithm instead
-of naive O(E*(V+E)) connectivity testing.
+Handles graph and adjacency building and shortest path finding, on
+rustworkx's compiled Rust graphs.
 
 Extracted from graph_analytics.py for SRP compliance.
 """
@@ -180,64 +178,3 @@ def find_shortest_path(
         "path": final_path,
         "length": len(final_path) - 1,
     }
-
-
-def find_bridges(nodes: list[Any], edges: list[Any]) -> dict[str, Any]:
-    """Find bridge edges whose removal disconnects the graph.
-
-    Uses Tarjan's DFS-based algorithm for O(V+E) bridge detection,
-    replacing the naive O(E*(V+E)) approach of testing each edge removal.
-
-    Args:
-        nodes: List of node objects.
-        edges: List of edge objects.
-
-    Returns:
-        Dict with bridge edges.
-
-    """
-    if not edges:
-        return {"bridges": [], "num_bridges": 0}
-
-    adjacency, _ = build_adjacency(nodes, edges)
-    node_ids = [node.id for node in nodes]
-
-    # Tarjan's bridge-finding algorithm — O(V + E)
-    disc: dict[str, int] = {}
-    low: dict[str, int] = {}
-    parent: dict[str, str | None] = {}
-    bridges: list[dict[str, Any]] = []
-    timer = [0]
-
-    def dfs(u: str) -> None:
-        """Tarjan DFS visit for bridge detection."""
-        disc[u] = low[u] = timer[0]
-        timer[0] += 1
-
-        for v in adjacency[u]:
-            if v not in disc:
-                parent[v] = u
-                dfs(v)
-                low[u] = min(low[u], low[v])
-                if low[v] > disc[u]:
-                    bridges.append({"source_id": u, "target_id": v})
-            elif v != parent.get(u):
-                low[u] = min(low[u], disc[v])
-
-    # Run DFS from each unvisited node (handles disconnected graphs)
-    for nid in node_ids:
-        if nid not in disc:
-            parent[nid] = None
-            dfs(nid)
-
-    # Enrich bridges with relationship type from original edges
-    edge_lookup: dict[tuple[str, str], str] = {}
-    for edge in edges:
-        edge_lookup[(edge.source_node_id, edge.target_node_id)] = edge.label
-        edge_lookup[(edge.target_node_id, edge.source_node_id)] = edge.label
-
-    for bridge in bridges:
-        key = (bridge["source_id"], bridge["target_id"])
-        bridge["relationship_type"] = edge_lookup.get(key, "unknown")
-
-    return {"num_bridges": len(bridges), "bridges": bridges}

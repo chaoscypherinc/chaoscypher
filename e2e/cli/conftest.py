@@ -140,13 +140,10 @@ class _DeterministicEmbeddingProvider:
 def hermetic_embeddings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Route every embedding request through the deterministic provider.
 
-    Patches the factory at each module that binds the name, because call
-    sites differ: most import it lazily inside a function (the commit
-    service, ``chaoscypher_cli.context``) and so resolve the package
-    attribute at call time, while ``repo_factories.embedding_factory``
-    binds it at import. Patching only one of them leaves the other on the
-    real model -- which is how this tier came to depend on ambient model
-    state in the first place.
+    Every builder asks ``embedding_provider_for``, which looks
+    ``create_embedding_provider`` up in the factory's module at call time, so
+    one patch there reaches them all. The packages that re-export the name are
+    patched too, for a caller that takes it from them.
 
     The singleton in ``embedding_factory`` is invalidated on both sides of
     the test: entering, so a provider cached by an earlier test cannot
@@ -160,7 +157,7 @@ def hermetic_embeddings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     def _create(settings: EngineSettings) -> _DeterministicEmbeddingProvider:
         return _DeterministicEmbeddingProvider(settings.search.vector_dimensions)
 
-    for module in (adapters_pkg, embedding_pkg, embedding_factory_mod, embedding_factory):
+    for module in (adapters_pkg, embedding_pkg, embedding_factory_mod):
         monkeypatch.setattr(module, "create_embedding_provider", _create)
 
     embedding_factory.invalidate_embedding_service()

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chaoscypher_core.benchmark.types import ScoreResult
+from chaoscypher_core.utils.atomic_write import write_text_atomic
 from chaoscypher_core.utils.decoding import seed_honoured
 
 
@@ -49,7 +50,8 @@ def current_app_version() -> str:
             [git, "rev-parse", "--short=9", "HEAD"],
             cwd=repo,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",  # a file name may be any bytes
             check=True,
             timeout=5,
         ).stdout.strip()
@@ -57,7 +59,8 @@ def current_app_version() -> str:
             [git, "status", "--porcelain", "--untracked-files=no"],
             cwd=repo,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",  # a file name may be any bytes
             check=True,
             timeout=5,
         ).stdout.strip()
@@ -267,7 +270,10 @@ def _result_from_jsonable(d: dict[str, Any]) -> BenchmarkResult:
 
 
 def dump_results(results: list[BenchmarkResult], path: Path) -> None:
-    """Write results to a JSON file with a stable top-level shape.
+    """Write results to a JSON file with a stable top-level shape, whole or not at all.
+
+    A sweep rewrites one file after every row: a kill in the middle of a write
+    must not lose the rows that had landed.
 
     Args:
         results: Result rows to serialize.
@@ -279,7 +285,7 @@ def dump_results(results: list[BenchmarkResult], path: Path) -> None:
     }
     # A trailing newline: the archived runs are committed, and the end-of-file
     # fixer rewrote every one that lacked it during the push hook (2026-10-07).
-    path.write_text(json.dumps(payload, indent=2) + "\n")
+    write_text_atomic(path, json.dumps(payload, indent=2) + "\n")
 
 
 def load_results(path: Path) -> list[BenchmarkResult]:
@@ -289,7 +295,7 @@ def load_results(path: Path) -> list[BenchmarkResult]:
         ValueError: If the file's top-level shape contains unknown keys, or
             if the top-level value is not a JSON object.
     """
-    payload = json.loads(path.read_text())
+    payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         msg = "results file must be a JSON object, got array or other"
         raise TypeError(msg)
@@ -431,7 +437,39 @@ def row_corpus_id(row: BenchmarkResult) -> str:
     return row.dataset_id.split("__chat__")[0]
 
 
-def resolve_queries_file(recorded: str | None, dataset_queries: Path | None) -> Path | None:
+def _file_in_this_checkout(recorded: Path, sha256: str, dataset_queries: Path) -> Path | None:
+    """``recorded``'s own place in the checkout ``dataset_queries`` is in, when it holds the same bytes."""
+    from chaoscypher_core.utils.file_hash import file_sha256
+
+    parts = recorded.parts
+    start = 1 if recorded.is_absolute() else 0  # a relative path is tried whole too
+    tails = [Path(*parts[i:]) for i in range(start, len(parts) - 1)]  # never the bare file name
+    for root in dataset_queries.resolve().parents:
+        for tail in tails:
+            candidate = root / tail
+            if candidate.is_file() and file_sha256(candidate) == sha256:
+                return candidate
+    return None
+
+
+def _is_the_datasets_file(recorded: Path, sha256: str | None, dataset_queries: Path) -> bool:
+    """Whether the row was asked ``dataset_queries``: by the row's sha256 alone when it has one.
+
+    A row without one is compared by the file it names: that file's content today.
+    """
+    from chaoscypher_core.utils.file_hash import file_sha256
+
+    if not dataset_queries.is_file():
+        return False
+    own = file_sha256(dataset_queries)
+    if sha256:
+        return own == sha256
+    return recorded.is_file() and file_sha256(recorded) == own
+
+
+def resolve_queries_file(
+    recorded: str | None, dataset_queries: Path | None, *, sha256: str | None = None
+) -> Path | None:
     """The question file to rescore a row against; None means the dataset's own questions.
 
     ``recorded`` is what the row says it was asked (:func:`recorded_queries_file`);
@@ -445,6 +483,10 @@ def resolve_queries_file(recorded: str | None, dataset_queries: Path | None) -> 
     every rescoring tool ignored: a holdout row rescored against the main
     fixture answered none of its questions and silently scored zero.
 
+    A holdout file whose checkout is gone is looked for at the same place in
+    this one and taken only when its bytes are the ``sha256`` the row recorded
+    (:func:`recorded_queries_sha256`).
+
     Raises:
         FileNotFoundError: When the row's own question file is gone.
     """
@@ -452,19 +494,18 @@ def resolve_queries_file(recorded: str | None, dataset_queries: Path | None) -> 
         return None
     path = Path(recorded).expanduser()
     if dataset_queries is not None:
-        if path.exists() and dataset_queries.exists():
-            if path.resolve() == dataset_queries.resolve():
-                return None
-            from chaoscypher_core.cache.export import file_sha256
-
-            if file_sha256(path) == file_sha256(dataset_queries):
-                return None
+        if _is_the_datasets_file(path, sha256, dataset_queries):
+            return None
         if path.parts[-3:] == dataset_queries.parts[-3:]:
             # the dataset's file in another checkout, moved or not, whatever its content: a
             # worktree that edits the fixture rescores the main checkout's rows against its own
             # (the Book One fix round, 2026-10-23)
             return None
     if not path.is_file():
+        if sha256 and dataset_queries is not None:
+            moved = _file_in_this_checkout(path, sha256, dataset_queries)
+            if moved is not None:
+                return moved
         msg = f"the question file the row was asked is missing: {recorded}"
         raise FileNotFoundError(msg)
     return path.resolve()
@@ -484,7 +525,9 @@ def row_queries_path(
         FileNotFoundError: When the row's own question file is gone.
     """
     own = dataset_queries(row_corpus_id(row))
-    resolved = resolve_queries_file(recorded_queries_file(row), own)
+    resolved = resolve_queries_file(
+        recorded_queries_file(row), own, sha256=recorded_queries_sha256(row)
+    )
     return resolved if resolved is not None else own
 
 
@@ -511,7 +554,7 @@ def common_queries_file(
     Raises:
         QuestionFileMismatchError: Naming each file and how many rows asked it.
     """
-    from chaoscypher_core.cache.export import file_sha256
+    from chaoscypher_core.utils.file_hash import file_sha256
 
     # Identity by content (2026-10-08): two checkouts' copies of one question
     # file are one file. Rows are grouped by the sha256 of what they resolve
@@ -520,7 +563,9 @@ def common_queries_file(
     path_by_sha: dict[str, Path] = {}
     for row in rows:
         own = dataset_queries(row_corpus_id(row))
-        resolved = resolve_queries_file(recorded_queries_file(row), own)
+        resolved = resolve_queries_file(
+            recorded_queries_file(row), own, sha256=recorded_queries_sha256(row)
+        )
         if resolved is not None:
             resolved = path_by_sha.setdefault(file_sha256(resolved), resolved)
         seen.setdefault(resolved, []).append(row.model_label)
@@ -980,6 +1025,69 @@ def _seed_findings(
     return findings
 
 
+PROBE_PROMPT_KEY = "probe_prompt"
+"""The ``extras`` key of the prompt recipe a probe row answered (``probes.probe_prompt_recipe``)."""
+
+UNRECORDED_PROBE_PROMPT = (
+    "unrecorded (a row from before 2026-12-23: the core instructions, without the packs' "
+    "guidance, exclusions and strict-type line)"
+)
+"""How :func:`probe_comparability` shows a probe row that records no prompt recipe."""
+
+PROBE_GUARD_KEY = "probe_guard"
+"""The ``extras`` key of the output guard a probe row's answers were made under
+(``extraction_recipe.output_guard_recipe``)."""
+
+UNRECORDED_PROBE_GUARD = (
+    "unrecorded (a row from before 2026-12-24: an answer was also stopped at a limit alone, "
+    "without repeating itself)"
+)
+"""How :func:`probe_comparability` shows a probe row that records no output guard."""
+
+
+def is_probe_row(row: BenchmarkResult) -> bool:
+    """Whether ``row`` is an extraction-probe row that produced verdicts."""
+    return row.dataset_kind == "probes" and bool((row.metrics or {}).get("verdicts"))
+
+
+def probe_comparability(row: BenchmarkResult) -> dict[str, str]:
+    """What two extraction-probe rows must share to be compared: scorer, prompt, output guard, fixture.
+
+    A rescore moves the first and never the others: the stored replies
+    answered the prompt and the passages they were sent, and end where the
+    guard of their run stopped them, so an old row stays unrecorded whatever
+    scorer graded it last. ``fixture`` is the probe manifest's version, which
+    moves with the passages (the checks are the scorer's version).
+    """
+    prompt = (row.extras or {}).get(PROBE_PROMPT_KEY)
+    guard = (row.extras or {}).get(PROBE_GUARD_KEY)
+    return {
+        "scorer_version": f"v{row.scorer_version}",
+        "probe_prompt": str(prompt) if prompt else UNRECORDED_PROBE_PROMPT,
+        "probe_guard": str(guard) if guard else UNRECORDED_PROBE_GUARD,
+        "fixture": str(row.dataset_version),
+    }
+
+
+def probe_comparability_findings(rows: list[BenchmarkResult]) -> list[str]:
+    """What the extraction-probe rows among ``rows`` differ in, naming the models; empty when nothing.
+
+    The one rule for "are these probe scores one measurement"
+    (:func:`probe_comparability`): the rendered leaderboard warns with it and
+    the board's exporter refuses with it.
+    """
+    seen: dict[str, dict[str, set[str]]] = {}
+    for row in filter(is_probe_row, rows):
+        for name, value in probe_comparability(row).items():
+            seen.setdefault(name, {}).setdefault(value, set()).add(row.model_label)
+    return [
+        f"{name}: "
+        + "; ".join(f"{v} ({', '.join(sorted(models))})" for v, models in sorted(values.items()))
+        for name, values in seen.items()
+        if len(values) > 1
+    ]
+
+
 __all__ = [
     "BENCHMARK_VERSION",
     "CACHE_RUN_SETTING",
@@ -993,9 +1101,12 @@ __all__ = [
     "PER_MODEL_FIELDS",
     "PINS_EXEMPTION",
     "PINS_IDENTITY",
+    "PROBE_GUARD_KEY",
+    "PROBE_PROMPT_KEY",
     "RUNG_SPECIFIC_FIELDS",
     "TIMEOUT_ERROR_NAMES",
     "UNRECORDED",
+    "UNRECORDED_PROBE_PROMPT",
     "UNRECORDED_RUN_SETTINGS",
     "BenchmarkResult",
     "QuestionFileMismatchError",
@@ -1008,9 +1119,12 @@ __all__ = [
     "dump_results",
     "format_harness_settings",
     "graph_varies_finding",
+    "is_probe_row",
     "is_timeout_error",
     "load_results",
     "per_query_retry_wait_ms",
+    "probe_comparability",
+    "probe_comparability_findings",
     "provider_honours_seed",
     "recorded_queries_file",
     "recorded_queries_sha256",

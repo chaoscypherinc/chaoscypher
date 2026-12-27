@@ -23,6 +23,15 @@ Linked: Pierre Bezukhov (Person), Lyon (Location)
 Facts: Pierre Bezukhov located_in Lyon
 ```
 
+When a memory changes a fact that holds one value at a time, the answer says so with one more line per fact:
+
+```
+Changed: Pierre Bezukhov located_in Paris [alice 2026-03-02] -> Lyon [alice 2026-10-20]. Both kept.
+Noted: Pierre Bezukhov located_in Moscow [alice 2026-01-05] is older than Lyon [alice 2026-10-20]; kept as history.
+```
+
+`Changed:` is an earlier fact this memory replaced. `Noted:` is a fact this memory states that a newer one had already replaced. Nothing is deleted in either case: `facts` shows both (see [History](#history)). Which labels hold one value is at the end of [Memories with packs](#memories-with-packs). A memory stored under a scope only names facts that scope's memories state.
+
 - `(memory a1b2c3d4e5f6)` is the new memory's handle, the one `forget` takes (see [Forgetting](#forgetting)), so a caller can forget or replace what it just stored: a chat that went on is stored again, then the old one forgotten by its handle. It is the shortest prefix of the memory's id, at least twelve characters, that no other memory of any scope shares: twelve so that a caller can keep it while other memories arrive. `forget` takes any prefix of six or more, so the six-character handles the other tools print name the same memory (`a1b2c3`).
 - `by` is who says it (the configured default is `user`); `valid_from` is from when it holds (today when omitted); `scope` files it under a name (a project, a person); `about` names who it concerns when the text does not say.
 - `instructions` is a list of short lines on what to keep from this text (`["Don't keep what I say about my job", "Keep my running times"]`). They are added to the extraction prompt for this memory only and kept with it, so a later relink follows the same lines. Each line's spaces and line breaks are collapsed to single spaces, so a line stays one line of the prompt. At most 10 lines of at most 200 characters each are taken; more, or a longer line, is refused and nothing is stored. Without them the extraction is exactly as before.
@@ -33,14 +42,14 @@ Facts: Pierre Bezukhov located_in Lyon
 
 ## When linking has to wait
 
-A memory is stored before it is linked, so the text is kept and searchable at once even when the model is busy, failing or missing. When the linking cannot finish while `remember` waits, the answer's second line says why, and the memory is linked later:
+A memory is stored before it is linked, so the text is kept, and normally searchable at once, even when the model is busy, failing or missing. When the linking cannot finish while `remember` waits, the answer's second line says why, and the memory is linked later:
 
 ```
 Remembered [alice 2026-10-20] "Pierre moved to Lyon." (memory a1b2c3d4e5f6)
 Not linked yet: the model did not answer in time. Kept as a note; it links later.
 ```
 
-The other two lines are `Not linked yet: the model failed. Kept as a note; it links later.` and `Not linked yet: no extraction model is set up. Kept as a note; it links once one is.` A memory forgotten while `remember` still waits answers `Forgotten before it was linked.` A text that could not be stored at all is refused with `Not stored: the database is busy. Try again.`
+The other two lines are `Not linked yet: the model failed. Kept as a note; it links later.` and `Not linked yet: no extraction model is set up. Kept as a note; it links once one is.` When the text was kept but could not be indexed (the database was busy twice over, for example), the line is `Not indexed yet: storing its text stopped partway. Kept; recall may miss it until it links later.` A memory forgotten while `remember` still waits answers `Forgotten before it was linked.` A text that could not be stored at all is refused: `Not stored: the database is busy. Try again.` when another process held the database too long, or a line saying the operation failed when trying again would not help (a full disk, say; the server's log has the error's type).
 
 "It links later" means: a linking the wait gave up on goes on in the same server, and a memory left unlinked stays marked with why and is linked the next time a write-mode server starts (in the background, oldest first, once the client has connected), or at once with `chaoscypher memory relink`. A memory remembered with no extraction model set up is linked once one is, against the graph as it is then. A memory whose link keeps failing waits longer after each failure, never more than a day, and is tried again at the next server start after that; it is never dropped. `chaoscypher memory relink` tries it again at once. Set `mcp.memory.relink_on_start: false` to link only when the command runs, from a timer of your own for example. Until it is linked a memory has no facts: `recall` shows it as its own words and `forget` removes it.
 
@@ -104,17 +113,17 @@ Passages:
   [doc War and Peace] "Pierre was born in Moscow."
 ```
 
-Recall is plain search: the semantic and keyword search over the stored text, with no graph search and no model call, so a memory answers from the moment it is stored, whether its facts were drawn yet or not. It searches twice: the memories (`recall_chunks` chunks of them, in the asked scope and said by `as_of`) and, apart, the documents and packs, so a long manual never takes a memory's place. The dates let the reader tell what is current: here the later memory says where Pierre lives now. A memory is shown whole, however long, as the user's sentences plus any question of the assistant's that a short reply answered ("Who is he marrying?" before "Mathilde."); the assistant's other words are left out. Memories are shown whole in the search's order while they fit; one that does not fit is cut to the lines around the part the search ranked best when at least 300 characters are left, and skipped otherwise. Documents and packs are always in scope, and up to three of their passages come back under `Passages:` with their title, so a question about a manual gets the manual's own words. The facts drawn from memories are not part of recall's answer: `remember` and `forget` show them, `digest` lists what was added and replaced, and `facts` lists one name's history (see [History](#history)).
+Recall is plain search: the semantic and keyword search over the stored text, with no graph search and no model call, so a memory answers from the moment it is stored, whether its facts were drawn yet or not. It searches twice: the memories (`recall_chunks` chunks of them, in the asked scope and said by `as_of`) and, apart, the documents and packs, so a long manual never takes a memory's place. The dates let the reader tell what is current: here the later memory says where Pierre lives now. A memory is shown whole, however long, as the user's sentences plus any question of the assistant's that a short reply answered ("Who is he marrying?" before "Mathilde."); the assistant's other words are left out. Memories are shown whole in the search's order while they fit; one that does not fit is cut to the lines around the part the search ranked best when at least 300 characters are left, and skipped otherwise. Documents and packs are always in scope, and up to three of their passages come back under `Passages:` with their title, so a question about a manual gets the manual's own words. Beside a memory they take at most half the answer. The facts drawn from memories are not part of recall's answer: `remember` and `forget` show them, `digest` lists what was added and replaced, and `facts` lists one name's history (see [History](#history)).
 
 Arguments: `scope` limits the memories to a list of scopes (`scope=["you", "you/conversations"]`), read together under one answer's budget (documents stay in scope); `as_of` leaves out the memories said after a date; `more` doubles the answer's length. An answer that left memories out ends with `(N more, ask with more=true)`, or `(N more not shown)` when `more` was already on.
 
-`list_memories(scope?, about?, limit?)` lists the memories newest first (`limit` defaults to 10, at most 50), one line each: `[alice 2026-10-20] "Pierre moved to Lyon."`. `digest(scope?, since?)` says what a window added (`since` defaults to seven days ago): `Since DATE: N memories, M facts added.`, the facts grouped under their subject, then what was replaced and how many memories were forgotten (`Forgotten` counts every scope, not only the ones asked for). With `scope`, a fact's dates and sentence come from those scopes' memories only, and a replaced fact no memory of those scopes states is left out.
+`list_memories(scope?, about?, limit?)` lists the memories newest first (`limit` defaults to 10, at most 50), one line each: `[alice 2026-10-20] "Pierre moved to Lyon."`. `digest(scope?, since?)` says what a window added (`since` defaults to seven days ago): `Since DATE: N memories, M facts added.`, the facts grouped under their subject, then what was replaced and how many memories were forgotten (`Forgotten` counts the asked scopes' memories). A switched-off memory is left out of both, as `recall` leaves it out. With `scope`, a fact's dates and sentence come from those scopes' memories only, and a replaced fact no memory of those scopes states is left out.
 
-Every reading tool (`recall`, `list_memories`, `digest`, `facts`) takes `scope` the same way: a list of scope names, each matched exactly as `remember` filed it (outer spaces aside), whose memories are read together; without it every memory is read. No memory of another scope shows: not its words, its `by` or its dates. The one exception is `digest`'s `Forgotten: N`, which counts every forget in the store, since a forget's audit row keeps no scope. A fact that a listed scope and an unlisted one both state is quoted from the listed one, with the listed memories' earliest date. A fact a memory of an unlisted scope replaced shows as current, with no closing date and no `replaced`, because the date would tell when that memory was said. So a scoped answer can show as current a fact that the whole store has replaced; ask without `scope`, or with the replacing memory's scope, to see the change. A scope only ever narrows, so an empty list, a blank name, or a single name not in a list is refused rather than read as every scope. `remember` files a memory under one scope, a plain name without its outer spaces; an empty or blank `scope` means no scope, as leaving it out does. A pack import reads each memory's scope by the same rule.
+Every reading tool (`recall`, `list_memories`, `digest`, `facts`) takes `scope` the same way: a list of scope names, each matched exactly as `remember` filed it (outer spaces aside), whose memories are read together; without it every memory is read. No memory of another scope shows: not its words, its `by` or its dates. A fact that a listed scope and an unlisted one both state is quoted from the listed one, with the listed memories' earliest date. A fact a memory of an unlisted scope replaced shows as current, with no closing date and no `replaced`, because the date would tell when that memory was said. So a scoped answer can show as current a fact that the whole store has replaced; ask without `scope`, or with the replacing memory's scope, to see the change. A scope only ever narrows, so an empty list, a blank name, or a single name not in a list is refused rather than read as every scope. `forget` takes the same list (see [Forgetting](#forgetting)). `remember` files a memory under one scope, a plain name without its outer spaces; an empty or blank `scope` means no scope, as leaving it out does. A pack import reads each memory's scope by the same rule.
 
 ## History
 
-`facts(about?, label?, scope?, more?)` lists one name's facts as history: the ones that hold now and the ones a later memory replaced, each with its dates, the sentence it was drawn from and the handles of the memories that state it. Without `about` it lists the facts about the speaker (`mcp.memory.default_by`).
+`facts(about?, label?, scope?, more?)` lists one name's facts as history: the ones that hold now and the ones a later memory replaced, each with its dates, the sentence it was drawn from and the handles of the memories that state it. With `scope`, only those scopes' memories are named. Without `about` it lists the facts about the speaker (`mcp.memory.default_by`).
 
 ```
 Pierre: 3 facts, 1 replaced.
@@ -126,9 +135,9 @@ owner_of:
   Pierre owner_of Bald Hills [bob 2026-03-01] "Pierre owns Bald Hills." (memory 7e6d5c, also in a document)
 ```
 
-`about` is matched against the graph's names exactly, case and accents aside; an alias is not a name. When two things share the name, each gets its own heading with its type. Facts are grouped by label in alphabetical order, current ones first, newest first, then the replaced ones; `label` keeps one label (written any way: `Located In` is `located_in`), `scope` the facts a memory of those scopes states, and their dates and sentences then come from those scopes' memories only, as `digest`'s do. Only facts a memory states are listed: a fact only a document or a pack states is no one's memory (`get_node_edges` shows it), and one a document or a pack states too is marked `also in a document` or `also in a pack`. A disabled memory is left out, as recall leaves it out: its facts, sentences and handles are not shown, and a fact it states along with a listed memory is marked `also in a switched-off memory`. Facts with the name as their subject are listed, and so are facts pointing at the name whose label reads both ways (`friend_of`, written with the name first) or has an inverse (`parent_of` read as `child_of`), as the packs of the memories stating them define them; other facts pointing at the name are someone else's and are left out. A fact stated in both directions is one line. While memories are not linked yet, the last line counts them, as `digest`'s does, since their facts are not drawn yet; it follows `Nothing remembered about NAME.` too. When the answer is too long only the facts are cut: the counts, the `Labels:` line and the last line always show, so a caller can ask again by `label` for what was cut, or with `more`, which doubles the room.
+`about` is matched against the graph's names exactly, case and accents aside; an alias is not a name. When two things share the name, each gets its own heading with its type. Facts are grouped by label in alphabetical order, current ones first, newest first, then the replaced ones; `label` keeps one label (written any way: `Located In` is `located_in`), `scope` the facts a memory of those scopes states, and their dates and sentences then come from those scopes' memories only, as `digest`'s do. Only facts a memory states are listed: a fact only a document or a pack states is no one's memory (`get_node_edges` shows it), and one a document or a pack states too is marked `also in a document` or `also in a pack`. Current facts come in the order of the date printed beside them, with `scope` or without. A disabled memory is left out, as recall leaves it out: its facts, sentences and handles are not shown, and a fact it states along with a listed memory of the asked scopes is marked `also in a switched-off memory`. Facts with the name as their subject are listed, and so are facts pointing at the name whose label reads both ways (`friend_of`, written with the name first) or has an inverse (`parent_of` read as `child_of`), as the packs of the memories stating them define them; other facts pointing at the name are someone else's and are left out. A fact stated in both directions is one line. While memories are not linked yet, the last line counts them, as `digest`'s does, since their facts are not drawn yet; it follows `Nothing remembered about NAME.` too. When the answer is too long only the facts are cut: the counts, the `Labels:` line and the last line always show, so a caller can ask again by `label` for what was cut, or with `more`, which doubles the room.
 
-The handles are what `forget` takes. Forgetting a fact is forgetting every memory listed with it: a fact goes when the last memory stating it goes, and stays while a document states it. `forget` removes the whole memory, the chat with everything else it said, so preview the handle first (`forget(handle="a1b2c3")`) to see what else goes.
+The handles are what `forget` takes. Forgetting a fact is forgetting every memory listed with it: a fact goes when the last memory stating it goes, and stays while a document states it, or a memory of a scope you did not ask for: ask without `scope` to see every handle. `forget` removes the whole memory, the chat with everything else it said, so preview the handle first (`forget(handle="a1b2c3")`) to see what else goes.
 
 ## Forgetting
 
@@ -139,7 +148,50 @@ The handles are what `forget` takes. Forgetting a fact is forgetting every memor
 To forget one: forget(handle="a1b2c3", confirm=true)
 ```
 
-A fact stays when another memory or a document also states it. `forget(handle="a1b2c3", confirm=true)` removes the memory, its chunks and the facts only it stated, and reopens what it had replaced (the earlier home comes back as the current one). The answer is `Forgotten a1b2c3: 1 facts removed, 0 kept.` A handle is at least six characters; a shorter one is refused, and a preview lists at most five matches and says how many more there are. A handle that has become ambiguous is refused with the length that would make it unique; `confirm` without a handle only previews. Every forget leaves an audit row with the handle, who and the counts, never the text, which `digest` counts as `Forgotten: N`.
+A fact stays when another memory or a document also states it. `forget(handle="a1b2c3", confirm=true)` removes the memory, its chunks and the facts only it stated, and reopens what it had replaced (the earlier home comes back as the current one). The answer is `Forgotten a1b2c3: 1 facts removed, 0 kept.`, then a line saying what is not erased (below). Deleting the current fact, or a node it touches, any other way (the interface, the API, a graph tool) reopens what it had replaced too. A handle is at least six characters; a shorter one is refused, and a preview lists at most five matches and says how many more there are. A handle that has become ambiguous is refused with the length that would make it unique; `confirm` without a handle only previews. Every forget leaves an audit row with the handle, who and the counts, never the text, which `digest` counts as `Forgotten: N`.
+
+`forget` takes `scope` too, the same list of names the reading tools take: `forget(query="Lyon", scope=["travel"])`. With it, only those scopes' memories exist for the call. A query matches nothing else, and the handle of a memory in another scope (or in none) is answered as `No memory has handle ...`, the same words as for a handle that never existed. The counts are the scope's view, and the preview always says so (`Counts are within these scopes only.`): a fact that a memory outside the scope also states counts as going, though it stays in the graph for that other memory. The answer then reads `Forgotten a1b2c3: 1 facts no longer stated in these scopes, 0 still are.` Without `scope`, `forget` reaches every memory.
+
+:::note[A scope is a filter, not a security limit]
+An app that passes `scope` is limiting itself, so that it does not forget another app's memories by mistake. Nothing stops it from leaving `scope` out or naming another scope: every client of the server can read every memory and, in write mode, forget it. Memories that an app must not reach belong in a separate database.
+:::
+
+### What is erased from disk, and what is not
+
+A confirmed forget does more than hide the memory. When it answers, the words only that memory held are gone from:
+
+- **the database file**: its row, chunks, vectors, citations and the facts only it stated, overwritten with zeros rather than only marked as free space, and the database's write-ahead log;
+- **the search index**: the keyword index is merged, so the deleted words do not linger in it;
+- **the stored graph snapshot** the dashboard shows, which is built again;
+- **the [LLM cache](../getting-started/cache.md)**: a memory's prompts, answers and vectors are never cached. For a memory linked before this was so, forget erases what the caches stored while it was being linked.
+
+If one of these cannot be cleared at that moment (usually because another process is reading the database), the memory is still forgotten and the answer says what is left and what clears it. What an interrupted forget left is erased by the next memory call, or when the database is next opened.
+
+Deleting a memory on the Sources page, with `chaoscypher source delete` or as a document over MCP erases the same, except for what an older version cached: clear the completion cache for that.
+
+Forget does **not** touch copies that are records of their own:
+
+- **Backups**, including the ones taken before an upgrade. Delete the backups made while the memory existed, or let retention remove them.
+- **Exports**: memory packs and other `.ccx` files, and databases they were loaded into.
+- **Chats and workflow runs** in Chaos Cypher that quoted the memory, and the cached model answers of those chats. Delete the chat, and clear the completion cache.
+- **What the system keeps**: file system snapshots, system backups, and old blocks on an SSD or a copy-on-write file system. Forget overwrites the text in the files; it cannot reach these.
+- **What left Chaos Cypher**: an agent's own transcript, a hosted model provider's records, log files written at `DEBUG` level.
+
+Vectors made outside a memory's own calls (loading a memory pack, re-embedding the whole database) can stay in the embedding cache: they are numbers, not text, and clearing that cache removes them.
+
+#### Memories stored by an older version
+
+Versions up to 0.8.0 could leave copies of a memory's text in the database file's free space. The first start after the upgrade rewrites a database that holds memories or deleted data once, which removes them. The first command after the update may pause while this runs. It takes seconds, and needs about 2.4 times the file's size free on the disk.
+
+A database over 512 MB, a full disk or a database in use is left as it is, with a line in the log. Until it is rewritten, every `forget` answer says that old copies may remain. Run this when nothing else uses the database:
+
+```bash
+chaoscypher db compact
+```
+
+If `forget` or `db compact` asks you to close another program, the file is already rewritten and only that program's read keeps the old copy. Close it: the next start or memory call erases the rest.
+
+Answers an older version cached for a memory you forgot before the upgrade are not found by this: clear the completion cache once.
 
 ## Memory packs
 
@@ -159,7 +211,7 @@ Any number of processes may write one memory database at once: an MCP server per
 What they can rely on:
 
 - **A memory links whole or not at all.** Its facts land in one transaction.
-- **No write is lost.** Calls made at the same moment all land. Each write waits up to 60 seconds for the database's writer lock; the wait is fixed, not a setting. Forgetting a memory and linking one try a busy write again a few times before they give up, so under load they can take longer than one wait. A call that still cannot write answers with an error that says the database is busy (`Not stored: the database is busy. Try again.` from `remember`, `Not done: the database is busy with another process's write. Try again.` from the other memory tools); it never hangs and never drops the write silently.
+- **No write is lost.** Calls made at the same moment all land. Each write waits up to 60 seconds for the database's writer lock (`database.busy_timeout_ms`). Forgetting a memory and linking one try a busy write again a few times before they give up, so under load they can take longer than one wait. A call that still cannot write answers with an error that says the database is busy (`Not stored: the database is busy. Try again.` from `remember`, `Not done: the database is busy with another process's write. Try again.` from the other memory tools); it never hangs and never drops the write silently.
 - **The graph settles as if the calls had taken turns.** Once the writers stop, which names were joined and which facts were replaced are what the same calls would give run one after another in the order they were saved. Each save joins names and settles replaced facts while it holds the writer lock, so the last one sees every saved fact.
 - **Every call reads fresh.** A tool call sees every write any process finished before the call started, so a server that has run for hours sees a memory another agent saved a moment ago.
 
@@ -181,9 +233,13 @@ mcp:
     check_facts: true    # for a memory with packs: check each fact against its sentence
     secret_check: true   # refuse a text that looks like a key or a password
     recall_chunks: 24    # how many memory chunks recall's search returns before they are cut to result_chars
+    scope_nodes: {}      # node names a scope's memories are always shown, by scope (see Scopes)
+    scope_templates: {}  # template names a scope's memories are always shown, by scope (see Scopes)
 ```
 
-`secret_check` refuses a text that looks like a key or a password before anything is stored. Turn it off when your caller already masks secrets, as Tsukumo does: its chats reach `remember` with `<secret>` where a password stood, and code that only reads a secret is kept as it is. With the check off, every text is stored and linked; masking is then the caller's job.
+`scope_nodes` and `scope_templates` (see [Scopes](#scopes)) and every other `mcp.memory` key are in the [MCP settings table](mcp.md#configuration).
+
+`secret_check` refuses a text that looks like a key or a password before anything is stored: a well-known key format, a named value (`API_TOKEN=…`, `"password": "…"`), an `Authorization` header, a password in a connection string or a command line (`--password …`, `curl -u user:…`), or a sentence such as "my password is …" whose value has eight characters or more and a digit in it. A stand-in (`${VAR}`, `<your-secret>`, `***`) is not a secret. A password made only of words, or a shorter one, said in a sentence, is not recognised. Turn it off when your caller already masks secrets, as Tsukumo does: its chats reach `remember` with `<secret>` where a password stood, and code that only reads a secret is kept as it is. With the check off, every text is stored and linked; masking is then the caller's job.
 
 `packs` names domain packs, built-in ones or your own from the data directory's `plugins/domains/` folder, that a memory is extracted with besides the floor. A memory keeps the packs it was stored under: a relink uses those, whatever `packs` says by then. A name that is no registered pack stops the server from starting. A memory with packs is read fact by fact (see [Memories with packs](#memories-with-packs)); a memory without packs is extracted like a document.
 
@@ -216,4 +272,4 @@ User: My sister sent me this:
 User: That's her, not me.
 ```
 
-A later fact on a label that holds one value at a time closes the earlier one, so "where do I live now" and "where do I work" answer the new place. The labels that close are the built-in single-valued ones: `lives_in`, `located_in`, `employee_of`, `works_for`, `works_at`, `employed_by`, `spouse_of`, `married_to`, `leader_of`, `capital_of`, `born_in` and `died_in`. A pack's own labels keep every value open for now. Two values one memory states together ("I live in Paris in the week and in Nice at weekends", two jobs) never close each other; a later memory closes both. This holds for every memory, with packs or without: a memory extracted like a document that names two places to live keeps both open too.
+A later fact on a label that holds one value at a time closes the earlier one, so "where do I live now" and "where do I work" answer the new place. The labels that close are the built-in single-valued ones: `lives_in`, `located_in`, `employee_of`, `works_for`, `works_at`, `employed_by`, `spouse_of`, `married_to`, `leader_of`, `capital_of`, `born_in` and `died_in`. A pack adds its own with `single_valued` on a [`relation_vocabulary`](../developer-guide/building-domains.md) entry; the shipped `personal` pack marks none, so `works_as` keeps every value open. `spouse_of` and `married_to` read the same from both ends, so a newer marriage of either partner closes the earlier one. Two values one memory states together ("I live in Paris in the week and in Nice at weekends", two jobs) never close each other; a later memory closes both. This holds for every memory, with packs or without: a memory extracted like a document that names two places to live keeps both open too.

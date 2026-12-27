@@ -21,6 +21,7 @@ from chaoscypher_core.operations.workflows.repository import (
     WorkflowExecutionRepository,
 )
 from chaoscypher_core.operations.workflows.status import WorkflowExecutionStatus
+from chaoscypher_cortex.features.workflows.models import WorkflowResponse
 
 
 @pytest.fixture
@@ -95,3 +96,13 @@ def test_finalize_execution_sets_all_failure_fields(
     assert got["error_message"] == "boom"
     assert got["failed_step_id"] == "s2"
     assert got["duration_ms"] == 99
+
+
+def test_a_workflow_that_ran_fits_the_api_answer(
+    seeded_repo: WorkflowExecutionRepository,
+) -> None:
+    """The list answered 500 as soon as one workflow had a run."""
+    [workflow] = seeded_repo.adapter.list_workflows("default")
+    ran_at = WorkflowResponse(**workflow).last_executed_at
+    assert ran_at is not None
+    assert datetime.fromisoformat(ran_at).year >= 2026

@@ -6,8 +6,8 @@
  * Query.
  *
  *   - useSourceChunks — paginated chunk list (gated by `enabled`).
- *   - useChunkOutputFeeds — the once-per-tab entities/relationships/tasks
- *     combined query, with graceful empty fallback on failure.
+ *   - useGroupTasks — the extraction tasks of the source.
+ *   - useChunkOutputFeeds — its entities and relationships, in one query.
  *   - useResolveHighlightChunkPage — resolves a deep-linked chunk id to its
  *     page; resolves immediately (page: null) when there's no highlight.
  *
@@ -23,6 +23,7 @@ import { installApiClientMock } from '../../../../test/mocks/apiClient';
 import {
   useSourceChunks,
   useChunkOutputFeeds,
+  useGroupTasks,
   useResolveHighlightChunkPage,
 } from '../useSourceChunks';
 
@@ -76,16 +77,13 @@ describe('useSourceChunks (TanStack Query)', () => {
     expect(result.current.chunks).toEqual([]);
   });
 
-  it('combines entities, relationships and tasks into one feed', async () => {
+  it('combines entities and relationships into one feed', async () => {
     mockedApiClient.get.mockImplementation((url: string) => {
       if (url === '/sources/s1/entities') {
         return Promise.resolve({ data: { entities: [{ name: 'E1' }], pagination: {} } });
       }
       if (url === '/sources/s1/relationships') {
         return Promise.resolve({ data: { relationships: [{ id: 'r1' }], pagination: {} } });
-      }
-      if (url === '/sources/s1/extraction/tasks') {
-        return Promise.resolve({ data: { tasks: [{ id: 't1', chunk_index: 0 }], total: 1, page: 1, page_size: 1000 } });
       }
       return Promise.resolve({ data: {} });
     });
@@ -95,7 +93,6 @@ describe('useSourceChunks (TanStack Query)', () => {
     await waitFor(() => expect(result.current.data).toBeTruthy());
     expect(result.current.data?.entities.length).toBe(1);
     expect(result.current.data?.relationships.length).toBe(1);
-    expect(result.current.data?.tasks.length).toBe(1);
   });
 
   it('requests feeds with the page_size param the backend actually reads', async () => {
@@ -165,12 +162,16 @@ describe('useSourceChunks (TanStack Query)', () => {
       return Promise.resolve({ data: {} });
     });
 
-    const { result } = renderHook(() => useChunkOutputFeeds('s1'), { wrapper: wrap });
+    const { result } = renderHook(
+      () => ({ feeds: useChunkOutputFeeds('s1'), tasks: useGroupTasks('s1') }),
+      { wrapper: wrap },
+    );
 
-    await waitFor(() => expect(result.current.data).toBeTruthy());
-    expect(result.current.data?.entities.map((e) => e.name)).toEqual(['E1', 'E2']);
-    expect(result.current.data?.relationships.length).toBe(1);
-    expect(result.current.data?.tasks.map((t) => t.id)).toEqual(['t1', 't2']);
+    await waitFor(() => expect(result.current.feeds.data).toBeTruthy());
+    await waitFor(() => expect(result.current.tasks.data).toBeTruthy());
+    expect(result.current.feeds.data?.entities.map((e) => e.name)).toEqual(['E1', 'E2']);
+    expect(result.current.feeds.data?.relationships.length).toBe(1);
+    expect(result.current.tasks.data?.map((t) => t.id)).toEqual(['t1', 't2']);
   });
 
   it('resolves immediately (page null) when there is no highlight', () => {

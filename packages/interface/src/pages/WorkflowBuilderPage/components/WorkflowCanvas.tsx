@@ -34,13 +34,11 @@ import { GraphColors, StatusColors } from '../../../theme/colors';
 import { WorkflowStepNode } from './nodes/WorkflowStepNode';
 import { TriggerNode } from './nodes/TriggerNode';
 import { EventTriggerNode } from './nodes/EventTriggerNode';
-import { ConditionalNode } from './nodes/ConditionalNode';
 import { UnifiedEntryNode } from './nodes/UnifiedEntryNode';
 import { MultiPortStepNode } from './nodes/MultiPortStepNode';
 
 // Custom edge components
 import { WorkflowEdge } from './edges/WorkflowEdge';
-import { ConditionalEdge } from './edges/ConditionalEdge';
 import { DataFlowEdge } from './edges/DataFlowEdge';
 
 // ---------------------------------------------------------------------------
@@ -51,14 +49,12 @@ const nodeTypes = {
   triggerNode: TriggerNode,
   eventTriggerNode: EventTriggerNode,
   stepNode: WorkflowStepNode,
-  conditionalNode: ConditionalNode,
   unifiedEntryNode: UnifiedEntryNode,
   multiPortStepNode: MultiPortStepNode,
 };
 
 const edgeTypes = {
   workflowEdge: WorkflowEdge,
-  conditionalEdge: ConditionalEdge,
   dataFlowEdge: DataFlowEdge,
 };
 
@@ -212,7 +208,6 @@ export const WorkflowCanvas: React.FC<WorkflowCanvasProps> = ({
           pannable
           nodeColor={(node) => {
             if (node.type === 'triggerNode') return CardColors.success;
-            if (node.type === 'conditionalNode') return CardColors.warning;
             return theme.palette.primary.main;
           }}
           maskColor={

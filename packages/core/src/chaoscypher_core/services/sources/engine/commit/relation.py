@@ -34,6 +34,8 @@ from chaoscypher_core.templates.visuals import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from chaoscypher_core.ports.graph import GraphRepositoryProtocol
 
 logger = structlog.get_logger(__name__)
@@ -294,13 +296,30 @@ class RelationshipCommitHandler:
             to_node_id = entity_name_to_node_id.get(to_name)
             if not from_node_id or not to_node_id:
                 logger.warning(
-                    "relationship_entities_not_found", from_entity=from_name, to_entity=to_name
+                    "relationship_entities_not_found",
+                    from_found=bool(from_node_id),
+                    to_found=bool(to_node_id),
                 )
                 return None
             return from_node_id, to_node_id
 
         logger.warning("Skipping relationship: missing both names and indices")
         return None
+
+    def _between_nodes(
+        self,
+        relationships: list[dict],
+        entity_name_to_node_id: dict[str, str],
+        entity_index_to_node_id: dict[int, str],
+        unresolved: list[dict] | None,
+    ) -> Iterator[tuple[dict, tuple[str, str]]]:
+        """Each relationship with its two node ids; one that resolves to none goes to ``unresolved``."""
+        for rel in relationships:
+            node_ids = self._resolve_node_ids(rel, entity_name_to_node_id, entity_index_to_node_id)
+            if node_ids is not None:
+                yield rel, node_ids
+            elif unresolved is not None:
+                unresolved.append(rel)
 
     async def prepare_relationship_edges(
         self,
@@ -313,6 +332,7 @@ class RelationshipCommitHandler:
         inverse_relationships: dict[str, str] | None = None,
         *,
         enable_inverse_relationships: bool = True,
+        unresolved: list[dict] | None = None,
     ) -> tuple[list[EdgeCreate], list[str], list[str], int]:
         """Create edge objects from relationship data.
 
@@ -326,6 +346,8 @@ class RelationshipCommitHandler:
             inverse_relationships: Domain-specific inverse relationship map
             enable_inverse_relationships: When False, inverse edges are never
                 created regardless of ``inverse_relationships``.
+            unresolved: Filled with the relationships dropped because an
+                endpoint names no created node.
 
         Returns:
             Tuple of (edges_to_create, created_edge_template_ids, all_used_edge_template_ids, edge_templates_inserted):
@@ -389,12 +411,9 @@ class RelationshipCommitHandler:
             )
             logger.info("edge_templates_batch_created", template_count=len(unique_edge_types))
 
-        for rel in relationships:
-            node_ids = self._resolve_node_ids(rel, entity_name_to_node_id, entity_index_to_node_id)
-            if node_ids is None:
-                continue
-            from_node_id, to_node_id = node_ids
-
+        for rel, (from_node_id, to_node_id) in self._between_nodes(
+            relationships, entity_name_to_node_id, entity_index_to_node_id, unresolved
+        ):
             # Get edge template from batch-created mapping
             edge_type = rel.get("type", _DEFAULT_RELATIONSHIP_TYPE)
             template_id = rel.get("template_id")

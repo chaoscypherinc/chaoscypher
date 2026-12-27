@@ -379,29 +379,19 @@ class SourceCitationsMixin(SqliteMixinBase, CitationStorageProtocol):
         results = self.session.exec(stmt)
         return self._entities_to_dicts(results.all()), total
 
-    def get_source_stats(
-        self, source_id: str, top_cited_entities_limit: int | None = None
-    ) -> dict[str, Any]:
+    def get_source_stats(self, source_id: str, *, top_cited_entities_limit: int) -> dict[str, Any]:
         """Get statistics for a source.
 
         Args:
             source_id: Source UUID
-            top_cited_entities_limit: Max entities returned in ``top_entities``.
-                ``None`` (default) resolves to
-                ``QualitySettings().top_cited_entities_limit`` (the class
-                default) — the SQLite adapter holds no settings object, so a
-                caller that wants the operator override must pass it explicitly.
+            top_cited_entities_limit: Max entities returned in ``top_entities``
+                (the caller's ``quality.top_cited_entities_limit``).
 
         Returns:
             Dict with chunk_count, citation_count, entity_count, chunk status breakdown, content length
 
         """
         self._ensure_connected()
-
-        if top_cited_entities_limit is None:
-            from chaoscypher_core.settings import QualitySettings
-
-            top_cited_entities_limit = QualitySettings().top_cited_entities_limit
 
         # Get source record for total_content_length only - exclude large JSON columns
         statement = (

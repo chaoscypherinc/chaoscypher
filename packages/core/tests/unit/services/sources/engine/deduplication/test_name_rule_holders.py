@@ -34,7 +34,6 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
 from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
     DomainResolver,
     domain_name_conventions,
-    domain_title_words,
 )
 from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
 from chaoscypher_core.services.sources.engine.extraction.extractor import run_deduplication
@@ -293,15 +292,19 @@ async def test_the_two_passes_agree_under_every_domain(domain: str) -> None:
         assert await _dedup_groups(spec, domain) == _resolver_groups(spec, domain), case
 
 
-def test_the_domain_title_words_are_one_lookup() -> None:
+def test_a_domains_title_words_are_one_lookup() -> None:
     """A domain's own words over the universal floor; the floor alone without a domain or for an unknown one."""
     resolver = DomainResolver(EngineSettings())
-    literary = domain_title_words("literary", resolver)
+
+    def _titles(domain: str | None) -> frozenset[str]:
+        return domain_name_conventions(domain, resolver).titles
+
+    literary = _titles("literary")
     assert {"princess", "mlle", "of", "dowager"} <= literary
-    assert domain_title_words(None, resolver) == domain_title_words("no-such-domain", resolver)
+    assert _titles(None) == _titles("no-such-domain")
     # the floor (audit wave 7): the language-level titles every domain starts from
-    assert {"princess", "monsieur", "count"} <= domain_title_words(None, resolver)
-    assert "dowager" not in domain_title_words(None, resolver)
+    assert {"princess", "monsieur", "count"} <= _titles(None)
+    assert "dowager" not in _titles(None)
 
 
 def test_feminine_surname_forms_fold_to_one_family_stem() -> None:

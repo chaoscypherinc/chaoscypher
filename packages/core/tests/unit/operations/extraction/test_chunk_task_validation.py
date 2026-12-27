@@ -407,3 +407,16 @@ def test_legacy_drifted_relationship_json_raises_on_read(adapter: SqliteAdapter)
         )
     assert excinfo.value.details["kind"] == "relationship"
     assert excinfo.value.details["index"] == 0
+
+
+def test_the_error_names_the_field_and_never_quotes_the_document() -> None:
+    """It is logged and stored: pydantic's message repeated the value it refused."""
+    with pytest.raises(DataIntegrityError) as caught:
+        validate_raw_entities(
+            [{"name": ["Ada Lovelace"], "type": "Person", "confidence": 0.9, "sent_ref": "S1"}],
+            chunk_task_id="t1",
+            stage="write",
+            logger=_LOG,
+        )
+    assert "name" in str(caught.value)
+    assert "Lovelace" not in str(caught.value)

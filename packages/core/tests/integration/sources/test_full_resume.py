@@ -82,6 +82,7 @@ async def test_indexing_resume_after_partial_embed(integration_adapter) -> None:
 
     class _FakeIndexingService:
         settings = _FakeSettings()
+        embedding_service = object()  # vector search is on
 
         def __init__(self) -> None:
             self.embedded_chunks: list[dict] = []
@@ -95,7 +96,10 @@ async def test_indexing_resume_after_partial_embed(integration_adapter) -> None:
             progress_callback=None,
             cancellation_check=None,
             expected_dimensions: int | None = None,
+            stamp: bool = True,
+            skipped: list | None = None,
         ) -> int:
+            assert stamp is False  # the queue stamps after it records the source's dimension
             self.embedded_chunks.extend(chunks)
             return len(chunks)
 
@@ -158,6 +162,8 @@ async def test_indexing_resume_is_noop_when_all_chunks_already_embedded(
         )
 
     class _UnusedIndexingService:
+        embedding_service = object()  # vector search is on
+
         def __init__(self) -> None:
             self.called = False
 

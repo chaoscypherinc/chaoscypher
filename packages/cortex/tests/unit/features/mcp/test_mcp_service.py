@@ -4,10 +4,10 @@
 """Tests for MCP transport and service manager.
 
 Tests cover:
-- MCPServiceManager.handle_request raises RuntimeError when not started
+- MCPServiceManager.handle_request answers 503 when not started
 - MCPServiceManager.stop is a no-op when not started
-- MCPServiceManager.stop cleans up when started
-- MCPServiceManager.handle_request delegates to the inner session manager
+- MCPServiceManager.stop closes the memory linker, then the engine
+  (which database a request is served from: test_mcp_follows_database.py)
 - MCPTransportApp: non-http scope is ignored
 - MCPTransportApp: http scope is forwarded to mcp_manager (auth is handled
   at the nginx edge via auth_request; the transport itself is unauthenticated).
@@ -15,6 +15,8 @@ Tests cover:
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -43,6 +45,15 @@ def _make_non_http_scope(scope_type: str = "websocket") -> dict:
     return {"type": scope_type}
 
 
+async def _assert_not_running(manager: MCPServiceManager) -> None:
+    """A request to ``manager`` is answered 503 ``MCP_NOT_RUNNING``."""
+    send = AsyncMock()
+    await manager.handle_request(_make_http_scope(), AsyncMock(), send)
+    start, body = (call.args[0] for call in send.await_args_list)
+    assert start["status"] == 503
+    assert json.loads(body["body"])["error"] == "MCP_NOT_RUNNING"
+
+
 # ---------------------------------------------------------------------------
 # TestMCPServiceManager
 # ---------------------------------------------------------------------------
@@ -53,110 +64,61 @@ class TestMCPServiceManager:
     """Tests for MCPServiceManager lifecycle methods."""
 
     @pytest.mark.asyncio
-    async def test_handle_request_raises_when_not_started(self) -> None:
-        """handle_request raises RuntimeError when _manager is None (not started)."""
-        manager = MCPServiceManager()
-        assert manager._manager is None
-
-        with pytest.raises(RuntimeError, match="not started"):
-            await manager.handle_request(
-                scope=_make_http_scope(),
-                receive=AsyncMock(),
-                send=AsyncMock(),
-            )
+    async def test_a_request_before_start_is_refused_with_a_reason(self) -> None:
+        """A 503 that says MCP is not running, not a bare 500."""
+        await _assert_not_running(MCPServiceManager())
 
     @pytest.mark.asyncio
     async def test_stop_when_not_started_is_noop(self) -> None:
         """stop() is a no-op and does not raise when manager was never started."""
-        manager = MCPServiceManager()
-        # Should not raise
-        await manager.stop()
-        assert manager._manager is None
-        assert manager._run_context is None
-        assert manager._engine is None
+        await MCPServiceManager().stop()
 
     @pytest.mark.asyncio
-    async def test_stop_cleans_up_when_started(self) -> None:
-        """stop() calls __aexit__ on run_context and closes engine when started."""
-        manager = MCPServiceManager()
+    @pytest.mark.parametrize("failing", [(), ("linker",), ("linker", "benchmark")])
+    async def test_the_manager_owns_the_memory_linker_and_closes_it_before_the_engine(
+        self, tmp_path: Path, failing: tuple[str, ...]
+    ) -> None:
+        """A link still running gives its claim back while its engine is still open.
 
-        # Manually wire up mock internals (simulate a started manager)
-        mock_run_context = AsyncMock()
-        mock_run_context.__aexit__ = AsyncMock(return_value=None)
-        mock_engine = MagicMock()
-
-        manager._manager = MagicMock()
-        manager._run_context = mock_run_context
-        manager._engine = mock_engine
-
-        await manager.stop()
-
-        mock_run_context.__aexit__.assert_awaited_once_with(None, None, None)
-        mock_engine.close.assert_called_once()
-        assert manager._manager is None
-        assert manager._run_context is None
-        assert manager._engine is None
-
-    @pytest.mark.asyncio
-    async def test_start_hands_the_server_its_own_memory_linker(self) -> None:
-        """The server's memory links (remember's, the start-up sweep) belong to the manager."""
-        from chaoscypher_core.mcp.memory_link import MemoryLinker
-
-        manager = MCPServiceManager()
-        session_manager = MagicMock()
-        session_manager.run.return_value = AsyncMock()
-        with (
-            patch("chaoscypher_core.app_config.get_settings", return_value=MagicMock()),
-            patch(
-                "chaoscypher_core.app_config.engine_factory.build_engine_settings",
-                return_value=MagicMock(),
-            ),
-            patch("chaoscypher_core.bootstrap.Engine", return_value=MagicMock()),
-            patch("chaoscypher_core.mcp.server.create_mcp_server") as create,
-            patch(
-                "chaoscypher_cortex.features.mcp.service.StreamableHTTPSessionManager",
-                return_value=session_manager,
-            ),
-        ):
-            await manager.start()
-        linker = create.call_args.kwargs["linker"]
-        assert isinstance(linker, MemoryLinker)
-        assert manager._linker is linker
-
-    @pytest.mark.asyncio
-    async def test_stop_closes_the_memory_linker_before_the_engine(self) -> None:
-        """A link still running gives its claim back while its engine is still open."""
-        manager = MCPServiceManager()
+        The server's memory links (remember's, the start-up sweep) belong to the
+        manager: the linker the server gets is the one stop() closes. One that
+        fails to close keeps neither the next one nor the engine open.
+        """
         order: list[str] = []
+
+        def closes(name: str) -> AsyncMock:
+            """A closer that notes its turn, and then fails when it is one of ``failing``."""
+
+            async def _close() -> None:
+                order.append(name)
+                if name in failing:
+                    raise RuntimeError("made up")
+
+            return AsyncMock(side_effect=_close)
+
         linker = MagicMock()
-        linker.close = AsyncMock(side_effect=lambda: order.append("linker"))
+        linker.close = closes("linker")
         engine = MagicMock()
         engine.close.side_effect = lambda: order.append("engine")
-        manager._manager = MagicMock()
-        manager._run_context = AsyncMock()
-        manager._engine = engine
-        manager._linker = linker
+        (tmp_path / "databases" / "default").mkdir(parents=True)
+        (tmp_path / "databases" / "default" / "app.db").touch()
+        settings = MagicMock(data_dir=tmp_path, current_database="default")
+        with (
+            patch("chaoscypher_core.app_config.get_settings", return_value=settings),
+            patch("chaoscypher_core.app_config.engine_factory.build_engine_settings"),
+            patch("chaoscypher_core.bootstrap.Engine", return_value=engine),
+            patch("chaoscypher_core.mcp.memory_link.MemoryLinker", return_value=linker),
+            patch("chaoscypher_core.mcp.server.create_mcp_server") as create,
+        ):
+            manager = MCPServiceManager()
+            await manager.start()
+            assert create.call_args.kwargs["linker"] is linker
+            create.call_args.kwargs["closers"].append(closes("benchmark"))
+            assert order == []
+            await manager.stop()
 
-        await manager.stop()
-
-        assert order == ["linker", "engine"]
-        assert manager._linker is None
-
-    @pytest.mark.asyncio
-    async def test_handle_request_delegates_to_manager(self) -> None:
-        """handle_request forwards ASGI triple to the underlying session manager."""
-        manager = MCPServiceManager()
-        mock_inner = AsyncMock()
-        manager._manager = MagicMock()
-        manager._manager.handle_request = mock_inner
-
-        scope = _make_http_scope()
-        receive = AsyncMock()
-        send = AsyncMock()
-
-        await manager.handle_request(scope, receive, send)
-
-        mock_inner.assert_awaited_once_with(scope, receive, send)
+        assert order == ["linker", "benchmark", "engine"]
+        await _assert_not_running(manager)
 
 
 # ---------------------------------------------------------------------------

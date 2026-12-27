@@ -383,4 +383,5 @@ async def test_a_fresh_multi_source_import_leaves_its_shared_node_as_the_package
         "description": "The heir.",
         "aliases": ["Petrusha"],
         "source_document_id": c_local,
+        "source_document_name": "src_c",  # the local source's
     }

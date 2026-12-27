@@ -27,6 +27,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import platformdirs
 import structlog
@@ -39,20 +40,75 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from chaoscypher_core.constants import SOURCE_ROW_FILTERING_MODE
 from chaoscypher_core.exceptions import ValidationError as SettingsValueError
+from chaoscypher_core.media_types import default_upload_media_types
 from chaoscypher_core.models import MCPMode
 from chaoscypher_core.question_shapes import PRE_SHAPE_FIELDS, SHAPE_NAMES
+from chaoscypher_core.utils.url_safety import (
+    EMBEDDING_URL_SETTING,
+    LEXICON_URL_SETTING,
+    OLLAMA_URL_SETTING,
+    OPENAI_URL_SETTING,
+    why_not_allowed,
+)
 
 
 # LexiconSettings.url default — env-driven so operators can override
 # without editing settings.yaml. Mirrors what models.py used to import
 # from a top-level DEFAULT_LEXICON_URL constant; lifted here so the
 # constant stays a single-purpose internal default.
+PUBLIC_LEXICON_URL = "https://lexicon.chaoscypher.com"
+
+
 def _default_lexicon_url() -> str:
     """Return the Lexicon URL from the LEXICON_URL env var (with a public hub default)."""
-    return os.environ.get("LEXICON_URL", "https://lexicon.chaoscypher.com")
+    return os.environ.get("LEXICON_URL", PUBLIC_LEXICON_URL)
+
+
+_DEFAULT_LEXICON_API_PATH = "/api/v1"
+
+
+def _default_lexicon_api_path() -> str:
+    """Return the Lexicon API path from the LEXICON_API_PATH env var (default /api/v1)."""
+    return os.environ.get("LEXICON_API_PATH", _DEFAULT_LEXICON_API_PATH)
+
+
+def hub_address(url: str) -> str | None:
+    """The hub a URL leads to: scheme, host, port and path, without the API path.
+
+    Two spellings of one address give the same text. A user name or password in the
+    URL is left out.
+
+    Returns:
+        The address, or None for a text that is no plain http(s) address.
+    """
+    if "\\" in url or any(char.isspace() or not char.isprintable() for char in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    if port is not None and port != {"http": 80, "https": 443}[parts.scheme]:
+        host = f"{host}:{port}"
+    path = parts.path.rstrip("/")
+    for api_path in (_default_lexicon_api_path(), _DEFAULT_LEXICON_API_PATH):
+        path = path.removesuffix(f"/{api_path.strip('/')}")
+    return f"{parts.scheme}://{host}{path}"
+
+
+def same_hub(one: str | None, other: str | None) -> bool:
+    """Whether both URLs lead to the same hub; an address nobody can read never does."""
+    if not one or not other:
+        return False
+    address = hub_address(one)
+    return address is not None and address == hub_address(other)
 
 
 # LexiconSettings.timeout default — env-driven so operators can override the
@@ -233,17 +289,41 @@ class PathSettings(BaseModel):
         """Directory for cached package downloads."""
         return Path(self.cache_dir) / "packages"
 
-    @property
-    def auth_file(self) -> Path:
-        """Path to authentication token file."""
-        return Path(self.config_dir) / "auth.json"
-
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
 
 # ============================================================================
 # Lexicon Settings (Package Registry)
 # ============================================================================
+
+
+def check_server_address(url: str, setting: str) -> str:
+    """The address of a server a setting names, for a field validator.
+
+    The error is pydantic's own kind, whose message reaches the person who saves: the
+    sentence shows no more of the address than its host and port.
+
+    Args:
+        url: The address as typed.
+        setting: What to set instead, for the message (``OLLAMA_URL_SETTING``).
+
+    Raises:
+        PydanticCustomError: It leads to a blocked address, or is no http(s) address.
+    """
+    if reason := why_not_allowed(url, setting):
+        raise PydanticCustomError("address_not_allowed", "{reason}", {"reason": reason})
+    return url
+
+
+def _is_the_default(url: str, default: str) -> bool:
+    """Whether ``url`` is the environment's default, which is accepted wherever it leads.
+
+    Settings are made, copied and compared with their defaults all the time, also where
+    another server is configured: a default that leads to a blocked address here (rootless
+    Podman gives ``host.docker.internal`` a link-local one) must not fail that. Nothing
+    connects to it all the same: ``utils/checked_http.py`` checks at every request.
+    """
+    return url.rstrip("/") == default.rstrip("/")
 
 
 class LexiconSettings(BaseModel):
@@ -267,16 +347,16 @@ class LexiconSettings(BaseModel):
     @field_validator("url")
     @classmethod
     def _validate_url(cls, v: str) -> str:
-        """Reject Lexicon URLs that target cloud-metadata endpoints."""
-        from chaoscypher_core.utils.url_safety import validate_url_safety
+        """Reject Lexicon URLs that target cloud-metadata endpoints.
 
-        if not validate_url_safety(v):
-            msg = f"Lexicon url rejected by safety policy: {v!r}"
-            raise ValueError(msg)
-        return v
+        Not the environment's own (:func:`_is_the_default`).
+        """
+        if _is_the_default(v, _default_lexicon_url()):
+            return v
+        return check_server_address(v, LEXICON_URL_SETTING)
 
     api_path: str = Field(
-        default_factory=lambda: os.environ.get("LEXICON_API_PATH", "/api/v1"),
+        default_factory=_default_lexicon_api_path,
         description="Lexicon API path suffix",
     )
     timeout: int = Field(
@@ -303,7 +383,10 @@ class LexiconSettings(BaseModel):
     )
     # token / refresh_token use SecretStr so they redact in repr() and
     # logs. A field_serializer round-trips the plaintext to disk so the
-    # settings.yaml + auth.json read-write cycle continues to work.
+    # settings.yaml read-write cycle continues to work.
+    #
+    # These five are one sign-in, written together by ``save_hub_sign_in``. The
+    # name of the hub field must not contain "token": it would be masked as one.
     token: SecretStr | None = Field(
         default=None,
         description="JWT access token (populated after auth)",
@@ -316,8 +399,23 @@ class LexiconSettings(BaseModel):
         default=None,
         description="Authenticated username (populated after auth)",
     )
+    expires_at: str | None = Field(
+        default=None,
+        description="When the token expires (ISO 8601, populated after auth)",
+    )
+    signed_in_hub: str | None = Field(
+        default=None,
+        description="Hub the token came from; it is sent to no other (populated after auth)",
+    )
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    @property
+    def token_is_for_this_hub(self) -> bool:
+        """Whether there is a token, and it came from the hub that ``url`` leads to."""
+        return bool(self.token and self.token.get_secret_value()) and same_hub(
+            self.signed_in_hub, self.url
+        )
 
     @field_serializer("token", "refresh_token", when_used="always")
     def _serialize_secret(self, v: SecretStr | None) -> str | None:
@@ -344,6 +442,9 @@ class OllamaInstance(BaseModel):
     All instances share the same model configuration from global settings.
     """
 
+    # An address may hold a password.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     id: str = Field(description="Unique identifier for this instance")
     name: str = Field(description="Display name (e.g., 'GPU Server 1')")
     base_url: str = Field(description="Ollama server URL (e.g., 'http://192.168.1.10:11434')")
@@ -361,14 +462,12 @@ class OllamaInstance(BaseModel):
 
         Permissive policy: loopback/private IPs stay allowed so local
         Ollama on host.docker.internal / 127.0.0.1 / LAN continues to
-        work. Cloud-metadata IPs and non-http schemes are rejected.
+        work. Cloud-metadata IPs and non-http schemes are rejected,
+        except in the environment's own default (:func:`_is_the_default`).
         """
-        from chaoscypher_core.utils.url_safety import validate_url_safety
-
-        if not validate_url_safety(v):
-            msg = f"Ollama base_url rejected by safety policy: {v!r}"
-            raise ValueError(msg)
-        return v
+        if _is_the_default(v, _default_ollama_base_url()):
+            return v
+        return check_server_address(v, OLLAMA_URL_SETTING)
 
 
 def _default_ollama_base_url() -> str:
@@ -391,6 +490,69 @@ _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _RESERVED_HEADER_NAMES = frozenset({"authorization"})
 
 
+def _parse_map(value: object, *, setting: str, of: str, example: str) -> Mapping[Any, Any]:
+    """A setting that is a map, or a JSON object as text (from an environment variable).
+
+    Raises:
+        SettingsValueError: It is neither. The message does not repeat the value: it may
+            hold a secret.
+    """
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        if not value.strip():
+            return {}
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            msg = (
+                f"{setting} must be a JSON object of {of}, for example {example}; "
+                "the text given is not valid JSON."
+            )
+            raise SettingsValueError(msg, field=setting) from None
+    if not isinstance(value, Mapping):
+        msg = f"{setting} must be a map of {of}, not {type(value).__name__}."
+        raise SettingsValueError(msg, field=setting)
+    return value
+
+
+def check_server_keys(value: object, *, setting: str) -> dict[str, str]:
+    """Parse and check a map of server addresses to API keys.
+
+    Each entry is named by :func:`~chaoscypher_core.utils.ollama_auth.server_address`, so
+    another spelling of a saved address replaces its key (the last one counts). An empty
+    value stays as an empty entry: that is how a save takes a key out. As in
+    :func:`check_default_headers`, no message repeats a value, nor the name of an entry
+    that is no address: that may be the key, put in the wrong place.
+    """
+    from chaoscypher_core.utils.ollama_auth import server_address
+
+    given = _parse_map(
+        value,
+        setting=setting,
+        of="server addresses to API keys",
+        example='{"https://ollama.example.com": "your-key"}',
+    )
+    keys: dict[str, str] = {}
+    for address, raw in given.items():
+        try:
+            server = server_address(str(address))
+        except ValueError:
+            msg = f"{setting} has an entry whose name is not an http:// or https:// address."
+            raise SettingsValueError(msg, field=setting) from None
+        if "@" in address:
+            msg = f"{setting} has an address with a name or password in it. Leave that out."
+            raise SettingsValueError(msg, field=setting)
+        text = raw.get_secret_value() if isinstance(raw, SecretStr) else raw
+        if text is None:
+            text = ""
+        if not isinstance(text, str) or not text.isascii() or not text.isprintable():
+            msg = f"{setting}: the key of {address} must be plain text without line breaks."
+            raise SettingsValueError(msg, field=setting)
+        keys[server] = text
+    return keys
+
+
 def check_default_headers(value: object, *, setting: str) -> dict[str, str]:
     """Parse and check a map of extra HTTP header names to values.
 
@@ -406,24 +568,11 @@ def check_default_headers(value: object, *, setting: str) -> dict[str, str]:
     header value may be a token. These messages name the header, never its
     value.
     """
-    if value is None:
-        return {}
-    if isinstance(value, str):
-        if not value.strip():
-            return {}
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError:
-            msg = (
-                f"{setting} must be a JSON object of header names to values, "
-                'for example {"X-Example-Route": "local"}; the text given is not valid JSON.'
-            )
-            raise SettingsValueError(msg, field=setting) from None
-    if not isinstance(value, Mapping):
-        msg = f"{setting} must be a map of header names to values, not {type(value).__name__}."
-        raise SettingsValueError(msg, field=setting)
+    given = _parse_map(
+        value, setting=setting, of="header names to values", example='{"X-Example-Route": "local"}'
+    )
     headers: dict[str, str] = {}
-    for name, raw in value.items():
+    for name, raw in given.items():
         if not isinstance(name, str) or not _HEADER_NAME_RE.fullmatch(name):
             msg = (
                 f"{setting} has an invalid header name {name!r}: a name must be "
@@ -482,6 +631,16 @@ class LLMSettings(BaseModel):
             "environment variable (the Docker images set it to the Docker host)."
         ),
     )
+    ollama_api_keys: dict[str, SecretStr] = Field(
+        default_factory=dict,
+        description=(
+            "API keys of Ollama servers that ask for one, by the server's address, e.g. "
+            '{"https://ollama.example.com": "your-key"}. A key is sent to that server only '
+            "(scheme, host and port), and never over http:// to a host on the internet. "
+            "Values are treated as secrets. From the environment, give a JSON object in "
+            "CHAOSCYPHER_LLM__OLLAMA_API_KEYS."
+        ),
+    )
     ollama_load_balancing: str = Field(
         default="round_robin",
         description="Load balancing strategy: round_robin, least_loaded, or random",
@@ -494,7 +653,14 @@ class LLMSettings(BaseModel):
     ollama_vision_model: str | None = Field(
         default=None, description="Ollama vision model (None = vision disabled)"
     )
-    ollama_num_batch: int | None = Field(default=None, description="Ollama batch size")
+    ollama_num_batch: int = Field(
+        default=512,
+        description=(
+            "Batch size (num_batch) every Ollama chat and extraction request asks for. Our "
+            "model tests ask for 512; a model can answer differently at another size. "
+            "Null or 0 means the default."
+        ),
+    )
     ollama_num_ctx: int | None = Field(default=32768, description="Ollama context size")
     ollama_num_parallel: int | None = Field(default=None, description="Ollama parallel requests")
     ollama_num_thread: int | None = Field(default=None, description="Ollama thread count")
@@ -740,6 +906,14 @@ class LLMSettings(BaseModel):
     ollama_health_check_timeout: float = Field(
         default=5.0, ge=0.1, description="Ollama health check timeout in seconds"
     )
+    ollama_unhealthy_recheck_seconds: float = Field(
+        default=30.0,
+        ge=1.0,
+        description=(
+            "How long an Ollama instance that failed is left out of the pool before it is asked "
+            "again (seconds). The next request after that starts the check and does not wait for it"
+        ),
+    )
     ollama_recovery_delay: float = Field(
         default=0.2,
         ge=0.0,
@@ -802,18 +976,30 @@ class LLMSettings(BaseModel):
         ),
     )
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     @field_validator("openai_base_url")
     @classmethod
     def _validate_openai_base_url(cls, v: str) -> str:
         """Reject OpenAI base URLs that target cloud-metadata endpoints."""
-        from chaoscypher_core.utils.url_safety import validate_url_safety
+        return check_server_address(v, OPENAI_URL_SETTING)
 
-        if not validate_url_safety(v):
-            msg = f"openai_base_url rejected by safety policy: {v!r}"
-            raise ValueError(msg)
-        return v
+    @field_validator("ollama_num_batch", mode="before")
+    @classmethod
+    def _batch_size_is_never_unset(cls, v: object) -> object:
+        """Read "no batch size" as the default one: older files and an emptied field say null.
+
+        Without a size in the request Ollama picks one by itself, and the same model can
+        answer differently from one computer to the next.
+        """
+        unset = v is None or (isinstance(v, int) and v < 1)
+        return cls.model_fields["ollama_num_batch"].default if unset else v
+
+    @field_validator("ollama_api_keys", mode="before")
+    @classmethod
+    def _check_ollama_api_keys(cls, v: object) -> dict[str, str]:
+        """Parse and check the Ollama servers' keys (see :func:`check_server_keys`)."""
+        return check_server_keys(v, setting="llm.ollama_api_keys")
 
     @field_validator("openai_default_headers", mode="before")
     @classmethod
@@ -882,9 +1068,9 @@ class LLMSettings(BaseModel):
     # Same round-trip as the API keys: header values may be tokens, so they
     # are SecretStr in memory (masked in repr) and plaintext on disk; API
     # responses and dumps mask each value via app_config.mask_settings_dict.
-    @field_serializer("openai_default_headers", when_used="always")
-    def _serialize_default_headers(self, v: dict[str, SecretStr]) -> dict[str, str]:
-        """Unwrap each header value for persistence."""
+    @field_serializer("openai_default_headers", "ollama_api_keys", when_used="always")
+    def _serialize_secret_maps(self, v: dict[str, SecretStr]) -> dict[str, str]:
+        """Unwrap each value for persistence."""
         return {name: value.get_secret_value() for name, value in v.items()}
 
     @property
@@ -983,36 +1169,11 @@ class BatchingSettings(BaseModel):
         ),
     )
     upload_content_type_allowlist: list[str] = Field(
-        default_factory=lambda: [
-            "application/pdf",
-            "text/plain",
-            "text/markdown",
-            "text/html",
-            "application/json",
-            "application/x-ndjson",  # JSONL — newline-delimited JSON
-            "application/jsonl",  # alt MIME some clients send for .jsonl
-            "application/xml",
-            "text/xml",
-            "text/csv",
-            "application/zip",
-            "application/x-zip-compressed",
-            "application/gzip",
-            "application/x-tar",
-            "image/png",
-            "image/jpeg",
-            "image/webp",
-            "image/gif",
-            "application/epub+zip",  # EPUB e-books (epub_loader.py)
-            "application/msword",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            # NB: ``application/octet-stream`` is intentionally NOT in
-            # the default — see field description below.
-        ],
+        default_factory=default_upload_media_types,
         description=(
             "Allowed content types for source uploads. Set to ['*'] to "
-            "disable the check.\n\n"
+            "disable the check. The web upload picker offers the formats "
+            "this list lets in.\n\n"
             "``application/octet-stream`` is intentionally NOT in the "
             "default list because it defeats the allowlist (any binary "
             "the browser doesn't recognise uploads as octet-stream, so "
@@ -1080,11 +1241,6 @@ class BatchingSettings(BaseModel):
         default=50,
         ge=1,
         description="Batch size for template embedding regeneration loops (yields to event loop between batches)",
-    )
-
-    # SQLite
-    sqlite_cache_size_kb: int = Field(
-        default=64000, description="SQLite cache size in KB (negative for KB, positive for pages)"
     )
 
     # Request size — outer HTTP body limit for non-upload routes. Upload
@@ -1201,32 +1357,11 @@ class BatchingSettings(BaseModel):
 # ============================================================================
 
 
-def _drop_removed_keys(data: Any, removed: Mapping[str, str], event: str) -> Any:
-    """``data`` without the ``removed`` keys, each one found named in an ``event`` warning.
-
-    The one way a settings section keeps parsing an old ``settings.yaml``
-    under ``extra="forbid"`` after a field is removed: ``removed`` maps each
-    key to what replaces it, which the warning names.
-    """
-    if not isinstance(data, dict) or not removed.keys() & data.keys():
-        return data
-    for key in sorted(removed.keys() & data.keys()):
-        structlog.get_logger(__name__).warning(event, key=key, replacement=removed[key])
-    return {k: v for k, v in data.items() if k not in removed}
-
-
-_REMOVED_DETECTION_SAMPLE_KEYS: Mapping[str, str] = dict.fromkeys(
-    ("domain_detection_sample_count", "domain_detection_sample_chars"),
-    "none: domain detection samples through source_domain_sample",
-)
-"""``extraction`` keys removed 2026-10-06 (audit wave 3); accepted and dropped with a warning."""
-
-
 class ExtractionSettings(BaseModel):
     """Configuration for LLM-based structured extraction.
 
     Controls retry backoff, quality thresholds, health check pauses,
-    and loop detection used by StructuredExtractor during entity extraction.
+    and the limits at which an answer is checked for repetition.
     """
 
     quality_issue_threshold: float = Field(
@@ -1257,55 +1392,32 @@ class ExtractionSettings(BaseModel):
         default=2.0, ge=0, description="Brief pause when provider is healthy but returned empty"
     )
 
-    # Loop detection thresholds (streaming and post-hoc parsing)
-    loop_max_out_of_bounds: int = Field(
-        default=3,
-        ge=1,
-        description="Maximum consecutive out-of-bounds relationship indices before aborting",
-    )
+    # When an answer is checked for repetition (streaming and post-hoc parsing).
+    # Reaching a limit ends nothing by itself: only an answer that repeats itself
+    # is stopped, then or at any later line (extraction/utils/repetition.py).
     loop_max_source_type_repeat: int = Field(
         default=10,
         ge=2,
-        description="Maximum consecutive identical (source, type) relationship pairs before aborting. "
-        "Must be high enough to avoid false positives on dense entities.",
+        description="Times one relationship line (source, relation, target and evidence) may be written, "
+        "consecutively or not, before the answer counts as repeating itself and is stopped (the "
+        "parser of an answer that did not stream skips the repeats). A source listing different "
+        "targets never counts against it.",
     )
     loop_max_property_repeat: int = Field(
         default=5,
         ge=2,
-        description="Maximum consecutive identical (entity_index, property_key) P| lines before aborting. "
-        "Catches degenerate property loops where the LLM repeats the same property endlessly.",
+        description="P| lines in a row for one entity and key before their values are compared: "
+        "the answer is stopped when at least three, and half, of the latest were written before.",
     )
     loop_max_entity_count: int = Field(
         default=50,
         ge=10,
         le=200,
-        description="Maximum entities per chunk group before aborting stream. "
-        "Catches runaway entity hallucination where the LLM invents nonsensical entities.",
-    )
-    loop_invalid_relationship_rate_warmup: int = Field(
-        default=10,
-        ge=1,
-        le=100,
-        description=(
-            "Number of relationship lines that must be observed before the "
-            "invalid-rate detector can fire. Prevents false positives on "
-            "small chunks where one bad line out of three would otherwise "
-            "trip a 33% threshold."
-        ),
-    )
-    loop_invalid_relationship_rate_threshold: float = Field(
-        default=0.5,
-        gt=0.0,
-        le=1.0,
-        description=(
-            "Fraction of relationship lines with out-of-bounds entity indices "
-            "above which the stream is aborted. Catches the failure mode where "
-            "the model produces hundreds of invalid lines interleaved with a "
-            "few valid ones — the consecutive-streak detector misses these "
-            "because the runs aren't long enough to trigger, but the high "
-            "overall rate (e.g. 336 invalid out of 352 total seen in real "
-            "imports) is unambiguously degenerate."
-        ),
+        description="Entities in one answer before it is checked for repetition: it is stopped "
+        "when at least five, and a tenth, of its latest entities were written before, and goes on "
+        "while it names new ones. Used only by a caller that resolves no filtering preset. Every "
+        "extraction path resolves one: the effective limit is the preset's loop_max_entity_count, "
+        "which a domain's extraction_limits.loop_max_entity_count overrides.",
     )
 
     # Post-extraction relationship limits (code-enforced caps)
@@ -1423,7 +1535,10 @@ class ExtractionSettings(BaseModel):
         default=2,
         ge=1,
         le=10,
-        description="Minimum character length for an alias to be accepted during parsing",
+        description="Fallback for the minimum character length of an alias, used only by a caller "
+        "that resolves no filtering preset. Every extraction path resolves one: the effective "
+        "length is the preset's minimum_alias_length, which a domain's "
+        "extraction_limits.minimum_alias_length overrides.",
     )
 
     # Plausibility thresholds for implausible entity filtering
@@ -1458,15 +1573,17 @@ class ExtractionSettings(BaseModel):
         description="Minimum character length for a word to count as 'significant' in evidence matching",
     )
 
-    # Loop detector: relationship count cap and same-pair cap
+    # Repetition check: the relationship count and same-pair limits
     # (Phase 3, CLAUDE.md "zero hardcoded config values")
     loop_max_relationship_multiplier: float = Field(
         default=4.0,
         gt=0.0,
         le=20.0,
         description=(
-            "Maximum relationships as a multiple of max_entity_count for the streaming "
-            "loop detector. loop_max_relationship_count = max_entity_count * this value."
+            "Relationship lines in one answer, as a multiple of the entity limit "
+            "(loop_max_entity_count), before the list is checked for repetition: it is stopped "
+            "when at least five, and a tenth, of its latest lines were written before, and goes "
+            "on while it lists different facts."
         ),
     )
     loop_max_same_pair: int = Field(
@@ -1474,8 +1591,12 @@ class ExtractionSettings(BaseModel):
         ge=1,
         le=50,
         description=(
-            "Maximum relationships with the same (source_index, target_index) pair "
-            "allowed before the streaming loop detector aborts the stream."
+            "Relationship lines for one (source_index, target_index) pair before they are "
+            "checked for repetition: the answer is stopped when at least three, and half, of the "
+            "pair's latest lines were written before with the same evidence, and goes on while "
+            "the lines differ (the parser of an answer that did not stream skips the "
+            "lines the check flags). Also the slack a (source, relation) may write past the "
+            "entity count before it reads as a list cycling through its targets."
         ),
     )
 
@@ -1566,22 +1687,6 @@ class ExtractionSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    @model_validator(mode="before")
-    @classmethod
-    def _drop_removed_detection_sample_keys(cls, data: Any) -> Any:
-        """Accept and ignore the removed ``domain_detection_sample_count`` / ``_chars``.
-
-        Every path that auto-detects a source's domain samples it through
-        ``domains.source_domain_sample`` (the import worker's sampler) since
-        2026-10-06 (audit wave 3): the raw first-N-characters slice these knobs
-        sized read only a document's opening, where a novel's front matter can
-        look like any domain. Existing ``settings.yaml`` files that still carry
-        the keys keep parsing under ``extra="forbid"``; a warning names each.
-        """
-        return _drop_removed_keys(
-            data, _REMOVED_DETECTION_SAMPLE_KEYS, "extraction_setting_removed"
-        )
-
 
 # ============================================================================
 # Chat Settings (Tool calling limits)
@@ -1602,7 +1707,7 @@ class ChatSettings(BaseModel):
         default=25, ge=1, description="Maximum total tool calls across all iterations"
     )
     max_tools: int = Field(
-        default=14,
+        default=15,
         ge=1,
         description="Maximum tools to include per chat (prevents context overflow)",
     )
@@ -1686,11 +1791,6 @@ class ChatSettings(BaseModel):
             "Tool names that the 'ask-on-write' approval mode treats as "
             "mutating. Override this list to customize which tools auto-run."
         ),
-    )
-    log_message_preview_chars: int = Field(
-        default=200,
-        ge=10,
-        description="Max chars of message content included in debug logs.",
     )
     citation_search_key_chars: int = Field(
         default=60,
@@ -1819,6 +1919,11 @@ class MCPSettings(BaseModel):
         ge=1,
         description="Max completed MCP documents to retain in in-memory history before evicting oldest",
     )
+    wait_timeout_seconds: int = Field(
+        default=300,
+        ge=1,
+        description="Seconds wait_for_document waits when the call names no timeout",
+    )
     max_extraction_payload_bytes: int = Field(
         default=10 * 1024 * 1024,
         ge=1024,
@@ -1838,7 +1943,10 @@ class MCPSettings(BaseModel):
         "auto_confirm=true overrides this for a single upload.",
     )
 
-    model_config = ConfigDict(extra="forbid")
+    # validate_assignment: a CLI override set after construction (``chaoscypher
+    # mcp --profile``) is checked like one passed in, so a ``tools`` allowlist
+    # outside the chosen profile fails at start instead of serving zero tools.
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     @model_validator(mode="after")
     def _profile_and_tools_are_registered(self) -> MCPSettings:
@@ -1886,19 +1994,6 @@ def _reset_max_file_size_gb_deprecation_warning() -> None:
     """
     global _max_file_size_gb_deprecation_warned
     _max_file_size_gb_deprecation_warned = False
-
-
-_REMOVED_SOURCE_PROCESSING_KEYS: Mapping[str, str] = {
-    "entity_deduplication_similarity_threshold": (
-        "extraction filtering preset (semantic_dedup_threshold)"
-    ),
-    "dedup_type_compatibility_map": "none: entities of one core type are compatible",
-}
-"""``source_processing`` keys removed, and what replaces each; tolerated in old settings files.
-
-``entity_deduplication_similarity_threshold`` was never read.
-``dedup_type_compatibility_map`` grouped type names the deduplication could
-merge; since 2026-10-07 the core type is the group (spec 2026-10-07 § 6)."""
 
 
 class SourceProcessingSettings(BaseModel):
@@ -1951,7 +2046,10 @@ class SourceProcessingSettings(BaseModel):
     summary_max_chars: int = Field(
         default=300,
         ge=40,
-        description="Longest summary a document keeps, typed or model-written.",
+        description=(
+            "Longest summary a document keeps, typed or model-written. The model is asked for "
+            "one sentence of at most 160 characters, or this many when it is lower."
+        ),
     )
     import_summaries: bool = Field(
         default=True,
@@ -1981,9 +2079,6 @@ class SourceProcessingSettings(BaseModel):
     source_processing_chunk_overlap: int = Field(
         default=500, ge=0, description="Chunk overlap (characters)"
     )
-    source_processing_chunking_strategy: str = Field(
-        default="hierarchical", description="Chunking strategy: hierarchical | fixed"
-    )
     relationship_confidence_threshold: float = Field(
         default=0.5,
         ge=0.0,
@@ -1997,24 +2092,7 @@ class SourceProcessingSettings(BaseModel):
         description="Only merge same-name entities of one core type",
     )
 
-    model_config = ConfigDict(extra="forbid")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _drop_removed_source_processing_keys(cls, data: Any) -> Any:
-        """Accept and ignore the removed ``source_processing`` keys (:data:`_REMOVED_SOURCE_PROCESSING_KEYS`).
-
-        The semantic deduplication threshold is the resolved filtering
-        preset's ``semantic_dedup_threshold`` (a domain's ``extraction_limits``
-        may override it), and ``extraction.semantic_dedup_threshold`` applies
-        only when no preset is resolved; the type compatibility map is the
-        core type. Existing ``settings.yaml`` files that still carry a key
-        keep parsing under ``extra="forbid"``; a warning names the
-        replacement.
-        """
-        return _drop_removed_keys(
-            data, _REMOVED_SOURCE_PROCESSING_KEYS, "source_processing_setting_removed"
-        )
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     @model_validator(mode="after")
     def _warn_if_deprecated_max_file_size_gb(self) -> SourceProcessingSettings:
@@ -2259,6 +2337,25 @@ class DatabaseSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+_database_settings_in_use = DatabaseSettings()
+
+
+def use_database_settings(settings: DatabaseSettings) -> None:
+    """Make ``settings`` the ones this process opens its databases and commits with.
+
+    Connections and sessions are made in many places that hold no settings. Whoever has
+    them (the loaded settings.yaml, an ``Engine``) says so here.
+    """
+    global _database_settings_in_use
+    if isinstance(settings, DatabaseSettings):  # not the stand-in of a test
+        _database_settings_in_use = settings.model_copy()
+
+
+def database_settings_in_use() -> DatabaseSettings:
+    """What :func:`use_database_settings` was last given; the defaults before that."""
+    return _database_settings_in_use
+
+
 # ============================================================================
 # Migration Settings (startup auto-apply behaviour)
 # ============================================================================
@@ -2329,7 +2426,7 @@ class PaginationSettings(BaseModel):
         default=10, ge=1, description="Workflow history retention limit"
     )
     trigger_history_limit: int = Field(
-        default=10, ge=1, description="Trigger history retention limit"
+        default=100, ge=1, description="How many of its newest runs a trigger's history keeps"
     )
     stats_max_executions: int = Field(
         default=100,
@@ -2416,11 +2513,6 @@ class GraphSettings(BaseModel):
         description="User overrides for inverse relationship types (domain configs provide defaults)",
     )
 
-    # Export limits
-    export_max_graph_items: int = Field(
-        default=100000, ge=1000, description="Maximum nodes/edges to export in a single operation"
-    )
-
     resolve_identities: bool = Field(
         default=True,
         description=(
@@ -2494,6 +2586,14 @@ class CacheSettings(BaseModel):
     embeddings: CacheStoreSettings = Field(
         default_factory=CacheStoreSettings,
         description="The embedding cache: vectors per (model build, text).",
+    )
+    model_build_timeout: float = Field(
+        default=5.0,
+        gt=0,
+        description=(
+            "Seconds to wait for an Ollama server to say which build of a model it serves. "
+            "Past it the call bypasses the cache; raise it for a loaded server."
+        ),
     )
 
     model_config = ConfigDict(extra="forbid")
@@ -2971,7 +3071,11 @@ class SearchSettings(BaseModel):
         default="en", description="Language for full-text search indexing"
     )
     enable_auto_embedding: bool = Field(
-        default=True, description="Automatically generate embeddings for new content"
+        default=False,
+        description=(
+            "Run the shipped 'Auto-Embed on Node Create' trigger after an import. An import "
+            "embeds its nodes itself; the trigger embeds those left without a vector."
+        ),
     )
     min_similarity_threshold: float = Field(
         default=0.55,
@@ -3080,53 +3184,6 @@ class ArchiveSettings(BaseModel):
             "enforced per archive and do NOT compose across levels, meaning "
             "one upload can otherwise authorise unbounded downstream work."
         ),
-    )
-
-    # Ignore patterns (critical for mixed archives like React apps)
-    ignore_dirs: list[str] = Field(
-        default=[
-            "node_modules",
-            ".git",
-            "__pycache__",
-            "venv",
-            ".venv",
-            "dist",
-            "build",
-            ".next",
-            ".nuxt",
-            "coverage",
-        ],
-        description="Directories to skip during processing",
-    )
-    ignore_files: list[str] = Field(
-        default=[".DS_Store", "Thumbs.db", "*.pyc"],
-        description="File patterns to skip during processing",
-    )
-
-    # Sphinx HTML settings
-    html_content_selectors: list[str] = Field(
-        default=["div[itemprop='articleBody']", "div.body", "div.document"],
-        description="CSS selectors for HTML content extraction (priority order)",
-    )
-    html_strip_selectors: list[str] = Field(
-        default=["a.headerlink"],
-        description="CSS selectors for elements to strip from HTML",
-    )
-
-    # Markdown settings
-    strip_frontmatter: bool = Field(
-        default=True,
-        description="Strip YAML/TOML frontmatter from markdown files",
-    )
-
-    # OpenAPI settings
-    openapi_chunk_by_operation: bool = Field(
-        default=True,
-        description="Create separate chunks per API operation",
-    )
-    openapi_include_schemas: bool = Field(
-        default=True,
-        description="Include component schemas as separate chunk",
     )
 
     # Archive handler walk depth
@@ -3271,6 +3328,17 @@ class LoaderSettings(BaseModel):
             "multi-GB upload cannot OOM the worker. Default 500 MiB. "
             "Set to None to disable the cap (single-user trusted "
             "deployments only)."
+        ),
+    )
+    max_unpacked_bytes: int = Field(
+        default=200 * 1024 * 1024,
+        ge=1,
+        description=(
+            "Maximum size in bytes that a document which is a zip inside "
+            "(DOCX, PPTX, XLSX, EPUB) may unpack to. Its parser holds the "
+            "unpacked parts in memory, and a file of a few hundred kB can "
+            "unpack to gigabytes. Holds also when max_disk_bytes is None. "
+            "Default 200 MiB."
         ),
     )
 
@@ -3595,25 +3663,12 @@ class ChunkingSettings(BaseModel):
     preserve_original_text_for_citations: bool = Field(
         default=True,
         description=(
-            "When True (default), the raw loader output for each source is written to "
-            "``<data_dir>/sources/<source_id>/original.txt`` before normalization so "
-            "that chunk char offsets can be recomputed against the original upload "
-            "rather than the post-cleaner text. Disable this flag for large-corpus "
-            "deployments where per-source disk overhead is a concern — chunks will "
+            "When True (default), chunk char offsets are recomputed against the text "
+            "as it was read from the upload rather than the post-cleaner text, and "
+            "that text is kept with the source in the database. Disable this flag "
+            "for large-corpus deployments where the database's size is a concern — chunks will "
             "still be produced correctly but citation_offset_method will be 'exact' "
             "relative to cleaned text (the pre-5a behaviour), not the upload."
-        ),
-        json_schema_extra={"tier": "advanced"},
-    )
-
-    # Phase 7 audit-remediation: quick-mode group cap (P1 #5, 2026-05-09)
-    quick_mode_max_groups: int = Field(
-        default=5,
-        ge=1,
-        description=(
-            "Number of hierarchical groups sampled in quick-mode extraction. "
-            "Phase 7 audit-remediation (2026-05-09): lifted from hardcoded 5 "
-            "in utils/chunk.py:878,950."
         ),
         json_schema_extra={"tier": "advanced"},
     )
@@ -3634,17 +3689,17 @@ class ChunkingSettings(BaseModel):
             "Maximum hierarchical groups a single source may fan out into in "
             "full-mode extraction (one OP_EXTRACT_CHUNK task each). Sources "
             "over this ceiling are failed before any LLM call. Quick mode is "
-            "already capped by quick_mode_max_groups, so this only affects "
+            "already capped by analysis.quick_sample_size, so this only affects "
             "full mode."
         ),
         json_schema_extra={"tier": "advanced"},
     )
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     @model_validator(mode="after")
     def _sizes_are_consistent(self) -> ChunkingSettings:
-        """Refuse field combinations the chunker cannot honour, at load time.
+        """Refuse field combinations the chunker cannot honour, at load and on assignment.
 
         Each field is bounded on its own, but three pairs must also agree,
         and each disagreement used to surface only at chunking time:
@@ -3687,8 +3742,10 @@ class EmbeddingSettings(BaseModel):
     vector embeddings throughout the platform (indexing, search, deduplication).
 
     Supports local CPU inference, Ollama, and cloud providers (OpenAI, Gemini).
-    The API key is independent from the chat LLM API key, allowing different
-    providers for chat vs. embeddings.
+    The keys are independent from the chat LLM keys, allowing different
+    providers for chat vs. embeddings. Each provider has its own key and its
+    own endpoint, so switching provider never sends one vendor's key to
+    another; :attr:`api_key` and :attr:`api_base` are the active provider's.
     """
 
     provider: str = Field(
@@ -3699,13 +3756,25 @@ class EmbeddingSettings(BaseModel):
         default="Qwen/Qwen3-Embedding-0.6B",
         description="Provider-specific model name",
     )
-    api_key: SecretStr | None = Field(
+    openai_api_key: SecretStr | None = Field(
         default=None,
-        description="API key for cloud embedding providers (independent from chat)",
+        description="API key for OpenAI embeddings (independent from chat)",
     )
-    api_base: str | None = Field(
+    gemini_api_key: SecretStr | None = Field(
         default=None,
-        description="Custom API endpoint override",
+        description="API key for Gemini embeddings (independent from chat)",
+    )
+    ollama_api_base: str | None = Field(
+        default=None,
+        description="Ollama URL for embeddings only (default: the Ollama instance's URL)",
+    )
+    openai_api_base: str | None = Field(
+        default=None,
+        description="Custom OpenAI-compatible endpoint; receives the OpenAI embedding key",
+    )
+    gemini_api_base: str | None = Field(
+        default=None,
+        description="Custom Gemini endpoint; receives the Gemini embedding key",
     )
     is_configured: bool = Field(
         default=False,
@@ -3715,17 +3784,12 @@ class EmbeddingSettings(BaseModel):
         default="default",
         description="Ollama instance ID for embedding requests",
     )
-    max_text_length: int = Field(
-        default=16000,
-        ge=100,
-        description="Maximum text length (chars) before truncation",
-    )
-    default_ollama_model: str = Field(
-        default="qwen3-embedding:4b",
+    ollama_num_ctx: int | None = Field(
+        default=None,
+        ge=256,
         description=(
-            "Default Ollama embedding model when none is explicitly configured. "
-            "qwen3-embedding:4b since 2026-10-02: on the Book One chat fixture it retrieves "
-            "the answer for 95 of 99 questions against 88 for 0.6b and 96 for 8b, at 2.5 GB."
+            "Context window in tokens for Ollama embedding requests. Empty: 4,096, raised when "
+            "a text needs more. A number set here is never raised, and a longer text is refused."
         ),
     )
     allow_model_download: bool = Field(
@@ -3738,9 +3802,21 @@ class EmbeddingSettings(BaseModel):
         ),
     )
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    @field_validator("api_base")
+    @property
+    def api_key(self) -> SecretStr | None:
+        """The active provider's key; None when it has none or needs none."""
+        key: SecretStr | None = getattr(self, f"{self.provider}_api_key", None)
+        return key
+
+    @property
+    def api_base(self) -> str | None:
+        """The active provider's custom endpoint, if one is set."""
+        base: str | None = getattr(self, f"{self.provider}_api_base", None)
+        return base
+
+    @field_validator("ollama_api_base", "openai_api_base", "gemini_api_base")
     @classmethod
     def _validate_api_base(cls, v: str | None) -> str | None:
         """Reject embedding api_base URLs that target cloud-metadata endpoints.
@@ -3748,23 +3824,18 @@ class EmbeddingSettings(BaseModel):
         Same permissive policy as ``OllamaInstance.base_url`` /
         ``LLMSettings.openai_base_url``: loopback/private/LAN http URLs
         stay allowed, cloud-metadata hosts and non-http schemes are
-        rejected. This field outranks the validated
+        rejected. The Ollama one outranks the validated
         ``ollama_instances[].base_url`` in the embedding factory and the
-        embedding API key rides every request as a Bearer token, so it
-        must not be the one unvalidated custom-endpoint field.
+        cloud ones receive the API key with every request, so they
+        must not be the unvalidated custom-endpoint fields.
         ``None``/empty pass through — the factory treats falsy as unset.
         """
         if not v:
             return v
-        from chaoscypher_core.utils.url_safety import validate_url_safety
+        return check_server_address(v, EMBEDDING_URL_SETTING)
 
-        if not validate_url_safety(v):
-            msg = f"Embedding api_base rejected by safety policy: {v!r}"
-            raise ValueError(msg)
-        return v
-
-    @field_serializer("api_key", when_used="always")
-    def _serialize_api_key(self, v: SecretStr | None) -> str | None:
+    @field_serializer("openai_api_key", "gemini_api_key", when_used="always")
+    def _serialize_api_keys(self, v: SecretStr | None) -> str | None:
         """Unwrap SecretStr to its raw value (or None) for persistence.
 
         Same rationale as LLMSettings._serialize_api_keys.
@@ -3862,11 +3933,6 @@ class CLISettings(BaseModel):
         ge=1,
         description="Page size for fetching edges during node get/delete operations.",
     )
-    download_chunk_size_bytes: int = Field(
-        default=8_192,
-        ge=512,
-        description="Buffer size for streaming downloads (cli/utils/files.py).",
-    )
     serve_default_page_size: int = Field(
         default=50,
         ge=1,
@@ -3950,6 +4016,14 @@ class WebSettings(BaseModel):
         default=60.0,
         gt=0,
         description="Default HTTP timeout for workflow http_request plugin invocations.",
+    )
+    workflow_http_max_response_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=1024,
+        description=(
+            "Largest answer, unpacked, the workflow http_request tool reads. A longer one "
+            "is dropped and the step reports a failure."
+        ),
     )
     max_redirects: int = Field(
         default=10,
@@ -4148,7 +4222,6 @@ class BackoffSettings(BaseModel):
     llm_backoff_multiplier: int = Field(
         default=5, description="Multiplier for LLM backoff calculation"
     )
-    sqlite_base_delay: float = Field(default=1.0, description="Base delay for SQLite retry backoff")
     queue_poller_error_delay: float = Field(
         default=1.0,
         ge=0.0,
@@ -4160,8 +4233,8 @@ class BackoffSettings(BaseModel):
         le=10.0,
         description=(
             "Base of exponential backoff growth. 2.0 = doubling each attempt; "
-            "1.5 = 50% growth (gentler). Used by utils/retry.py and "
-            "adapters/sqlite/safe_session.py."
+            "1.5 = 50% growth (gentler). Used by workflow step retries; "
+            "a commit retried on a busy database always doubles its wait."
         ),
     )
 
@@ -4185,7 +4258,6 @@ class RetrySettings(BaseModel):
     )
     ai_executor_retries: int = Field(default=2, description="AI executor retry attempts")
     http_max_retries: int = Field(default=4, description="Max retries for HTTP requests")
-    sqlite_max_attempts: int = Field(default=5, description="Max attempts for SQLite operations")
     extraction_chunk_max: int = Field(
         default=2, description="Max retries for chunk extraction (3 total attempts)"
     )
@@ -4198,7 +4270,7 @@ class RetrySettings(BaseModel):
     embedding_max_retries: int = Field(
         default=3,
         ge=0,
-        description="Max retries for embedding provider calls (adapters/embedding/_retry.py).",
+        description="Attempts per embedding provider call, the first one included (0 counts as 1).",
     )
     embedding_initial_backoff_seconds: float = Field(
         default=0.5,
@@ -4209,11 +4281,6 @@ class RetrySettings(BaseModel):
         default=10,
         ge=1,
         description="Max retries for workflow rename collisions (services/workflows/management/io.py).",
-    )
-    ollama_drain_max_iterations: int = Field(
-        default=10,
-        ge=1,
-        description="Max poll iterations when draining an Ollama instance during shutdown.",
     )
 
     model_config = ConfigDict(extra="forbid")
@@ -4236,14 +4303,6 @@ class QualitySettings(BaseModel):
         default=10,
         ge=1,
         description="Max entities returned by the top-cited-entities query.",
-    )
-    llm_outlier_std_dev_threshold: float = Field(
-        default=2.0,
-        gt=0,
-        description=(
-            "Standard deviations above the mean LLM call duration that flag "
-            "an outlier in analytics/llm_metrics.py."
-        ),
     )
 
     model_config = ConfigDict(extra="forbid")
@@ -4376,6 +4435,7 @@ class EngineSettings(BaseModel):
 # ============================================================================
 
 __all__ = [
+    "PUBLIC_LEXICON_URL",
     "RESOLUTION_FIELDS",
     "AnalysisSettings",
     "ArchiveSettings",
@@ -4408,4 +4468,6 @@ __all__ = [
     "SearchSettings",
     "SourceProcessingSettings",
     "WebSettings",
+    "hub_address",
+    "same_hub",
 ]

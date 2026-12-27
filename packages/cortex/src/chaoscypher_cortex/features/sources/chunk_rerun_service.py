@@ -58,8 +58,8 @@ class ChunkRerunService:
         Raises:
             NotFoundError: source / chunk_task does not exist.
             ConflictError: source is in ``committing``; chunk task is in
-                ``pending`` / ``queued`` / ``running``; atomic reset
-                lost a race.
+                ``pending`` / ``queued`` / ``running``; its extraction
+                was cancelled; atomic reset lost a race.
         """
         # 1. Source lookup + status guard
         source = self._adapter.get_source(source_id, self._database_name)

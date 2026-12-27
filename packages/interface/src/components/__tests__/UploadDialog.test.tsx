@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { makeWrapper } from '../../test/renderWithProviders';
 import { UploadDialog } from '../UploadDialog';
+import { sourcesApi } from '../../services/api/sources';
 import type { ExtractionDomain } from '../../services/api/sources';
 
 const DOMAINS: ExtractionDomain[] = [
@@ -54,6 +55,36 @@ function makeProps(overrides: Partial<Props> = {}): Props {
 function file(name = 'doc.pdf') {
   return new File(['hello'], name, { type: 'application/pdf' });
 }
+
+describe('<UploadDialog /> file types', () => {
+  // The dialog kept its own list: it offered .doc, .odt, .rtf and three RDF
+  // formats nothing reads, and audio and video the upload route refuses.
+  it('offers the formats the server takes, and names only those media', async () => {
+    vi.spyOn(sourcesApi, 'listFormats').mockResolvedValue(['.docx', '.pdf', '.png', '.pptx']);
+    render(<UploadDialog {...makeProps()} />, { wrapper: makeWrapper() });
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Upload files')).toHaveAttribute(
+        'accept',
+        '.docx,.pdf,.png,.pptx',
+      ),
+    );
+    expect(screen.getByText(/Max .* per file/)).toHaveTextContent('Media: Images · Max');
+  });
+
+  it('names audio and video once the server takes them', async () => {
+    vi.spyOn(sourcesApi, 'listFormats').mockResolvedValue(['.mp3', '.mp4', '.png']);
+    render(<UploadDialog {...makeProps()} />, { wrapper: makeWrapper() });
+    expect(await screen.findByText(/Images, Audio, Video/)).toBeInTheDocument();
+  });
+
+  it('leaves the file chooser unfiltered when the list cannot be read', async () => {
+    const listFormats = vi.spyOn(sourcesApi, 'listFormats').mockRejectedValue(new Error('down'));
+    render(<UploadDialog {...makeProps()} />, { wrapper: makeWrapper() });
+    await waitFor(() => expect(listFormats).toHaveBeenCalled());
+    expect(screen.getByLabelText('Upload files')).not.toHaveAttribute('accept');
+  });
+});
 
 describe('<UploadDialog /> pack selector placement', () => {
   // PackSelect is loaded lazily (the entry chunk's size budget): resolve it once,

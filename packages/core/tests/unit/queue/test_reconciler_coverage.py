@@ -80,24 +80,32 @@ def _make_client(*, retry_policy: bool = True) -> MagicMock:
 
 def test_reconcile_stats_total_and_to_dict() -> None:
     """total() sums all counters; to_dict() serialises every field."""
-    stats = ReconcileStats(recovered_orphans=2, recovered_crashed=3, failed_unrecoverable=4)
-    assert stats.total() == 9
+    stats = ReconcileStats(
+        recovered_orphans=2, recovered_crashed=3, failed_unrecoverable=4, recovered_stranded=5
+    )
+    assert stats.total() == 14
     assert stats.to_dict() == {
         "recovered_orphans": 2,
         "recovered_crashed": 3,
         "failed_unrecoverable": 4,
+        "recovered_stranded": 5,
     }
 
 
 def test_reconcile_stats_merge_accumulates() -> None:
     """merge() folds another stats object's counters into this one."""
-    a = ReconcileStats(recovered_orphans=1, recovered_crashed=1, failed_unrecoverable=1)
-    b = ReconcileStats(recovered_orphans=10, recovered_crashed=20, failed_unrecoverable=30)
+    a = ReconcileStats(
+        recovered_orphans=1, recovered_crashed=1, failed_unrecoverable=1, recovered_stranded=1
+    )
+    b = ReconcileStats(
+        recovered_orphans=10, recovered_crashed=20, failed_unrecoverable=30, recovered_stranded=40
+    )
     a.merge(b)
     assert a.to_dict() == {
         "recovered_orphans": 11,
         "recovered_crashed": 21,
         "failed_unrecoverable": 31,
+        "recovered_stranded": 41,
     }
 
 
@@ -303,15 +311,15 @@ async def test_reconcile_pass_lock_acquired_and_released() -> None:
 
     await reconcile_queue(client, QUEUE_OPERATIONS)
 
-    set_kwargs = client.client.set.await_args.kwargs
-    assert set_kwargs["nx"] is True
-    assert set_kwargs["ex"] == 120
-    lock_key = client.client.set.await_args.args[0]
+    taken = client.client.set.await_args_list[0]  # the pass lock; the sweep's throttle follows
+    assert taken.kwargs["nx"] is True
+    assert taken.kwargs["ex"] == 120
+    lock_key = taken.args[0]
     assert lock_key == f"queue:{QUEUE_OPERATIONS}:reconcile_lock"
     client.client.eval.assert_awaited_once()
     eval_args = client.client.eval.await_args.args
     assert eval_args[2] == lock_key  # KEYS[1]
-    assert eval_args[3] == client.client.set.await_args.args[1]  # owner token
+    assert eval_args[3] == taken.args[1]  # owner token
 
 
 @pytest.mark.asyncio

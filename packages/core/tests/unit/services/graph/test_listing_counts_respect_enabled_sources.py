@@ -241,6 +241,53 @@ def _merged_graph(adapter: SqliteAdapter, repo: GraphRepository) -> dict[str, st
     }
 
 
+def test_filters_together_give_a_total_that_matches_the_rows(
+    adapter: SqliteAdapter, repo: GraphRepository
+) -> None:
+    """A total for several filters counts the rows that pass all of them, not the first one's."""
+    _make_source(adapter, "src-1", enabled=True)
+    _make_source(adapter, "src-2", enabled=True)
+    person, place = (
+        repo.create_template(TemplateCreate(name=name, template_type="node", properties=[]))
+        for name in ("Person", "Place")
+    )
+    for label, template, source in (
+        ("Ömer Aksoy", person, "src-1"),
+        ("Anna 100%", person, "src-1"),
+        ("Ömer Street", place, "src-1"),
+        ("Ömer Kaya", person, "src-2"),
+    ):
+        repo.create_node(NodeCreate(template_id=template.id, label=label, source_id=source))
+    service = NodeService.from_adapter(adapter, EngineSettings(current_database=DB_NAME))
+
+    def listed(**filters: object) -> set[str]:
+        result = service.list_nodes(page=1, page_size=50, **filters)  # type: ignore[arg-type]
+        assert result["pagination"]["total"] == len(result["data"])
+        return {n["label"] for n in result["data"]}
+
+    assert listed(template_id=person.id, source_ids=["src-1"]) == {"Ömer Aksoy", "Anna 100%"}
+    assert listed(search="öMER") == {"Ömer Aksoy", "Ömer Street", "Ömer Kaya"}
+    assert listed(search="mer", template_id=person.id, source_ids=["src-2"]) == {"Ömer Kaya"}
+    assert listed(search="%") == {"Anna 100%"}
+    assert listed(search="nobody") == set()
+    assert listed(source_ids=[]) == set(), "no source is not every source"
+
+
+def test_edges_listed_with_their_nodes(adapter: SqliteAdapter, repo: GraphRepository) -> None:
+    """with_nodes names both ends of each edge; without it the rows carry no node."""
+    ids = _merged_graph(adapter, repo)
+    service = EdgeService(repo)
+
+    (row,) = service.list_edges(with_nodes=True)["data"]
+
+    ends = (row["source_node"], row["target_node"])
+    assert [end["id"] for end in ends] == [ids["merged"], ids["only_a"]]
+    labels = [repo.get_node(end["id"]).label for end in ends]  # type: ignore[union-attr]
+    assert [end["label"] for end in ends] == labels
+    assert {end["template_id"] for end in ends} == {ids["template"]}
+    assert "source_node" not in service.list_edges()["data"][0]
+
+
 def _set_enabled(adapter: SqliteAdapter, source_id: str, *, enabled: bool) -> None:
     adapter.session.exec(  # type: ignore[call-overload]
         text("UPDATE sources SET enabled = :on WHERE id = :sid").bindparams(
@@ -294,7 +341,7 @@ def test_merged_node_in_scope_of_every_member(
 
     scoped = repo.list_nodes(source_ids=["src-a"], include_disabled_sources=True)
     assert {n.id for n in scoped} == {ids["merged"], ids["only_a"]}
-    assert repo.count_nodes_by_source(["src-a"]) == 2
+    assert repo.count_nodes(source_ids=["src-a"]) == 2
     minimal = repo.list_nodes_minimal(source_ids=["src-a"], include_disabled_sources=True)
     assert {n.id for n in minimal} == {ids["merged"], ids["only_a"]}
     assert [e.id for e in repo.list_edges(source_ids=["src-a"], include_disabled_sources=True)] == [
@@ -344,7 +391,7 @@ def test_unsourced_row_keeps_its_null_reading(
     assert legacy.id in {n.id for n in repo.list_nodes()}
     assert legacy.id in {n.id for n in repo.list_nodes_minimal(source_ids=["src-a"])}
     assert legacy.id not in {n.id for n in repo.list_nodes(source_ids=["src-a"])}
-    assert repo.count_nodes_by_source(["src-a"]) == 2
+    assert repo.count_nodes(source_ids=["src-a"]) == 2
     breakdown = GraphBreakdownQueryRepository(adapter.session)
     assert breakdown.count_source_attributed_nodes(DB_NAME) == 3
     assert breakdown.count_nodes_per_source(DB_NAME, ["src-a", "src-b"]) == {

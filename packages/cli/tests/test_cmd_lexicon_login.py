@@ -3,9 +3,8 @@
 
 """Tests for chaoscypher_cli.commands.lexicon.login (login/logout/whoami).
 
-Tier 3: lexicon login state lives in ``auth.json`` (PathSettings.auth_file),
-written/read through the core ``FileLexiconStorage`` — the CLI no longer
-keeps a bespoke ``credentials.json`` helper set.
+The sign-in lives in settings.yaml, where the web app reads it too. An ``auth.json`` of
+an earlier version is taken over once.
 """
 
 from __future__ import annotations
@@ -14,8 +13,10 @@ import json
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
+import pytest
+import yaml
 from click.testing import CliRunner
 
 from chaoscypher_cli.commands.lexicon.login import (
@@ -25,29 +26,44 @@ from chaoscypher_cli.commands.lexicon.login import (
     login,
     logout,
     whoami,
+    why_not_signed_in,
 )
 from chaoscypher_core.exceptions import ExternalServiceError
 from chaoscypher_core.services.lexicon import AuthConfig, LexiconClientError
 from chaoscypher_core.services.lexicon.client import DeviceCodeResponse
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+HUB = "https://hub.example.com"
+OTHER = "https://other.example.com"
+RUN = "chaoscypher_cli.commands.lexicon.login.asyncio.run"
 
 
-def _make_creds_dir(tmp_path: Path) -> Path:
-    """Return a tmp config dir; patch get_config_dir to point there."""
-    d = tmp_path / "config"
-    d.mkdir()
-    return d
+@pytest.fixture(autouse=True)
+def data_dir(isolated_settings: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A data directory whose settings name no hub, and an empty config directory."""
+    monkeypatch.delenv("LEXICON_URL", raising=False)
+    (isolated_settings / "config").mkdir()
+    return isolated_settings
 
 
-def _write_auth(config_dir: Path, **fields: object) -> Path:
-    """Write an auth.json file with the given fields and return its path."""
-    auth_file = config_dir / "auth.json"
+def _stored(data_dir: Path) -> dict[str, Any]:
+    file = data_dir / "settings.yaml"
+    if not file.exists():
+        return {}
+    return yaml.safe_load(file.read_text(encoding="utf-8")).get("lexicon") or {}
+
+
+def _write_auth(data_dir: Path, **fields: object) -> Path:
+    """Write the sign-in file of an earlier version and return its path."""
+    auth_file = data_dir / "config" / "auth.json"
     auth_file.write_text(json.dumps(fields), encoding="utf-8")
     return auth_file
+
+
+def _login_with_token(*args: str) -> str:
+    result = CliRunner().invoke(login, ["--token", *(args or ("made-up",))], input="alice\n")
+    assert result.exit_code == 0, result.output
+    return result.output
 
 
 def _stub_asyncio_run(
@@ -72,410 +88,233 @@ def _stub_asyncio_run(
 
 
 # ---------------------------------------------------------------------------
-# get_auth_config / get_lexicon_url (delegate to core FileLexiconStorage)
+# login
 # ---------------------------------------------------------------------------
 
 
-def test_get_auth_config_returns_none_when_no_creds(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = get_auth_config()
-    assert result is None
+def test_nothing_is_stored_at_first(data_dir: Path) -> None:
+    assert get_auth_config() is None
+    assert why_not_signed_in() == "Not logged in"
+    # Reading does not create a settings file.
+    assert not (data_dir / "settings.yaml").exists()
 
 
-def test_get_auth_config_returns_auth_when_creds_exist(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    _write_auth(
-        config_dir,
-        lexicon_url="https://hub.example.com",
-        token="mytoken",
-        refresh_token="myrefresh",
-        username="bob",
-    )
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        auth = get_auth_config()
+def test_login_with_a_token_is_kept_in_the_settings(data_dir: Path) -> None:
+    output = _login_with_token("made-up", "--url", HUB)
+    assert "alice" in output
+    assert "settings.yaml" in output
+    assert "made-up" not in output
+    assert _stored(data_dir) == {
+        "url": HUB,
+        "token": "made-up",
+        "username": "alice",
+        "signed_in_hub": HUB,
+    }
+    auth = get_auth_config()
     assert auth is not None
-    # get_auth_config returns the client AuthConfig dataclass (plaintext token)
-    assert isinstance(auth, AuthConfig)
-    assert auth.token == "mytoken"
-    assert auth.refresh_token == "myrefresh"
-    assert auth.username == "bob"
+    assert (auth.token, auth.username, auth.hub) == ("made-up", "alice", HUB)
+    assert get_lexicon_url() == HUB
 
 
-def test_get_auth_config_returns_none_when_no_token(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    _write_auth(
-        config_dir,
-        lexicon_url="https://hub.example.com",
-        token=None,
-        username="bob",
-    )
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = get_auth_config()
-    assert result is None
+def test_login_uses_the_hub_in_the_settings(data_dir: Path) -> None:
+    (data_dir / "settings.yaml").write_text(f"lexicon:\n  url: {HUB}\n", encoding="utf-8")
+    _login_with_token()
+    assert _stored(data_dir)["signed_in_hub"] == HUB
 
 
-def test_get_lexicon_url_returns_stored_url(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    _write_auth(config_dir, lexicon_url="https://custom.hub.com", token="t")
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        url = get_lexicon_url()
-    assert url == "https://custom.hub.com"
+def test_login_says_when_the_environment_names_another_hub(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LEXICON_URL", OTHER)
+    output = _login_with_token("made-up", "--url", HUB)
+    assert f"LEXICON_URL still points to {OTHER}" in " ".join(output.split())
+    assert get_auth_config() is None
 
 
-def test_get_lexicon_url_falls_back_to_settings(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://default.lexicon.example.com"
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch(
-            "chaoscypher_core.app_config.get_settings",
-            return_value=mock_settings,
-        ),
-    ):
-        url = get_lexicon_url()
-    assert url == "https://default.lexicon.example.com"
+def test_login_says_when_the_environment_has_a_token(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CHAOSCYPHER_LEXICON__TOKEN", "from-env")
+    monkeypatch.setenv("CHAOSCYPHER_LEXICON__SIGNED_IN_HUB", HUB)
+    output = " ".join(_login_with_token("made-up", "--url", HUB).split())
+    assert "environment variable" in output
+    assert "from-env" not in output
 
 
-# ---------------------------------------------------------------------------
-# CLI: login command — token auth path
-# ---------------------------------------------------------------------------
+def test_no_login_over_plain_http_to_a_public_hub(data_dir: Path) -> None:
+    for how in (["--token", "made-up"], ["--no-browser"]):
+        result = CliRunner().invoke(login, [*how, "--url", "http://8.8.8.8"], input="alice\n")
+        assert result.exit_code == 1
+        assert "https" in result.output
+        assert "Traceback" not in result.output
+    assert _stored(data_dir) == {}
 
 
-def test_login_token_auth_saves_credentials(tmp_path: Path) -> None:
-    """--token skips device flow; saves credentials to auth.json and prints success."""
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://lexicon.example.com"
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-    ):
-        result = runner.invoke(
-            login,
-            ["--token", "myapitoken", "--url", "https://lexicon.example.com"],
-            input="alice\n",
-        )
-
-    assert result.exit_code == 0, result.output
-    assert "alice" in result.output
-
-    auth_file = config_dir / "auth.json"
-    assert auth_file.exists()
-    assert not (config_dir / "credentials.json").exists()
-    saved = json.loads(auth_file.read_text())
-    assert saved["token"] == "myapitoken"
-    assert saved["username"] == "alice"
-
-
-def test_login_token_auth_uses_default_url(tmp_path: Path) -> None:
-    """With --token but no --url, falls back to settings URL."""
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://default.example.com"
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-    ):
-        result = runner.invoke(login, ["--token", "tok999"], input="bob\n")
-
-    assert result.exit_code == 0, result.output
-    saved = json.loads((config_dir / "auth.json").read_text())
-    assert saved["lexicon_url"] == "https://default.example.com"
-
-
-# ---------------------------------------------------------------------------
-# CLI: login command — device auth flow (happy path)
-# ---------------------------------------------------------------------------
-
-
-def test_login_device_auth_happy_path(tmp_path: Path) -> None:
-    """Device auth flow: asyncio.run returns AuthConfig, credentials saved to auth.json."""
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://lexicon.example.com"
-
-    returned_auth = AuthConfig(token="device_tok", username="carol", refresh_token="ref789")
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-        patch(
-            "chaoscypher_cli.commands.lexicon.login.asyncio.run",
-            new=_stub_asyncio_run(result=returned_auth),
-        ),
-    ):
-        result = runner.invoke(login, [])
-
+def test_device_login_is_kept(data_dir: Path) -> None:
+    auth = AuthConfig(token="device", username="carol", refresh_token="again")
+    with patch(RUN, new=_stub_asyncio_run(result=auth)):
+        result = CliRunner().invoke(login, [])
     assert result.exit_code == 0, result.output
     assert "carol" in result.output
+    stored = _stored(data_dir)
+    assert stored["token"] == "device"
+    assert "refresh_token" not in stored
 
-    auth_file = config_dir / "auth.json"
-    assert auth_file.exists()
-    saved = json.loads(auth_file.read_text())
-    assert saved["token"] == "device_tok"
-    assert saved["username"] == "carol"
+
+@pytest.mark.parametrize(
+    ("raised", "said"),
+    [
+        (LexiconClientError(status_code=408, message="x"), "timed out"),
+        (LexiconClientError(status_code=403, message="x"), "denied"),
+        (LexiconClientError(status_code=410, message="x"), "expired"),
+        (LexiconClientError(status_code=500, message="x"), "authentication failed"),
+        (ExternalServiceError(service_name="Lexicon", reason="refused"), "cannot reach"),
+        (KeyboardInterrupt(), "cancelled"),
+    ],
+)
+def test_a_failed_device_login_says_why(data_dir: Path, raised: BaseException, said: str) -> None:
+    with patch(RUN, new=_stub_asyncio_run(raises=raised)):
+        result = CliRunner().invoke(login, [])
+    assert result.exit_code == 1
+    assert said in result.output.lower()
+    assert _stored(data_dir) == {}
 
 
 # ---------------------------------------------------------------------------
-# CLI: login command — error branches
+# logout and whoami
 # ---------------------------------------------------------------------------
 
 
-def test_login_device_auth_timeout_exits_nonzero(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://lexicon.example.com"
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-        patch(
-            "chaoscypher_cli.commands.lexicon.login.asyncio.run",
-            new=_stub_asyncio_run(raises=LexiconClientError(status_code=408, message="timed out")),
-        ),
-    ):
-        result = runner.invoke(login, [])
-
-    assert result.exit_code == 1
-    assert "timed out" in result.output.lower() or "Authentication timed out" in result.output
-
-
-def test_login_device_auth_denied_exits_nonzero(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://lexicon.example.com"
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-        patch(
-            "chaoscypher_cli.commands.lexicon.login.asyncio.run",
-            new=_stub_asyncio_run(
-                raises=LexiconClientError(status_code=403, message="Access denied")
-            ),
-        ),
-    ):
-        result = runner.invoke(login, [])
-
-    assert result.exit_code == 1
-    assert "denied" in result.output.lower()
-
-
-def test_login_device_auth_expired_code_exits_nonzero(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://lexicon.example.com"
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-        patch(
-            "chaoscypher_cli.commands.lexicon.login.asyncio.run",
-            new=_stub_asyncio_run(raises=LexiconClientError(status_code=410, message="expired")),
-        ),
-    ):
-        result = runner.invoke(login, [])
-
-    assert result.exit_code == 1
-    assert "expired" in result.output.lower()
-
-
-def test_login_device_auth_generic_error_exits_nonzero(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://lexicon.example.com"
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-        patch(
-            "chaoscypher_cli.commands.lexicon.login.asyncio.run",
-            new=_stub_asyncio_run(
-                raises=LexiconClientError(status_code=500, message="Internal error")
-            ),
-        ),
-    ):
-        result = runner.invoke(login, [])
-
-    assert result.exit_code == 1
-    assert "Authentication failed" in result.output
-
-
-def test_login_external_service_error_exits_nonzero(tmp_path: Path) -> None:
-    """ExternalServiceError (hub unreachable) shows a helpful message."""
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://lexicon.example.com"
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-        patch(
-            "chaoscypher_cli.commands.lexicon.login.asyncio.run",
-            new=_stub_asyncio_run(
-                raises=ExternalServiceError(service_name="Lexicon", reason="Connection refused")
-            ),
-        ),
-    ):
-        result = runner.invoke(login, [])
-
-    assert result.exit_code == 1
-    assert "Cannot reach" in result.output or "Lexicon" in result.output
-
-
-def test_login_keyboard_interrupt_exits_nonzero(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    mock_settings = MagicMock()
-    mock_settings.lexicon.url = "https://lexicon.example.com"
-
-    runner = CliRunner()
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir),
-        patch("chaoscypher_core.app_config.get_settings", return_value=mock_settings),
-        patch(
-            "chaoscypher_cli.commands.lexicon.login.asyncio.run",
-            new=_stub_asyncio_run(raises=KeyboardInterrupt()),
-        ),
-    ):
-        result = runner.invoke(login, [])
-
-    assert result.exit_code == 1
-    assert "cancelled" in result.output.lower()
-
-
-# ---------------------------------------------------------------------------
-# CLI: logout command
-# ---------------------------------------------------------------------------
-
-
-def test_logout_when_logged_in(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    _write_auth(
-        config_dir,
-        lexicon_url="https://lexicon.example.com",
-        token="tok",
-        refresh_token=None,
-        username="alice",
-    )
-
-    runner = CliRunner()
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = runner.invoke(logout)
-
+def test_logout(data_dir: Path) -> None:
+    _login_with_token("made-up", "--url", HUB)
+    result = CliRunner().invoke(logout)
     assert result.exit_code == 0, result.output
     assert "alice" in result.output
-    assert not (config_dir / "auth.json").exists()
+    assert _stored(data_dir) == {"url": HUB}
 
 
-def test_logout_when_not_logged_in(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-
-    runner = CliRunner()
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = runner.invoke(logout)
-
+def test_logout_when_not_logged_in() -> None:
+    result = CliRunner().invoke(logout)
     assert result.exit_code == 0, result.output
     assert "Not logged in" in result.output
 
 
-def test_logout_unknown_username(tmp_path: Path) -> None:
-    """Logout with no username field falls back to 'unknown'."""
-    config_dir = _make_creds_dir(tmp_path)
-    _write_auth(config_dir, lexicon_url="https://lexicon.example.com", token="tok")
-
-    runner = CliRunner()
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = runner.invoke(logout)
-
+def test_logout_removes_a_login_for_another_hub(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _login_with_token("made-up", "--url", HUB)
+    monkeypatch.setenv("LEXICON_URL", OTHER)
+    result = CliRunner().invoke(logout)
     assert result.exit_code == 0, result.output
-    assert "unknown" in result.output
+    assert "token" not in _stored(data_dir)
 
 
-# ---------------------------------------------------------------------------
-# CLI: whoami command
-# ---------------------------------------------------------------------------
+def test_logout_says_when_the_environment_has_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CHAOSCYPHER_LEXICON__TOKEN", "from-env")
+    monkeypatch.setenv("CHAOSCYPHER_LEXICON__URL", HUB)
+    monkeypatch.setenv("CHAOSCYPHER_LEXICON__SIGNED_IN_HUB", HUB)
+    result = CliRunner().invoke(logout)
+    assert result.exit_code == 1
+    assert "environment variable" in result.output
 
 
-def test_whoami_when_logged_in(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-    _write_auth(
-        config_dir,
-        lexicon_url="https://lexicon.example.com",
-        token="tok",
-        username="dave",
-    )
-
-    runner = CliRunner()
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = runner.invoke(whoami)
-
-    assert result.exit_code == 0, result.output
-    assert "dave" in result.output
-    assert "lexicon.example.com" in result.output
-
-
-def test_whoami_when_not_logged_in(tmp_path: Path) -> None:
-    config_dir = _make_creds_dir(tmp_path)
-
-    runner = CliRunner()
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = runner.invoke(whoami)
-
-    assert result.exit_code == 0, result.output
+def test_whoami(data_dir: Path) -> None:
+    result = CliRunner().invoke(whoami)
     assert "Not logged in" in result.output
     # The login command lives under the lexicon group — there is no
     # top-level `chaoscypher login`, so the hint must name the real path.
     assert "chaoscypher lexicon login" in result.output
 
+    _login_with_token("made-up", "--url", HUB)
+    result = CliRunner().invoke(whoami)
+    assert result.exit_code == 0, result.output
+    assert "alice" in result.output
+    assert "hub.example.com" in result.output
+    assert "Note:" not in result.output
+
+
+def test_whoami_says_when_the_login_is_not_sent(data_dir: Path) -> None:
+    (data_dir / "settings.yaml").write_text(
+        "lexicon: {url: 'http://8.8.8.8', token: made-up, signed_in_hub: 'http://8.8.8.8'}\n",
+        encoding="utf-8",
+    )
+    assert "not sent to the hub" in CliRunner().invoke(whoami).output
+
+
+def test_an_expired_login_says_so(data_dir: Path) -> None:
+    auth = AuthConfig(token="old", username="carol", expires_at="2020-01-01T00:00:00Z")
+    with patch(RUN, new=_stub_asyncio_run(result=auth)):
+        CliRunner().invoke(login, [])
+    assert get_auth_config() is None
+    assert why_not_signed_in() == "Your login has expired"
+    assert "has expired" in CliRunner().invoke(whoami).output
+
 
 # ---------------------------------------------------------------------------
-# Stale credentials.json notice (pre-unification leftover)
+# Sign-in files of earlier versions
 # ---------------------------------------------------------------------------
 
 
-def test_whoami_stale_credentials_notice(tmp_path: Path) -> None:
-    """A leftover credentials.json (no auth.json) prints a re-login notice."""
-    config_dir = _make_creds_dir(tmp_path)
-    (config_dir / "credentials.json").write_text(
+def test_an_old_sign_in_is_taken_over_once(data_dir: Path) -> None:
+    old = _write_auth(data_dir, lexicon_url=HUB, token="old", refresh_token="r", username="bob")
+    auth = get_auth_config()
+    assert auth is not None
+    assert (auth.token, auth.refresh_token, auth.username) == ("old", None, "bob")
+    assert get_lexicon_url() == HUB
+    assert not old.exists()
+
+
+def test_an_old_sign_in_does_not_change_a_hub_somebody_chose(data_dir: Path) -> None:
+    (data_dir / "settings.yaml").write_text(f"lexicon:\n  url: {OTHER}\n", encoding="utf-8")
+    old = _write_auth(data_dir, lexicon_url=HUB, token="old", username="bob")
+    assert get_auth_config() is None
+    assert get_lexicon_url() == OTHER
+    assert old.exists()
+    assert "auth.json" in CliRunner().invoke(whoami).output
+    # A new login ends it.
+    _login_with_token()
+    assert get_auth_config() is not None
+    assert not old.exists()
+
+
+def test_an_old_sign_in_does_not_replace_a_newer_one(data_dir: Path) -> None:
+    _login_with_token("new", "--url", HUB)
+    old = _write_auth(data_dir, lexicon_url=HUB, token="old", username="bob")
+    auth = get_auth_config()
+    assert auth is not None
+    assert auth.token == "new"
+    assert not old.exists()
+
+
+@pytest.mark.parametrize("content", ["{", "[]", '{"token": 5}'])
+def test_an_old_file_nobody_can_read_stays(data_dir: Path, content: str) -> None:
+    old = data_dir / "config" / "auth.json"
+    old.write_text(content, encoding="utf-8")
+    assert get_auth_config() is None
+    assert old.exists()
+
+
+def test_an_old_sign_in_stays_when_it_cannot_be_saved(data_dir: Path) -> None:
+    old = _write_auth(data_dir, lexicon_url=HUB, token="old", username="bob")
+    with patch(
+        "chaoscypher_core.app_config.manager.atomic_secret_write", side_effect=OSError("read-only")
+    ):
+        assert get_auth_config() is None
+    assert old.exists()
+
+
+def test_a_stale_credentials_file_is_named(data_dir: Path) -> None:
+    (data_dir / "config" / "credentials.json").write_text(
         json.dumps({"token": "stale", "username": "old"}), encoding="utf-8"
     )
-
-    runner = CliRunner()
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = runner.invoke(whoami)
-
+    result = CliRunner().invoke(whoami)
     assert result.exit_code == 0, result.output
     assert "credentials.json" in result.output
-    assert "chaoscypher lexicon login" in result.output
     # The stale file is NOT read as a live session.
     assert "Not logged in" in result.output
 
-
-def test_no_stale_notice_when_authenticated(tmp_path: Path) -> None:
-    """With a valid auth.json present, no stale notice fires even if the old file exists."""
-    config_dir = _make_creds_dir(tmp_path)
-    _write_auth(config_dir, lexicon_url="https://lexicon.example.com", token="tok", username="dave")
-    (config_dir / "credentials.json").write_text("{}", encoding="utf-8")
-
-    runner = CliRunner()
-    with patch("chaoscypher_cli.commands.lexicon.login.get_config_dir", return_value=config_dir):
-        result = runner.invoke(whoami)
-
-    assert result.exit_code == 0, result.output
-    assert "dave" in result.output
-    assert "stale" not in result.output.lower()
+    _login_with_token()
+    assert "credentials.json" not in CliRunner().invoke(whoami).output
 
 
 # ---------------------------------------------------------------------------
@@ -483,10 +322,21 @@ def test_no_stale_notice_when_authenticated(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _make_device_response(
-    *, complete_uri: str | None = "https://hub.example.com/auth?code=XYZ"
-) -> DeviceCodeResponse:
-    return DeviceCodeResponse(
+@pytest.mark.parametrize(
+    ("complete_uri", "no_browser", "answer", "opened"),
+    [
+        ("https://hub.example.com/auth?code=XYZ", False, True, True),
+        ("https://hub.example.com/auth?code=XYZ", True, AssertionError("asked"), False),
+        (None, False, False, False),
+        ("https://hub.example.com/auth?code=XYZ", False, Exception("no terminal"), False),
+    ],
+    ids=["browser", "no-browser", "code-shown", "no-terminal"],
+)
+async def test_device_auth_flow(
+    complete_uri: str | None, no_browser: bool, answer: object, opened: bool
+) -> None:
+    client = AsyncMock()
+    client.request_device_code.return_value = DeviceCodeResponse(
         device_code="DEVCODE",
         user_code="USRCODE",
         verification_uri="https://hub.example.com/auth",
@@ -494,90 +344,17 @@ def _make_device_response(
         expires_in=300,
         interval=5,
     )
-
-
-async def test_device_auth_flow_with_complete_uri_browser_opens() -> None:
-    """_device_auth_flow: complete URI + browser confirm=True → webbrowser.open called."""
-    device = _make_device_response()
-    returned_auth = AuthConfig(token="flowtoken", username="eve")
-
-    mock_client = AsyncMock()
-    mock_client.request_device_code = AsyncMock(return_value=device)
-    mock_client.poll_device_token = AsyncMock(return_value=returned_auth)
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
+    client.poll_device_token.return_value = AuthConfig(token="flow", username="eve")
+    client.__aenter__.return_value = client
+    client.__aexit__.return_value = False
 
     with (
-        patch("chaoscypher_cli.commands.lexicon.login.LexiconClient", return_value=mock_client),
-        patch("chaoscypher_cli.commands.lexicon.login.Confirm.ask", return_value=True),
-        patch("chaoscypher_cli.commands.lexicon.login.webbrowser.open") as mock_wb,
+        patch("chaoscypher_cli.commands.lexicon.login.LexiconClient", return_value=client),
+        patch("chaoscypher_cli.commands.lexicon.login.Confirm.ask", side_effect=[answer]) as ask,
+        patch("chaoscypher_cli.commands.lexicon.login.webbrowser.open") as browser,
     ):
-        result = await _device_auth_flow("https://hub.example.com", no_browser=False)
+        result = await _device_auth_flow(HUB, no_browser=no_browser)
 
-    assert result.token == "flowtoken"
-    mock_wb.assert_called_once()
-
-
-async def test_device_auth_flow_with_no_browser_flag() -> None:
-    """_device_auth_flow: no_browser=True skips the Confirm prompt."""
-    device = _make_device_response()
-    returned_auth = AuthConfig(token="flowtoken2", username="frank")
-
-    mock_client = AsyncMock()
-    mock_client.request_device_code = AsyncMock(return_value=device)
-    mock_client.poll_device_token = AsyncMock(return_value=returned_auth)
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.LexiconClient", return_value=mock_client),
-        patch("chaoscypher_cli.commands.lexicon.login.webbrowser.open") as mock_wb,
-    ):
-        result = await _device_auth_flow("https://hub.example.com", no_browser=True)
-
-    assert result.token == "flowtoken2"
-    mock_wb.assert_not_called()
-
-
-async def test_device_auth_flow_without_complete_uri_shows_user_code() -> None:
-    """_device_auth_flow: no complete URI → shows user_code in panel."""
-    device = _make_device_response(complete_uri=None)
-    returned_auth = AuthConfig(token="flowtoken3", username="grace")
-
-    mock_client = AsyncMock()
-    mock_client.request_device_code = AsyncMock(return_value=device)
-    mock_client.poll_device_token = AsyncMock(return_value=returned_auth)
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.LexiconClient", return_value=mock_client),
-        patch("chaoscypher_cli.commands.lexicon.login.Confirm.ask", return_value=False),
-    ):
-        result = await _device_auth_flow("https://hub.example.com", no_browser=False)
-
-    assert result.token == "flowtoken3"
-
-
-async def test_device_auth_flow_confirm_raises_exception_caught() -> None:
-    """_device_auth_flow: Confirm.ask raising Exception is caught gracefully."""
-    device = _make_device_response()
-    returned_auth = AuthConfig(token="flowtoken4", username="hank")
-
-    mock_client = AsyncMock()
-    mock_client.request_device_code = AsyncMock(return_value=device)
-    mock_client.poll_device_token = AsyncMock(return_value=returned_auth)
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-
-    with (
-        patch("chaoscypher_cli.commands.lexicon.login.LexiconClient", return_value=mock_client),
-        patch(
-            "chaoscypher_cli.commands.lexicon.login.Confirm.ask",
-            side_effect=Exception("terminal unavailable"),
-        ),
-    ):
-        result = await _device_auth_flow("https://hub.example.com", no_browser=False)
-
-    # Exception is swallowed; auth still returned from poll
-    assert result.token == "flowtoken4"
+    assert result.token == "flow"
+    assert browser.called is opened
+    assert ask.called is not no_browser

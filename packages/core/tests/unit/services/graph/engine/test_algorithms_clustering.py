@@ -4,7 +4,6 @@
 """Clustering coefficient: set-intersection triangle count, pinned to the pair loop."""
 
 import random
-import time
 from types import SimpleNamespace
 
 from chaoscypher_core.services.graph.engine.algorithms import calculate_clustering_coefficient
@@ -22,7 +21,7 @@ def _reference(nodes: list, edges: list) -> dict[str, float]:
     adjacency, _ = build_adjacency(nodes, edges)
     result = {}
     for node in nodes:
-        neighbors = list(adjacency[node.id])
+        neighbors = [n for n in adjacency[node.id] if n != node.id]
         k = len(neighbors)
         if k < 2:
             result[node.id] = 0.0
@@ -52,19 +51,53 @@ def test_matches_the_pair_loop_on_random_graphs_with_hubs_and_self_loops() -> No
     assert any(0.0 < c < 1.0 for c in expected.values())
 
 
-def test_a_hub_does_not_cost_a_pass_per_neighbour_pair() -> None:
-    """A degree-15000 hub (112M neighbour pairs, ~4 s as a pair loop) takes under 1 s."""
-    ids = ["hub"] + [f"leaf{i}" for i in range(15000)]
-    pairs = [("hub", leaf) for leaf in ids[1:]]
-    pairs += [(ids[i], ids[i + 1]) for i in range(1, len(ids) - 1)]  # a ring of leaves
+def test_a_nodes_own_self_loop_is_not_a_neighbour() -> None:
+    """A-A and A-B: A has one neighbour and no triangle, so 0.0 (it read 1.0)."""
+    nodes, edges = _graph([("A", "A"), ("A", "B")], ["A", "B"])
+
+    result = calculate_clustering_coefficient(nodes, edges)
+
+    assert result["clustering_coefficients"] == {"A": 0.0, "B": 0.0}
+
+
+def test_a_self_loop_beside_a_real_triangle_leaves_the_triangle_whole() -> None:
+    """A-B, A-C, B-C plus A-A: every corner still has coefficient 1.0."""
+    nodes, edges = _graph([("A", "B"), ("A", "C"), ("B", "C"), ("A", "A")], ["A", "B", "C"])
+
+    result = calculate_clustering_coefficient(nodes, edges)
+
+    assert result["clustering_coefficients"] == {"A": 1.0, "B": 1.0, "C": 1.0}
+
+
+class _CountedId(str):
+    """A node id that counts the set and dict lookups made with it."""
+
+    __slots__ = ()
+    lookups = 0
+
+    def __hash__(self) -> int:
+        _CountedId.lookups += 1
+        return super().__hash__()
+
+
+def _hub_lookups(leaves: int) -> int:
+    """The lookups the count makes for a hub of ``leaves`` leaves joined in a line."""
+    ids: list[str] = [_CountedId("hub"), *(_CountedId(f"leaf{i}") for i in range(leaves))]
+    pairs = [(ids[0], leaf) for leaf in ids[1:]]
+    pairs += [(ids[i], ids[i + 1]) for i in range(1, leaves)]
     nodes, edges = _graph(pairs, ids)
 
-    # CPU time, not wall time: on a shared CI runner a busy host stretched the wall clock to
-    # 1.5 s (PRs #993 and #1048, 2026-12-12) while the pair loop this guards against costs ~4 s
-    # of CPU either way, so the same 1 s bound still fails a regression.
-    started = time.process_time()
+    _CountedId.lookups = 0
     result = calculate_clustering_coefficient(nodes, edges)
-    elapsed = time.process_time() - started
+    lookups = _CountedId.lookups
 
-    assert result["clustering_coefficients"]["hub"] == 14999 / (15000 * 14999 / 2)
-    assert elapsed < 1.0
+    assert result["clustering_coefficients"]["hub"] == (leaves - 1) / (leaves * (leaves - 1) / 2)
+    return lookups
+
+
+def test_a_hub_does_not_cost_a_pass_per_neighbour_pair() -> None:
+    """Four times the leaves cost about four times the lookups; a pair loop costs sixteen.
+
+    Lookups are counted, not timed: a time limit measured how busy the CI runner was.
+    """
+    assert _hub_lookups(1200) < 6 * _hub_lookups(300)

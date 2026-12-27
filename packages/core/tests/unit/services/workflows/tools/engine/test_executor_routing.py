@@ -11,7 +11,7 @@ Covers:
 - _apply_scope injects source_ids for scoped tools
 - _apply_scope leaves unscoped tools unchanged
 - _apply_scope is a no-op when scope has no source_ids
-- _apply_scope overrides existing source_ids in params
+- _apply_scope narrows to the source_ids a call names, and never widens
 - _SOURCE_SCOPED_TOOLS contains expected entries
 - All registered handlers are callable
 """
@@ -172,12 +172,25 @@ class TestApplyScope:
         assert result == {"query": "test"}
         assert "source_ids" not in result
 
-    def test_scope_overrides_existing_source_ids(self, scoped_executor):
-        """Scope source_ids should override any existing source_ids in params."""
-        params = {"query": "test", "source_ids": ["original"]}
+    def test_a_call_narrows_the_scope(self, scoped_executor):
+        """Of the sources a call names, those in the scope are kept."""
+        params = {"query": "test", "source_ids": ["src2", "original"]}
         result = scoped_executor._apply_scope("search_nodes", params)
 
-        assert result["source_ids"] == ["src1", "src2"]
+        assert result["source_ids"] == ["src2"]
+
+    @pytest.mark.asyncio
+    async def test_a_call_naming_only_other_sources_is_refused(self, scoped_executor):
+        """An empty list would read as every source, so the tool is not run."""
+        handler = AsyncMock()
+        scoped_executor._tool_handlers["search_nodes"] = handler
+        answer = await scoped_executor.execute_tool(
+            "search_nodes", {"query": "test", "source_ids": ["original"]}
+        )
+
+        assert answer["success"] is False
+        assert "scope" in answer["error"]
+        handler.assert_not_awaited()
 
     def test_preserves_other_params_when_injecting(self, scoped_executor):
         """All original parameters should be preserved alongside injected source_ids."""
@@ -263,6 +276,7 @@ class TestSourceScopedTools:
 
     EXPECTED_SCOPED_TOOLS = {
         "graphrag_search",
+        "list_documents",
         "search_chunks",
         "search_nodes",
         "get_node",
@@ -284,12 +298,8 @@ class TestSourceScopedTools:
     }
 
     def test_contains_all_expected_tools(self):
-        """_SOURCE_SCOPED_TOOLS should contain all 18 expected tool names."""
+        """_SOURCE_SCOPED_TOOLS should hold exactly the expected tool names."""
         assert ToolExecutorService._SOURCE_SCOPED_TOOLS == self.EXPECTED_SCOPED_TOOLS
-
-    def test_count(self):
-        """_SOURCE_SCOPED_TOOLS should have exactly 18 entries."""
-        assert len(ToolExecutorService._SOURCE_SCOPED_TOOLS) == 19
 
     def test_is_a_set(self):
         """_SOURCE_SCOPED_TOOLS should be a set for O(1) lookup."""
@@ -302,6 +312,8 @@ class TestToolHandlerWiring:
     EXPECTED_HANDLERS = {
         # GraphRAG
         "graphrag_search",
+        # Documents
+        "list_documents",
         # Node operations
         "search_nodes",
         "search_chunks",
@@ -337,7 +349,7 @@ class TestToolHandlerWiring:
     }
 
     def test_all_expected_tools_registered(self, executor):
-        """All 26 expected tools should be in _tool_handlers."""
+        """All expected tools should be in _tool_handlers."""
         registered = set(executor._tool_handlers.keys())
         missing = self.EXPECTED_HANDLERS - registered
         assert not missing, f"Missing handlers: {missing}"
@@ -347,10 +359,6 @@ class TestToolHandlerWiring:
         registered = set(executor._tool_handlers.keys())
         extra = registered - self.EXPECTED_HANDLERS
         assert not extra, f"Unexpected handlers: {extra}"
-
-    def test_handler_count(self, executor):
-        """Should have exactly 26 registered tool handlers."""
-        assert len(executor._tool_handlers) == 27
 
     def test_all_handlers_are_callable(self, executor):
         """Every registered handler should be callable."""

@@ -8,16 +8,22 @@ checks, pagination bounds, and error propagation. All queue_client calls
 are mocked — no real Valkey connection is ever used.
 """
 
+import asyncio
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from valkey.exceptions import ConnectionError as ValkeyConnectionError
+from valkey.exceptions import TimeoutError as ValkeyTimeoutError
 
 from chaoscypher_core.exceptions import (
+    ConflictError,
     ExternalServiceError,
     NotFoundError,
     ValidationError,
 )
+from chaoscypher_cortex.features.queue import service as queue_service_module
 from chaoscypher_cortex.features.queue.models import (
     CancelAllResponse,
     CancelBatchResponse,
@@ -25,7 +31,6 @@ from chaoscypher_cortex.features.queue.models import (
     CancelTaskResponse,
     ClearHistoryResponse,
     QueueHealthResponse,
-    QueueStatsResponse,
     QueueTaskResponse,
     RetryTaskResponse,
     TaskListResponse,
@@ -37,6 +42,23 @@ from chaoscypher_cortex.features.queue.service import QueueService
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _task(task_id: str, **fields: Any) -> dict[str, Any]:
+    """A task record as the queue client decodes it."""
+    return {
+        "task_id": task_id,
+        "queue": "llm",
+        "operation": "extract_chunk",
+        "status": "queued",
+        "priority": 50,
+        "created_at": "2026-11-01T00:00:00+00:00",
+        "metadata": {},
+        "data": {},
+        "attempts": 0,
+        "payload_version": 1,
+        **fields,
+    }
 
 
 def _make_service(*, available: bool = True, enabled: bool = True) -> QueueService:
@@ -78,6 +100,7 @@ def _fake_settings(
             default_page_size=default_page_size,
             max_page_size=max_page_size,
         ),
+        current_database="main",
         batching=SimpleNamespace(queue_max_depth_display=queue_max_depth_display),
         priorities=SimpleNamespace(background=background_priority),
     )
@@ -126,8 +149,8 @@ class TestEnqueueTask:
         ):
             result = await service.enqueue_task(
                 queue="operations",
-                operation="import_ccx",
-                data={"file": "x.ccx"},
+                operation="export_graph",
+                data={"title": "x"},
                 priority=10,
                 metadata={"user": "alice"},
             )
@@ -136,10 +159,14 @@ class TestEnqueueTask:
         assert result.task_id == "new-id-42"
         service.queue_client.enqueue_task.assert_awaited_once_with(
             queue="operations",
-            operation="import_ccx",
-            data={"file": "x.ccx"},
+            operation="export_graph",
+            data={"title": "x", "database_name": "main"},
             priority=10,
-            metadata={"user": "alice"},
+            metadata={
+                "user": "alice",
+                "database_name": "main",
+                "operation_type": "export_graph",
+            },
         )
 
     @pytest.mark.asyncio
@@ -153,7 +180,7 @@ class TestEnqueueTask:
         ):
             await service.enqueue_task(
                 queue="operations",
-                operation="noop",
+                operation="cleanup_orphans",
                 data={},
                 priority=None,
                 metadata=None,
@@ -161,7 +188,42 @@ class TestEnqueueTask:
 
         call_kwargs = service.queue_client.enqueue_task.await_args.kwargs
         assert call_kwargs["priority"] == 77
-        assert call_kwargs["metadata"] == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("queue", "operation"),
+        [
+            ("operations", "index_document"),
+            ("operations", "import_ccx"),
+            ("operations", "reset_all"),
+            ("llm", "tool_execution"),
+            ("operations", "no_such_operation"),
+            ("llm", "export_graph"),
+            ("no_such_queue", "export_graph"),
+        ],
+    )
+    async def test_refuses_what_callers_may_not_queue(self, queue: str, operation: str) -> None:
+        """An internal or unknown operation, or the wrong queue for it, is refused."""
+        service = _make_service()
+        with (
+            patch("chaoscypher_core.app_config.get_settings", return_value=_fake_settings()),
+            pytest.raises(ValidationError),
+        ):
+            await service.enqueue_task(queue=queue, operation=operation, data={})
+        service.queue_client.enqueue_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("where", ["data", "metadata"])
+    async def test_refuses_another_database(self, where: str) -> None:
+        """A task runs in the current database; a caller cannot name another."""
+        service = _make_service()
+        body = {"data": {}, "metadata": {}, where: {"database_name": "../other"}}
+        with (
+            patch("chaoscypher_core.app_config.get_settings", return_value=_fake_settings()),
+            pytest.raises(ValidationError, match="current database"),
+        ):
+            await service.enqueue_task(queue="operations", operation="export_graph", **body)
+        service.queue_client.enqueue_task.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_raises_when_unavailable(self) -> None:
@@ -181,9 +243,16 @@ class TestListTasks:
     """Tests for QueueService.list_tasks (canonical {data, pagination} envelope)."""
 
     @pytest.mark.asyncio
-    async def test_returns_empty_response_when_unavailable(self) -> None:
-        """list_tasks returns an empty TaskListResponse when the client is down."""
+    async def test_refuses_when_unreachable(self) -> None:
+        """Nobody knows the tasks then; an empty list would say there are none."""
         service = _make_service(available=False)
+        with pytest.raises(ExternalServiceError, match="Valkey cannot be reached"):
+            await service.list_tasks(queues=["llm"])
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_response_when_switched_off(self) -> None:
+        """Without a queue there are no tasks."""
+        service = _make_service(available=False, enabled=False)
         result = await service.list_tasks(queues=["llm"])
 
         assert isinstance(result, TaskListResponse)
@@ -197,7 +266,7 @@ class TestListTasks:
     async def test_happy_path_builds_pagination(self) -> None:
         """list_tasks returns canonical {data, pagination} envelope."""
         service = _make_service()
-        service.queue_client.get_recent_tasks = AsyncMock(return_value=[{"id": "t1"}, {"id": "t2"}])
+        service.queue_client.get_recent_tasks = AsyncMock(return_value=[_task("t1"), _task("t2")])
         service.queue_client.get_recent_tasks_count = AsyncMock(return_value=5)
         service.queue_client.get_all_stats = AsyncMock(
             return_value=[
@@ -233,19 +302,19 @@ class TestListTasks:
         service = _make_service()
         service.queue_client.get_recent_tasks = AsyncMock(
             return_value=[
-                {
-                    "id": "t-llm",
-                    "operation": "chat_completion",
-                    "data": {"messages": [{"role": "user", "content": "x" * 5000}]},
-                },
-                {
-                    "id": "t-wf",
-                    "operation": "execute_workflow",
-                    "data": {
+                _task(
+                    "t-llm",
+                    operation="chat_completion",
+                    data={"messages": [{"role": "user", "content": "x" * 5000}]},
+                ),
+                _task(
+                    "t-wf",
+                    operation="execute_workflow",
+                    data={
                         "inputs": {"filename": "a.pdf", "analysis_depth": "deep", "blob": "big"},
                         "operations": [{"op": 1}, {"op": 2}],
                     },
-                },
+                ),
             ]
         )
         service.queue_client.get_recent_tasks_count = AsyncMock(return_value=2)
@@ -256,10 +325,10 @@ class TestListTasks:
         ):
             result = await service.list_tasks(page=1, page_size=50, queues=None)
 
-        llm_task = next(t for t in result.data if t["id"] == "t-llm")
-        assert llm_task["data"] == {}, "LLM messages array leaked into the list view"
-        wf_task = next(t for t in result.data if t["id"] == "t-wf")
-        assert wf_task["data"] == {
+        llm_task = next(t for t in result.data if t.task_id == "t-llm")
+        assert llm_task.data == {}, "LLM messages array leaked into the list view"
+        wf_task = next(t for t in result.data if t.task_id == "t-wf")
+        assert wf_task.data == {
             "inputs": {"filename": "a.pdf", "analysis_depth": "deep"},
             "operations_count": 2,
         }
@@ -285,7 +354,7 @@ class TestListTasks:
     async def test_filters_total_in_queue_by_requested_queues(self) -> None:
         """list_tasks only sums totals for queues in the requested list."""
         service = _make_service()
-        service.queue_client.get_recent_tasks = AsyncMock(return_value=[{"id": "t1"}])
+        service.queue_client.get_recent_tasks = AsyncMock(return_value=[_task("t1")])
         service.queue_client.get_recent_tasks_count = AsyncMock(return_value=1)
         service.queue_client.get_all_stats = AsyncMock(
             return_value=[
@@ -346,7 +415,7 @@ class TestListTasks:
         """
         service = _make_service()
         service.queue_client.get_recent_tasks = AsyncMock(
-            return_value=[{"id": "a"}, {"id": "b"}, {"id": "c"}]
+            return_value=[_task("a"), _task("b"), _task("c")]
         )
         service.queue_client.get_recent_tasks_count = AsyncMock(return_value=3)
         service.queue_client.get_all_stats = AsyncMock(side_effect=RuntimeError("boom"))
@@ -363,7 +432,7 @@ class TestListTasks:
     async def test_last_page_has_no_next(self) -> None:
         """list_tasks.pagination.has_next is False on the final page."""
         service = _make_service()
-        service.queue_client.get_recent_tasks = AsyncMock(return_value=[{"id": "t1"}, {"id": "t2"}])
+        service.queue_client.get_recent_tasks = AsyncMock(return_value=[_task("t1"), _task("t2")])
         service.queue_client.get_recent_tasks_count = AsyncMock(return_value=4)
         service.queue_client.get_all_stats = AsyncMock(return_value=[])
 
@@ -441,7 +510,7 @@ class TestCancelAndRetry:
     async def test_cancel_task_happy_path(self) -> None:
         """cancel_task returns CancelTaskResponse(status='cancelled') on success."""
         service = _make_service()
-        service.queue_client.get_task = AsyncMock(return_value={"id": "t1"})
+        service.queue_client.get_task = AsyncMock(return_value={"id": "t1", "status": "queued"})
         service.queue_client.cancel_task = AsyncMock(return_value=True)
 
         result = await service.cancel_task("t1")
@@ -459,14 +528,35 @@ class TestCancelAndRetry:
             await service.cancel_task("missing")
 
     @pytest.mark.asyncio
-    async def test_cancel_task_raises_validation_error_when_running(self) -> None:
-        """cancel_task raises ValidationError when the task cannot be cancelled."""
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled", "retried"])
+    async def test_cancel_task_refuses_a_finished_task(self, status: str) -> None:
+        """A task that already ended is not reported as cancelled."""
         service = _make_service()
-        service.queue_client.get_task = AsyncMock(return_value={"id": "t1"})
+        service.queue_client.get_task = AsyncMock(return_value={"id": "t1", "status": status})
+
+        with pytest.raises(ValidationError, match="already"):
+            await service.cancel_task("t1")
+        service.queue_client.cancel_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cancel_task_reports_a_record_that_vanished_as_not_found(self) -> None:
+        """The client answers False only when the record disappeared under it."""
+        service = _make_service()
+        service.queue_client.get_task = AsyncMock(return_value={"id": "t1", "status": "running"})
         service.queue_client.cancel_task = AsyncMock(return_value=False)
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(NotFoundError):
             await service.cancel_task("t1")
+
+    @pytest.mark.asyncio
+    async def test_retry_task_lost_to_another_retry_is_a_conflict(self) -> None:
+        """A double click: the task exists, another retry claimed it first."""
+        service = _make_service()
+        service.queue_client.get_task = AsyncMock(return_value={"id": "t1", "status": "retried"})
+        service.queue_client.retry_task = AsyncMock(return_value=None)
+
+        with pytest.raises(ConflictError):
+            await service.retry_task("t1")
 
     @pytest.mark.asyncio
     async def test_retry_task_returns_new_ids(self) -> None:
@@ -582,15 +672,23 @@ class TestStatsAndHealth:
         )
 
     @pytest.mark.asyncio
-    async def test_get_all_stats_returns_empty_when_unavailable(self) -> None:
-        """get_all_stats returns an unavailable-note response when the client is down."""
+    async def test_get_all_stats_refuses_when_unreachable(self) -> None:
+        """The same answer as the task list, and a new attempt is asked for."""
         service = _make_service(available=False)
+
+        with pytest.raises(ExternalServiceError, match="Valkey cannot be reached"):
+            await service.get_all_stats()
+
+        service.queue_client.reconnect_soon.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_get_all_stats_is_empty_when_switched_off(self) -> None:
+        service = _make_service(available=False, enabled=False)
 
         result = await service.get_all_stats()
 
-        assert isinstance(result, QueueStatsResponse)
         assert result.queues == []
-        assert result.note == "Queue service unavailable"
+        assert result.note == "Queueing is switched off in the settings"
 
     @pytest.mark.asyncio
     async def test_get_all_stats_returns_stats_list(self) -> None:
@@ -604,7 +702,10 @@ class TestStatsAndHealth:
 
         result = await service.get_all_stats()
 
-        assert result.queues == stats_payload
+        assert [(q.queue, q.queued, q.running) for q in result.queues] == [
+            ("llm", 1, 0),
+            ("operations", 2, 0),
+        ]
         assert result.note is not None
 
     @pytest.mark.asyncio
@@ -619,11 +720,13 @@ class TestStatsAndHealth:
 
         assert result == {"queue": "llm", "queued": 5, "running": 1}
 
-    def test_get_health_reports_healthy_when_available(self) -> None:
-        """get_health returns status='healthy' when the client is available."""
+    @pytest.mark.asyncio
+    async def test_get_health_reports_healthy_when_valkey_answers(self) -> None:
+        """get_health asks Valkey and returns status='healthy' when it answers."""
         service = _make_service(available=True, enabled=True)
+        service.queue_client.client.ping = AsyncMock(return_value=True)
 
-        result = service.get_health()
+        result = await service.get_health()
 
         assert isinstance(result, QueueHealthResponse)
         assert result.status == "healthy"
@@ -631,14 +734,41 @@ class TestStatsAndHealth:
         assert result.connected is True
         assert result.system == "valkey"
 
-    def test_get_health_reports_unavailable_when_down(self) -> None:
-        """get_health returns status='unavailable' when the client is not available."""
+    @pytest.mark.asyncio
+    async def test_get_health_reports_unavailable_when_never_connected(self) -> None:
+        """get_health returns status='unavailable' when there is no client."""
         service = _make_service(available=False, enabled=True)
 
-        result = service.get_health()
+        result = await service.get_health()
 
         assert result.status == "unavailable"
         assert result.connected is False
+
+    @pytest.mark.parametrize("error", [ValkeyConnectionError, ValkeyTimeoutError, OSError])
+    @pytest.mark.asyncio
+    async def test_get_health_reports_unavailable_when_valkey_went_away(
+        self, error: type[Exception]
+    ) -> None:
+        """The client still counts itself as connected; the ping knows better."""
+        service = _make_service(available=True, enabled=True)
+        service.queue_client.client.ping = AsyncMock(side_effect=error("gone"))
+
+        result = await service.get_health()
+
+        assert (result.status, result.connected, result.enabled) == ("unavailable", False, True)
+
+    @pytest.mark.asyncio
+    async def test_get_health_does_not_wait_for_a_silent_valkey(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(queue_service_module, "_HEALTH_PING_SECONDS", 0.01)
+        service = _make_service(available=True, enabled=True)
+        service.queue_client.client.ping = lambda: asyncio.sleep(30)
+
+        async with asyncio.timeout(5):
+            result = await service.get_health()
+
+        assert result.status == "unavailable"
 
 
 # ---------------------------------------------------------------------------

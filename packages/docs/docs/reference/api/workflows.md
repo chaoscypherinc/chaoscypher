@@ -44,24 +44,24 @@ curl http://localhost/api/v1/workflows?is_active=true
     {
       "id": "wf_abc123",
       "database_name": "default",
-      "name": "Auto-Extract Pipeline",
-      "description": "Automatically extract entities from new uploads",
-      "category": "extraction",
+      "name": "Summarize Text",
+      "description": "Summarize a text in two sentences",
+      "category": "text",
       "is_system": false,
       "is_active": true,
       "expose_as_ai_tool": false,
       "input_schema": {
         "type": "object",
         "properties": {
-          "source_id": {"type": "string"}
+          "text": {"type": "string"}
         },
-        "required": ["source_id"]
+        "required": ["text"]
       },
       "output_schema": null,
       "allow_parallel_execution": true,
       "timeout_seconds": null,
       "max_retries": 0,
-      "tags": ["extraction", "automation"],
+      "tags": ["summary", "automation"],
       "icon": "robot",
       "version": "1",
       "created_by": null,
@@ -91,22 +91,22 @@ POST /api/v1/workflows
 curl -X POST http://localhost/api/v1/workflows \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "Auto-Extract Pipeline",
-    "description": "Automatically extract entities from new uploads",
-    "category": "extraction",
+    "name": "Summarize Text",
+    "description": "Summarize a text in two sentences",
+    "category": "text",
     "expose_as_ai_tool": false,
     "input_schema": {
       "type": "object",
       "properties": {
-        "source_id": {"type": "string"}
+        "text": {"type": "string"}
       },
-      "required": ["source_id"]
+      "required": ["text"]
     },
     "output_schema": null,
     "allow_parallel_execution": true,
     "timeout_seconds": null,
     "max_retries": 0,
-    "tags": ["extraction"],
+    "tags": ["summary"],
     "icon": "robot"
   }'
 ```
@@ -116,6 +116,7 @@ curl -X POST http://localhost/api/v1/workflows \
 | `name` | string | Yes | -- | Workflow name |
 | `description` | string | No | `null` | Human-readable description |
 | `category` | string | No | `null` | Grouping category |
+| `is_active` | bool | No | `true` | Whether the workflow can be executed |
 | `expose_as_ai_tool` | bool | No | `false` | Expose workflow as an AI-callable tool |
 | `input_schema` | object | Yes | -- | JSON Schema for workflow inputs |
 | `output_schema` | object | No | `null` | JSON Schema for workflow outputs |
@@ -178,6 +179,8 @@ curl -X PATCH http://localhost/api/v1/workflows/wf_abc123 \
 | `tags` | string[] | No | Tags (replaces existing) |
 | `icon` | string | No | Icon identifier |
 
+An explicit `null` is a `422` for `name`, `is_active`, `expose_as_ai_tool`, `input_schema`, `allow_parallel_execution` and `max_retries`; leave a field out to keep its value. Other fields can be cleared with `null`.
+
 **Response** `200 OK` -- returns the updated `WorkflowResponse`.
 
 **Errors:** `404` if the workflow does not exist.
@@ -188,7 +191,7 @@ curl -X PATCH http://localhost/api/v1/workflows/wf_abc123 \
 DELETE /api/v1/workflows/{workflow_id}
 ```
 
-Permanently deletes a workflow and its steps. System workflows cannot be deleted.
+Permanently deletes a workflow with its steps, its whole run history and the triggers that start it. System workflows cannot be deleted.
 
 ```bash
 curl -X DELETE http://localhost/api/v1/workflows/wf_abc123
@@ -196,7 +199,7 @@ curl -X DELETE http://localhost/api/v1/workflows/wf_abc123
 
 **Response** `204 No Content`
 
-**Errors:** `404` if the workflow does not exist.
+**Errors:** `403` for a system workflow, `404` if the workflow does not exist.
 
 ### Duplicate Workflow
 
@@ -219,7 +222,7 @@ curl -X POST http://localhost/api/v1/workflows/wf_abc123/duplicate
 ```json
 {
   "workflow_id": "wf_new456",
-  "message": "Workflow 'Auto-Extract Pipeline (imported)' imported successfully with 1 steps.",
+  "message": "Workflow 'Summarize Text (imported)' imported successfully with 1 steps.",
   "was_existing": false
 }
 ```
@@ -242,8 +245,8 @@ order, and independent steps run in parallel.
   upstream result available.
 - Sibling steps that share a parent fan out and run concurrently once that
   parent completes.
-- If an upstream step fails hard, its dependent steps are skipped
-  (fail-stop) while independent branches continue to run.
+- If a step fails hard, no further step starts, on independent branches either
+  (fail-stop). Steps already running finish.
 - `step_number` is display ordering only — `depends_on` governs execution.
   A workflow whose steps form a single chain via `depends_on` behaves
   exactly like a sequential pipeline.
@@ -268,13 +271,12 @@ curl http://localhost/api/v1/workflows/wf_abc123/steps
     "id": "step_001",
     "workflow_id": "wf_abc123",
     "step_number": 1,
-    "name": "Extract Entities",
-    "description": "Run entity extraction on the source",
+    "name": "Summarize",
+    "description": "Summarize the text",
     "tool_type": "system_tool",
-    "tool_id": "extract_entities",
+    "tool_id": "ai.prompt",
     "configuration": {
-      "depth": "full",
-      "domain": "auto"
+      "prompt": "Summarize in two sentences: {{inputs.text}}"
     },
     "condition": null,
     "retry_on_failure": false,
@@ -299,13 +301,12 @@ curl -X POST http://localhost/api/v1/workflows/wf_abc123/steps \
   -H "Content-Type: application/json" \
   -d '{
     "step_number": 1,
-    "name": "Extract Entities",
-    "description": "Run entity extraction on the source",
+    "name": "Summarize",
+    "description": "Summarize the text",
     "tool_type": "system_tool",
-    "tool_id": "extract_entities",
+    "tool_id": "ai.prompt",
     "configuration": {
-      "depth": "full",
-      "domain": "auto"
+      "prompt": "Summarize in two sentences: {{inputs.text}}"
     },
     "condition": null,
     "retry_on_failure": false,
@@ -367,6 +368,8 @@ curl -X PATCH http://localhost/api/v1/workflows/wf_abc123/steps/step_001 \
 ```
 
 All fields from `WorkflowStepCreate` are accepted, all optional.
+
+An explicit `null` is a `422` for `step_number`, `name`, `tool_type`, `tool_id`, `configuration`, `retry_on_failure` and `continue_on_error`; leave a field out to keep its value. Other fields can be cleared with `null`.
 
 **Response** `200 OK` -- returns the updated `WorkflowStepResponse`.
 
@@ -432,23 +435,31 @@ curl http://localhost/api/v1/workflows/wf_abc123/export
 {
   "data": {
     "version": "1.0",
-    "exported_at": "2026-04-13T09:00:00.000000+00:00Z",
+    "exported_at": "2026-04-13T09:00:00.000000+00:00",
     "workflow": {
-      "name": "Auto-Extract Pipeline",
-      "description": "Automatically extract entities from new uploads",
-      "category": "extraction",
+      "name": "Summarize Text",
+      "description": "Summarize a text in two sentences",
+      "category": "text",
       "input_schema": {"type": "object"},
       "output_schema": null,
-      "tags": ["extraction"],
+      "tags": ["summary"],
       "icon": "robot"
     },
     "steps": [
       {
+        "id": "step_001",
         "step_number": 1,
-        "name": "Extract Entities",
+        "name": "Summarize",
+        "description": "Summarize the text",
         "tool_type": "system_tool",
-        "tool_id": "extract_entities",
-        "configuration": {"depth": "full"}
+        "tool_id": "ai.prompt",
+        "configuration": {"prompt": "Summarize in two sentences: {{inputs.text}}"},
+        "condition": null,
+        "retry_on_failure": false,
+        "timeout_seconds": 300,
+        "depends_on": [],
+        "continue_on_error": false,
+        "thinking_mode": null
       }
     ]
   },
@@ -473,11 +484,11 @@ curl -X POST http://localhost/api/v1/workflows/import \
     "workflow_data": {
       "version": "1.0",
       "workflow": {
-        "name": "Auto-Extract Pipeline",
+        "name": "Summarize Text",
         "description": "Imported pipeline",
         "input_schema": {"type": "object"},
         "output_schema": null,
-        "tags": ["extraction"]
+        "tags": ["summary"]
       },
       "steps": []
     },
@@ -499,7 +510,7 @@ curl -X POST http://localhost/api/v1/workflows/import \
 ```json
 {
   "workflow_id": "wf_new456",
-  "message": "Workflow 'Auto-Extract Pipeline (imported)' imported successfully with 0 steps.",
+  "message": "Workflow 'Summarize Text (imported)' imported successfully with 0 steps.",
   "was_existing": false
 }
 ```
@@ -516,7 +527,7 @@ curl -X POST http://localhost/api/v1/workflows/import \
 GET /api/v1/workflows/{workflow_id}/triggers
 ```
 
-Returns all triggers configured to fire this workflow.
+Returns all triggers configured to fire this workflow, with their filters and workflow inputs.
 
 ```bash
 curl http://localhost/api/v1/workflows/wf_abc123/triggers
@@ -528,9 +539,11 @@ curl http://localhost/api/v1/workflows/wf_abc123/triggers
 [
   {
     "id": "trg_001",
-    "name": "On Upload Complete",
-    "event_source": "source.uploaded",
+    "name": "On New Node",
+    "event_source": "node.create",
+    "filters": {"entity_type": "node"},
     "workflow_id": "wf_abc123",
+    "workflow_inputs": null,
     "enabled": true,
     "priority": 0,
     "created_at": "2026-03-01T12:00:00",
@@ -558,7 +571,7 @@ curl -X POST http://localhost/api/v1/workflows/wf_abc123/executions \
   -H "Content-Type: application/json" \
   -d '{
     "inputs": {
-      "source_id": "src_789"
+      "text": "Marie Curie moved to Paris in 1891."
     },
     "triggered_by": "manual"
   }'
@@ -566,7 +579,7 @@ curl -X POST http://localhost/api/v1/workflows/wf_abc123/executions \
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `inputs` | object | No | `{}` | Input values matching the workflow's `input_schema` |
+| `inputs` | object | No | `{}` | Input values matching the workflow's `input_schema`; one left out takes its `default` there |
 | `triggered_by` | string | No | `"manual"` | Origin of the execution (e.g., `manual`, `trigger`, `api`) |
 
 **Response** `202 Accepted`
@@ -578,6 +591,10 @@ curl -X POST http://localhost/api/v1/workflows/wf_abc123/executions \
   "message": "Workflow execution queued successfully"
 }
 ```
+
+**Errors:** `422` with code `MISSING_WORKFLOW_INPUT` if an input that `input_schema.required` names is missing or `null` and has no `default`; the message names it. `400` if the workflow is not active. `404` if it does not exist.
+
+The answer says `queued`; the execution itself starts as `pending`, then `running`.
 
 ### List Executions
 
@@ -646,8 +663,8 @@ curl http://localhost/api/v1/workflows/wf_abc123/executions/exec_xyz789
   "triggered_by": "manual",
   "trigger_id": null,
   "parent_execution_id": null,
-  "inputs": {"source_id": "src_789"},
-  "outputs": {"entities_extracted": 42},
+  "inputs": {"text": "..."},
+  "outputs": {"result": "...", "model": "qwen3.8:27b", "tokens_used": 412},
   "status": "completed",
   "current_step_id": null,
   "failed_step_id": null,
@@ -658,12 +675,14 @@ curl http://localhost/api/v1/workflows/wf_abc123/executions/exec_xyz789
   "completed_at": "2026-03-09T08:30:13",
   "step_executions": [
     {
+      "id": "stepexec_001",
+      "execution_id": "exec_xyz789",
       "step_id": "step_001",
-      "step_name": "Extract Entities",
+      "inputs": {"prompt": "Summarize in two sentences: ..."},
       "status": "completed",
       "started_at": "2026-03-09T08:30:01",
       "completed_at": "2026-03-09T08:30:13",
-      "outputs": {"entities_extracted": 42},
+      "outputs": {"result": "...", "model": "qwen3.8:27b", "tokens_used": 412},
       "error_message": null
     }
   ]
@@ -722,7 +741,7 @@ curl http://localhost/api/v1/workflows/wf_abc123/stats
   "successful_executions": 142,
   "failed_executions": 6,
   "cancelled_executions": 2,
-  "success_rate": 0.9467,
+  "success_rate": 94.67,
   "avg_duration_ms": 12500,
   "min_duration_ms": 3200,
   "max_duration_ms": 45000,
@@ -758,7 +777,7 @@ curl http://localhost/api/v1/workflows/stats
   "successful_executions": 1380,
   "failed_executions": 55,
   "cancelled_executions": 15,
-  "success_rate": 0.9517
+  "success_rate": 95.17
 }
 ```
 
@@ -773,7 +792,7 @@ A typical execute-poll-result workflow:
 ```bash
 curl -X POST http://localhost/api/v1/workflows/wf_abc123/executions \
   -H "Content-Type: application/json" \
-  -d '{"inputs": {"source_id": "src_789"}}'
+  -d '{"inputs": {"text": "..."}}'
 ```
 
 Response (`202 Accepted`):

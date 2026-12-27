@@ -9,30 +9,44 @@ FastAPI DI is bypassed — the service mock is passed directly as a function
 argument.
 """
 
+import threading
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
+from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.services.lexicon import (
+    LexiconAnswerError,
     LexiconClientError,
     LexiconDeviceCodeRequest,
     LexiconDeviceCodeResponse,
     LexiconLoginRequest,
+    LexiconPlainHttpError,
     LexiconPollRequest,
+    LexiconSignInError,
     LexiconTokenRequest,
 )
+from chaoscypher_core.testing.checked_answers import CHECKED_TRANSPORT, answering
 from chaoscypher_cortex.features.lexicon.api import (
+    _handle_lexicon_error,
     get_auth_status,
+    get_lexicon_service,
     get_package_info,
     login,
     logout,
     poll_device_token,
     request_device_code,
+    router,
     search_packages,
     set_token,
     upload_package,
 )
+from chaoscypher_cortex.shared.auth.dependencies import get_current_username
 
 
 # ---------------------------------------------------------------------------
@@ -513,72 +527,139 @@ class TestGetPackageInfo:
 
 
 # ---------------------------------------------------------------------------
-# TestLexiconUrlSsrfGuard
+# The hub a request goes to
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-class TestLexiconUrlSsrfGuard:
-    """device/poll/login reject SSRF-unsafe ``lexicon_url`` overrides.
+def test_a_sign_in_is_still_there_in_the_next_request() -> None:
+    """Over HTTP, with the real service: it used to end with the request that made it."""
+    app = FastAPI()
+    app.include_router(router, prefix="/lexicon")
+    app.dependency_overrides[get_current_username] = lambda: "test-user"
+    client = TestClient(app)
 
-    These endpoints build a ``LexiconClient`` against ``request.lexicon_url``
-    and make outbound HTTP calls, so an attacker-supplied URL (cloud-metadata
-    IP, loopback service, non-HTTP scheme) is an SSRF vector. The
-    operator-configured default is trusted and must reach the service
-    untouched (no DNS lookup).
-    """
+    signed_in = client.post("/lexicon/auth/token", json={"token": "made-up", "username": "jane"})
+    status = client.get("/lexicon/auth/status")
+    assert status.json()["authenticated"] is True
+    assert status.json()["username"] == "jane"
+    assert "made-up" not in signed_in.text + status.text
 
-    @pytest.mark.asyncio
-    async def test_device_code_rejects_metadata_ip(self) -> None:
-        mock_service = AsyncMock()
-        request = LexiconDeviceCodeRequest(lexicon_url="http://169.254.169.254/latest/meta-data/")
+    client.post("/lexicon/auth/logout")
+    assert client.get("/lexicon/auth/status").json()["token_present"] is False
 
-        with pytest.raises(HTTPException) as exc_info:
-            await request_device_code(_="test-user", request=request, service=mock_service)
 
-        assert exc_info.value.status_code == 400
-        mock_service.request_device_code.assert_not_awaited()
+@pytest.mark.unit
+class TestOnlyTheHubInTheSettings:
+    """A request cannot choose the hub: that would send a sign-in, or this server, elsewhere."""
 
-    @pytest.mark.asyncio
-    async def test_poll_rejects_loopback(self) -> None:
-        mock_service = AsyncMock()
-        request = LexiconPollRequest(device_code="c", lexicon_url="http://127.0.0.1:8000")
+    @pytest.fixture
+    def client(self, data_dir_in_tmp: Path) -> TestClient:
+        (data_dir_in_tmp / "settings.yaml").write_text(
+            "lexicon:\n  url: http://192.168.7.7:3001\n", encoding="utf-8"
+        )
+        app = FastAPI()
+        app.include_router(router, prefix="/lexicon")
+        app.dependency_overrides[get_current_username] = lambda: "test-user"
+        self.service = MagicMock()
+        for name in ("request_device_code", "poll_device_token", "login"):
+            setattr(self.service, name, AsyncMock(side_effect=_make_lexicon_error(404)))
+        self.service.set_token.side_effect = _make_lexicon_error(404)
+        app.dependency_overrides[get_lexicon_service] = lambda: self.service
+        return TestClient(app)
 
-        with pytest.raises(HTTPException) as exc_info:
-            await poll_device_token(_="test-user", request=request, service=mock_service)
+    @pytest.mark.parametrize("endpoint", ["device", "poll", "login", "token"])
+    @pytest.mark.parametrize(
+        ("lexicon_url", "status"),
+        [
+            ("https://lexicon.chaoscypher.com", 400),
+            ("http://169.254.169.254/latest/meta-data/", 400),
+            ("http://127.0.0.1:8000", 400),
+            ("file:///etc/passwd", 400),
+            ("http://192.168.7.7:3002", 400),
+            ("", 400),
+            # 404 is what the service above answers: the request got there.
+            ("http://192.168.7.7:3001/api/v1", 404),
+            (None, 404),
+        ],
+    )
+    def test_another_hub_is_refused(
+        self, client: TestClient, endpoint: str, lexicon_url: str | None, status: int
+    ) -> None:
+        body = {"device_code": "d", "username": "a", "password": "b", "token": "t"}
+        answer = client.post(f"/lexicon/auth/{endpoint}", json={**body, "lexicon_url": lexicon_url})
+        assert answer.status_code == status
+        if status == 400:
+            assert "Settings" in answer.text
+            assert self.service.mock_calls == []
 
-        assert exc_info.value.status_code == 400
-        mock_service.poll_device_token.assert_not_awaited()
 
-    @pytest.mark.asyncio
-    async def test_login_rejects_non_http_scheme(self) -> None:
-        mock_service = AsyncMock()
-        request = LexiconLoginRequest(username="a", password="b", lexicon_url="file:///etc/passwd")
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error", "status", "code"),
+    [
+        (LexiconPlainHttpError(), 400, "LEXICON_PLAIN_HTTP"),
+        (LexiconAnswerError("The hub answered with a redirect."), 503, "LEXICON_UPSTREAM_ERROR"),
+    ],
+)
+def test_our_own_words_reach_the_person(error: LexiconClientError, status: int, code: str) -> None:
+    answer = _handle_lexicon_error(error)
+    assert answer.status_code == status
+    assert answer.detail["code"] == code  # type: ignore[index]
+    assert answer.detail["message"] == error.message  # type: ignore[index]
 
-        with pytest.raises(HTTPException) as exc_info:
-            await login(_="test-user", request=request, service=mock_service)
 
-        assert exc_info.value.status_code == 400
-        mock_service.login.assert_not_awaited()
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_no_name_is_resolved_on_the_event_loop(
+    data_dir_in_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow DNS server would stop every other request meanwhile."""
+    get_settings()
+    app = FastAPI()
+    app.include_router(router, prefix="/lexicon")
+    app.dependency_overrides[get_current_username] = lambda: "test-user"
+    api = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
-    @pytest.mark.asyncio
-    async def test_trusted_default_url_reaches_service(self) -> None:
-        """The configured default is trusted — not re-validated, no DNS lookup."""
-        mock_service = AsyncMock()
-        mock_service.request_device_code.return_value = LexiconDeviceCodeResponse(
-            device_code="d",
-            user_code="u",
-            verification_uri="https://x",
-            expires_in=900,
-            interval=5,
+    file = data_dir_in_tmp / "settings.yaml"
+    calls: list[int] = []
+
+    def resolve(*_: Any, **__: Any) -> list[Any]:
+        calls.append(threading.get_ident())
+        return [(0, 0, 0, "", ("10.0.0.5", 0))]
+
+    def hub(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "token": "t",
+                "access_token": "t",
+                "device_code": "d",
+                "user_code": "u",
+                "verification_uri": "https://x.example",
+            },
         )
 
-        # Default lexicon_url (operator config) — must reach the service.
-        await request_device_code(
-            _="test-user", request=LexiconDeviceCodeRequest(), service=mock_service
-        )
-
-        mock_service.request_device_code.assert_awaited_once()
+    monkeypatch.setattr("chaoscypher_core.utils.url_safety.socket.getaddrinfo", resolve)
+    monkeypatch.setattr(CHECKED_TRANSPORT, answering(hub))
+    body = {"device_code": "d", "username": "a", "password": "b", "token": "t"}
+    asked = [
+        ("GET", "/auth/status"),
+        ("GET", "/search"),
+        ("POST", "/auth/device"),
+        ("POST", "/auth/poll"),
+        ("POST", "/auth/login"),
+        ("POST", "/auth/token"),
+        ("POST", "/auth/logout"),
+    ]
+    for number, (method, where) in enumerate(asked):
+        # A new address each time: nothing is remembered from the call before.
+        file.write_text(f"lexicon:\n  url: http://hub{number}.example\n", encoding="utf-8")
+        calls.clear()
+        answer = await api.request(method, f"/lexicon{where}", json=body)
+        assert answer.status_code == 200, (where, answer.text)
+        assert calls, where
+        assert threading.get_ident() not in calls, where
 
 
 # ---------------------------------------------------------------------------
@@ -645,10 +726,10 @@ class TestUploadPackage:
         assert upload_request.message is None
 
     @pytest.mark.asyncio
-    async def test_converts_401_to_http_401(self) -> None:
-        """Handler converts LexiconClientError(401) to HTTPException(401) on upload."""
+    async def test_a_needed_sign_in_is_a_409_that_says_so(self) -> None:
+        """Not 401: the page would take that for the end of its own session."""
         mock_service = AsyncMock()
-        mock_service.upload.side_effect = _make_lexicon_error(401, "Not authenticated")
+        mock_service.upload.side_effect = LexiconSignInError(had_token=True)
 
         mock_file = AsyncMock()
         mock_file.read.return_value = b"data"
@@ -664,7 +745,9 @@ class TestUploadPackage:
                 message=None,
             )
 
-        assert exc_info.value.status_code == 401
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail["code"] == "LEXICON_SIGN_IN_NEEDED"
+        assert "Sign in again" in exc_info.value.detail["message"]
 
     @pytest.mark.asyncio
     async def test_converts_unknown_error_to_503(self) -> None:

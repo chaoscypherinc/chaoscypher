@@ -52,7 +52,11 @@ import logging as _stdlib_logging
 _stdlib_logging._chaoscypher_logging_configured = True  # type: ignore[attr-defined]  # noqa: SLF001 - intentional test-time pre-empt of configure_logging() guard
 
 
-from chaoscypher_core.testing.cache_fixtures import data_dir_in_tmp, llm_cache_in_tmp
+from chaoscypher_core.testing.cache_fixtures import (
+    collect_in_tmp_data_dir,
+    data_dir_in_tmp,
+    llm_cache_in_tmp,
+)
 from chaoscypher_core.testing.engine_fixtures import sqlite_engines_released
 from chaoscypher_core.testing.network_fixtures import (
     OLLAMA_PORT,
@@ -76,6 +80,7 @@ __all__ = [
     "OLLAMA_PORT",
     "TestLoadedEmbeddingModelError",
     "TestReachedOllamaError",
+    "collect_in_tmp_data_dir",
     "data_dir_in_tmp",
     "llm_cache_in_tmp",
     "logging_left_as_found",

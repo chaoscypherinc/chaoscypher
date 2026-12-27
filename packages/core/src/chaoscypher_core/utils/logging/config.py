@@ -161,8 +161,10 @@ def configure_logging(
 
     # Other noisy libraries
     logging.getLogger("fastapi").setLevel(logging.INFO)
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    # httpx2/httpcore2 are the same client under huggingface-hub 2.x's name: at INFO
+    # it logs the URL of every model file request.
+    for name in ("httpx", "httpcore", "httpx2", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     logging.getLogger("filelock").setLevel(logging.WARNING)
 
     # Get root logger and log startup message

@@ -139,18 +139,26 @@ The pipeline distributes work across two queues based on whether the stage requi
 flowchart LR
     subgraph "Operations Queue (8 concurrent)"
         A["index_document\n(load + chunk)"]
-        B["import_analysis\n(preparation only)"]
+        W["vision_finalize\n(add the page descriptions)"]
+        B["import_analysis\n(detect packs, prepare)"]
+        G["awaiting_confirmation\n(no task runs)"]
         C["import_commit"]
     end
 
     subgraph "LLM Queue (1 concurrent*)"
+        V["vision_page\n(one per page)"]
         F["embed_chunks\n(chunk embeddings)"]
         D["extract_chunk\n(per-chunk LLM call)"]
         E["finalize_extraction\n(dedup + embeddings)"]
     end
 
     A -->|"queue embeddings"| F
+    A -->|"pages to read with vision"| V
+    V -->|"last page triggers"| W
+    W -->|"index_document resumes"| A
     F -->|"auto_analyze=true"| B
+    B -->|"needs confirmation"| G
+    G -->|"confirmed"| B
     B -->|"enqueue N chunks"| D
     D -->|"last chunk triggers"| E
     E -->|"auto_commit"| C
@@ -168,6 +176,7 @@ Handlers are registered at worker startup in the Neuron package:
 
 - **Operations handlers** (`chaoscypher_neuron.setup.ops_handlers`): `index_document`, `import_analysis`, `import_commit`
 - **LLM handlers**: `embed_chunks` (registered with the import handlers, routed to the LLM queue by `OPERATION_QUEUE_ROUTING` because it consumes embedding capacity), `extract_chunk`, `finalize_extraction` (`chaoscypher_neuron.setup.llm_handlers`, via `ChunkExtractionOperationsService`)
+- **Vision handlers** (`chaoscypher_neuron.setup.llm_handlers`, via `VisionOperationsService`): `vision_page` on the LLM queue, `vision_finalize` on the Operations queue
 
 ## Extraction Gating
 

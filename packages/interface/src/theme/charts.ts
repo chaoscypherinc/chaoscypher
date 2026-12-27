@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * Chart color palettes for Recharts and Chart.js visualizations.
+ * Chart color palettes.
  *
  * Centralizes the color arrays used across OverviewTab, ExtractionTab,
  * and other charting components. Neon-flavored for the Chaos Cypher theme.
@@ -24,13 +24,3 @@ export const CategoricalPalette = [
 
 /** Default grey for unrecognized chart categories. */
 export const ChartDefaultGrey = '#999';
-
-/** Tooltip styling constants shared across chart components. */
-export const ChartTooltip = {
-  background: 'rgba(0, 0, 0, 0.9)',
-  text: '#ffffff',
-  border: 'rgba(255, 255, 255, 0.2)',
-  tick: '#999',
-  /** Hover cursor highlight behind the active bar/point — subtle on dark. */
-  cursor: 'rgba(255, 255, 255, 0.06)',
-} as const;

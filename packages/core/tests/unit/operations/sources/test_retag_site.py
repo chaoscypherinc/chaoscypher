@@ -128,6 +128,49 @@ def test_retag_site_is_refused_while_a_run_is_live(adapter: SqliteAdapter) -> No
     assert all(source_tag_names(adapter, p) == ["alpha"] for p in pages)
 
 
+def test_of_two_refreshes_started_at_once_one_takes_the_site(
+    adapter: SqliteAdapter, tmp_path: Path
+) -> None:
+    """Two adapters on one file (two processes): the second starts at the first's live-run check.
+
+    Both used to read "no live run" and both queued a run over the same pages.
+    """
+    _site_with_pages(adapter)
+    other = SqliteAdapter(str(tmp_path / "app.db"), database_name=DB)
+    other.connect()
+    refused: list[ConflictError | None] = []
+
+    def refresh() -> None:
+        try:
+            begin_site_refresh(other, SITE, DB, exclude=[f"{ROOT}/intro"])
+        except ConflictError as exc:
+            refused.append(exc)
+        else:
+            refused.append(None)
+
+    racer = threading.Thread(target=refresh)
+    real = adapter.get_site
+
+    def at_the_live_run_check(*args: Any, **kwargs: Any) -> Any:
+        site = real(*args, **kwargs)
+        if racer.ident is None:
+            racer.start()
+            racer.join(timeout=0.5)
+        return site
+
+    adapter.get_site = at_the_live_run_check  # type: ignore[method-assign]
+    try:
+        begin_site_refresh(adapter, SITE, DB)
+        racer.join(timeout=30)
+    finally:
+        other.disconnect()
+
+    assert len(refused) == 1 and refused[0] is not None
+    assert refused[0].details == {"site_id": SITE, "status": SiteStatus.QUEUED}
+    site = adapter.get_site(SITE, DB)
+    assert site is not None and site["excluded_pages"] == []
+
+
 def test_a_refresh_started_during_a_retag_waits_for_it_and_sees_its_tags(
     adapter: SqliteAdapter, tmp_path: Path
 ) -> None:

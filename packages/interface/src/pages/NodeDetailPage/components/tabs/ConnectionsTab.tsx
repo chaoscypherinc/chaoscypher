@@ -28,12 +28,15 @@ import {
   ghostInfoAlertSx,
   ghostInputSx,
 } from '../../../../theme/ghostStyles';
+import { LoadFailed } from '../../../../components/LoadFailed';
 import { LoadingState } from '../../../../components/LoadingState';
 import { ChaosCypherPalette } from '../../../../theme/palette';
 
 interface ConnectionsTabProps {
   connections: ConnectedNode[];
   loading: boolean;
+  error: unknown;
+  onRetry: () => void;
   sortBy: string;
   hasMore: boolean;
   onSortByChange: (sortBy: string) => void;
@@ -47,6 +50,8 @@ interface ConnectionsTabProps {
 export default function ConnectionsTab({
   connections,
   loading,
+  error,
+  onRetry,
   sortBy,
   hasMore,
   onSortByChange,
@@ -79,9 +84,10 @@ export default function ConnectionsTab({
         </FormControl>
       </Box>
 
+      {error != null && <LoadFailed what="connections" error={error} onRetry={onRetry} />}
       {loading && connections.length === 0 ? (
         <LoadingState message="Loading connections..." minHeight="200px" />
-      ) : connections.length === 0 ? (
+      ) : connections.length === 0 ? error != null ? null : (
         <Alert severity="info" sx={{ ...ghostInfoAlertSx }}>
           No connections found. This entity has no relationships with other entities.
         </Alert>

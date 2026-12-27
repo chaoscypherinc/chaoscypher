@@ -7,16 +7,16 @@ import json
 import sys
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
 from chaoscypher_core.exceptions import NotFoundError
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()
@@ -56,9 +56,7 @@ def get(template_id: str, output_format: str, database: str) -> None:
 
         elif output_format == "yaml":
             try:
-                import yaml
-
-                console.print(yaml.dump(template_dict, default_flow_style=False))
+                print_yaml(template_dict)
             except ImportError:
                 console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
                 print_json(json.dumps(template_dict, indent=2, default=str))
@@ -75,8 +73,8 @@ def get(template_id: str, output_format: str, database: str) -> None:
 
             console.print(
                 Panel(
-                    f"[bold]{name}[/bold] {type_badge}\n"
-                    f"[dim]ID: {template_dict.get('id', template_id)}[/dim]",
+                    f"[bold]{escape(name)}[/bold] {type_badge}\n"
+                    f"[dim]ID: {escape(template_dict.get('id', template_id))}[/dim]",
                     title="Template",
                     border_style="cyan",
                 )
@@ -88,7 +86,7 @@ def get(template_id: str, output_format: str, database: str) -> None:
             info_table.add_column("Value", style="white")
 
             if template_dict.get("description"):
-                info_table.add_row("Description", template_dict.get("description"))
+                info_table.add_row("Description", escape(template_dict["description"]))
 
             info_table.add_row("Type", template_type)
             info_table.add_row("Created", str(template_dict.get("created_at", "")))
@@ -112,10 +110,10 @@ def get(template_id: str, output_format: str, database: str) -> None:
                 for prop in properties:
                     required = "[green]yes[/green]" if prop.get("required") else "[dim]no[/dim]"
                     prop_table.add_row(
-                        prop.get("name", ""),
+                        escape(prop.get("name", "")),
                         prop.get("property_type", "STRING"),
                         required,
-                        prop.get("display_name", ""),
+                        escape(prop.get("display_name") or ""),
                     )
 
                 console.print(prop_table)
@@ -127,10 +125,10 @@ def get(template_id: str, output_format: str, database: str) -> None:
             if constraints:
                 console.print("\n[cyan]Constraints:[/cyan]")
                 for constraint in constraints:
-                    console.print(f"  • {constraint}")
+                    console.print(f"  • {escape(str(constraint))}")
 
     except NotFoundError:
-        console.print(f"[red]Template not found:[/red] {template_id}")
+        console.print(f"[red]Template not found:[/red] {escape(template_id)}")
         sys.exit(1)
     except Exception as e:
         print_caught_error(e, console=console)

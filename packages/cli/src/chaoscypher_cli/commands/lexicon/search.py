@@ -17,6 +17,7 @@ import sys
 from typing import Any
 
 import click
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.commands.lexicon.login import get_auth_config, get_lexicon_url
@@ -80,7 +81,7 @@ def search(query: str, limit: int, tag: tuple[str, ...], author: str | None, sor
         chaoscypher lexicon search "nlp" --author john --sort downloads
     """
     console = get_console()
-    console.print(f"[cyan]Searching Lexicon Hub:[/cyan] {query}\n")
+    console.print(f"[cyan]Searching Lexicon Hub:[/cyan] {escape(query)}\n")
 
     # Get auth and hub URL
     auth = get_auth_config()
@@ -128,10 +129,10 @@ def search(query: str, limit: int, tag: tuple[str, ...], author: str | None, sor
                 desc = desc[:47] + "..."
 
             table.add_row(
-                pkg.name,
-                pkg.version,
-                pkg.owner_username,
-                desc,
+                escape(pkg.name),
+                escape(pkg.version),
+                escape(pkg.owner_username),
+                escape(desc),
                 format_downloads(pkg.download_count),
             )
 
@@ -140,7 +141,9 @@ def search(query: str, limit: int, tag: tuple[str, ...], author: str | None, sor
         # Show install hint
         if results:
             first_pkg = results[0]
-            console.print(f"\n[dim]Install with:[/dim] chaoscypher pull {first_pkg.full_name}")
+            console.print(
+                f"\n[dim]Install with:[/dim] chaoscypher pull {escape(first_pkg.full_name)}"
+            )
 
     except LexiconClientError as e:
         print_error(f"Search failed: {e}")

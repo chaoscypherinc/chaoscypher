@@ -28,7 +28,11 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from chaoscypher_core.settings import EngineSettings
 
 
 # ASCII record separator — keeps the four content blocks from colliding
@@ -166,12 +170,13 @@ def stack_content_hash(hashes: Mapping[str, str], packs: Iterable[str]) -> str |
 def resolve_domain_fingerprint(
     effective_domain: str | None,
     database_name: str,
+    settings: EngineSettings,
 ) -> tuple[str | None, str | None]:
     """Resolve ``(version, content_hash)`` for a domain by name or for the packs' label.
 
-    Uses ``get_domain_registry(database_name=...)`` (no settings) so the
-    write-time hash matches the read-time hash computed by the cortex/CLI
-    surfaces. Returns ``(None, None)`` for an empty name, an unknown domain,
+    ``settings`` name the folder of the user's own packs. The hash is of the
+    pack's content, so it matches the one Cortex and the CLI compute when they
+    read. Returns ``(None, None)`` for an empty name, an unknown domain,
     or any registry failure — provenance is best-effort and must never block
     finalize.
     """
@@ -182,7 +187,7 @@ def resolve_domain_fingerprint(
             get_domain_registry,
         )
 
-        registry = get_domain_registry(database_name=database_name)
+        registry = get_domain_registry(settings, database_name=database_name)
         fp = registry.get_domain_fingerprint(effective_domain)
     except Exception:  # pragma: no cover - defensive; provenance is best-effort
         import structlog

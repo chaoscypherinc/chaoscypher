@@ -28,6 +28,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_origin
 
+from chaoscypher_core.utils.file_hash import file_sha256
+
 
 if TYPE_CHECKING:
     from chaoscypher_core.settings import GraphRAGSettings
@@ -334,7 +336,7 @@ def queries_file_sha256(path: str | Path | None) -> str | None:
     file = Path(path).expanduser()
     if not file.is_file():
         return None
-    return hashlib.sha256(file.read_bytes()).hexdigest()
+    return file_sha256(file)
 
 
 def loop_guard_thresholds(settings: Any) -> dict[str, int]:

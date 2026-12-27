@@ -63,7 +63,7 @@ async def test_get_returns_204_when_no_snapshot() -> None:
     svc.get_staleness_info.return_value = None
 
     with patch(
-        "chaoscypher_cortex.features.graph_snapshot.api.queue_client.enqueue_task",
+        "chaoscypher_cortex.features.graph_snapshot.api.queue_client.enqueue_once",
         new_callable=AsyncMock,
         return_value="task-init",
     ):

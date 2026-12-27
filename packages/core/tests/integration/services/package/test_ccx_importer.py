@@ -420,3 +420,100 @@ async def test_ccx_property_less_parallel_edges_keep_their_templates(
     }
     assert len(edges) == 2
     assert template_names == {"Mentorship", "Colleague"}
+
+
+@pytest.mark.asyncio
+async def test_ccx_id_shaped_properties_survive_the_round_trip(
+    integration_adapter: SqliteAdapter,
+) -> None:
+    """A property valued like an object reference comes back, with a warning (issue 33).
+
+    Alice carries a property ``{"@id": ...}`` naming no node and a list mixing
+    a literal with such a reference, beside a real simple edge to Bob. The
+    edge is still an edge; the two properties come back as they were, and the
+    import names each kept reference instead of dropping it as a dangling edge.
+    """
+    assert integration_adapter.session is not None
+    session = integration_adapter.session
+    session.add(
+        GraphTemplate(id="tpl_p", database_name="default", name="Person", template_type="node")
+    )
+    session.add(
+        GraphTemplate(id="tpl_knows", database_name="default", name="knows", template_type="edge")
+    )
+    session.flush()
+    ref_value = {"@id": "urn:example:thing"}
+    mixed_value = ["first", {"@id": "urn:example:other"}, 3]
+    noted_value = {"@id": "urn:ccx:chaoscypher:node/n_bob", "note": "met in Paris"}
+    session.add(
+        GraphNode(
+            id="n_alice",
+            database_name="default",
+            graph_name="knowledge",
+            template_id="tpl_p",
+            label="Alice",
+            properties={"seeAlso": ref_value, "mixed": mixed_value, "met": noted_value, "age": 30},
+        )
+    )
+    session.add(
+        GraphNode(
+            id="n_bob",
+            database_name="default",
+            graph_name="knowledge",
+            template_id="tpl_p",
+            label="Bob",
+        )
+    )
+    session.flush()
+    session.add(
+        GraphEdge(
+            id="e_knows",
+            database_name="default",
+            graph_name="knowledge",
+            template_id="tpl_knows",
+            source_node_id="n_alice",
+            target_node_id="n_bob",
+            label="knows",
+        )
+    )
+    session.commit()
+
+    exporter = CcxExporter(
+        graph_repository=GraphRepository(session, "default"),
+        sources_repository=integration_adapter,
+        settings=build_engine_settings(get_settings()),
+        workflow_db=None,
+    )
+    data = exporter.export(include_embeddings=False)
+
+    target_db = "imported_id_props"
+    stats = await _import(integration_adapter, data, target_db)
+    assert not stats.errors, stats.errors
+
+    target_repo = GraphRepository(session, target_db)
+    alice_iri = "urn:ccx:chaoscypher:node/n_alice"
+    alice = target_repo.get_node_by_ccx_iri(alice_iri, target_db)
+    assert alice is not None
+    assert alice["properties"]["seeAlso"] == ref_value
+    assert alice["properties"]["mixed"] == mixed_value
+    assert alice["properties"]["met"] == noted_value
+    assert alice["properties"]["age"] == 30
+
+    edges = target_repo.list_edges(include_disabled_sources=True)
+    assert [edge.label for edge in edges] == ["knows"]
+
+    kept = [w for w in stats.warnings if "kept as a property value" in w]
+    assert len(kept) == 3, stats.warnings
+    (noted,) = [w for w in kept if '"met"' in w]
+    assert "with other keys beside it" in noted
+    assert any(alice_iri in w and '"seeAlso"' in w and "urn:example:thing" in w for w in kept)
+    assert any(alice_iri in w and '"mixed"' in w and "urn:example:other" in w for w in kept)
+    assert not any("dangling" in w for w in stats.warnings), stats.warnings
+
+    # A second import of the same bytes changes nothing.
+    before = _counts(integration_adapter, target_db)
+    await _import(integration_adapter, data, target_db)
+    assert _counts(integration_adapter, target_db) == before
+    again = target_repo.get_node_by_ccx_iri(alice_iri, target_db)
+    assert again is not None
+    assert again["properties"]["mixed"] == mixed_value

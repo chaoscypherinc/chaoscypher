@@ -14,7 +14,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { triggersApi, type Trigger, type TriggerUpdate } from './triggers';
 
-const TRIGGERS_QUERY_KEY = ['triggers'] as const;
+/** Covers the list, the switched-off ones and the statistics. */
+export const TRIGGERS_QUERY_KEY = ['triggers'] as const;
 
 function triggerStatsQueryKey(triggerId: string) {
   return ['triggers', triggerId, 'stats'] as const;
@@ -24,6 +25,29 @@ export function useTriggers() {
   return useQuery({
     queryKey: TRIGGERS_QUERY_KEY,
     queryFn: () => triggersApi.list(),
+  });
+}
+
+/** The triggers an update switched off and nobody has looked at yet. */
+export function useSwitchedOffTriggers() {
+  return useQuery({
+    queryKey: [...TRIGGERS_QUERY_KEY, 'switched-off'],
+    queryFn: () => triggersApi.listSwitchedOff(),
+  });
+}
+
+/** Take the "switched off by an update" mark off triggers; they stay off. */
+export function useDismissSwitchedOff() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (triggerIds: string[]) => {
+      for (const id of triggerIds) {
+        await triggersApi.update(id, { switched_off_by_update: false });
+      }
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: TRIGGERS_QUERY_KEY });
+    },
   });
 }
 

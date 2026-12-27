@@ -42,6 +42,7 @@ from chaoscypher_cortex.features.pause.service import PauseService
 from chaoscypher_cortex.shared.api.responses import (
     AUTH_ERROR_RESPONSES,
     COMMON_ERROR_RESPONSES,
+    CONFLICT_RESPONSE,
     NOT_FOUND_RESPONSE,
 )
 from chaoscypher_cortex.shared.auth.dependencies import CurrentUsername
@@ -80,7 +81,9 @@ def get_pause_service() -> PauseService:
             settings.source_recovery.mcp_extracting_stale_after_hours
         ),
     )
-    return PauseService(repository=repository, source_recovery=source_recovery, adapter=adapter)
+    return PauseService(
+        repository=repository, source_recovery=source_recovery, adapter=adapter, settings=settings
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +147,7 @@ async def bulk_resume_endpoint(
         **COMMON_ERROR_RESPONSES,
         **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
+        **CONFLICT_RESPONSE,
     },
 )
 async def pause_source_endpoint(
@@ -152,7 +156,10 @@ async def pause_source_endpoint(
     request: PauseSourceRequest,
     service: Annotated[PauseService, Depends(get_pause_service)],
 ) -> SourcePauseActionResponse:
-    """Pause a single source."""
+    """Pause a single source.
+
+    Answers 409 for a source an MCP client is extracting.
+    """
     await service.pause_source(
         source_id=source_id,
         database_name=get_settings().current_database,

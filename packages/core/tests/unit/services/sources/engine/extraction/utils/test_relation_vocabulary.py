@@ -481,8 +481,6 @@ def test_a_phrase_matches_as_consecutive_whole_words() -> None:
 
 def test_function_words_are_never_evidence() -> None:
     """A vocabulary entry made only of function words is dropped on read and refused on load."""
-    from pydantic import ValidationError as PydanticValidationError
-
     from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
         RelationVocabularyEntry,
     )
@@ -657,11 +655,6 @@ def test_the_vocabulary_reads_text_through_the_shared_fold(text: str) -> None:
 # -- single-valued relations (spec 2026-10-20 decision 6): a flag an entry may declare ---------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=(PydanticValidationError, AttributeError),
-    reason="the schema field waits for the campaign: adding it moves the extraction recipe",
-)
 def test_an_entry_may_declare_single_valued() -> None:
     from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
         RelationVocabularyEntry,
@@ -673,6 +666,12 @@ def test_an_entry_may_declare_single_valued() -> None:
         labels=["patron_of", "sponsor_of"], words=["patron"], single_valued=True
     )
     assert flagged.single_valued is True
+    # unset, it is left out of the dump the domain fingerprint hashes: no recipe moves
+    assert entry.model_dump(mode="json") == {
+        "labels": ["patron_of", "sponsor_of"],
+        "words": ["patron"],
+    }
+    assert flagged.model_dump(mode="json")["single_valued"] is True
 
 
 def test_a_vocabulary_lists_the_labels_of_its_single_valued_relations() -> None:

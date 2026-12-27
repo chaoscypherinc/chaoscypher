@@ -3,7 +3,7 @@
 
 """Contract tests for Core-exception raises in source loader modules.
 
-Covers the 9 sites replaced in Task 9 of the core-exception-hygiene sweep:
+Covers the 8 sites replaced in Task 9 of the core-exception-hygiene sweep:
   - facade.py:64 — empty load result raises ValidationError(field="content")
   - audio_loader.py:125 — ffmpeg timeout raises ExternalServiceError (with cause)
   - audio_loader.py:128 — ffmpeg non-zero exit raises ExternalServiceError
@@ -12,7 +12,6 @@ Covers the 9 sites replaced in Task 9 of the core-exception-hygiene sweep:
   - archive_loader.py:137 — no handler claimed raises OperationError
   - registry.py:102 — missing settings raises ValidationError
   - registry.py:420 — unsupported extension raises ValidationError(field="extension")
-  - archive/handlers/openapi_handler.py:241 — missing PyYAML raises OperationError
 
 Each test asserts:
   - The correct ChaosCypherException subclass is raised (not bare stdlib).
@@ -245,48 +244,6 @@ class TestLoaderRegistryExceptions:
         assert err.code == "VALIDATION_ERROR"
         assert ".xyzzy_unsupported" in err.message
         assert err.details.get("field") == "extension"
-
-
-# ---------------------------------------------------------------------------
-# OpenAPIHandler._parse_spec — missing PyYAML
-# ---------------------------------------------------------------------------
-
-
-class TestOpenAPIHandlerExceptions:
-    """openapi_handler.py:241 — missing PyYAML raises OperationError."""
-
-    def test_missing_pyyaml_raises_operation_error(self, tmp_path: Path) -> None:
-        """ImportError for yaml on a YAML spec → OperationError."""
-        from chaoscypher_core.services.sources.loaders.archive.handlers.openapi_handler import (
-            OpenAPIHandler,
-        )
-
-        handler = OpenAPIHandler(settings=None)
-
-        # Write a minimal YAML spec file
-        spec_file = tmp_path / "openapi.yaml"
-        spec_file.write_text("openapi: '3.0.0'\ninfo:\n  title: Test\n  version: '1.0'\n")
-
-        # Make yaml import fail inside _parse_spec
-        import builtins
-
-        original_import = builtins.__import__
-
-        def _block_yaml(name: str, *args: Any, **kwargs: Any) -> Any:
-            if name == "yaml":
-                raise ImportError("No module named 'yaml'")
-            return original_import(name, *args, **kwargs)
-
-        with (
-            patch("builtins.__import__", side_effect=_block_yaml),
-            pytest.raises(OperationError) as exc_info,
-        ):
-            handler._parse_spec(spec_file)
-
-        err = exc_info.value
-        assert err.code == "OPERATION_ERROR"
-        assert err.operation == "archive_load"
-        assert "PyYAML" in err.message
 
 
 # ---------------------------------------------------------------------------

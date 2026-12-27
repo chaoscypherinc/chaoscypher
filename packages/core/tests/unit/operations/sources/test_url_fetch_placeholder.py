@@ -102,7 +102,7 @@ async def test_fetch_short_content_marks_placeholder_error(
     storage.fail_url_fetch.assert_called_once()
     _placeholder_id, error_msg, db_name = storage.fail_url_fetch.call_args[0]
     assert db_name == "default"
-    assert "too short" in error_msg.lower() or "empty" in error_msg.lower()
+    assert error_msg == "The page has too little text to import."
 
 
 @pytest.mark.asyncio

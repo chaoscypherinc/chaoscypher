@@ -35,3 +35,20 @@ driver = _load_driver()
 )
 def test_parse_version_takes_the_version_token(banner: str, expected: str) -> None:
     assert driver._parse_version(banner) == expected
+
+
+def _progress(submitted: int, stage: str) -> dict[str, object]:
+    return {
+        "success": True,
+        "submitted": submitted,
+        "pending": [{"task_id": "T1", "stage": stage}],
+    }
+
+
+def test_a_probes_first_stage_is_progress() -> None:
+    """It makes no record, so ``submitted`` stands still; the driver counted it as a stall."""
+    before = _progress(0, "entities")
+    assert driver._progressed(before, _progress(0, "relationships"))
+    assert driver._progressed(before, _progress(1, "entities"))
+    assert not driver._progressed(before, _progress(0, "entities"))
+    assert not driver._progressed(before, {"success": False, "error": "unknown run"})

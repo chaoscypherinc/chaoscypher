@@ -8,7 +8,7 @@ Covers all subcommands via Click's CliRunner with patched get_context:
   target, exception path.
 - list: table (with edges, empty, with source filter, pagination), JSON,
   YAML (present + missing), exception path.
-- get: table (full fields + properties + metadata), JSON, YAML, not-found
+- get: table (full fields + properties), JSON, YAML, not-found
   exit 1, exception path.
 - update: label, set property, unset property, invalid property format,
   no-updates-specified, not-found exit 1, exception path.
@@ -23,6 +23,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from chaoscypher_cli.commands.link import link
@@ -31,6 +32,7 @@ from chaoscypher_cli.commands.link.delete import delete
 from chaoscypher_cli.commands.link.get import get
 from chaoscypher_cli.commands.link.list import list_links
 from chaoscypher_cli.commands.link.update import update
+from chaoscypher_core.exceptions import NotFoundError
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +86,13 @@ def _make_ctx(
 
     # node_service mocks
     ctx.node_service.get_node.return_value = {"id": "node_src001"}
+
+    # template_service: every ID exists (test_graph_template_names.py has the names)
+    ctx.template_service.get_template.return_value = {
+        "id": LINK_TYPE,
+        "name": "Works For",
+        "template_type": "edge",
+    }
 
     # edge_service mocks
     ctx.edge_service.get_edge.return_value = edge
@@ -203,7 +212,7 @@ class TestLinkCreate:
     def test_create_source_not_found(self) -> None:
         runner = CliRunner()
         ctx = _make_ctx()
-        ctx.node_service.get_node.return_value = None
+        ctx.node_service.get_node.side_effect = NotFoundError("Node", SOURCE_ID)
 
         with patch(_CREATE, return_value=ctx):
             result = runner.invoke(
@@ -212,14 +221,17 @@ class TestLinkCreate:
             )
 
         assert result.exit_code == 1
-        assert "Source node not found" in result.output
+        assert f"Node not found: {SOURCE_ID}" in result.output
         ctx.edge_service.create_edge.assert_not_called()
 
     def test_create_target_not_found(self) -> None:
         runner = CliRunner()
         ctx = _make_ctx()
         # Source found, target not
-        ctx.node_service.get_node.side_effect = [{"id": SOURCE_ID}, None]
+        ctx.node_service.get_node.side_effect = [
+            {"id": SOURCE_ID},
+            NotFoundError("Node", TARGET_ID),
+        ]
 
         with patch(_CREATE, return_value=ctx):
             result = runner.invoke(
@@ -228,7 +240,7 @@ class TestLinkCreate:
             )
 
         assert result.exit_code == 1
-        assert "Target node not found" in result.output
+        assert f"Node not found: {TARGET_ID}" in result.output
         ctx.edge_service.create_edge.assert_not_called()
 
     def test_create_exception_exits_1(self) -> None:
@@ -272,6 +284,7 @@ class TestLinkList:
         assert "Links" in result.output
         ctx.edge_service.list_edges.assert_called_once_with(
             source_node_id=None,
+            target_node_id=None,
             page=1,
             page_size=50,
         )
@@ -304,6 +317,7 @@ class TestLinkList:
         assert f"source={SOURCE_ID}" in result.output
         ctx.edge_service.list_edges.assert_called_once_with(
             source_node_id=SOURCE_ID,
+            target_node_id=None,
             page=1,
             page_size=50,
         )
@@ -357,32 +371,40 @@ class TestLinkList:
         # Exit code 0 regardless of yaml availability
         assert result.exit_code == 0, result.output
 
-    def test_list_yaml_format_missing(self) -> None:
-        """When PyYAML is not installed, should fall back to JSON."""
+    def test_one_markup_like_label_does_not_break_the_listing(self) -> None:
+        """A label holding ``[/x]`` was read as Rich markup and exited 1."""
+        import yaml
+
         runner = CliRunner()
-        edge = _make_edge()
+        edge = _make_edge(label="knows [/x] [bold]b[/bold]")
         ctx = _make_ctx(list_result=_make_list_result([edge]))
 
-        import sys as _sys
+        with (
+            patch(_LIST, return_value=ctx),
+            patch(_LIST_SETTINGS, return_value=_settings_mock()),
+        ):
+            as_yaml = runner.invoke(list_links, ["--format", "yaml", "--limit", "50"])
+            as_table = runner.invoke(list_links, ["--limit", "50"])
 
-        # Simulate yaml not installed by patching the import
-        original_yaml = _sys.modules.get("yaml")
-        _sys.modules["yaml"] = None  # type: ignore[assignment]
-        try:
-            with (
-                patch(_LIST, return_value=ctx),
-                patch(_LIST_SETTINGS, return_value=_settings_mock()),
-            ):
-                result = runner.invoke(list_links, ["--format", "yaml", "--limit", "50"])
-        finally:
-            if original_yaml is None:
-                _sys.modules.pop("yaml", None)
-            else:
-                _sys.modules["yaml"] = original_yaml
+        assert as_yaml.exit_code == 0, as_yaml.output
+        assert yaml.safe_load(as_yaml.output)["data"][0]["label"] == edge["label"]
+        assert as_table.exit_code == 0, as_table.output
+        assert "[/x]" in as_table.output
 
-        assert result.exit_code == 0, result.output
-        # Falls back to JSON or shows warning
-        assert EDGE_ID in result.output or "YAML" in result.output
+    def test_page_and_limit_below_one_are_refused(self) -> None:
+        runner = CliRunner()
+        ctx = _make_ctx()
+
+        with (
+            patch(_LIST, return_value=ctx),
+            patch(_LIST_SETTINGS, return_value=_settings_mock()),
+        ):
+            zero_limit = runner.invoke(list_links, ["--limit", "0"])
+            negative_page = runner.invoke(list_links, ["--page", "-1", "--limit", "50"])
+
+        assert zero_limit.exit_code == 2 and "--limit" in zero_limit.output
+        assert negative_page.exit_code == 2 and "--page" in negative_page.output
+        ctx.edge_service.list_edges.assert_not_called()
 
     def test_list_long_ids_truncated(self) -> None:
         """IDs longer than 15 chars render in the table (truncation exercised)."""
@@ -440,13 +462,9 @@ class TestLinkGet:
         assert TARGET_ID in result.output
         ctx.edge_service.get_edge.assert_called_once_with(EDGE_ID)
 
-    def test_get_table_with_properties_and_metadata(self) -> None:
+    def test_get_table_with_properties(self) -> None:
         runner = CliRunner()
-        edge = _make_edge(
-            properties={"context": "headquarters", "since": "2020"},
-            metadata={"source": "manual"},
-            weight=0.9,
-        )
+        edge = _make_edge(properties={"context": "headquarters", "since": "2020"})
         ctx = _make_ctx(edge=edge)
 
         with patch(_GET, return_value=ctx):
@@ -455,9 +473,6 @@ class TestLinkGet:
         assert result.exit_code == 0, result.output
         assert "context" in result.output
         assert "headquarters" in result.output
-        assert "source" in result.output
-        assert "manual" in result.output
-        assert "0.9" in result.output
 
     def test_get_table_with_updated_at(self) -> None:
         runner = CliRunner()
@@ -492,72 +507,29 @@ class TestLinkGet:
 
         assert result.exit_code == 0, result.output
 
-    def test_get_yaml_fallback_when_missing(self) -> None:
+    def test_get_yaml_keeps_markup_like_text_verbatim(self) -> None:
+        import yaml
+
         runner = CliRunner()
-        edge = _make_edge()
+        edge = _make_edge(label="knows [/x]")
         ctx = _make_ctx(edge=edge)
 
-        import sys as _sys
-
-        original_yaml = _sys.modules.get("yaml")
-        _sys.modules["yaml"] = None  # type: ignore[assignment]
-        try:
-            with patch(_GET, return_value=ctx):
-                result = runner.invoke(get, [EDGE_ID, "--format", "yaml"])
-        finally:
-            if original_yaml is None:
-                _sys.modules.pop("yaml", None)
-            else:
-                _sys.modules["yaml"] = original_yaml
-
-        assert result.exit_code == 0, result.output
-        assert EDGE_ID in result.output or "YAML" in result.output
-
-    def test_get_model_dump_path(self) -> None:
-        """Edge object with model_dump() should be handled correctly."""
-        runner = CliRunner()
-
-        class FakeEdge:
-            def model_dump(self) -> dict[str, Any]:
-                return _make_edge()
-
-        ctx = _make_ctx(edge=None)
-        ctx.edge_service.get_edge.return_value = FakeEdge()
-
         with patch(_GET, return_value=ctx):
-            result = runner.invoke(get, [EDGE_ID])
+            result = runner.invoke(get, [EDGE_ID, "--format", "yaml"])
 
         assert result.exit_code == 0, result.output
-        assert SOURCE_ID in result.output
-
-    def test_get_dict_conversion_path(self) -> None:
-        """Edge object that's not a dict or model should be converted via dict()."""
-        runner = CliRunner()
-
-        class FakeEdgeIterable:
-            def keys(self) -> list[str]:
-                return list(_make_edge().keys())
-
-            def __iter__(self):  # type: ignore[override]
-                return iter(_make_edge().items())
-
-        ctx = _make_ctx(edge=None)
-        ctx.edge_service.get_edge.return_value = dict(_make_edge())
-
-        with patch(_GET, return_value=ctx):
-            result = runner.invoke(get, [EDGE_ID])
-
-        assert result.exit_code == 0, result.output
+        assert yaml.safe_load(result.output)["label"] == "knows [/x]"
 
     def test_get_not_found_exits_1(self) -> None:
         runner = CliRunner()
-        ctx = _make_ctx(edge=None)
+        ctx = _make_ctx()
+        ctx.edge_service.get_edge.side_effect = NotFoundError("Edge", "nonexistent_edge")
 
         with patch(_GET, return_value=ctx):
             result = runner.invoke(get, ["nonexistent_edge"])
 
         assert result.exit_code == 1
-        assert "Link not found" in result.output
+        assert "Edge not found: nonexistent_edge" in result.output
 
     def test_get_exception_exits_1(self) -> None:
         runner = CliRunner()
@@ -658,32 +630,16 @@ class TestLinkUpdate:
         assert "No updates specified" in result.output
         ctx.edge_service.update_edge.assert_not_called()
 
-    def test_update_model_dump_path(self) -> None:
-        """Existing edge with model_dump() should work."""
-        runner = CliRunner()
-
-        class FakeEdge:
-            def model_dump(self) -> dict[str, Any]:
-                return _make_edge()
-
-        ctx = _make_ctx(edge=None)
-        ctx.edge_service.get_edge.return_value = FakeEdge()
-
-        with patch(_UPDATE, return_value=ctx):
-            result = runner.invoke(update, [EDGE_ID, "--label", "New Label"])
-
-        assert result.exit_code == 0, result.output
-        assert "updated successfully" in result.output
-
     def test_update_not_found_exits_1(self) -> None:
         runner = CliRunner()
-        ctx = _make_ctx(edge=None)
+        ctx = _make_ctx()
+        ctx.edge_service.get_edge.side_effect = NotFoundError("Edge", "nonexistent_edge")
 
         with patch(_UPDATE, return_value=ctx):
             result = runner.invoke(update, ["nonexistent_edge", "--label", "X"])
 
         assert result.exit_code == 1
-        assert "Link not found" in result.output
+        assert "Edge not found: nonexistent_edge" in result.output
 
     def test_update_exception_exits_1(self) -> None:
         runner = CliRunner()
@@ -744,13 +700,14 @@ class TestLinkDelete:
 
     def test_delete_by_id_not_found_exits_1(self) -> None:
         runner = CliRunner()
-        ctx = _make_ctx(edge=None)
+        ctx = _make_ctx()
+        ctx.edge_service.get_edge.side_effect = NotFoundError("Edge", "nonexistent_edge")
 
         with patch(_DELETE, return_value=ctx):
             result = runner.invoke(delete, ["nonexistent_edge", "--force"])
 
         assert result.exit_code == 1
-        assert "Link not found" in result.output
+        assert "Edge not found: nonexistent_edge" in result.output
         ctx.edge_service.delete_edge.assert_not_called()
 
     # -- by source + target --------------------------------------------------
@@ -773,6 +730,33 @@ class TestLinkDelete:
 
         assert result.exit_code == 0, result.output
         assert "Deleted 1" in result.output or "deleted" in result.output.lower()
+        ctx.edge_service.delete_edge.assert_called_once_with(EDGE_ID)
+
+    def test_delete_by_source_target_finds_a_link_past_the_first_page(self) -> None:
+        """Only the first page of the source's links was searched; the rest read "No links found"."""
+        runner = CliRunner()
+        other = _make_edge(id="edge_other", target_node_id="node_elsewhere")
+        wanted = _make_edge()
+        ctx = _make_ctx()
+
+        def pages(**kwargs: Any) -> dict[str, Any]:
+            page = kwargs.get("page", 1)
+            return {
+                "data": [other] if page == 1 else [wanted],
+                "pagination": {"total": 2, "total_pages": 2, "page": page, "has_next": page < 2},
+            }
+
+        ctx.edge_service.list_edges.side_effect = pages
+
+        with (
+            patch(_DELETE, return_value=ctx),
+            patch(_DELETE_SETTINGS, return_value=_settings_mock(edge_batch_size=1)),
+        ):
+            result = runner.invoke(
+                delete, ["--source", SOURCE_ID, "--target", TARGET_ID, "--force"]
+            )
+
+        assert result.exit_code == 0, result.output
         ctx.edge_service.delete_edge.assert_called_once_with(EDGE_ID)
 
     def test_delete_by_source_target_confirms_yes(self) -> None:
@@ -946,3 +930,33 @@ class TestLinkGroupInit:
         assert "get" in link.commands
         assert "update" in link.commands
         assert "delete" in link.commands
+
+
+def test_list_filters_by_target() -> None:
+    ctx = _make_ctx()
+    ctx.edge_service.list_edges.return_value = {"data": [], "pagination": {}}
+    with patch("chaoscypher_cli.commands.link.list.get_context", return_value=ctx):
+        result = CliRunner().invoke(list_links, ["--target", TARGET_ID])
+    assert result.exit_code == 0, result.output
+    assert ctx.edge_service.list_edges.call_args.kwargs["target_node_id"] == TARGET_ID
+    assert f"target={TARGET_ID}" in result.output
+
+
+def test_create_stores_properties_both_ways() -> None:
+    ctx = _make_ctx()
+    ctx.edge_service.create_edge.return_value = {"id": EDGE_ID}
+    args = [SOURCE_ID, TARGET_ID, "-t", LINK_TYPE, "-b", "-p", "since=2020", "-j", '{"n": 1}']
+    with patch(_CREATE, return_value=ctx):
+        result = CliRunner().invoke(create, args)
+    assert result.exit_code == 0, result.output
+    made = [call.args[0].properties for call in ctx.edge_service.create_edge.call_args_list]
+    assert made == [{"since": "2020", "n": 1}] * 2
+
+
+@pytest.mark.parametrize("bad", [["-p", "since"], ["-j", "{"], ["-j", "[1]"]])
+def test_create_refuses_bad_properties_before_writing(bad: list[str]) -> None:
+    ctx = _make_ctx()
+    with patch(_CREATE, return_value=ctx):
+        result = CliRunner().invoke(create, [SOURCE_ID, TARGET_ID, "-t", LINK_TYPE, *bad])
+    assert result.exit_code != 0
+    ctx.edge_service.create_edge.assert_not_called()

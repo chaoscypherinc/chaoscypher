@@ -11,8 +11,12 @@ from typing import TYPE_CHECKING
 
 import structlog
 
+from chaoscypher_core.utils.template_words import template_embedding_text
+
 
 if TYPE_CHECKING:
+    from chaoscypher_core.adapters.sqlite.repos import GraphRepository, SearchRepository
+    from chaoscypher_core.models import Template
     from chaoscypher_core.ports.embedding import EmbeddingProviderProtocol
 
 logger = structlog.get_logger(__name__)
@@ -45,8 +49,7 @@ class TemplateEmbeddingService:
             List of floats representing the embedding vector.
 
         """
-        text = f"{name}. {description or ''}"
-        result = await self._embedding_service.embed(text)
+        result = await self._embedding_service.embed(template_embedding_text(name, description))
 
         logger.debug(
             "template_embedding_generated",
@@ -66,4 +69,39 @@ class TemplateEmbeddingService:
         return self._embedding_service.model_name
 
 
-__all__ = ["TemplateEmbeddingService"]
+async def embed_template(
+    template: Template,
+    embeddings: TemplateEmbeddingService,
+    *,
+    graph: GraphRepository,
+    search: SearchRepository,
+) -> bool:
+    """Embed one template and store its vector; whether there is one now.
+
+    The graph row and the search row are written in one transaction on the
+    graph repository's own session, after the model has answered: an engine's
+    storage adapter has another session, and a transaction on that one would
+    leave the search row uncommitted. Sharing the session also makes an index failure
+    propagate: without one ``index_template`` only logs it, and nothing would
+    repair a template with a vector on one side alone. One deleted meanwhile
+    gets no search row.
+    """
+    embedding = await embeddings.generate_embedding(template.name, template.description)
+    if not embedding:
+        return False
+    with graph.write_locked():
+        stored = graph.update_template(
+            template.id,
+            {
+                "embedding": embedding,
+                "embedding_model": embeddings.get_embedding_model(),
+                "embedding_dimensions": len(embedding),
+            },
+        )
+        if stored is None:
+            return False
+        search.index_template(template.id, embedding, session=graph.session)
+    return True
+
+
+__all__ = ["TemplateEmbeddingService", "embed_template"]

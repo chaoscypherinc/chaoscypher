@@ -182,12 +182,16 @@ _FINISH_REASON_MAP: dict[str, str] = {
     # OpenAI / OpenAI-compatible
     "stop": "stop",
     "length": "length",
+    "model_length": "length",  # Mistral: the context window ended it
+    "max_output_tokens": "length",  # the Responses API, and its status below
+    "incomplete": "length",
     "tool_calls": "tool_calls",
     "function_call": "tool_calls",
     "content_filter": "content_filter",
     # Anthropic
     "end_turn": "stop",
     "max_tokens": "length",
+    "model_context_window_exceeded": "length",
     "stop_sequence": "stop",
     "tool_use": "tool_calls",
     # Ollama done_reason values
@@ -462,6 +466,15 @@ class BaseLLMProvider(ABC):
             Response dict with 'content', 'tool_calls', etc. (or async generator if streaming)
 
         """
+
+    @property
+    def can_turn_thinking_off(self) -> bool:
+        """Whether ``enable_thinking=False`` makes this provider's model answer without thinking (or with less).
+
+        False unless a provider says otherwise: OpenAI, Anthropic and Gemini
+        take the flag and ignore it, so the same call is sent either way.
+        """
+        return False
 
     async def check_health(self) -> bool:
         """Check if the LLM provider is responsive.

@@ -3,7 +3,7 @@
 
 """Coverage tests for WorkflowService (management/service.py).
 
-MagicMock storage collaborator exercises the CRUD, steps-CRUD, statistics
+MagicMock storage collaborator exercises the CRUD, steps-CRUD
 and global-stats logic. Export/import are delegated to
 WorkflowPortabilityService and are only asserted to forward arguments.
 """
@@ -13,6 +13,9 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
+
+from chaoscypher_core.exceptions import AuthorizationError
 from chaoscypher_core.services.workflows.management.service import WorkflowService
 
 
@@ -134,6 +137,14 @@ def test_delete_workflow_success() -> None:
     storage.delete_workflow.assert_called_once_with("w1")
 
 
+def test_a_system_workflow_is_not_deleted() -> None:
+    svc, storage = _make_service()
+    storage.get_workflow.return_value = {"id": "w1", "is_system": True}
+    with pytest.raises(AuthorizationError):
+        svc.delete_workflow("w1")
+    storage.delete_workflow.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Workflow steps CRUD
 # ---------------------------------------------------------------------------
@@ -217,79 +228,6 @@ def test_delete_workflow_steps_returns_count() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Statistics
-# ---------------------------------------------------------------------------
-
-
-def test_get_workflow_statistics_delegates() -> None:
-    svc, storage = _make_service()
-    storage.get_workflow_statistics.return_value = {"workflow_id": "w1"}
-    assert svc.get_workflow_statistics("w1") == {"workflow_id": "w1"}
-
-
-def test_update_workflow_statistics_creates_when_missing() -> None:
-    svc, storage = _make_service()
-    storage.get_workflow_statistics.return_value = None
-    storage.create_workflow_statistics.return_value = {
-        "workflow_id": "w1",
-        "total_executions": 0,
-        "successful_executions": 0,
-        "failed_executions": 0,
-        "cancelled_executions": 0,
-        "avg_duration_ms": 0,
-        "min_duration_ms": None,
-        "max_duration_ms": None,
-    }
-    svc.update_workflow_statistics("w1", duration_ms=500, status="success")
-    storage.create_workflow_statistics.assert_called_once()
-    updates = storage.update_workflow_statistics.call_args[0][1]
-    assert updates["total_executions"] == 1
-    assert updates["successful_executions"] == 1
-    assert updates["last_success_at"] is not None
-    assert updates["min_duration_ms"] == 500
-    assert updates["max_duration_ms"] == 500
-    assert updates["avg_duration_ms"] == 500
-
-
-def test_update_workflow_statistics_failed_branch() -> None:
-    svc, storage = _make_service()
-    storage.get_workflow_statistics.return_value = {
-        "total_executions": 2,
-        "successful_executions": 2,
-        "failed_executions": 0,
-        "cancelled_executions": 0,
-        "avg_duration_ms": 100,
-        "min_duration_ms": 50,
-        "max_duration_ms": 150,
-    }
-    svc.update_workflow_statistics("w1", duration_ms=200, status="failed")
-    updates = storage.update_workflow_statistics.call_args[0][1]
-    assert updates["failed_executions"] == 1
-    assert "last_failure_at" in updates
-    # New duration 200 is a new max, min unchanged (not updated since 200 > 50)
-    assert updates["max_duration_ms"] == 200
-    assert "min_duration_ms" not in updates
-    # avg = (100*2 + 200)/3 = 133
-    assert updates["avg_duration_ms"] == 133
-
-
-def test_update_workflow_statistics_cancelled_branch() -> None:
-    svc, storage = _make_service()
-    storage.get_workflow_statistics.return_value = {
-        "total_executions": 1,
-        "cancelled_executions": 0,
-        "avg_duration_ms": 0,
-        "min_duration_ms": None,
-        "max_duration_ms": None,
-    }
-    svc.update_workflow_statistics("w1", duration_ms=10, status="cancelled")
-    updates = storage.update_workflow_statistics.call_args[0][1]
-    assert updates["cancelled_executions"] == 1
-    assert "last_success_at" not in updates
-    assert "last_failure_at" not in updates
-
-
-# ---------------------------------------------------------------------------
 # Export / import (delegated)
 # ---------------------------------------------------------------------------
 
@@ -339,7 +277,6 @@ def test_get_global_stats_aggregates() -> None:
     # One aggregate call scoped to the service's database — never a
     # per-workflow statistics round-trip.
     storage.get_workflow_statistics_totals.assert_called_once_with(database_name="db1")
-    storage.get_workflow_statistics.assert_not_called()
     assert result["total_workflows"] == 2
     assert result["active_workflows"] == 1
     assert result["inactive_workflows"] == 1

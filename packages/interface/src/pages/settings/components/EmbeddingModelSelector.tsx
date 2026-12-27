@@ -240,15 +240,14 @@ function LocalOllamaSelector({
           />
         )}
         renderInput={(params) => {
-          const hasValue = model && model.trim().length > 0;
-          const isModelMissing = isOllama && hasValue && ollamaHook.installedModels.size > 0 && !ollamaHook.installedModels.has(model);
+          const missing = isOllama && ollamaHook.isMissing(model);
           return (
             <TextField
               {...params}
               label="Embedding Model"
               variant="outlined"
-              error={!!isModelMissing}
-              helperText={isModelMissing ? `${model} is not installed` : undefined}
+              error={missing}
+              helperText={missing ? `${model} is not installed` : isOllama && ollamaHook.error}
             />
           );
         }}

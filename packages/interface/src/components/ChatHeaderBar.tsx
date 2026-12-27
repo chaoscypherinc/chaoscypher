@@ -37,6 +37,7 @@ import { useChatSearch } from '../services/api/useChats';
 import ScopeBadge from './chat/ScopeBadge';
 import { ghostButtonSx, ghostCancelBtnSx, ghostDialogPaperSx } from '../theme/ghostStyles';
 import { ChaosCypherPalette } from '../theme/palette';
+import { parseServerTime } from '../utils/formatters';
 
 interface ChatHeaderBarProps {
   chats: ChatMetadata[];
@@ -55,7 +56,7 @@ interface ChatHeaderBarProps {
 /** Format a date string as a relative time label. */
 function formatDate(dateString: string): string {
   try {
-    const date = new Date(dateString);
+    const date = parseServerTime(dateString);
     const now = new Date();
     const diffMs = now.getTime() - date.getTime();
     const diffMins = Math.floor(diffMs / 60000);

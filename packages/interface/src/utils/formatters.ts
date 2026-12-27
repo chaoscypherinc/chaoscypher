@@ -1,6 +1,30 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+/** A date-time with a zone: `Z`, `+02:00` or `-0500` at its end. */
+const HAS_ZONE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+/** A date with a time of day, `T` or a space between them. */
+const DATE_TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:/;
+
+/**
+ * Read a timestamp the server sent.
+ *
+ * The server's times are UTC, and those that come from SQLite carry no zone;
+ * `new Date` reads such a value as browser-local time, off by the person's
+ * distance from UTC. Use this for every server time (an ESLint rule asks for it).
+ * @param timestamp - ISO timestamp string, with or without a zone, or Unix milliseconds
+ * @returns The instant it names (an invalid Date for text that is no date)
+ */
+export function parseServerTime(timestamp: string | number): Date {
+  if (typeof timestamp === 'string' && DATE_TIME.test(timestamp) && !HAS_ZONE.test(timestamp)) {
+    // eslint-disable-next-line no-restricted-syntax -- the zone is added here
+    return new Date(`${timestamp.replace(' ', 'T')}Z`);
+  }
+  // eslint-disable-next-line no-restricted-syntax -- it names its zone, or is an instant already
+  return new Date(timestamp);
+}
+
 /**
  * Formatting utility functions
  * Centralized formatters for file sizes, durations, dates, numbers, etc.
@@ -40,7 +64,7 @@ export function formatFileSize(bytes: number): string {
  */
 export function formatDate(dateString: string): string {
   try {
-    return new Date(dateString).toLocaleString();
+    return parseServerTime(dateString).toLocaleString();
   } catch (_error) {
     return dateString;
   }
@@ -139,7 +163,7 @@ export function formatDurationMs(ms: number | null | undefined, fallback = '-'):
  */
 export function formatRelativeTime(timestamp?: string, fallback = '-'): string {
   if (!timestamp) return fallback;
-  const date = new Date(timestamp);
+  const date = parseServerTime(timestamp);
   const now = new Date();
   const diffMs = now.getTime() - date.getTime();
   const diffMins = Math.floor(diffMs / 60000);
@@ -165,11 +189,11 @@ export function formatTaskDuration(
 ): string {
   const startMs =
     typeof startedAt === 'string'
-      ? new Date(startedAt).getTime()
+      ? parseServerTime(startedAt).getTime()
       : startedAt * 1000;
   const endMs = completedAt
     ? typeof completedAt === 'string'
-      ? new Date(completedAt).getTime()
+      ? parseServerTime(completedAt).getTime()
       : completedAt * 1000
     : Date.now();
   return formatDuration(Math.floor((endMs - startMs) / 1000));
@@ -238,6 +262,7 @@ export function parsePropertyDate(value: string): { date: Date; dateOnly: boolea
     const [, year, month, day] = match;
     return { date: new Date(Number(year), Number(month) - 1, Number(day)), dateOnly: true };
   }
+  // eslint-disable-next-line no-restricted-syntax -- a property value, not a server time
   return { date: new Date(value), dateOnly: false };
 }
 

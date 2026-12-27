@@ -168,6 +168,36 @@ def test_unreferenced_system_template_stays_out(source_adapter: SqliteAdapter) -
 
 
 @pytest.mark.asyncio
+async def test_what_used_a_template_of_no_known_type_still_comes_in(
+    source_adapter: SqliteAdapter, dest_adapter: SqliteAdapter
+) -> None:
+    """The import leaves such a template out; its nodes and edges take the ones made for them."""
+    _seed_extracted_graph(source_adapter)
+    assert source_adapter.session is not None
+    for template_id in ("tpl_component", "tpl_depends"):
+        row = source_adapter.session.get(GraphTemplate, template_id)
+        assert row is not None
+        row.template_type = "banana"
+        row.is_system = False
+        source_adapter.session.add(row)
+    source_adapter.session.commit()
+
+    assert dest_adapter.session is not None
+    dest_repo = GraphRepository(dest_adapter.session, "default")
+    importer = CcxImporter(graph_repository=dest_repo, sources_repository=dest_adapter)
+    stats = await importer.import_from_bytes(
+        _export(source_adapter), ImportOptions(database_name="default")
+    )
+
+    assert (stats.nodes_imported, stats.edges_imported, stats.errors) == (2, 1, [])
+    assert sum("'banana' is not 'node' or 'edge'" in warning for warning in stats.warnings) == 2
+    kinds = {tmpl.id: tmpl.template_type for tmpl in dest_repo.list_templates()}
+    assert {kinds[node.template_id] for node in dest_repo.list_nodes(limit=10)} == {"node"}
+    [edge] = dest_repo.list_edges(limit=10)
+    assert (edge.label, kinds[edge.template_id]) == ("depends_on", "edge")
+
+
+@pytest.mark.asyncio
 async def test_round_trip_keeps_nodes_typed(
     source_adapter: SqliteAdapter, dest_adapter: SqliteAdapter
 ) -> None:
@@ -288,3 +318,69 @@ def test_enabled_source_template_unaffected(source_adapter: SqliteAdapter) -> No
     names = _template_names(_export(source_adapter))
 
     assert ("node", "Contract") in names
+
+
+def _statistics(data: bytes) -> dict[str, dict]:
+    for doc in ccx.open_package(data).graph_documents():
+        if doc.namespace == "chaoscypher" and doc.name == "statistics":
+            return {member["@type"]: member for member in doc.doc["@graph"]}
+    return {}
+
+
+def test_a_relation_the_package_cannot_carry_is_named(source_adapter: SqliteAdapter) -> None:
+    """Exporting one document of two linked ones used to lose the link without a word."""
+    _seed_extracted_graph(source_adapter)
+    session = source_adapter.session
+    assert session is not None
+    session.add(
+        SourceRow(
+            id="src_a",
+            database_name="default",
+            filename="a.txt",
+            filepath="a.txt",
+            title="a",
+            source_type="text",
+            status="committed",
+            enabled=True,
+        )
+    )
+    session.flush()
+    node = session.get(GraphNode, "node_cortex")
+    assert node is not None
+    node.source_id = "src_a"
+    session.commit()
+    exporter = CcxExporter(
+        graph_repository=GraphRepository(session, "default"),
+        sources_repository=source_adapter,
+        settings=build_engine_settings(get_settings()),
+    )
+
+    part = _statistics(exporter.export(source_ids=["src_a"]))
+    left_out = list(exporter.warnings)
+    whole = _statistics(exporter.export())
+
+    assert left_out == [
+        "Relations left out of this package: 1. "
+        "Only one of the two entities each connects is in it."
+    ]
+    assert part["chaoscypher:ExportWarnings"]["messages"] == left_out
+    assert exporter.warnings == []
+    assert "chaoscypher:ExportWarnings" not in whole
+
+
+def test_the_graph_is_read_once(
+    source_adapter: SqliteAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Knowledge, lenses and workflow definitions come from one read, so from one moment."""
+    _seed_extracted_graph(source_adapter)
+    reads: list[dict] = []
+    read = GraphRepository.export_graph_records
+    monkeypatch.setattr(
+        GraphRepository,
+        "export_graph_records",
+        lambda self, **kwargs: reads.append(kwargs) or read(self, **kwargs),
+    )
+
+    _export(source_adapter)
+
+    assert reads == [{"source_ids": None, "include_embeddings": False}]

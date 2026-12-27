@@ -1,5 +1,5 @@
 {
-  "extends": "@docusaurus/module-type-aliases/tsconfig.json",
+  "extends": "@docusaurus/tsconfig",
   "compilerOptions": {
     "baseUrl": "."
   }

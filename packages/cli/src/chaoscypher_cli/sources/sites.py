@@ -17,6 +17,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from rich.markup import escape
+
 from chaoscypher_cli.sources.tag_options import tag_list
 from chaoscypher_cli.utils.console import print_caught_error
 from chaoscypher_core.exceptions import ChaosCypherException, ValidationError
@@ -28,9 +30,11 @@ from chaoscypher_core.operations.sources.site_in_process import (
 )
 from chaoscypher_core.operations.sources.site_runs import (
     create_site_row,
+    exclusion_keys,
     find_site_by_scope,
     name_pages,
     retag_site,
+    search_behind_line,
     site_run_live,
 )
 from chaoscypher_core.operations.sources.url_import_options import url_upload_options
@@ -209,6 +213,19 @@ def preview(service: CLISourceProcessingService, url: str) -> SiteManifest:
     return manifest
 
 
+def _already_imported(site: SourceSiteRecord, *, tags: bool, exclude: bool) -> list[str]:
+    """What ``source add --site`` says of an imported site it changes nothing about."""
+    refresh = f"chaoscypher source site refresh {site['id']}"
+    said = f"{escape(site['title'])} ({escape(site['url'])}) is already imported"
+    if not exclude:
+        return [f"[yellow]{said}.[/yellow]", f"Check it for updates: {refresh}"]
+    lines = [
+        f"[yellow]{said}, so nothing was changed.[/yellow]",
+        f"Set the pages it leaves out: {refresh} --exclude URL",
+    ]
+    return [*lines, "To tag its pages, run this again without --exclude."] if tags else lines
+
+
 def add_site(
     service: CLISourceProcessingService,
     console: Console,
@@ -216,6 +233,7 @@ def add_site(
     options: SitePageOptions,
     *,
     confirm: Any,
+    exclude: tuple[str, ...] = (),
 ) -> int:
     """``source add URL --site``: discover, say what was found, confirm, import every page.
 
@@ -226,6 +244,9 @@ def add_site(
         options: The page choices from ``source add``'s flags.
         confirm: ``confirm(question) -> bool``; returns True to go ahead
             (the command passes ``click.confirm``, or a yes under ``--yes``).
+        exclude: ``--exclude``: pages never imported (full addresses); the
+            site keeps them out from then on. An imported site is refused
+            with them: ``source site refresh --exclude`` changes its list.
 
     Returns:
         The exit code: 0 when every page was processed, 1 otherwise.
@@ -237,29 +258,33 @@ def add_site(
         url,
         page_size=ctx.settings.pagination.default_page_size,
     )
-    if existing is not None and options.tags:
+    if existing is not None and options.tags and not exclude:
         return _retag(ctx, console, existing, options.tags)
     if existing is not None:
-        console.print(
-            f"[yellow]{existing['title']} ({existing['url']}) is already imported.[/yellow]"
-        )
-        # One line, never wrapped: the command is meant to be copied.
-        console.print(
-            f"Check it for updates: chaoscypher source site refresh {existing['id']}",
-            soft_wrap=True,
-        )
+        for line in _already_imported(existing, tags=bool(options.tags), exclude=bool(exclude)):
+            # Never wrapped: the command is meant to be copied.
+            console.print(line, soft_wrap=True)
         return 1
     try:
+        # First, so a typo is refused before the site is asked for anything.
+        left_out = exclusion_keys(exclude, site_url=url)
         manifest = preview(service, url)
     except ValidationError as exc:
         print_caught_error(exc, console=console)
         return 1
     if not manifest.pages:
-        console.print(f"[yellow]No pages found at {manifest.url}.[/yellow]")
-        console.print(f"To import just this page: chaoscypher source add {url}")
+        console.print(f"[yellow]No pages found at {escape(manifest.url)}.[/yellow]")
+        console.print(f"To import just this page: chaoscypher source add {escape(url)}")
         return 1
-    console.print(f"[bold]{manifest.title}[/bold] ({manifest.url}): {pages_found(manifest)}.")
-    if not confirm("Import every page as one site?"):
+    console.print(
+        f"[bold]{escape(manifest.title)}[/bold] ({escape(manifest.url)}): {pages_found(manifest)}."
+    )
+    if left_out:
+        console.print(
+            f"{_pages(len(left_out))} left out: {_named(left_out)}", soft_wrap=True, markup=False
+        )
+    question = "Import every other page" if left_out else "Import every page"
+    if not confirm(f"{question} as one site?"):
         console.print("[dim]Cancelled.[/dim]")
         return 0
     site = create_site_row(
@@ -267,6 +292,7 @@ def add_site(
         url=manifest.url,
         database_name=ctx.database_name,
         options=options.upload_options(),
+        exclude=exclude,
     )
     return run_site(service, console, site, options, refresh=False)
 
@@ -329,8 +355,10 @@ def run_site(
             settings=_upload_settings(ctx),
         )
     )
+    if behind := search_behind_line(result):
+        console.print(f"[yellow]{behind}[/yellow]", soft_wrap=True)
     if result.get("status") != "ok":
-        console.print(f"[red]Failed:[/red] {result.get('error')}")
+        console.print(f"[red]Failed:[/red] {escape(str(result.get('error')))}")
         return 1
     console.print(_fetch_summary(result, refresh=refresh))
 
@@ -346,11 +374,11 @@ def run_site(
             mark = "[green]OK[/green]"
         else:
             failed += 1
-            mark = f"[red]FAILED[/red] {outcome.error}"
-        console.print(f"[{number}/{len(pending)}] {mark} {label}")
+            mark = f"[red]FAILED[/red] {escape(str(outcome.error))}"
+        console.print(f"[{number}/{len(pending)}] {mark} {escape(label)}")
 
     updated = ctx.storage_adapter.get_site(site["id"], ctx.database_name) or site
-    console.print(progress_line(updated, site_progress(ctx, site["id"])))
+    console.print(escape(progress_line(updated, site_progress(ctx, site["id"]))))
     return 1 if failed else 0
 
 

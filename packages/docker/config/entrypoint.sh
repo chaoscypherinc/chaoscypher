@@ -11,6 +11,14 @@ set -e
 
 DATA_DIR="/data"
 
+# The all-in-one image is the one with nginx (and supervisord, and valkey). Only there
+# does this script start as root and prepare /run and /etc. The multi-container images
+# run it as appuser, who may write under /data and nowhere else.
+ALL_IN_ONE=""
+[ -f /etc/nginx/nginx.conf ] && ALL_IN_ONE=1
+
+is_root() { [ "$(id -u)" = "0" ]; }
+
 # Verify /data is writable (catches misconfigured volumes or stale permissions)
 if ! touch "${DATA_DIR}/.write_test" 2>/dev/null; then
     echo ""
@@ -32,7 +40,7 @@ mkdir -p "${DATA_DIR}/databases"
 mkdir -p "${DATA_DIR}/logs"
 mkdir -p "${DATA_DIR}/mcp"
 mkdir -p "${DATA_DIR}/queue"
-if [ "$(id -u)" = "0" ]; then
+if is_root; then
     chown -R appuser:appuser "${DATA_DIR}/logs" "${DATA_DIR}/mcp" "${DATA_DIR}/queue"
 fi
 
@@ -41,10 +49,12 @@ fi
 # appuser:appuser 0700: nginx-ready and valkey-startup both rewrite files in
 # here as appuser; root (the entrypoint) bypasses DAC for its own writes.
 RUNTIME_DIR="/run/chaoscypher"
-if [ "$(id -u)" = "0" ]; then
-    install -d -o appuser -g appuser -m 0700 "$RUNTIME_DIR"
-else
-    mkdir -p "$RUNTIME_DIR"
+if [ -n "$ALL_IN_ONE" ]; then
+    if is_root; then
+        install -d -o appuser -g appuser -m 0700 "$RUNTIME_DIR"
+    else
+        mkdir -p "$RUNTIME_DIR"
+    fi
 fi
 
 # ============================================================================
@@ -55,13 +65,15 @@ fi
 # (0600) because a compromised appuser process must not be able to read it.
 SECRETS_DIR="${DATA_DIR}/secrets"
 TLS_DIR="${SECRETS_DIR}/tls"
-if [ "$(id -u)" = "0" ]; then
+if is_root; then
     install -d -o root -g appuser -m 0750 "$SECRETS_DIR"
     # tls/ is group-writable (0770) so cortex (appuser) can write
     # server.{crt,key} from the in-app "generate self-signed" flow.
     # nginx (also appuser) reads the same files. Operators dropping in
     # their own cert via `docker cp` need to chown root:appuser after.
     install -d -o root -g appuser -m 0770 "$TLS_DIR"
+else
+    (umask 027 && mkdir -p "$SECRETS_DIR" "$TLS_DIR")
 fi
 
 QUEUE_PW_FILE="${SECRETS_DIR}/queue_password"
@@ -69,46 +81,47 @@ SESSION_SECRET_FILE="${SECRETS_DIR}/session_secret"
 EDGE_AUTH_TOKEN_FILE="${CHAOSCYPHER_EDGE_AUTH_TOKEN_FILE:-${SECRETS_DIR}/edge_auth_token}"
 SUPER_PW_FILE="${SECRETS_DIR}/supervisor_password"
 
+# create_secret FILE OWNER MODE LABEL — write stdin to FILE unless it exists.
+# cortex and neuron share /data and can start at the same moment, so the file appears
+# whole and once: written aside, then renamed without replacing the other one's.
+create_secret() {
+    local file="$1" owner="$2" mode="$3" label="$4" stage
+    [ -f "$file" ] && return 0
+    stage="$(mktemp "${file}.XXXXXX")"
+    cat > "$stage"
+    is_root && chown "$owner" "$stage"
+    chmod "$mode" "$stage"
+    mv -n "$stage" "$file" || true
+    rm -f "$stage"
+    [ -f "$file" ] || { echo "ERROR: could not create ${file}" >&2; exit 1; }
+    echo "  ${label} generated at ${file}"
+}
+random_password() { head -c 64 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 24; }
+
 # Queue password (appuser-readable)
-if [ ! -f "$QUEUE_PW_FILE" ]; then
-    head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 24 > "$QUEUE_PW_FILE"
-    [ "$(id -u)" = "0" ] && chown root:appuser "$QUEUE_PW_FILE"
-    chmod 640 "$QUEUE_PW_FILE"
-    echo "  Queue password generated at ${QUEUE_PW_FILE}"
-fi
+create_secret "$QUEUE_PW_FILE" root:appuser 640 "Queue password" < <(random_password)
 
 # Session HMAC secret (appuser-readable; never regenerated — would invalidate cookies)
-if [ ! -f "$SESSION_SECRET_FILE" ]; then
-    head -c 32 /dev/urandom > "$SESSION_SECRET_FILE"
-    [ "$(id -u)" = "0" ] && chown root:appuser "$SESSION_SECRET_FILE"
-    chmod 640 "$SESSION_SECRET_FILE"
-    echo "  Session HMAC secret generated at ${SESSION_SECRET_FILE}"
-fi
+create_secret "$SESSION_SECRET_FILE" root:appuser 640 "Session HMAC secret" < <(head -c 32 /dev/urandom)
 
 # Edge auth token (appuser-readable nginx-to-Cortex trust marker)
 if [ -z "$CHAOSCYPHER_EDGE_AUTH_TOKEN" ]; then
-    if [ ! -f "$EDGE_AUTH_TOKEN_FILE" ]; then
-        od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$EDGE_AUTH_TOKEN_FILE"
-        [ "$(id -u)" = "0" ] && chown root:appuser "$EDGE_AUTH_TOKEN_FILE"
-        chmod 640 "$EDGE_AUTH_TOKEN_FILE"
-        echo "  Edge auth token generated at ${EDGE_AUTH_TOKEN_FILE}"
-    fi
+    create_secret "$EDGE_AUTH_TOKEN_FILE" root:appuser 640 "Edge auth token" \
+        < <(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
     export CHAOSCYPHER_EDGE_AUTH_TOKEN="$(cat "$EDGE_AUTH_TOKEN_FILE")"
 fi
 
-# Supervisor password (root-only — appuser cannot read or rewrite)
-if [ ! -f "$SUPER_PW_FILE" ]; then
-    head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 24 > "$SUPER_PW_FILE"
-    chown root:root "$SUPER_PW_FILE"
-    chmod 600 "$SUPER_PW_FILE"
-    echo "  Supervisor password generated at ${SUPER_PW_FILE}"
+# Supervisor password (root-only — appuser cannot read or rewrite). Only the
+# all-in-one image has a supervisord.
+if [ -n "$ALL_IN_ONE" ]; then
+    create_secret "$SUPER_PW_FILE" root:root 600 "Supervisor password" < <(random_password)
 fi
 
 # Export password env vars from files (unchanged contract for supervisord/cortex/neuron)
 [ -z "$QUEUE_PASSWORD" ] && [ -f "$QUEUE_PW_FILE" ] && export QUEUE_PASSWORD="$(cat "$QUEUE_PW_FILE")"
-[ -z "$SUPERVISOR_PASSWORD" ] && [ -f "$SUPER_PW_FILE" ] && export SUPERVISOR_PASSWORD="$(cat "$SUPER_PW_FILE")"
+[ -n "$ALL_IN_ONE" ] && [ -z "$SUPERVISOR_PASSWORD" ] && export SUPERVISOR_PASSWORD="$(cat "$SUPER_PW_FILE")"
 
-if [ -f /etc/nginx/nginx.conf ]; then
+if [ -n "$ALL_IN_ONE" ]; then
     # Stage + same-directory mv. RUNTIME_DIR is appuser-writable and this still
     # runs as root, so a shell `>` at the fixed path would follow a planted
     # symlink and overwrite whatever it points at (O_TRUNC). mktemp is
@@ -129,21 +142,24 @@ fi
 #
 # We invoke the renderer via ``python -m chaoscypher_core.services.orchestration``
 # so the container's boot path depends on the runtime substrate (``core``)
-# rather than on the user-facing ``chaoscypher-cli`` package.  Skipped on
-# hosts without core installed (e.g. minimal worker images).
-#
-# In the all-in-one container ``/etc/nginx/nginx.conf`` exists — when it does,
-# missing core is a fatal misconfiguration: nginx will be left without
-# nginx-http.conf, valkey without valkey-args.txt, and supervisord without
-# its rendered service block. We fail loud rather than silently skipping.
-if python -c "import chaoscypher_core.services.orchestration" >/dev/null 2>&1; then
+# rather than on the user-facing ``chaoscypher-cli`` package. Only the all-in-one
+# image has anything that reads these files, and there a missing core is fatal:
+# nginx, valkey and supervisord would all be left without a config.
+if [ -n "$ALL_IN_ONE" ]; then
+    if ! python -c "import chaoscypher_core.services.orchestration" >/dev/null 2>&1; then
+        echo "[entrypoint] FATAL: chaoscypher_core.services.orchestration is not importable" >&2
+        echo "[entrypoint] but nginx is present (all-in-one mode). nginx-http.conf and" >&2
+        echo "[entrypoint] valkey-args.txt cannot be rendered; container would boot into" >&2
+        echo "[entrypoint] a broken state. Refusing to continue." >&2
+        exit 1
+    fi
     echo "[entrypoint] Rendering orchestration configs from Pydantic settings..."
     mkdir -p /etc/nginx/conf.d /etc/supervisor/conf.d
 
     CC_RENDER_DIR=$(mktemp -d)
     python -m chaoscypher_core.services.orchestration --output-dir "$CC_RENDER_DIR"
 
-    # Move into place. The renderer wrote 6 files; route them to their consumers.
+    # Move into place; route each file to its consumer.
     # The all-in-one container's nginx loads the active config via the
     # /etc/nginx/conf.d/default.conf -> /run/chaoscypher/nginx-active.conf
     # symlink switched in the all-in-one section below; nginx-active.conf in turn
@@ -154,21 +170,14 @@ if python -c "import chaoscypher_core.services.orchestration" >/dev/null 2>&1; t
     # proxy-common.conf must also live at /etc/nginx/ to match the
     # `include /etc/nginx/proxy-common.conf;` statements inside the rendered
     # nginx-http.conf and nginx-https.conf.
-    if [ -f /etc/nginx/nginx.conf ]; then
-        mv "$CC_RENDER_DIR/nginx-http.conf"   /etc/nginx/nginx-http.conf
-        mv "$CC_RENDER_DIR/nginx-https.conf"  /etc/nginx/nginx-https.conf
-        mv "$CC_RENDER_DIR/proxy-common.conf" /etc/nginx/proxy-common.conf
-    else
-        rm -f "$CC_RENDER_DIR/nginx-http.conf" \
-              "$CC_RENDER_DIR/nginx-https.conf" \
-              "$CC_RENDER_DIR/proxy-common.conf"
-    fi
-
-    # supervisord.conf overwrites the build-time stub at the same path so the
-    # Dockerfile CMD (supervisord -c /etc/supervisor/conf.d/supervisord.conf)
-    # continues to work unchanged.
+    mv "$CC_RENDER_DIR/nginx-http.conf"   /etc/nginx/nginx-http.conf
+    mv "$CC_RENDER_DIR/nginx-https.conf"  /etc/nginx/nginx-https.conf
+    mv "$CC_RENDER_DIR/proxy-common.conf" /etc/nginx/proxy-common.conf
+    # The path the Dockerfile CMD starts supervisord with.
     mv "$CC_RENDER_DIR/supervisord.conf"  /etc/supervisor/conf.d/supervisord.conf
     mv "$CC_RENDER_DIR/valkey-args.txt"   "${RUNTIME_DIR}/valkey-args.txt"
+    # Read by /healthcheck.py.
+    mv "$CC_RENDER_DIR/cortex-port.txt"   "${RUNTIME_DIR}/cortex-port.txt"
 
     # multi-interface-nginx.conf is for the multi-container interface deployment;
     # the all-in-one container does not consume it. Drop it.
@@ -176,12 +185,6 @@ if python -c "import chaoscypher_core.services.orchestration" >/dev/null 2>&1; t
     rmdir "$CC_RENDER_DIR"
 
     echo "[entrypoint] Orchestration configs rendered to /etc/nginx/, /run/chaoscypher/, /etc/supervisor/conf.d/"
-elif [ -f /etc/nginx/nginx.conf ]; then
-    echo "[entrypoint] FATAL: chaoscypher_core.services.orchestration is not importable" >&2
-    echo "[entrypoint] but nginx is present (all-in-one mode). nginx-http.conf and" >&2
-    echo "[entrypoint] valkey-args.txt cannot be rendered; container would boot into" >&2
-    echo "[entrypoint] a broken state. Refusing to continue." >&2
-    exit 1
 fi
 
 # ============================================================================
@@ -199,31 +202,7 @@ fi
 #   SUPERVISOR_LOGLEVEL → supervisord log level (default: warn)
 # ============================================================================
 
-if [ -f /etc/nginx/nginx.conf ]; then
-    # Generate Diffie-Hellman parameters only when TLS certs are present.
-    # Persisted alongside the cert on the data volume so generation happens at most once.
-    if [ -f "${TLS_DIR}/server.crt" ] && [ -f "${TLS_DIR}/server.key" ]; then
-        DH_PERSIST="${TLS_DIR}/dhparam.pem"
-        DH_LINK="/etc/nginx/dhparam.pem"
-        # TLS_DIR is 0770 root:appuser by design (Cortex drops the cert there),
-        # so a planted symlink at dhparam.pem would have been followed by
-        # `openssl -out`, chown and chmod. Refuse a link outright, and generate
-        # through a mktemp stage + same-directory mv (see the edge-token write).
-        if [ -L "$DH_PERSIST" ]; then
-            echo "[entrypoint] FATAL: ${DH_PERSIST} is a symlink; refusing to write DH parameters through it" >&2
-            exit 1
-        fi
-        if [ ! -e "$DH_PERSIST" ]; then
-            echo "Generating DH parameters (2048-bit)... this may take a moment."
-            DH_STAGE="$(mktemp "${TLS_DIR}/.dhparam.XXXXXX")"
-            openssl dhparam -out "$DH_STAGE" 2048
-            [ "$(id -u)" = "0" ] && chown root:appuser "$DH_STAGE"
-            chmod 644 "$DH_STAGE"
-            mv -f "$DH_STAGE" "$DH_PERSIST"
-        fi
-        ln -sf "$DH_PERSIST" "$DH_LINK"
-    fi
-
+if [ -n "$ALL_IN_ONE" ]; then
     # Application log level (cortex + neuron only)
     export LOG_LEVEL="${LOG_LEVEL:-INFO}"
     export USE_JSON_LOGGING="${USE_JSON_LOGGING:-false}"
@@ -269,7 +248,7 @@ fi
 # When the entrypoint is invoked by something that is already running
 # as appuser (e.g. a manual `docker exec`), skip the gosu drop —
 # gosu refuses to run from a non-root context.
-if [ "$(id -u)" = "0" ]; then
+if is_root; then
     # FIFO-based stdio bridge for the gosu privilege drop.
     #
     # Problem: after ``exec gosu appuser supervisord``, supervisord (now

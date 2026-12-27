@@ -14,7 +14,7 @@ from pathlib import Path
 from chaoscypher_cli.benchmark.cards import render_cards
 
 
-_OUT = Path("packages/docs/docs/reference/model-cards.md")
+_OUT = Path(__file__).resolve().parents[1] / "packages/docs/docs/reference/model-cards.md"
 
 
 def main() -> None:

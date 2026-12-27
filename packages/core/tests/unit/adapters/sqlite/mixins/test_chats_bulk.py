@@ -170,3 +170,33 @@ def test_list_chats_search_filters_by_title_substring(adapter: SqliteAdapter) ->
     assert sorted(titles) == ["War and Peace notes", "peace treaty research"]
     assert adapter.count_chats("test", search="peace") == 2
     assert adapter.count_chats("test", search="zzz") == 0
+
+
+def test_full_history_goes_past_the_view_window(adapter: SqliteAdapter) -> None:
+    """A view gets the newest 500 messages; an export needs every one, oldest first."""
+    from datetime import UTC, datetime, timedelta
+
+    from chaoscypher_core.services.chat.management.service import ChatService
+
+    base = datetime(2026, 6, 10, tzinfo=UTC)
+    with adapter.transaction():
+        adapter.session.add(Chat(id="long", database_name="test", title="t", message_count=503))
+    with adapter.transaction():
+        for i in range(503):
+            adapter.session.add(
+                ChatMessage(
+                    id=f"m{i:03}",
+                    chat_id="long",
+                    role="user",
+                    content=str(i),
+                    timestamp=base + timedelta(seconds=i),
+                )
+            )
+    service = ChatService(adapter, "test")
+
+    view = service.get_chat("long")
+    full = service.get_chat("long", full_history=True)
+
+    assert view is not None and full is not None
+    assert len(view["messages"]) == 500
+    assert [m["content"] for m in full["messages"]] == [str(i) for i in range(503)]

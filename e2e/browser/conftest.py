@@ -29,6 +29,7 @@ except ImportError:
 ADMIN_USERNAME = "e2e_admin"
 ADMIN_PASSWORD = "E2eTestPass123"
 ADMIN_EMAIL = "admin@e2e-test.example.com"
+E2E_SETUP_CODE = "e2e-setup-code"  # packages/docker/e2e/docker-compose.yml
 SESSION_COOKIE = "cc_session"
 
 
@@ -54,7 +55,7 @@ def browser_session_cookie(browser_base_url: str) -> str:
 
     Tries first-time setup (fresh DB); falls back to login when the
     server reports 409 (already initialized). Mirrors the pattern in
-    ``e2e/api/conftest.py::session_cookie`` with the same 20×2 s
+    ``e2e/api/conftest.py::session_cookie`` with the same 20x2 s
     retry window so consecutive pytest invocations against the same
     hot stack don't cascade-fail when the auth rate-limit budget is
     consumed.
@@ -66,6 +67,8 @@ def browser_session_cookie(browser_base_url: str) -> str:
             "username": ADMIN_USERNAME,
             "password": ADMIN_PASSWORD,
             "email": ADMIN_EMAIL,
+            "network_access": "home_network",
+            "setup_code": E2E_SETUP_CODE,
         },
     )
     if setup_resp.status_code in (200, 201):

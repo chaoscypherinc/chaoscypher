@@ -2,39 +2,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { describe, it, expect } from 'vitest';
+import { render } from '@testing-library/react';
+import table from './sentRefSamples.json';
 import { parseSentRef, renderChunkWithHighlights } from '../chunkHighlight';
 
 describe('parseSentRef', () => {
-  it('parses a single sentence reference to 0-based index', () => {
-    expect(parseSentRef('S1')).toEqual([0]);
-    expect(parseSentRef('S2')).toEqual([1]);
-    expect(parseSentRef('S5')).toEqual([4]);
+  // The backend's `parse_sent_ref` test reads the same file: one grammar, two readers.
+  it.each(table.samples)('reads $ref as the backend does', ({ ref, cites }) => {
+    expect(parseSentRef(ref, 100)).toEqual((cites ?? []).map((n) => n - 1));
   });
 
-  it('parses comma-separated references', () => {
-    expect(parseSentRef('S1,S3,S5')).toEqual([0, 2, 4]);
-  });
-
-  it('parses range references', () => {
-    expect(parseSentRef('S1-S3')).toEqual([0, 1, 2]);
-    expect(parseSentRef('S2-S5')).toEqual([1, 2, 3, 4]);
-  });
-
-  it('parses ranges without second S prefix', () => {
-    expect(parseSentRef('S1-3')).toEqual([0, 1, 2]);
-  });
-
-  it('parses mixed comma and range references', () => {
-    expect(parseSentRef('S1,S3-S4,S6')).toEqual([0, 2, 3, 5]);
-  });
-
-  it('returns empty array for invalid input', () => {
-    expect(parseSentRef('')).toEqual([]);
-    expect(parseSentRef('garbage')).toEqual([]);
-  });
-
-  it('is case-insensitive', () => {
-    expect(parseSentRef('s1')).toEqual([0]);
+  it('keeps to the sentences the chunk has', () => {
+    expect(parseSentRef('S2-S9', 4)).toEqual([1, 2, 3]);
+    expect(parseSentRef('S7,S9', 4)).toEqual([]);
+    expect(parseSentRef(`S1-S${table.max_sentences}`, 3)).toEqual([0, 1, 2]);
   });
 });
 
@@ -61,5 +42,39 @@ describe('renderChunkWithHighlights', () => {
         sentence_offsets: [{ start: 0, end: 5 }],
       }),
     ).toBe('hello world');
+  });
+
+  it('marks nothing for a reference past the cap', () => {
+    const { container } = render(
+      <>
+        {renderChunkWithHighlights('One. Two.', 'S2, S1-S10000, S2', {
+          sentence_offsets: [
+            { start: 0, end: 4 },
+            { start: 5, end: 9 },
+          ],
+        })}
+      </>,
+    );
+    expect(container.textContent).toBe('One. Two.');
+    // 10,002 sentences: unreadable, as the backend reads it.
+    expect(container.querySelectorAll('mark')).toHaveLength(0);
+  });
+
+  it('marks each cited sentence once', () => {
+    const { container } = render(
+      <>
+        {renderChunkWithHighlights('One. Two.', 'S2;1,S2', {
+          sentence_offsets: [
+            { start: 0, end: 4 },
+            { start: 5, end: 9 },
+          ],
+        })}
+      </>,
+    );
+    expect(container.textContent).toBe('One. Two.');
+    expect([...container.querySelectorAll('mark')].map((m) => m.textContent)).toEqual([
+      'One.',
+      'Two.',
+    ]);
   });
 });

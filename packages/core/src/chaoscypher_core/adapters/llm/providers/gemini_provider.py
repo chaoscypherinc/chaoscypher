@@ -10,7 +10,6 @@ Supports chat completion, streaming, and tool calling.
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import structlog
-from langchain_google_genai import ChatGoogleGenerativeAI
 
 from chaoscypher_core.adapters.llm.providers.base import (
     BaseLLMProvider,
@@ -23,10 +22,12 @@ from chaoscypher_core.adapters.llm.providers.base import (
 from chaoscypher_core.adapters.llm.utils import (
     convert_to_langchain_messages,
     format_tool_calls_response,
+    message_chars,
 )
 from chaoscypher_core.exceptions import LLMError
 from chaoscypher_core.plugins.base import PluginMetadata
 from chaoscypher_core.utils.decoding import effective_temperature
+from chaoscypher_core.utils.first_use import FirstUse
 from chaoscypher_core.utils.stream_errors import (
     ProviderErrorPatterns,
     classify_provider_error,
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+ChatGoogleGenerativeAI = FirstUse("langchain_google_genai", "ChatGoogleGenerativeAI")
+
 # Gemini-specific error indicator patterns
 _PATTERNS = ProviderErrorPatterns(
     provider="gemini",
@@ -50,6 +53,8 @@ _PATTERNS = ProviderErrorPatterns(
         "too many requests",
         "quota",
     ),
+    # Every Gemini 429 says "quota", a per-minute one too: only a daily limit is spent
+    quota_spent=("perday", "per day", "per_day", "daily.*limit", "daily.*quota"),
     auth=(
         "401",
         "403",
@@ -212,7 +217,8 @@ class GeminiProvider(BaseLLMProvider):
                         "gemini_request_sent",
                         provider="gemini",
                         model=self.chat_model,
-                        messages=messages,
+                        message_count=len(messages),
+                        message_chars=message_chars(messages),
                         tools=bool(tools),
                     )
                     result = await self._make_sync_request(
@@ -230,7 +236,8 @@ class GeminiProvider(BaseLLMProvider):
                     "gemini_request_sent",
                     provider="gemini",
                     model=self.chat_model,
-                    messages=messages,
+                    message_count=len(messages),
+                    message_chars=message_chars(messages),
                     tools=bool(tools),
                     priority_disabled=True,
                 )
@@ -285,10 +292,7 @@ class GeminiProvider(BaseLLMProvider):
         # Invoke LangChain model
         response = await llm_with_tools.ainvoke(lc_messages)
 
-        # Extract tool calls if present
-        tool_calls = None
-        if hasattr(response, "tool_calls") and response.tool_calls:
-            tool_calls = format_tool_calls_response(response.tool_calls)
+        tool_calls = format_tool_calls_response(response)
 
         # Usage through the one reader both paths share: LangChain normalizes
         # the Google-native counts into AIMessage.usage_metadata (None when
@@ -367,9 +371,7 @@ class GeminiProvider(BaseLLMProvider):
                     raw_finish_reason = chunk_finish
 
             # Tool calls only parse whole on the summed chunk.
-            aggregated_tool_calls = getattr(aggregated, "tool_calls", None)
-            if aggregated_tool_calls:
-                tool_calls = format_tool_calls_response(aggregated_tool_calls)
+            tool_calls = format_tool_calls_response(aggregated)
 
             # langchain-google-genai puts per-chunk usage *deltas* on each
             # streaming chunk; the sum is the only chunk with real totals.

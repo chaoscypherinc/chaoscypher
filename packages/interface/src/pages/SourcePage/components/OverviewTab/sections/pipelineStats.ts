@@ -25,9 +25,7 @@ function fmtChars(n: number): string {
  */
 export function buildPipelineStats(source: Source, stats: SourceStats | null): PipelineStat[] {
   const out: PipelineStat[] = [];
-  const m = source.quality_metrics as
-    | { cleaner_chars_removed?: number; vector_indexing_status?: string }
-    | undefined;
+  const m = source.quality_metrics;
   const loaded = source.total_content_length ?? stats?.total_content_length ?? 0;
 
   if (loaded > 0) {

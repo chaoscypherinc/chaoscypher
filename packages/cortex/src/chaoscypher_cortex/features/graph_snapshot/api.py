@@ -76,7 +76,11 @@ def _is_stale(
 
 
 async def _enqueue_refresh(database_name: str, settings: Settings, trigger: str) -> None:
-    """Best-effort background enqueue; never raises.
+    """Best-effort background enqueue, one build per database at a time; never raises.
+
+    An open dashboard asks for a missing snapshot every few seconds, so a build
+    still queued or running, or one that failed a short while ago, is not
+    doubled (``QueueClient.enqueue_once``).
 
     Logs a warning on failure so staleness errors are visible without
     breaking the response to the caller.
@@ -88,7 +92,8 @@ async def _enqueue_refresh(database_name: str, settings: Settings, trigger: str)
 
     """
     try:
-        await queue_client.enqueue_task(
+        await queue_client.enqueue_once(
+            f"{OP_BUILD_GRAPH_SNAPSHOT}:{database_name}",
             queue=QUEUE_OPERATIONS,
             operation=OP_BUILD_GRAPH_SNAPSHOT,
             data={"database_name": database_name},

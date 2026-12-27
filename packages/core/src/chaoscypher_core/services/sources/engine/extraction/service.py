@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import structlog
 
 from chaoscypher_core.constants import SOURCE_ROW_FILTERING_MODE
+from chaoscypher_core.services.quality.finalization import finalization_counts
 from chaoscypher_core.services.sources.engine.extraction.domains.core_types import FLOOR_NAME
 from chaoscypher_core.services.sources.engine.extraction.extractor import (
     apply_cross_chunk_relationship_filters,
@@ -27,6 +28,10 @@ from chaoscypher_core.services.sources.engine.extraction.preprocessor import (
 from chaoscypher_core.services.sources.engine.extraction.template_matcher import (
     suggest_edge_templates,
 )
+from chaoscypher_core.services.sources.engine.extraction.utils.filtering_log import (
+    FilteringLog,
+    extended_log,
+)
 from chaoscypher_core.services.sources.engine.extraction.utils.post_extraction import (
     apply_domain_type_aliases,
     apply_structural_and_normalization,
@@ -38,6 +43,7 @@ from chaoscypher_core.services.sources.engine.extraction.utils.template_extracto
 
 if TYPE_CHECKING:
     from chaoscypher_core.ports.graph import GraphRepositoryProtocol
+    from chaoscypher_core.services.quality.counters import QualityCounter
     from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
         NameConventions,
     )
@@ -169,8 +175,11 @@ class ExtractionService:
                 - matched_templates: List of templates used
                 - suggested_templates: Node template suggestions
                 - suggested_edge_templates: Edge template suggestions
-                - metadata: Processing metadata
+                - metadata: Processing metadata, with the ``filtering_log`` if a filter ran
                 - embeddings: Optional embeddings data
+                - quality_counts: What each of the source's counters should grow by
+                  (``quality.finalization.record_counts``). The caller records them once
+                  the result is stored, so a finalize tried again counts once.
 
         """
         try:
@@ -217,11 +226,12 @@ class ExtractionService:
             apply_domain_type_aliases(raw_entities, resolved_domain_obj)
 
             # Step 1: Deduplicate, remap, resolve names
+            quality_counts: dict[QualityCounter, int] = {}
             (
                 deduplicated,
                 remapped,
                 cached_embeddings,
-                _dedup_filtering_log,
+                filtering_log,
             ) = await run_deduplication(
                 entities=raw_entities,
                 relationships=raw_relationships,
@@ -230,6 +240,7 @@ class ExtractionService:
                 embedding_service=self.embedding_service,
                 domain_resolver=self,
                 filtering_config=resolved_filtering_config,
+                quality_counts=quality_counts,
                 semantic_dedup=semantic_dedup,
             )
 
@@ -241,12 +252,15 @@ class ExtractionService:
             # ``_apply_post_dedup_filters`` paths so all three pipelines
             # agree on filter ordering. See ``apply_cross_chunk_relationship_filters``.
             if edge_type_constraints is not None or filtering_config is not None:
+                cross_filter_log = FilteringLog()
                 deduplicated, remapped = apply_cross_chunk_relationship_filters(
                     entities=deduplicated,
                     relationships=remapped,
                     edge_type_constraints=edge_type_constraints,
                     filtering_config=resolved_filtering_config,
+                    filtering_log=cross_filter_log,
                 )
+                filtering_log = extended_log(filtering_log, cross_filter_log) or filtering_log
 
             # Step 1c: Filter structural entities + apply domain-specific
             # type normalization, in lockstep with the worker path
@@ -286,6 +300,13 @@ class ExtractionService:
                 forced_domain=forced_domain,
                 extraction_depth="distributed",
             )
+            stages = (filtering_log or {}).get("stages") or []
+            if stages:
+                results["metadata"]["filtering_log"] = filtering_log
+            results["quality_counts"] = {
+                **quality_counts,
+                **finalization_counts(stages, structural_filtered=structural_filtered),
+            }
 
             logger.info(
                 "distributed_extraction_finalization_completed",
@@ -391,7 +412,7 @@ class ExtractionService:
             Frozenset of lowercase title words, or None if unavailable.
 
         """
-        return self._get_domain_title_words(domain_name)
+        return self._stack_resolver().get_domain_title_words(domain_name)
 
     def get_domain_name_conventions(self, domain_name: str | None) -> NameConventions | None:
         """Public entry point for the name rule's conventions of a domain.
@@ -638,26 +659,6 @@ class ExtractionService:
             # downgrade. Phase 1 (2026-05-08).
             logger.exception("forced_domain_resolution_failed", domain=domain_name)
             raise
-
-    def _get_domain_title_words(self, domain_name: str | None) -> frozenset[str] | None:
-        """Get title words from domain config, if available.
-
-        Args:
-            domain_name: Name of the domain (e.g., 'literary', 'historical')
-
-        Returns:
-            Frozenset of lowercase title words, or None if unavailable.
-
-        """
-        domain = self._resolve_domain(domain_name)
-        if not domain:
-            return None
-        try:
-            words = domain.get_title_words()
-            return frozenset(w.lower() for w in words) if words else None
-        except Exception:
-            logger.debug("domain_title_words_unavailable", domain=domain_name)
-        return None
 
     def _get_domain_node_templates(self, domain_name: str) -> list[dict[str, Any]] | None:
         """Get node templates from a domain by name.

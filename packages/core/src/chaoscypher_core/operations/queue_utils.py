@@ -20,6 +20,8 @@ import asyncio
 import base64
 from typing import TYPE_CHECKING, Any
 
+import structlog
+
 from chaoscypher_core.constants import (
     OP_CLEANUP_ORPHANS,
     OP_EMBED_CHUNKS,
@@ -43,6 +45,10 @@ from chaoscypher_core.queue import queue_client
 
 if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite import SqliteAdapter
+    from chaoscypher_core.app_config import Settings
+
+
+logger = structlog.get_logger(__name__)
 
 
 def _build_metadata(
@@ -467,20 +473,23 @@ async def queue_index_imported_nodes(
     database_name: str,
     priority: int = 50,
     extra_metadata: dict[str, Any] | None = None,
+    reembed: bool = False,
 ) -> str:
-    """Queue search-indexing of a knowledge-only import's nodes on the LLM queue.
+    """Queue search-indexing of a list of nodes on the LLM queue.
 
     Lexicon (and CLI) imports land a knowledge graph with no source and no
     chunks, so ``OP_INDEX_IMPORTED_SOURCE`` doesn't apply — the imported nodes
-    are re-embedded + indexed directly off this id list. Idempotent (nodes with
-    a right-dimension vector are skipped, vector upserts are by id), so
-    ``retry_on_crash=True`` is safe.
+    are re-embedded + indexed directly off this id list. A site page's re-import
+    sends the nodes its interrupted search refresh left. Idempotent (nodes with
+    a right-dimension vector are skipped unless ``reembed``, vector upserts are
+    by id), so ``retry_on_crash=True`` is safe.
 
     Args:
-        node_ids: The imported knowledge node ids to make searchable.
+        node_ids: The node ids to make searchable.
         database_name: Target database — required for cancel-by-metadata scoping.
         priority: Task priority; typically ``settings.priorities.background``.
         extra_metadata: Extra keys merged into the task metadata.
+        reembed: Replace the vectors the nodes have: their text changed.
 
     Returns:
         Task ID for tracking.
@@ -491,7 +500,7 @@ async def queue_index_imported_nodes(
     return await queue_client.enqueue_task(
         queue=QUEUE_LLM,
         operation=OP_INDEX_IMPORTED_NODES,
-        data={"node_ids": node_ids},
+        data={"node_ids": node_ids, **({"reembed": True} if reembed else {})},
         priority=priority,
         metadata=_build_metadata(
             database_name=database_name,
@@ -499,6 +508,45 @@ async def queue_index_imported_nodes(
             extra_metadata=extra_metadata,
         ),
     )
+
+
+async def queue_template_embeddings(
+    template_ids: list[str], *, database_name: str, settings: Settings
+) -> str | None:
+    """Queue new vectors for templates whose words changed, after their save is committed.
+
+    Nothing to do without ids or with vector search off. A queue that cannot
+    take the task is logged and does not fail the save: keyword search finds
+    the templates, and the next regeneration embeds them.
+
+    Args:
+        template_ids: The templates to embed; the job leaves the others alone.
+        database_name: The database that holds them.
+        settings: Read for the vector switch and the task's priority.
+
+    Returns:
+        Task ID, or None when nothing was queued.
+    """
+    from chaoscypher_core.adapters.embedding.factory import vector_search_on
+
+    if not template_ids or not vector_search_on(settings):
+        return None
+    operation = "regenerate_template_embeddings"
+    try:
+        return await queue_client.enqueue_task(
+            queue=QUEUE_LLM,
+            operation=operation,
+            data={"database_name": database_name, "template_ids": template_ids},
+            priority=settings.priorities.background,
+            metadata=_build_metadata(database_name=database_name, operation_type=operation),
+        )
+    except Exception as error:
+        logger.warning(
+            "template_embeddings_not_queued",
+            template_count=len(template_ids),
+            error_type=type(error).__name__,
+        )
+        return None
 
 
 async def queue_reset_knowledge_base(

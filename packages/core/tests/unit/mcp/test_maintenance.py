@@ -10,11 +10,21 @@ from types import SimpleNamespace
 
 import pytest
 
+from chaoscypher_core.database.migrations.state import UpgradeState
 from chaoscypher_core.mcp.tools import (
     TOOL_DEFINITIONS,
     get_maintenance_tools,
     get_tools,
 )
+
+
+@pytest.fixture(autouse=True)
+def _blocked_on_an_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The state these tests' made-up path would hold; a test sets its own where it matters."""
+    monkeypatch.setattr(
+        "chaoscypher_core.mcp.maintenance.get_upgrade_state",
+        lambda _path: UpgradeState(ready=False),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -296,6 +306,25 @@ def test_apply_upgrade_safe_only_no_confirm_needed(
     assert result["applied"] == ["0048"]
 
 
+def test_apply_upgrade_leaves_a_rolled_back_database_to_the_person(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An agent must not undo a person's rollback on its own, however safe the migrations."""
+    from chaoscypher_core.mcp import maintenance
+
+    monkeypatch.setattr(maintenance, "get_db_path", lambda _db: "unused")
+    monkeypatch.setattr(maintenance, "pending_revisions", lambda _p: ["0002"])
+    monkeypatch.setattr(
+        maintenance, "get_upgrade_state", lambda _p: UpgradeState(ready=False, put_back=True)
+    )
+    monkeypatch.setattr(maintenance, "UpgradeService", None)
+
+    result = maintenance._handle_apply_upgrade("default", confirm_destructive=False)
+
+    assert result["error_code"] == "CONFIRM_REQUIRED"
+    assert "older version" in result["error"]
+
+
 def test_apply_upgrade_no_pending_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
     import chaoscypher_core.mcp.maintenance as m
 
@@ -321,7 +350,9 @@ def test_apply_upgrade_handles_apply_failure(monkeypatch: pytest.MonkeyPatch) ->
     # Stub get_upgrade_state so the failure path that reads last_backup does not
     # touch the real /data dir (get_db_path is faked to /data/app.db, and
     # get_upgrade_state would otherwise try to create/open it — denied on CI).
-    monkeypatch.setattr(m, "get_upgrade_state", lambda _p: SimpleNamespace(last_backup=None))
+    monkeypatch.setattr(
+        m, "get_upgrade_state", lambda _p: UpgradeState(ready=False, last_backup=None)
+    )
 
     def _raise(self):
         raise RuntimeError("disk full")
@@ -354,7 +385,7 @@ def test_apply_upgrade_failure_surfaces_schema_ahead_cause(
     monkeypatch.setattr(
         m,
         "get_upgrade_state",
-        lambda _p: SimpleNamespace(last_backup="/data/backups/pre-0010.db"),
+        lambda _p: UpgradeState(ready=False, last_backup="/data/backups/pre-0010.db"),
     )
 
     def _raise(self):

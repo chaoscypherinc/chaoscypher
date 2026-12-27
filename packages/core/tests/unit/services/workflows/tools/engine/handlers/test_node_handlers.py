@@ -20,8 +20,10 @@ import pytest
 from chaoscypher_core.services.workflows.tools.engine.handlers.node_handlers import (
     NodeToolHandlers,
 )
+from chaoscypher_core.services.workflows.tools.engine.handlers.source_scope import scope_error
 from chaoscypher_core.settings import SearchSettings
 from chaoscypher_core.utils.tool_failure import TOOL_FAILURES
+from tests.fakes.graph_edges import list_edges_over
 
 
 # ---------------------------------------------------------------------------
@@ -219,10 +221,13 @@ def _make_handler(
         embedding_callback: Optional async embedding callback.
         search_settings: Optional search settings.
 
+    No node of the mock graph carries a person's edits.
+
     Returns:
         Configured handler ready for testing.
 
     """
+    graph_repo.deleting_takes_person_edits.return_value = False
     return NodeToolHandlers(
         graph_repository=graph_repo,
         search_repository=search_repo,
@@ -264,25 +269,44 @@ class TestSearchNodes:
         search_repo.hybrid_search.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_separates_chunk_and_node_ids(
+    async def test_searches_nodes_only_inside_the_scope(
         self,
         graph_repo: MagicMock,
         search_repo: MagicMock,
         embedding_callback: AsyncMock,
     ) -> None:
-        """Chunk-prefixed IDs are separated from node IDs in search results."""
-        node = make_node("n1", "Alice")
-        search_repo.hybrid_search = AsyncMock(
-            return_value=[("n1", 0.9), ("chunk:abc123", 0.85), ("chunk:def456", 0.7)]
-        )
-        graph_repo.get_nodes_batch.return_value = [node]
+        """Chunks and other sources' nodes never take the search's slots."""
+        search_repo.hybrid_search = AsyncMock(return_value=[("n1", 0.9)])
+        graph_repo.get_nodes_batch.return_value = [make_node("n1", "Alice", source_id="src")]
 
         handler = _make_handler(graph_repo, search_repo, embedding_callback=embedding_callback)
-        result = await handler.search_nodes("Alice")
+        result = await handler.search_nodes("Alice", limit=3, source_ids=["src"])
 
         assert result["count"] == 1
-        assert result["chunks_found"] == 2
-        assert result["nodes"][0]["id"] == "n1"
+        asked = search_repo.hybrid_search.await_args.kwargs
+        assert (asked["k"], asked["item_type"], asked["source_ids"]) == (3, "node", ["src"])
+
+    @pytest.mark.asyncio
+    async def test_a_template_filter_reads_past_the_limit(
+        self,
+        graph_repo: MagicMock,
+        search_repo: MagicMock,
+        embedding_callback: AsyncMock,
+    ) -> None:
+        """The first ``limit`` hits may all be of another template."""
+        nodes = [make_node(f"c{i}", f"Concept {i}", "concept") for i in range(8)]
+        nodes += [make_node(f"p{i}", f"Person {i}", "person") for i in range(4)]
+        graph_repo.get_nodes_batch.side_effect = lambda ids, **_: [n for n in nodes if n.id in ids]
+        graph_repo.get_template.side_effect = lambda tid: SimpleNamespace(name=tid.title())
+
+        async def search(_query: str, k: int, **_: object) -> list[tuple[str, float]]:
+            return [(n.id, 0.9) for n in nodes[:k]]
+
+        search_repo.hybrid_search = search
+        handler = _make_handler(graph_repo, search_repo, embedding_callback=embedding_callback)
+        result = await handler.search_nodes("x", limit=2, template_ids=["person"])
+
+        assert [n["id"] for n in result["nodes"]] == ["p0", "p1"]
 
     @pytest.mark.asyncio
     async def test_template_filter_by_template_id(
@@ -382,7 +406,6 @@ class TestSearchNodes:
         assert result["success"] is True
         assert result["count"] == 0
         assert result["nodes"] == []
-        assert result["chunks_found"] == 0
 
     @pytest.mark.asyncio
     async def test_hint_generated_for_abstract_concepts(
@@ -1050,7 +1073,9 @@ class TestCreateNode:
         """Creates a node and returns success with node details."""
         created_node = make_node("n_new", "New Node", "person", properties={"age": 25})
         graph_repo.create_node.return_value = created_node
-        graph_repo.get_template.return_value = SimpleNamespace(id="person", name="person")
+        graph_repo.get_template.return_value = SimpleNamespace(
+            id="person", name="person", template_type="node"
+        )
 
         handler = _make_handler(graph_repo, search_repo)
         result = await handler.create_node(
@@ -1073,7 +1098,9 @@ class TestCreateNode:
         """Creates a node with empty properties dict."""
         created_node = make_node("n_new", "Simple Node", "thing", properties={})
         graph_repo.create_node.return_value = created_node
-        graph_repo.get_template.return_value = SimpleNamespace(id="thing", name="thing")
+        graph_repo.get_template.return_value = SimpleNamespace(
+            id="thing", name="thing", template_type="node"
+        )
 
         handler = _make_handler(graph_repo, search_repo)
         result = await handler.create_node(template_id="thing", label="Simple Node", properties={})
@@ -1089,7 +1116,9 @@ class TestCreateNode:
     ) -> None:
         """Exception during creation is caught by @tool_handler decorator."""
         graph_repo.create_node.side_effect = RuntimeError("DB error")
-        graph_repo.get_template.return_value = SimpleNamespace(id="person", name="person")
+        graph_repo.get_template.return_value = SimpleNamespace(
+            id="person", name="person", template_type="node"
+        )
 
         handler = _make_handler(graph_repo, search_repo)
         result = await handler.create_node(template_id="person", label="Fail", properties={})
@@ -1105,6 +1134,11 @@ class TestCreateNode:
 
 class TestUpdateNode:
     """Tests for the update_node method."""
+
+    @pytest.fixture(autouse=True)
+    def existing(self, graph_repo: MagicMock) -> None:
+        """The node each update reads before it writes."""
+        graph_repo.get_node.return_value = make_node("n1", "Alice")
 
     @pytest.mark.asyncio
     async def test_update_label(
@@ -1453,7 +1487,7 @@ class TestGetNodeContext:
         graph_repo: MagicMock,
         search_repo: MagicMock,
     ) -> None:
-        """Related nodes from edges are filtered by source scope."""
+        """An edge to a node outside the scope is left out."""
         main_node = make_node("n1", "Alice", source_id="src_allowed")
         allowed_related = make_node("n2", "Bob", source_id="src_allowed")
         blocked_related = make_node("n3", "Eve", source_id="src_blocked")
@@ -1463,21 +1497,15 @@ class TestGetNodeContext:
         out_edge_1 = make_edge("e1", "n1", "n2", label="knows")
         out_edge_2 = make_edge("e2", "n1", "n3", label="knows")
 
-        graph_repo.list_edges.side_effect = lambda **kwargs: (
-            [out_edge_1, out_edge_2] if kwargs.get("source_node_id") == "n1" else []
-        )
-        graph_repo.get_nodes_batch.return_value = [allowed_related, blocked_related]
+        graph_repo.list_edges.side_effect = list_edges_over([out_edge_1, out_edge_2], graph_repo)
+        graph_repo.get_nodes_batch.return_value = [main_node, allowed_related, blocked_related]
 
         handler = _make_handler(graph_repo, search_repo)
         result = await handler.get_node_context(node_id="n1", source_ids=["src_allowed"])
 
         assert result["success"] is True
-        # Edge to n3 is still listed (edges aren't filtered), but
-        # n3 is excluded from the nodes_dict so its label becomes [unknown]
-        assert len(result["outgoing_edges"]) == 2
-        labels = [e["target"]["label"] for e in result["outgoing_edges"]]
-        assert "Bob" in labels
-        assert "[unknown]" in labels
+        # The edge to n3 would tell the chat that n3 exists, and its id
+        assert [e["target"]["id"] for e in result["outgoing_edges"]] == ["n2"]
 
     @pytest.mark.asyncio
     async def test_context_datetime_converted(
@@ -1683,6 +1711,8 @@ class TestResolveNode:
 
         assert result["success"] is True
         assert result["resolved_node"]["id"] == "n1"
+        asked = search_repo.keyword_search.call_args.kwargs
+        assert (asked["item_type"], asked["source_ids"]) == ("node", ["src_allowed"])
 
     @pytest.mark.asyncio
     async def test_source_scope_filters_all_returns_error(
@@ -1787,70 +1817,45 @@ class TestResolveNode:
 
 
 # ===========================================================================
-# _check_source_scope tests
+# scope_error tests
 # ===========================================================================
 
 
-class TestCheckSourceScope:
-    """Tests for the _check_source_scope helper."""
+class TestScopeError:
+    """Tests for the shared scope check."""
 
-    def test_no_source_ids_allows_all(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-    ) -> None:
+    def test_no_source_ids_allows_all(self) -> None:
         """Returns None (allowed) when source_ids is None."""
         node = make_node("n1", "Alice", source_id="any_src")
-        handler = _make_handler(graph_repo, search_repo)
 
-        assert handler._check_source_scope(node, None) is None
+        assert scope_error(node, None) is None
 
-    def test_empty_source_ids_allows_all(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-    ) -> None:
+    def test_empty_source_ids_allows_all(self) -> None:
         """Returns None (allowed) when source_ids is empty list."""
         node = make_node("n1", "Alice", source_id="any_src")
-        handler = _make_handler(graph_repo, search_repo)
 
-        assert handler._check_source_scope(node, []) is None
+        assert scope_error(node, []) is None
 
-    def test_node_in_scope(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-    ) -> None:
+    def test_node_in_scope(self) -> None:
         """Returns None when node's source_id is in allowed list."""
         node = make_node("n1", "Alice", source_id="src1")
-        handler = _make_handler(graph_repo, search_repo)
 
-        assert handler._check_source_scope(node, ["src1", "src2"]) is None
+        assert scope_error(node, ["src1", "src2"]) is None
 
-    def test_node_out_of_scope(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-    ) -> None:
+    def test_node_out_of_scope(self) -> None:
         """Returns error message when node's source_id is not in allowed list."""
         node = make_node("n1", "Alice", source_id="blocked_src")
-        handler = _make_handler(graph_repo, search_repo)
 
-        error = handler._check_source_scope(node, ["allowed_src"])
+        error = scope_error(node, ["allowed_src"])
         assert error is not None
         assert "not accessible" in error
         assert "Alice" in error
 
-    def test_node_without_source_id_allowed(
-        self,
-        graph_repo: MagicMock,
-        search_repo: MagicMock,
-    ) -> None:
+    def test_node_without_source_id_allowed(self) -> None:
         """Returns None when node has no source_id (not scoped to any source)."""
         node = make_node("n1", "Alice", source_id=None)
-        handler = _make_handler(graph_repo, search_repo)
 
-        assert handler._check_source_scope(node, ["src1"]) is None
+        assert scope_error(node, ["src1"]) is None
 
 
 # ===========================================================================
@@ -1913,6 +1918,7 @@ class TestToolHandlerDecorator:
         search_repo: MagicMock,
     ) -> None:
         """Exception in update_node is caught by @tool_handler decorator."""
+        graph_repo.get_node.return_value = make_node("n1", "Alice")
         graph_repo.update_node.side_effect = RuntimeError("DB crash")
 
         handler = _make_handler(graph_repo, search_repo)

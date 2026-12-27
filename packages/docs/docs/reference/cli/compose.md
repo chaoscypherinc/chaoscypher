@@ -54,7 +54,11 @@ chaoscypher compose init --name research ./research.ccx acme/eu-ai-act:1.2.0
 
 Resolve all packages referenced in `axiomatize.yaml`, download them from Lexicon (if not already cached), and merge them into a unified knowledge database. The database is written to the output directory defined in the config.
 
-The composed database is a real Chaos Cypher database at `<output_dir>/databases/default`. Each package is imported into it through the same CCX importer that `graph package load` and `mount` use, so templates, entities, relationships, **sources, chunks and citations** all land, and every entity keeps the stable IRI it had in its package. After the import the composed knowledge is embedded and indexed for search (best-effort: without an embedding model it stays keyword-searchable). A `composition.json` in the output directory records what went in.
+The composed database is a real Chaos Cypher database at `<output_dir>/databases/default`. Each package is imported into it through the same CCX importer that `graph package load` and `mount` use, so templates, entities, relationships, **sources, chunks and citations** all land, and every entity keeps the stable IRI it had in its package. After the import the composed knowledge is embedded and indexed for search (best-effort: without an embedding model it stays keyword-searchable). A `composition.json` in the output directory records what went in. The database is built in a side folder and takes the previous one's place only when it is done, so a build that fails or is stopped leaves the previous composition as it was. For a moment both are on disk.
+
+A database without a `composition.json` was not made by a finished build: it may be your own, when `output_dir` points at a normal data folder. `build`, `up` and `mcp` refuse it, name the folder and leave it alone. Set another `output_dir`, or run `compose build --replace` to delete that database and build in its place. (A build that failed under version 0.8.0 or earlier can leave such a database too.)
+
+One build at a time runs in an output directory. A second one says that it waits, and gives up after 10 minutes.
 
 The first build also writes a `settings.yaml` into the output directory — the runtime settings the composed server and `compose run` tools read. It marks setup as complete (a composition needs no chat or extraction model) and makes the queue connection fail fast, since a local composition has no Valkey and Cortex would otherwise spend a minute retrying before starting. Edit it freely; later builds never overwrite it.
 
@@ -74,6 +78,7 @@ chaoscypher compose build [OPTIONS]
 |--------|-------|---------|-------------|
 | `--config PATH` | `-c` | `axiomatize.yaml` | Path to composition config file |
 | `--clean / --no-clean` | | on | Replace the composed database and manifest before building (the package cache, `settings.yaml`, pid record and server log in the output directory are kept). `--no-clean` upserts onto the previous composition instead, which leaves entities from packages you have since removed from `axiomatize.yaml` still being served |
+| `--replace` | | off | Delete a database in the output directory that no finished build made, and build in its place |
 
 ### Examples
 
@@ -134,7 +139,7 @@ Unauthenticated builds can still access public Lexicon packages.
 
 ## up
 
-Build the composition (if the database does not exist) and start the knowledge server: a Cortex API bound to `127.0.0.1` on the configured port, serving the composed database. With `--detach`, the server runs in the background and the command returns immediately.
+Build the composition (if no finished one exists) and start the knowledge server: a Cortex API bound to `127.0.0.1` on the configured port, serving the composed database. With `--detach`, the server runs in the background and the command returns immediately.
 
 A detached server's output goes to `server.log` in the output directory. `up --detach` waits until the server accepts a connection on its port (up to 60 seconds) and fails, quoting the log, if the process exits first or never binds — a port already in use is reported as a failure, not as a running server. A rebuild (`compose build`, or `up --build`) refuses to run while a recorded server is alive; stop it with `down` first.
 
@@ -247,7 +252,7 @@ A stale record left behind by a crash or a reboot is cleaned up on the next `dow
 
 ## mcp
 
-Serve the composition to an AI assistant over MCP stdio, building the composed database first if it does not exist.
+Serve the composition to an AI assistant over MCP stdio, building the composed database first if no finished one exists.
 
 ```bash
 chaoscypher compose mcp [OPTIONS]
@@ -259,7 +264,7 @@ chaoscypher compose mcp [OPTIONS]
 | `--mode {read,write}` | `-m` | from settings, usually `read` | MCP tool access mode |
 | `--build` | `-b` | off | Force a rebuild before serving |
 
-The command replaces itself with `chaoscypher mcp` pointed at the composed database, so stdio passes straight through and the host manages one process. Everything it prints before that goes to stderr. It is safe as a server command line: a built composition starts serving immediately, and a missing database is built on the first launch.
+The command replaces itself with `chaoscypher mcp` pointed at the composed database, so stdio passes straight through and the host manages one process. Everything it prints before that goes to stderr. It is safe as a server command line: a built composition starts serving immediately, and a missing or half-built database is built on the first launch.
 
 Claude Desktop:
 

@@ -1,12 +1,12 @@
 ---
 id: tool-plugins
 title: Tool Plugins
-description: Workflow step implementations for Chaos Cypher's automation engine — built-in AI, data, logic, HTTP and template tools, plus custom Python plugins with no registration needed.
+description: Workflow step implementations for Chaos Cypher's automation engine — built-in AI, data, logic, HTTP and template tools, with their parameters and outputs.
 ---
 
 # Tool Plugins
 
-Tool plugins are workflow step implementations for the automation system. Each tool defines its inputs, outputs, and execution logic. Custom tools are Python files -- no registration needed.
+Tool plugins are workflow step implementations for the automation system. Each tool defines its inputs, outputs, and execution logic.
 
 ## Built-In Tools
 
@@ -30,7 +30,7 @@ Tool plugins are workflow step implementations for the automation system. Each t
 
 | Tool ID | Name | Description |
 |---------|------|-------------|
-| `logic.conditional` | Conditional | Branch workflow based on boolean conditions |
+| `logic.conditional` | Conditional | Return one of two values, by a condition |
 | `logic.loop` | Loop | Iterate over collections with optional limit |
 
 ### HTTP Tools
@@ -68,7 +68,7 @@ Execute LLM prompts with optional chunking for long documents.
 | `chunk_overlap` | int | No | From settings (`chunking.small_chunk_overlap`) | Character overlap between chunks |
 | `thinking_mode` | string | No | | Override LLM thinking mode |
 
-**Output:** `result` (string), `model` (string), `tokens_used` (int)
+**Output:** `result` (string; the parsed value with `"json"`), `model` (string), `tokens_used` (int). With `"json"` an object's keys are also in the output itself, and the model and tokens are under `_metadata`.
 
 ### ai.extract_json
 
@@ -85,7 +85,9 @@ Structured data extraction from text using LLM with schema validation.
 | `max_tokens` | int | No | From settings (`llm.extraction_max_tokens`) | Max response tokens |
 | `enable_quality_check` | bool | No | `true` | Validate output against schema |
 
-**Output:** `extracted_data` (object matching schema)
+**Output:** `extracted_data` (object matching schema), `_metadata` (object)
+
+`_metadata.success` only says the data fits the schema: when `_metadata.truncated` is `true` as well, the model's answer was cut off and `extracted_data` is only the part that arrived, so raise `max_tokens` or give the step less text.
 
 ### ai.generate_embedding
 
@@ -109,7 +111,7 @@ Semantic similarity search across indexed content.
 | `limit` | int | No | 10 | Max results (1--100) |
 | `threshold` | float | No | 0.7 | Min similarity score (0.0--1.0) |
 
-**Output:** `nodes` (array of matching nodes), `similarities` (array of scores)
+**Output:** `nodes` (array of matching nodes, without their embedding vectors: `embedding` is `null`), `similarities` (array of scores)
 
 ### data.extract
 
@@ -136,13 +138,19 @@ Merge multiple objects/dictionaries.
 
 ### logic.conditional
 
-Evaluate conditions and branch workflow execution.
+Evaluate a condition and return one of two values. Every step that depends on this one still runs.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `condition` | boolean | Yes | Condition to evaluate |
+| `condition` | any | Yes | Condition to evaluate |
 | `if_true` | any | Yes | Value returned when condition is true |
 | `if_false` | any | No | Value returned when condition is false |
+
+A condition given as text compares values: `{{steps.step_1.output.count}} > 3`, `{{inputs.kind}} == 'tea'`, `{{inputs.n}} in [1, 2]`. Join comparisons with `and`, `or` and `not`, and put text in quotes; `true` and `false` are read as such. Text that is no such expression fails the step.
+
+A reference is a value in the condition, never a part of its wording: text from a document cannot add a comparison, whatever quotes it holds. Compared with a number, text that is wholly a number counts as one (`5` from an event or a web response is above `3`); other text above or below a number fails the step. `in` looks for the value as it is. A condition that is one reference and nothing else may hold `true`, `false`, a number or nothing; any other text fails the step. Beside `and`, `or` and `not` the text `true`, `false`, `null` or a number counts the same as alone, and other text counts as true. Any other value counts as true unless it is empty, zero or null.
+
+The builder of 0.8.0 and earlier saved a condition as rules (`{"field": …, "operator": …, "value": …}`). A step with such a condition fails and says so: write the condition as text.
 
 **Output:** `result` (any), `branch_taken` (`"true"` or `"false"`), `condition_value` (boolean)
 
@@ -167,11 +175,13 @@ Make HTTP requests with security validation and timeout.
 | `url` | string | Yes | | Request URL (SSRF-validated) |
 | `method` | string | No | `"GET"` | HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS) |
 | `headers` | object | No | | Request headers |
-| `body` | any | No | | Request body (object sent as JSON, string as raw) |
+| `body` | any | No | | Request body (string as raw, anything else sent as JSON) |
 | `auth` | object | No | | `{ "type": "bearer"/"basic", "credentials": "..." }` |
 | `timeout` | number | No | 60 | Request timeout in seconds (1--300) |
 
 **Output:** `status` (int), `headers` (object), `body` (any), `success` (boolean)
+
+A request that gets no answer, a status outside 200–299 (redirects are not followed) or an answer larger than `web.workflow_http_max_response_bytes` (10 MiB, unpacked), which is not read, fails the step, so its retries and `continue_on_error` apply.
 
 ### templates.list
 
@@ -187,71 +197,9 @@ List all graph templates with optional system template filtering.
 
 ## Custom Tools
 
-Custom tools are Python files placed in `data/plugins/tools/`. Files must end with `_plugin.py` for auto-discovery. User plugins override built-in plugins with the same `tool_id`.
-
-```
-data/
-  plugins/
-    tools/
-      my_tool_plugin.py
-```
-
-**Minimal plugin:**
-
-```python
-from typing import Any
-
-class MyToolPlugin:
-    @property
-    def tool_id(self) -> str:
-        return "custom.my_tool"
-
-    @property
-    def category(self) -> str:
-        return "custom"
-
-    @property
-    def icon(self) -> str:
-        return "Extension"  # MUI icon name
-
-    @property
-    def name(self) -> str:
-        return "My Custom Tool"
-
-    @property
-    def description(self) -> str:
-        return "Does something custom"
-
-    @property
-    def input_schema(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "input": {"type": "string", "description": "Input text"}
-            },
-            "required": ["input"]
-        }
-
-    @property
-    def output_schema(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "result": {"type": "string"}
-            },
-            "required": ["result"]
-        }
-
-    async def execute(self, inputs: dict[str, Any], context) -> dict[str, Any]:
-        value = inputs["input"]
-        return {"result": f"Processed: {value}"}
-```
-
-The `context` parameter provides access to graph operations (`context.graph_manager`), LLM services (`context.llm_service`), search (`context.search_repository`), settings (`context.settings`), and outputs from previous workflow steps (`context.workflow_state`).
+Chaos Cypher does not load tool plugins of your own today: files in `data/plugins/tools/` are ignored. The tools above are the ones a workflow can use. To add one, build it into Chaos Cypher itself, as [Building Tool Plugins](../developer-guide/building-tools.md) describes.
 
 ## See also
 
-- [Architecture: Plugin System](../architecture/plugins.md) — how the registry auto-discovers tool plugins and other plugin types
+- [Architecture: Plugin System](../architecture/plugins.md) — how the registries find tool plugins and other plugin types
 - [Developer guide: Building Tool Plugins](../developer-guide/building-tools.md) — full `BaseToolPlugin` interface, execution context reference, and testing patterns
-
-For the full plugin interface and advanced patterns, see the [Building Tool Plugins](../developer-guide/building-tools.md) guide.

@@ -53,6 +53,9 @@ TITLE_CHARS = 40
 PASSAGE_CHARS = 320
 """The most characters of one document passage in ``recall``: a manual's step or two, cut on a word."""
 
+PASSAGE_MIN_CHARS = 60
+"""The shortest cut passage line worth showing, its tag included."""
+
 PASSAGE_LIMIT = 3
 """The most document passages one ``recall`` lists (``more=true`` doubles the budget, not this)."""
 
@@ -269,6 +272,10 @@ MIN_WINDOW_CHARS = 300
 around its best hit only when this much room is left (:func:`_fill`), else it is skipped."""
 
 
+MIN_LINE_CHARS = 20
+"""The shortest cut chat line worth showing: a shorter scrap ("I...") says nothing."""
+
+
 @dataclass
 class _Unit:
     """One memory as recall shows it: its head, its whole chat's lines, and each line's best search rank."""
@@ -473,7 +480,8 @@ def _trim(unit: _Unit, room: int, *, cut: bool = False) -> _Unit:
     search position; the chat's first line when no line is placed), then grows
     a line before (a short reply's question) and a line after in turn while
     they fit; the lines keep the chat's order. A first line larger than the
-    room alone leaves no line, or with ``cut`` is cut on a word.
+    room alone leaves no line, or with ``cut`` is cut on a word (none under
+    :data:`MIN_LINE_CHARS`).
     """
     chat = unit.chat
     left = room - _size([unit.head])
@@ -485,6 +493,7 @@ def _trim(unit: _Unit, room: int, *, cut: bool = False) -> _Unit:
     lo = hi = min(ranked)[1] if ranked else 0
     if not chat or cost(lo) > left:
         short = cut_on_word(chat[lo], max(left - len(INDENT) - 1, 0)) if chat and cut else ""
+        short = short if len(short) >= MIN_LINE_CHARS else ""
         return replace(unit, chat=[short] if short else [], rank=[None] if short else [])
     left -= cost(lo)
     before = after = True
@@ -507,6 +516,19 @@ def _searched(result: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return result if result and result.get("success") is not False else {}
 
 
+def _within(quoted: Sequence[str], room: int) -> list[str]:
+    """The passages' lines (header first) within ``room``: whole ones, the first cut on a word if it alone is too long."""
+    for keep in range(len(quoted), 1, -1):
+        if _size(quoted[:keep]) <= room:
+            return list(quoted[:keep])
+    if len(quoted) < 2:
+        return []
+    left = room - _size(quoted[:1]) - len(quoted[1]) - 1  # negative: what the line is over
+    text = quoted[1][:-1]  # its closing quote comes back after the cut
+    short = cut_on_word(text, len(text) + left)
+    return [quoted[0], short + '"'] if len(short) - len(ELLIPSIS) >= PASSAGE_MIN_CHARS else []
+
+
 def render_recall(
     memories: Mapping[str, Any],
     passages: Mapping[str, Any],
@@ -526,8 +548,10 @@ def render_recall(
     lines around its best hit when enough room is left, else skipped
     (:func:`_fill`), and a tail counts the units left out (offering
     ``more=true`` unless ``more`` is on). When no unit can show a line, the
-    first is shown cut on a word. The document and pack passages follow
-    (:func:`render_passages`). Nothing found is :data:`EMPTY_RECALL`.
+    first is shown cut on a word, unless only a scrap of it would fit beside
+    passages (:data:`MIN_LINE_CHARS`); with no passages the scrap is shown, as
+    the tail alone is no answer. The document and pack passages follow
+    (:func:`render_passages`), in at most half the budget beside a chat. Nothing found is :data:`EMPTY_RECALL`.
 
     Args:
         memories: The memory search's result (``hybrid_retrieval``'s dict).
@@ -539,19 +563,27 @@ def render_recall(
     total = budget * 2 if more else budget
     quoted = render_passages(_searched(passages), prov)
     units = _units(_searched(memories), prov)
+    if units:
+        quoted = _within(quoted, total // 2)
     room = total - _size(quoted)
     shown = _fill(units, room)
     if len(shown) < len(units):  # say so, and keep room for saying it
         room -= _size([_more_tail(len(units), more)])
         shown = _fill(units, room)
     if units and not shown:
-        shown = [_trim(units[0], room, cut=True)]
+        cut = _trim(units[0], room, cut=True)
+        shown = [cut] if cut.chat else []
     lines = [line for unit in shown for line in unit.lines()]
     lines += quoted
-    if len(shown) < len(units):
-        lines.append(_more_tail(len(units) - len(shown), more))
+    left_out = len(units) - len(shown)
+    if units and not lines:  # a speaker's name that leaves no room for the words
+        lines, left_out = [cut_on_word(" ".join(units[0].lines()), room - 1)], left_out - 1
+    if left_out:
+        lines.append(_more_tail(left_out, more))
     if not lines:
         return EMPTY_RECALL
+    if units:  # sized to fit, passages and tail included: whole memories, counted as memories
+        return "\n".join(lines)
     return cut_to_budget(lines, total, more=more)
 
 

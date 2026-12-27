@@ -11,6 +11,7 @@ expected status codes and response shapes).
 import time
 
 import httpx
+import pytest
 
 
 def _poll_source_status(
@@ -33,6 +34,7 @@ def _poll_source_status(
     raise TimeoutError(msg)
 
 
+@pytest.mark.requires_llm
 class TestSourceExtraction:
     """Test manual extraction trigger and status endpoints."""
 
@@ -69,6 +71,7 @@ class TestSourceExtraction:
         assert "total" in data
 
 
+@pytest.mark.requires_llm
 class TestSourceBatch:
     """Test batch source upload."""
 

@@ -16,6 +16,8 @@ import structlog
 from chaoscypher_core.models import Node, NodeCreate, NodeUpdate
 from chaoscypher_core.ports.search import item_in_source_scope
 from chaoscypher_core.services.graph.management.release import reembed_nodes
+from chaoscypher_core.services.graph.memory.supersession import delete_node
+from chaoscypher_core.services.graph.resolution.person_edits import refused
 from chaoscypher_core.services.sources.tags import TagRuleError, filter_tag_scope
 from chaoscypher_core.services.workflows.tools.engine.chunk_hydration import (
     assign_chunk_aliases,
@@ -25,6 +27,7 @@ from chaoscypher_core.services.workflows.tools.engine.chunk_hydration import (
     format_chunk_content,
 )
 from chaoscypher_core.services.workflows.tools.engine.handlers.decorators import tool_handler
+from chaoscypher_core.services.workflows.tools.engine.handlers.source_scope import scope_error
 from chaoscypher_core.services.workflows.tools.engine.handlers.template_lookup import (
     resolve_template,
 )
@@ -42,6 +45,24 @@ logger = structlog.get_logger(__name__)
 
 _NOT_YET_SEARCHABLE = " (saved; not yet searchable, indexing failed: do not repeat this call)"
 """Added to a write's message when the node committed but its indexing failed."""
+_KEPT_PERSON_EDITS = (
+    "Kept as a person set it: {}. A person changed this by hand, so this tool cannot. They can "
+    "change it on the node's page in the web interface, or with 'chaoscypher graph node update'."
+)
+"""What an update says of the fields a person's edits kept (``resolution.person_edits``)."""
+_DELETE_IS_A_PERSONS = (
+    "Nothing was deleted. A person made or changed this node or one of its relationships by "
+    "hand, so this tool cannot delete it. They can delete it themselves on the node's page in "
+    "the web interface, or with 'chaoscypher graph node delete'."
+)
+
+_TEMPLATE_OVERFETCH = 10
+"""How many times ``limit`` a template-filtered node search reads: the search cannot filter by template."""
+
+
+def _text(node: Node) -> tuple[str, dict[str, Any]]:
+    """What an update can change: the label and the properties."""
+    return node.label, dict(node.properties or {})
 
 
 class NodeToolHandlers:
@@ -76,24 +97,6 @@ class NodeToolHandlers:
         self.embedding_provider = embedding_provider
         self._ranker: Any | None = None
 
-    def _check_source_scope(self, node: Any, source_ids: list[str] | None) -> str | None:
-        """Check if a node is within source scope.
-
-        A node merged from several sources is in the scope of each
-        (:func:`~chaoscypher_core.ports.search.item_in_source_scope`, #795).
-
-        Args:
-            node: Node object (its ``member_source_ids``, else its ``source_id``)
-            source_ids: Allowed source IDs (None = no restriction)
-
-        Returns:
-            Error message if out of scope, None if allowed
-
-        """
-        if not source_ids or item_in_source_scope(node, frozenset(source_ids)):
-            return None
-        return f"Node '{node.label}' is not accessible in the current source scope"
-
     def _make_embedding_callback(
         self,
     ) -> Callable[[str], Coroutine[Any, Any, dict[str, Any]]] | None:
@@ -119,6 +122,9 @@ class NodeToolHandlers:
 
             from sentence_transformers import CrossEncoder
 
+            from chaoscypher_core.utils.hub_kernels import disable_hub_kernels
+
+            disable_hub_kernels()
             model_name = "Alibaba-NLP/gte-reranker-modernbert-base"
             if self.search_settings:
                 model_name = self.search_settings.rerank_model_name
@@ -165,7 +171,7 @@ class NodeToolHandlers:
 
             logger.info(
                 "rerank_completed",
-                query=query,
+                query_length=len(query),
                 candidates=len(chunks),
                 reranked=len(reordered),
                 top_score=results[0].get("score") if results else None,
@@ -173,10 +179,12 @@ class NodeToolHandlers:
             return reordered
 
         except Exception:
-            logger.warning("rerank_failed_using_original_order", query=query, exc_info=True)
+            logger.warning(
+                "rerank_failed_using_original_order", query_length=len(query), exc_info=True
+            )
             return chunks[:limit]
 
-    async def search_nodes(  # noqa: C901, PLR0912
+    async def search_nodes(
         self,
         query: str,
         limit: int = 10,
@@ -192,26 +200,17 @@ class NodeToolHandlers:
                          (e.g., ["person", "character"] to find only people)
             source_ids: Optional list of source IDs to filter results
 
-        Note: Search may also find document chunks (from RAG indexing).
-        Chunk IDs are returned in chunks_found count but content is not
-        hydrated (requires IndexingProtocol which is not available here).
-        For full chunk content, use the SearchService directly.
+        Nodes only: ``search_chunks`` is the tool for document text.
         """
-        # Use hybrid search with optional LLM embedding
-        search_results = await self.search.hybrid_search(
-            query, k=limit, embedding_provider_callback=self._make_embedding_callback()
+        # Nodes only and inside the scope, before the cut: document chunks and
+        # other sources' nodes would take the result slots.
+        node_ids = await self.search.hybrid_search(
+            query,
+            k=limit * _TEMPLATE_OVERFETCH if template_ids else limit,
+            embedding_provider_callback=self._make_embedding_callback(),
+            item_type="node",
+            source_ids=source_ids or None,
         )
-
-        # Separate node IDs from chunk IDs
-        node_ids = []
-        chunk_results = []
-        for result_id, score in search_results:
-            if result_id.startswith("chunk:"):
-                # Chunk result - extract UUID and include in results
-                chunk_uuid = result_id[6:]
-                chunk_results.append({"chunk_id": chunk_uuid, "score": score})
-            else:
-                node_ids.append((result_id, score))
 
         # Fetch nodes
         node_id_list = [nid for nid, _ in node_ids]
@@ -237,9 +236,11 @@ class NodeToolHandlers:
                     logger.debug("template_lookup_failed", template_id=tid)
 
         # Build node results list with optional template filtering
-        node_results = []
+        node_results: list[dict[str, Any]] = []
         filtered_count = 0
         for node_id, score in node_ids:
+            if len(node_results) >= limit:
+                break
             node = nodes_dict.get(node_id)
             if node:
                 # Apply template_id filter if specified
@@ -307,7 +308,6 @@ class NodeToolHandlers:
             "success": True,
             "count": len(node_results),
             "nodes": node_results,
-            "chunks_found": len(chunk_results),
             "filtered_out": filtered_count if template_ids else 0,
             "query": query,
             "template_filter": template_ids,
@@ -475,7 +475,7 @@ class NodeToolHandlers:
 
         logger.info(
             "search_chunks_completed",
-            query=query,
+            query_length=len(query),
             chunks_found=len(chunks),
             source_filter=scope or None,
             tag_filter=tag_names or None,
@@ -514,7 +514,7 @@ class NodeToolHandlers:
 
         # If query is provided, search for the node first
         if query and not node_id:
-            logger.info("finding_node_via_query", query=query)
+            logger.info("finding_node_via_query", query_length=len(query))
             search_results = self.search.keyword_search(query, limit=5)
 
             # Filter out chunk hits (mirrors resolve_node) — the top result can
@@ -524,7 +524,7 @@ class NodeToolHandlers:
                 return {"success": False, "error": f"No nodes found matching query: {query}"}
 
             node_id = node_hits[0]
-            logger.info("node_found_via_query", node_id=node_id, query=query)
+            logger.info("node_found_via_query", node_id=node_id, query_length=len(query))
 
         # At this point, node_id must be set (either passed in or from search)
         assert node_id is not None, "node_id must be set"
@@ -534,9 +534,9 @@ class NodeToolHandlers:
         if not node:
             return {"success": False, "error": f"Node not found: {node_id}"}
 
-        scope_error = self._check_source_scope(node, source_ids)
-        if scope_error:
-            return {"success": False, "error": scope_error}
+        denied = scope_error(node, source_ids)
+        if denied:
+            return {"success": False, "error": denied}
 
         # Convert datetime to ISO string for JSON serialization
         created_at = node.created_at.isoformat() if node.created_at else None
@@ -657,46 +657,85 @@ class NodeToolHandlers:
         properties: dict[str, Any] | None = None,
         source_ids: list[str] | None = None,
     ) -> dict:
-        """Update an existing node."""
-        # Validate scope before updating
-        if source_ids:
-            existing = self.graph.get_node(node_id)
-            if existing:
-                scope_error = self._check_source_scope(existing, source_ids)
-                if scope_error:
-                    return {"success": False, "error": scope_error}
+        """Update a node: a new ``label``, and ``properties`` merged into those it has.
 
-        update_data: dict[str, Any] = {}
-        if label is not None:
-            update_data["label"] = label
-        if properties is not None:
-            update_data["properties"] = properties
+        A property the call does not name stays; one given as None is removed. A field a
+        person changed stays as they set it, and the answer names it.
+        """
+        # One locked unit: a property another writer adds between the read and
+        # the write would be lost.
+        with self.graph.write_locked():
+            existing = self.graph.get_node(node_id, include_embedding=False)
+            if existing is None:
+                return {"success": False, "error": f"Node not found: {node_id}"}
+            denied = scope_error(existing, source_ids)
+            if denied:
+                return {"success": False, "error": denied}
 
-        node = self.graph.update_node(node_id, NodeUpdate(**update_data))
+            update_data: dict[str, Any] = {}
+            if label is not None:
+                update_data["label"] = label
+            if properties is not None:
+                merged = {**(existing.properties or {}), **properties}
+                update_data["properties"] = {
+                    key: value
+                    for key, value in merged.items()
+                    if not (key in properties and value is None)
+                }
+            node = self.graph.update_node(node_id, NodeUpdate(**update_data))
         if node is None:
             return {"success": False, "error": f"Failed to update node: {node_id}"}
+        kept = refused(self.graph.node_person_edits(node_id), (label, properties))
+        if kept and _text(node) == _text(existing):
+            return {
+                "success": False,
+                "error": "Nothing was changed. " + _KEPT_PERSON_EDITS.format(", ".join(kept)),
+                "kept_person_edits": kept,
+            }
         indexed = await self._index_written(node)
 
-        return {
+        answer: dict[str, Any] = {
             "success": True,
             "message": f"Updated node: {node.label}" + ("" if indexed else _NOT_YET_SEARCHABLE),
             "node_id": node.id,
             "indexed": indexed,
         }
+        if kept:
+            answer["message"] += ". " + _KEPT_PERSON_EDITS.format(", ".join(kept))
+            answer["kept_person_edits"] = kept
+        return answer
 
     @tool_handler("delete_node_failed")
     async def delete_node(self, node_id: str, source_ids: list[str] | None = None) -> dict:
-        """Delete a node."""
+        """Delete a node, unless a person typed in or changed it or a relationship of its."""
         # Validate scope before deleting
         if source_ids:
             existing = self.graph.get_node(node_id)
             if existing:
-                scope_error = self._check_source_scope(existing, source_ids)
-                if scope_error:
-                    return {"success": False, "error": scope_error}
+                denied = scope_error(existing, source_ids)
+                if denied:
+                    return {"success": False, "error": denied}
 
-        success = self.graph.delete_node(node_id)
+        with self.graph.write_locked():  # no person's edit lands between the check and the delete
+            if self.graph.deleting_takes_person_edits(node_id):
+                return {
+                    "success": False,
+                    "error": _DELETE_IS_A_PERSONS,
+                    "code": "PERSON_EDITED",
+                }
+            success = delete_node(self.graph, node_id)
         if success:
+            # Out of the search indexes too, as NodeService.delete_node does: a
+            # deleted node left there stays the top hit, and get_node(query=...)
+            # and resolve_node then answer "not found". Best effort, like
+            # _index_written — the node is already gone.
+            try:
+                self.search.delete_node(node_id)
+            except Exception as error:
+                discard_failed_work(self.graph)
+                log_tool_failure(
+                    logger, "tool_node_deindex_failed", error, level="warning", node_id=node_id
+                )
             return {"success": True, "message": f"Deleted node: {node_id}"}
         return {"success": False, "error": "Failed to delete node"}
 
@@ -729,9 +768,9 @@ class NodeToolHandlers:
         if not node:
             return {"success": False, "error": f"Node not found: {node_id}"}
 
-        scope_error = self._check_source_scope(node, source_ids)
-        if scope_error:
-            return {"success": False, "error": scope_error}
+        denied = scope_error(node, source_ids)
+        if denied:
+            return {"success": False, "error": denied}
 
         # Convert datetime to ISO string for JSON serialization
         created_at = node.created_at.isoformat() if node.created_at else None
@@ -753,8 +792,13 @@ class NodeToolHandlers:
         if include_edges:
             # Get edges connected to this node using proper filters
             # (fetching all edges and filtering locally doesn't scale)
-            outgoing_edges = self.graph.list_edges(source_node_id=node_id, limit=edge_limit)
-            incoming_edges = self.graph.list_edges(target_node_id=node_id, limit=edge_limit)
+            scope = source_ids or None
+            outgoing_edges = self.graph.list_edges(
+                source_node_id=node_id, scope_source_ids=scope, limit=edge_limit
+            )
+            incoming_edges = self.graph.list_edges(
+                target_node_id=node_id, scope_source_ids=scope, limit=edge_limit
+            )
 
             # Collect related node IDs
             related_node_ids: set[str] = set()
@@ -767,10 +811,6 @@ class NodeToolHandlers:
             related_nodes = self.graph.get_nodes_batch(
                 list(related_node_ids), include_embedding=False
             )
-            # Filter related nodes by source scope
-            if source_ids:
-                scope = frozenset(source_ids)
-                related_nodes = [n for n in related_nodes if item_in_source_scope(n, scope)]
             nodes_dict = {n.id: n for n in related_nodes}
 
             # Build edge summaries
@@ -855,26 +895,22 @@ class NodeToolHandlers:
 
         # Strategy 1: Try keyword search first (has label boosting)
         # This works best for exact or partial name matches like "Pierre" -> "Pierre Bezukhov"
-        keyword_results = self.search.keyword_search(query, limit=search_limit)
-
-        # Filter to only node results (not chunks)
-        node_results = [
-            (rid, score) for rid, score in keyword_results if not rid.startswith("chunk:")
-        ]
+        # Both searches read nodes only, inside the scope, before their limit.
+        scope = source_ids or None
+        node_results = self.search.keyword_search(
+            query, limit=search_limit, item_type="node", source_ids=scope
+        )
 
         # If keyword search didn't find good results, try hybrid/semantic search
         # (semantic search is better for descriptive queries like "Napoleon's enemy")
         if not node_results or (node_results and node_results[0][1] < 1.0):
-            hybrid_results = await self.search.hybrid_search(
+            hybrid_node_results = await self.search.hybrid_search(
                 query,
                 k=search_limit,
                 embedding_provider_callback=self._make_embedding_callback(),
+                item_type="node",
+                source_ids=scope,
             )
-
-            # Filter hybrid results to nodes only
-            hybrid_node_results = [
-                (rid, score) for rid, score in hybrid_results if not rid.startswith("chunk:")
-            ]
 
             # Use hybrid results if they're better than keyword results
             if hybrid_node_results and (
@@ -888,7 +924,7 @@ class NodeToolHandlers:
             filtered = []
             for rid, score in node_results:
                 n = self.graph.get_node(rid)
-                if n and not self._check_source_scope(n, source_ids):
+                if n and not scope_error(n, source_ids):
                     filtered.append((rid, score))
             node_results = filtered
 

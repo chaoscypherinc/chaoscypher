@@ -25,10 +25,24 @@ Exit codes:
 import os
 import sys
 import urllib.request
+from pathlib import Path
 
 
 timeout = int(os.environ.get("CHAOSCYPHER_HEALTH_TIMEOUT", "5"))
-port = int(os.environ.get("CHAOSCYPHER_HEALTH_PORT", "8080"))
+
+
+def _cortex_port() -> int:
+    """The port Cortex was started on: the entrypoint writes it from settings."""
+    override = os.environ.get("CHAOSCYPHER_HEALTH_PORT")
+    if override:
+        return int(override)
+    try:
+        return int(Path("/run/chaoscypher/cortex-port.txt").read_text(encoding="utf-8"))
+    except OSError:
+        return 8080  # still starting: the entrypoint has not rendered it yet
+
+
+port = _cortex_port()
 
 
 try:

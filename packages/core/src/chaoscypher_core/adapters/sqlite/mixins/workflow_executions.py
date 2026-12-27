@@ -121,6 +121,8 @@ class WorkflowExecutionsMixin(SqliteMixinBase, WorkflowExecutionStorageProtocol)
 
         Note:
             If status is "running" and started_at is None, sets started_at to now.
+            If status is "cancelled", sets completed_at to now and duration_ms to
+            the time since it started (0 for a run that never did).
 
         Example:
             >>> adapter.update_status("exec_123", "running")
@@ -138,6 +140,13 @@ class WorkflowExecutionsMixin(SqliteMixinBase, WorkflowExecutionStorageProtocol)
         # Auto-set started_at when execution starts
         if status == "running" and not execution.started_at:
             execution.started_at = datetime.now(UTC)
+        if status == "cancelled":
+            now = datetime.now(UTC)
+            started = execution.started_at
+            execution.completed_at = now
+            execution.duration_ms = (
+                int((now - started.replace(tzinfo=UTC)).total_seconds() * 1000) if started else 0
+            )
 
         self.session.add(execution)
         self._maybe_commit()

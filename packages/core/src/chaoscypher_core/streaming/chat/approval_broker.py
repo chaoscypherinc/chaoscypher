@@ -37,14 +37,30 @@ _RESOLVE_CAS_SCRIPT = (
     "return 0"
 )
 
+# Takes a decision off the key: read and delete in one step, so that of two
+# waiters on one key only one gets it. ``pending`` and ``timeout`` stay.
+_TAKE_DECISION_SCRIPT = (
+    "local v = redis.call('GET', KEYS[1]) "
+    "if v == 'approve' or v == 'reject' then redis.call('DEL', KEYS[1]) return v end "
+    "return false"
+)
+
 # Grace added to the key TTL beyond the decision timeout so a decision
 # arriving at the buzzer still lands on a live key.
 _TTL_GRACE_SECONDS = 60
 
 
-def _approval_key(chat_id: str, tool_call_id: str) -> str:
-    """Valkey key carrying one tool call's approval state."""
-    return f"chat:approval:{chat_id}:{tool_call_id}"
+def _approval_key(chat_id: str, approval_id: str) -> str:
+    """Valkey key carrying the state of one approval question."""
+    return f"chat:approval:{chat_id}:{approval_id}"
+
+
+async def _take_decision(client: Any, key: str) -> str | None:
+    """The user's decision, removed from the key; None while there is none."""
+    value = await client.eval(_TAKE_DECISION_SCRIPT, 1, key)
+    if isinstance(value, bytes):
+        value = value.decode()
+    return value if value in ("approve", "reject") else None
 
 
 def _default_client() -> Any:
@@ -75,7 +91,7 @@ class ValkeyApprovalBroker:
     async def request(
         self,
         chat_id: str,
-        tool_call_id: str,
+        approval_id: str,
         tool_name: str,
         arguments: dict[str, Any],
         iteration: int,
@@ -84,7 +100,7 @@ class ValkeyApprovalBroker:
 
         Args:
             chat_id: Chat the tool call belongs to.
-            tool_call_id: LLM-assigned tool call id.
+            approval_id: Our id of the question (never the model server's call id).
             tool_name: Tool name (logged for traceability).
             arguments: Parsed argument dict (logged for traceability).
             iteration: Tool-loop iteration number.
@@ -95,7 +111,7 @@ class ValkeyApprovalBroker:
             logger.warning(
                 "tool_approval_request_skipped",
                 chat_id=chat_id,
-                tool_call_id=tool_call_id,
+                approval_id=approval_id,
                 reason="valkey_unavailable",
             )
             return
@@ -103,21 +119,21 @@ class ValkeyApprovalBroker:
         from chaoscypher_core.app_config import get_settings
 
         ttl = get_settings().chat.tool_approval_timeout_seconds + _TTL_GRACE_SECONDS
-        await client.set(_approval_key(chat_id, tool_call_id), PENDING_SENTINEL, ex=ttl)
+        await client.set(_approval_key(chat_id, approval_id), PENDING_SENTINEL, ex=ttl)
         logger.info(
             "tool_approval_requested",
             chat_id=chat_id,
-            tool_call_id=tool_call_id,
+            approval_id=approval_id,
             tool_name=tool_name,
             iteration=iteration,
         )
 
-    async def wait(self, chat_id: str, tool_call_id: str, timeout_s: float) -> str:
+    async def wait(self, chat_id: str, approval_id: str, timeout_s: float) -> str:
         """Poll for the user's decision.
 
         Args:
             chat_id: Chat the tool call belongs to.
-            tool_call_id: LLM-assigned tool call id.
+            approval_id: Our id of the question (never the model server's call id).
             timeout_s: Maximum wait before returning ``'timeout'``.
 
         Returns:
@@ -127,18 +143,15 @@ class ValkeyApprovalBroker:
         from chaoscypher_core.app_config import get_settings
 
         poll_s = get_settings().intervals.chat_approval_poll_ms / 1000
-        key = _approval_key(chat_id, tool_call_id)
+        key = _approval_key(chat_id, approval_id)
         deadline = time.monotonic() + timeout_s
 
         while time.monotonic() < deadline:
             client = self._client_getter()
             if client is not None:
-                value = await client.get(key)
-                if isinstance(value, bytes):
-                    value = value.decode()
-                if value in ("approve", "reject"):
-                    await client.delete(key)
-                    return value
+                decision = await _take_decision(client, key)
+                if decision is not None:
+                    return decision
             await asyncio.sleep(min(poll_s, max(deadline - time.monotonic(), 0)))
 
         # Claim the key for the timeout before giving up. The TTL is
@@ -160,17 +173,14 @@ class ValkeyApprovalBroker:
                     _RESOLVE_CAS_SCRIPT, 1, key, PENDING_SENTINEL, "timeout"
                 )
                 if not int(claimed or 0):
-                    value = await client.get(key)
-                    if isinstance(value, bytes):
-                        value = value.decode()
-                    if value in ("approve", "reject"):
-                        await client.delete(key)
-                        return str(value)
+                    decision = await _take_decision(client, key)
+                    if decision is not None:
+                        return decision
 
         logger.info(
             "tool_approval_timed_out",
             chat_id=chat_id,
-            tool_call_id=tool_call_id,
+            approval_id=approval_id,
             timeout_s=timeout_s,
         )
         return "timeout"
@@ -178,7 +188,7 @@ class ValkeyApprovalBroker:
 
 async def resolve_tool_approval(
     chat_id: str,
-    tool_call_id: str,
+    approval_id: str,
     decision: str,
     client: Any = None,
 ) -> bool:
@@ -190,7 +200,7 @@ async def resolve_tool_approval(
 
     Args:
         chat_id: Chat the tool call belongs to.
-        tool_call_id: LLM-assigned tool call id.
+        approval_id: Our id of the question (never the model server's call id).
         decision: ``'approve'`` or ``'reject'``; anything else is treated
             as ``'reject'`` (fail-closed).
         client: Async Valkey client override (tests); defaults to the
@@ -205,12 +215,12 @@ async def resolve_tool_approval(
         logger.warning(
             "tool_approval_resolve_skipped",
             chat_id=chat_id,
-            tool_call_id=tool_call_id,
+            approval_id=approval_id,
             reason="valkey_unavailable",
         )
         return False
 
-    key = _approval_key(chat_id, tool_call_id)
+    key = _approval_key(chat_id, approval_id)
     normalized = decision if decision in ("approve", "reject") else "reject"
 
     # One atomic compare-and-swap: the old read-then-write let two
@@ -229,7 +239,7 @@ async def resolve_tool_approval(
     logger.info(
         "tool_approval_resolved",
         chat_id=chat_id,
-        tool_call_id=tool_call_id,
+        approval_id=approval_id,
         decision=normalized,
     )
     return True

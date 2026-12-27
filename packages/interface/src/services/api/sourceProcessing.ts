@@ -3,9 +3,10 @@
 
 import { DEFAULT_PUBLIC_SETTINGS } from '../../contexts/publicSettingsContextValue';
 import { apiClient } from './client';
-import { logger } from '../../utils/logger';
 import type { PaginationMetadata } from '../crudApiFactory';
+import type { components } from '../../types/generated/api';
 import type {
+  AnalysisDepth,
   Source,
   SourceSummary,
   PaginatedSourcesResponse,
@@ -25,18 +26,20 @@ import type {
   SourceTagFilter,
 } from '../../types';
 import { ACTIVE_PROCESSING_STATUSES } from '../../types';
+import { parseServerTime } from '../../utils/formatters';
 
 /** The Add Source dialog's choices, as a URL import (or a site import) takes them. */
 interface UrlImportChoices {
   extractEntities: boolean;
-  analysisDepth: 'quick' | 'full';
+  analysisDepth: AnalysisDepth;
   enableNormalization: boolean;
   /** null leaves the choice to detection; [] is the floor alone. */
-  packs?: string[] | null;
-  filteringMode?: string;
+  packs: string[] | null;
+  /** '' leaves the filtering to the packs' default. */
+  filteringMode: string;
   contentFiltering: boolean;
   skipDuplicates: boolean;
-  enableVision?: boolean;
+  enableVision: boolean;
 }
 
 /**
@@ -48,29 +51,13 @@ export function buildUrlImportOptions(choices: UrlImportChoices): UrlImportOptio
     extract_entities: choices.extractEntities,
     analysis_depth: choices.analysisDepth,
     enable_normalization: choices.enableNormalization,
-    enable_vision: choices.enableVision ?? true,
-    packs: choices.packs ?? null,
+    enable_vision: choices.enableVision,
+    packs: choices.packs,
     filtering_mode: (choices.filteringMode || null) as UrlImportOptions['filtering_mode'],
     content_filtering: choices.contentFiltering,
     skip_duplicates: choices.skipDuplicates,
     auto_confirm: false,
   };
-}
-
-/**
- * Status payload returned by GET /sources/{id}/extraction.
- *
- * Carries live extraction progress (timing for in-flight extractions) plus
- * any of the loosely-shaped status fields the backend exposes — additional
- * keys are tolerated via the index signature.
- */
-interface SourceExtractionStatus {
-  timing?: {
-    estimated_remaining_seconds: number | null;
-    elapsed_seconds: number | null;
-    avg_chunk_time_seconds: number | null;
-  } | null;
-  [key: string]: unknown;
 }
 
 /**
@@ -106,11 +93,13 @@ export interface ExtractionDomain {
   builtin: boolean;
   icon?: string;                // MUI icon name (e.g., "MenuBook"), null = fallback
   extraction_density?: number;  // Domain-specific output multiplier (default 1.0)
-  prompt_tokens?: number;       // Estimated prompt tokens for this domain
+  prompt_tokens?: number;       // The floor: the whole prompt without packs; a pack: what it adds
   /** 'floor' for the floor every source has (generic); 'pack' for one a source may add. */
-  role?: 'floor' | 'pack';
+  role?: components['schemas']['DomainInfo']['role'];
   /** A pack's subtypes (none for the floor): what a node's `entity_subtype` shows. */
   subtypes?: DomainSubtype[];
+  /** What the pack's file sets that is ignored, a line each (usually none). */
+  warnings?: string[];
 }
 
 /** One subtype a pack adds to a core type (`GET /sources/domains`). */
@@ -137,7 +126,7 @@ export interface ConfirmExtractionOptions {
   packs?: string[];
   /** One pack (or `generic`); still accepted by the API. */
   domain?: string;
-  analysis_depth?: 'quick' | 'full';
+  analysis_depth?: AnalysisDepth;
   filtering_mode?: string;
   content_filtering?: boolean;
   enable_direction_correction?: boolean;
@@ -185,6 +174,7 @@ export function mapSourceToUnified(s: SourceSummary): UnifiedSource {
     source_type: s.source_type ?? s.file_type ?? '',
     size: s.file_size ?? 0,
     status: s.status,
+    auto_analyze: s.auto_analyze,
     created_at: s.created_at,
     tags: s.tags?.map(t => ({ id: t.id, name: t.name, color: t.color ?? undefined })),
     summary: s.summary ?? null,
@@ -268,6 +258,15 @@ export function mapSourceToUnified(s: SourceSummary): UnifiedSource {
   }
 
   return base;
+}
+
+/** The newest sources a list request brought, and how many there are. */
+export interface UnifiedSourceList {
+  sources: UnifiedSource[];
+  /** How many the request brought, before the stage filter (which runs here, not on the server). */
+  loaded: number;
+  /** How many match on the server. */
+  total: number;
 }
 
 export const sourceProcessingApi = {
@@ -364,27 +363,20 @@ export const sourceProcessingApi = {
     return response.data.domains;
   },
 
+  /** The file extensions this server both reads and accepts as uploads ('.pdf'). */
+  listFormats: async (): Promise<string[]> => {
+    const response = await apiClient.get<components['schemas']['SourceFormatsResponse']>(
+      '/sources/formats',
+    );
+    return response.data.extensions;
+  },
+
   importUrl: async (
     url: string,
-    extractEntities: boolean = true,
-    analysisDepth: 'quick' | 'full' = 'full',
-    enableNormalization: boolean = false,
-    packs?: string[] | null,
-    filteringMode?: string,
-    contentFiltering: boolean = true,
-    skipDuplicates: boolean = false,
+    options: UrlImportOptions,
   ): Promise<UrlImportResponse> => {
     // 202: the fetch is queued; the worker creates the source (or skips a
     // duplicate) when it runs, so the answer names the task, not a source.
-    const options = buildUrlImportOptions({
-      extractEntities,
-      analysisDepth,
-      enableNormalization,
-      packs,
-      filteringMode,
-      contentFiltering,
-      skipDuplicates,
-    });
     const response = await apiClient.post<UrlImportResponse>('/sources/url', { url, ...options });
     return response.data;
   },
@@ -392,7 +384,7 @@ export const sourceProcessingApi = {
   upload: async (
     file: File,
     extractEntities: boolean = true,
-    analysisDepth: 'quick' | 'full' = 'full',
+    analysisDepth: AnalysisDepth = 'full',
     enableNormalization: boolean = false,
     packs?: string[] | null,
     onUploadProgress?: (progress: number) => void,
@@ -448,7 +440,7 @@ export const sourceProcessingApi = {
   uploadBatch: async (
     files: File[],
     extractEntities: boolean = true,
-    analysisDepth: 'quick' | 'full' = 'full',
+    analysisDepth: AnalysisDepth = 'full',
     enableNormalization: boolean = false,
     packs?: string[] | null,
     enableVision?: boolean | null,
@@ -495,17 +487,6 @@ export const sourceProcessingApi = {
   cancelProcessing: async (sourceId: string): Promise<{ success: boolean }> => {
     await apiClient.delete(`/sources/${sourceId}/processing`);
     return { success: true };
-  },
-
-  /**
-   * Get extraction status and progress.
-   * GET /sources/{id}/extraction
-   */
-  getExtraction: async (sourceId: string): Promise<SourceExtractionStatus> => {
-    const response = await apiClient.get<SourceExtractionStatus>(
-      `/sources/${sourceId}/extraction`
-    );
-    return response.data;
   },
 
   /**
@@ -587,29 +568,30 @@ export const sourceProcessingApi = {
     search?: string;
     /** false: only sources outside any imported site (each site is a row of its own). */
     in_site?: boolean;
-  }): Promise<UnifiedSource[]> => {
-    try {
-      // GET /sources returns PaginatedSourcesResponse with data: SourceSummary[]
-      const response = await apiClient.get<PaginatedSourcesResponse>('/sources', {
-        params: {
-          search: params?.search,
-          source_type: params?.source_type,
-          status: params?.status,
-          in_site: params?.in_site,
-          tags: params?.tags?.length ? params.tags : undefined,
-          match: params?.tags?.length ? params.match : undefined,
-          page_size: DEFAULT_PUBLIC_SETTINGS.batch_graph_source_page_size,
-        },
-      });
+    page_size?: number;
+  }): Promise<UnifiedSourceList> => {
+    // GET /sources returns PaginatedSourcesResponse with data: SourceSummary[]
+    const response = await apiClient.get<PaginatedSourcesResponse>('/sources', {
+      params: {
+        search: params?.search,
+        source_type: params?.source_type,
+        status: params?.status,
+        in_site: params?.in_site,
+        tags: params?.tags?.length ? params.tags : undefined,
+        match: params?.tags?.length ? params.match : undefined,
+        page_size: params?.page_size ?? DEFAULT_PUBLIC_SETTINGS.batch_graph_source_page_size,
+      },
+    });
+    const rows = response.data.data;
 
-      return response.data.data
+    return {
+      sources: rows
         .map((s: SourceSummary): UnifiedSource => mapSourceToUnified(s))
         .filter(u => !params?.stage || params.stage === 'all' || u.stage === params.stage)
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-    } catch (err) {
-      logger.error('Failed to fetch sources:', err);
-      return [];
-    }
+        .sort((a, b) => parseServerTime(b.created_at).getTime() - parseServerTime(a.created_at).getTime()),
+      loaded: rows.length,
+      total: response.data.pagination?.total ?? rows.length,
+    };
   },
 
   /**
@@ -671,7 +653,7 @@ export const sourceProcessingApi = {
   triggerExtraction: async (
     sourceId: string,
     options: {
-      analysis_depth?: 'quick' | 'full';
+      analysis_depth?: AnalysisDepth;
       /** The packs to extract with; `[]` is the floor alone. */
       packs?: string[];
       domain?: string;
@@ -751,32 +733,6 @@ export const sourceProcessingApi = {
       failed: number;
       results: Array<{ source_id: string; ok: boolean; error?: string | null }>;
     }>('/sources/confirmation', { source_ids: sourceIds });
-    return response.data;
-  },
-
-  /**
-   * List sources parked awaiting confirmation. Thin wrapper over the unified
-   * list with the awaiting status filter; used by the bulk-confirm flow and
-   * the discoverability badge click target.
-   *
-   * GET /sources?status=awaiting_confirmation
-   */
-  listAwaiting: async (): Promise<UnifiedSource[]> => {
-    const response = await apiClient.get<PaginatedSourcesResponse>('/sources', {
-      params: {
-        status: 'awaiting_confirmation',
-        page_size: DEFAULT_PUBLIC_SETTINGS.batch_graph_source_page_size,
-      },
-    });
-    return response.data.data.map((s: SourceSummary) => mapSourceToUnified(s));
-  },
-
-  /**
-   * Get LLM queue statistics.
-   * GET /llm/stats
-   */
-  getLlmStats: async (): Promise<{ data: Record<string, unknown> }> => {
-    const response = await apiClient.get<{ data: Record<string, unknown> }>('/llm/stats');
     return response.data;
   },
 

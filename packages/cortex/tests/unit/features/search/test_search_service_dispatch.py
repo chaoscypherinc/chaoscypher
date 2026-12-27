@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chaoscypher_core.exceptions import VectorSearchOff
 from chaoscypher_cortex.features.search.service import SearchService
 
 
@@ -159,6 +160,59 @@ async def test_search_hybrid_passes_configured_min_similarity(
     assert kwargs["min_similarity"] == _CONFIGURED_MIN_SIMILARITY
     assert kwargs["limit"] == 3
     assert await kwargs["embedding_provider_callback"]("q") == _QUERY_VECTOR
+
+
+@pytest.fixture
+def vector_search_off(monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
+    """The app's settings with the switch off, over the real shared-provider factory."""
+    from chaoscypher_core.app_config import Settings
+    from chaoscypher_core.repo_factories import embedding_factory
+
+    settings = Settings()
+    settings.search.enable_vector_search = False
+    monkeypatch.setattr(embedding_factory, "_embedding_service", None)
+    with (
+        patch("chaoscypher_core.app_config.get_settings", return_value=settings),
+        patch("chaoscypher_core.adapters.embedding.factory._build_embedding_provider") as build,
+    ):
+        yield build
+    build.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_semantic_search_is_refused_with_vector_search_off(
+    vector_search_off: MagicMock,
+) -> None:
+    service, engine = _dispatch_service()
+
+    with pytest.raises(VectorSearchOff, match="Semantic search needs vectors"):
+        await service.search("q", limit=3, search_type="semantic")
+
+    engine.semantic_search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_runs_its_keyword_arm_alone_with_vector_search_off(
+    vector_search_off: MagicMock,
+) -> None:
+    service, engine = _dispatch_service()
+
+    await service.search("q", limit=3, search_type="hybrid")
+
+    engine.hybrid_search.assert_awaited_once()
+    assert engine.hybrid_search.await_args.kwargs["embedding_provider_callback"] is None
+
+
+@pytest.mark.asyncio
+async def test_generating_embeddings_is_refused_with_vector_search_off(
+    vector_search_off: MagicMock,
+) -> None:
+    service, _ = _dispatch_service()
+    service.graph_repository.count_nodes.return_value = 1
+    service.graph_repository.list_nodes_without_embeddings.return_value = [MagicMock()]
+
+    with pytest.raises(VectorSearchOff, match="Generating embeddings"):
+        await service.generate_embeddings()
 
 
 @pytest.mark.asyncio

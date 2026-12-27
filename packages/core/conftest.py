@@ -8,39 +8,25 @@ The sole purpose of this file is to make mutation testing work.
 mutmut copies the package into ``mutants/`` and only mirrors the
 modules it mutates. The partial ``mutants/src/chaoscypher_core/`` tree
 then sits on ``sys.path`` ahead of the workspace install and shadows
-the rest of the package. Two failure modes follow:
+the rest of the package: submodules that the test suite needs
+(``chaoscypher_core.testing``, ``.exceptions``, ``.app_config``, ...) are
+absent from the partial copy and import fails with ``ModuleNotFoundError``.
 
-1. Submodules that the test suite needs (``chaoscypher_core.testing``,
-   ``.exceptions``, ``.app_config``, ...) are absent from the partial
-   copy and import fails with ``ModuleNotFoundError``.
-2. Re-bridging the package ``__path__`` to the canonical source
-   triggers ``chaoscypher_core.services.__init__`` which mass-imports
-   chat / search / numpy. mutmut runs pytest in-process twice (stats +
-   real run), so numpy raises "cannot load module more than once per
-   process" on the second pass.
-
-To dodge both, this conftest:
-
-* Pre-empts ``chaoscypher_core.services`` with a *stub* module so the
-  real ``__init__.py`` never runs. Tests that import
-  ``chaoscypher_core.services.llm.spend`` still work because Python
-  will treat the stub as the parent package and look up submodules
-  against its ``__path__``.
-* Extends every relevant package's ``__path__`` to also point at the
-  canonical source tree, so missing siblings resolve while the mutated
-  files keep priority.
+So this conftest extends every relevant package's ``__path__`` to also point
+at the canonical source tree: missing siblings resolve while the mutated
+files keep priority. (The packages load the names they gather at first use,
+so importing one here does not import numpy, which mutmut's second pytest
+run in the same process could not load again.)
 
 Outside of mutmut this file is a no-op: when the workspace install
 already serves ``chaoscypher_core`` the extra ``__path__`` entry is a
-duplicate that ``importlib`` deduplicates, and the stub-injection only
-runs if the real package's ``__init__.py`` hasn't been imported yet.
+duplicate that ``importlib`` deduplicates.
 """
 
 from __future__ import annotations
 
 import importlib
 import sys
-import types
 from pathlib import Path
 
 
@@ -114,61 +100,14 @@ def _prepend_path(module_name: str, mutant_root: Path, relative: str) -> None:
     mod_path.insert(0, sibling_str)
 
 
-def _install_services_stub(install_root: Path) -> None:
-    """Replace ``chaoscypher_core.services`` with a stub package.
-
-    The real ``services/__init__.py`` re-exports the entire engine
-    layer (chat, search, sources, workflows) which transitively
-    imports numpy / torch / faster-whisper. mutmut runs pytest twice
-    in the same interpreter; the second numpy load fails with
-    "cannot load module more than once per process".
-
-    The stub keeps ``services`` importable as a package -- with both
-    the mutated and canonical locations on its ``__path__`` -- but
-    skips the heavy re-exports. Tests that need them already import
-    via the submodule path (``chaoscypher_core.services.llm.spend``)
-    rather than the barrel.
-    """
-    if "chaoscypher_core.services" in sys.modules:
-        # The real __init__ already ran (normal pytest path) -- bail.
-        return
-
-    parent_name = "chaoscypher_core"
-    try:
-        importlib.import_module(parent_name)
-    except ModuleNotFoundError:
-        return
-
-    stub = types.ModuleType(f"{parent_name}.services")
-    stub.__doc__ = "Mutmut stub for chaoscypher_core.services (heavy barrel skipped)."
-
-    # Collect every directory contributing to the namespace.
-    paths: list[str] = []
-    for parent_path in sys.modules[parent_name].__path__:
-        candidate = Path(parent_path) / "services"
-        if candidate.is_dir() and str(candidate) not in paths:
-            paths.append(str(candidate))
-    canonical = install_root / "services"
-    if canonical.is_dir() and str(canonical) not in paths:
-        paths.append(str(canonical))
-
-    stub.__path__ = paths  # type: ignore[attr-defined]
-    sys.modules[f"{parent_name}.services"] = stub
-
-
 def _bridge() -> None:
     install_root = _install_root()
     if install_root is None:
         return
 
-    # Extend chaoscypher_core itself first so the stub installer below
-    # can iterate its __path__.
+    # Parents first, so that the leaf modules resolve.
     _extend_path("chaoscypher_core", install_root, ".")
-
-    # Install the services stub BEFORE the real __init__.py has had a
-    # chance to run. Then bridge subpackage paths so leaf modules
-    # resolve.
-    _install_services_stub(install_root)
+    _extend_path("chaoscypher_core.services", install_root, "services")
     _extend_path("chaoscypher_core.services.llm", install_root, "services/llm")
     _extend_path("chaoscypher_core.services.quality", install_root, "services/quality")
     _extend_path("chaoscypher_core.utils", install_root, "utils")

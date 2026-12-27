@@ -41,6 +41,7 @@ from chaoscypher_core.services.sources.engine.extraction.utils.template_formatte
     format_relationship_examples,
     template_name_to_snake_case,
 )
+from chaoscypher_core.utils.tokens import CHARS_PER_TOKEN
 
 
 if TYPE_CHECKING:
@@ -79,6 +80,13 @@ def _role(domain: Any) -> str | None:
     return role if isinstance(role, str) else None
 
 
+def _refusal(registry: Any, name: str) -> str:
+    """Why ``registry`` refused the file of the pack ``name``, as a clause; "" when it has none."""
+    load_errors = getattr(registry, "load_errors", None)
+    reason = load_errors().get(name) if callable(load_errors) else None
+    return f": its file was refused: {reason}" if isinstance(reason, str) else ""
+
+
 @dataclass(frozen=True)
 class DomainStack:
     """The floor and the chosen packs, the one source of the extraction prompt's inputs.
@@ -100,7 +108,8 @@ class DomainStack:
         """The floor of ``registry`` plus the packs named in ``packs``.
 
         Args:
-            registry: A ``DomainRegistry`` (anything with ``get_domain(name)``).
+            registry: A ``DomainRegistry`` (anything with ``get_domain(name)``;
+                its ``load_errors()``, when it has them, say why a pack is missing).
             packs: Pack names; order and repeats do not matter. Empty is the
                 floor alone.
 
@@ -121,7 +130,7 @@ class DomainStack:
         for name in packs:
             domain = registry.get_domain(name)
             if _role(domain) != "pack":
-                msg = f"{name!r} is not a registered pack"
+                msg = f"{name!r} is not a registered pack{_refusal(registry, name)}"
                 raise InvalidPacksError(msg)
             chosen[str(domain.name)] = cast("ConfigurableDomain", domain)
         return cls(
@@ -362,14 +371,6 @@ class DomainStack:
         """Every member's declared ``title_words``, each once, the floor's first."""
         return list(dict.fromkeys(w for m in self.members for w in m.get_title_words() or ()))
 
-    def get_type_aliases(self) -> dict[str, str]:
-        """Every pack's ``type_aliases`` (the first pack in stack order wins on a shared alias)."""
-        out: dict[str, str] = {}
-        for pack in self.packs:
-            for alias, target in pack.get_type_aliases().items():
-                out.setdefault(alias, target)
-        return out
-
     def get_content_exclusions(self) -> dict[str, Any]:
         """Every member's content exclusions: the categories and the custom patterns, each once, in member order."""
         categories: list[str] = []
@@ -513,13 +514,17 @@ class DomainStack:
     #  Budget
     # ------------------------------------------------------------------ #
 
-    def rendered_sizes(self, settings: EngineSettings | None = None) -> tuple[int, int]:
+    def rendered_sizes(
+        self, settings: EngineSettings | None = None, *, later_group: bool = False
+    ) -> tuple[int, int]:
         """Characters of the pass-1 and pass-2 prompts this stack renders, on an empty chunk.
 
         The prompts are the ones extraction sends (the plan's prompt inputs
         through :func:`render_plan_prompts`) with no sentences, no entity
         list and ``max_entity_index`` 0: the measure the 2026-10-07 survey
-        took of today's prompts.
+        took of today's prompts. That is a source's first group: with
+        ``later_group`` pass 1 also carries a KNOWN ENTITIES block as long as
+        ``extraction.known_entities_limit`` allows, the longest it can be sent.
         """
         from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
             prompt_inputs,
@@ -527,13 +532,20 @@ class DomainStack:
         from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
             render_plan_prompts,
         )
+        from chaoscypher_core.services.sources.engine.extraction.utils.known_entities import (
+            full_size_block,
+        )
         from chaoscypher_core.settings import EngineSettings
 
+        settings = settings or EngineSettings()
         pass1, pass2 = render_plan_prompts(
-            prompt_inputs(self, settings or EngineSettings()),
+            prompt_inputs(self, settings),
             numbered_text="",
             entity_list="",
             max_entity_index=0,
+            known_entities=(
+                full_size_block(settings.extraction.known_entities_limit) if later_group else ""
+            ),
         )
         return len(pass1), len(pass2)
 
@@ -571,6 +583,23 @@ def pack_contribution_table(
     return rows
 
 
+def prompt_token_estimates(registry: Any, settings: EngineSettings) -> dict[str, int]:
+    """About how many tokens each domain costs in the larger of the two prompts.
+
+    The floor's number is the whole prompt a source without packs gets, its
+    system prompt included; a pack's is what it adds, so a source costs its
+    floor plus its packs. Measured on the rendered prompts, on an empty chunk.
+    """
+    floor = DomainStack.resolve(registry, [])
+    chars = {
+        floor.floor.name: len(settings.extraction.system_prompt)
+        + max(floor.rendered_sizes(settings))
+    }
+    for name, pass1, pass2 in pack_contribution_table(registry, settings):
+        chars[name] = max(pass1, pass2)
+    return {name: count // CHARS_PER_TOKEN for name, count in chars.items()}
+
+
 def format_contribution_table(rows: Sequence[tuple[str, int, int]]) -> str:
     """The contribution rows as a Markdown table, a row above :data:`PACK_CONTRIBUTION_REPORT_CHARS` marked."""
     lines = ["| pack | pass 1 | pass 2 | above report mark |", "|---|---:|---:|---|"]
@@ -586,4 +615,5 @@ __all__ = [
     "DomainStack",
     "format_contribution_table",
     "pack_contribution_table",
+    "prompt_token_estimates",
 ]

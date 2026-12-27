@@ -123,7 +123,7 @@ node or the edge.
 
 | Flag | On | Written by | Means | Beside it |
 |---|---|---|---|---|
-| `orphan` | node | commit (`flag_orphan_entities`) | no relationship when its source was committed | |
+| `orphan` | node | commit (`flag_orphan_entities`) | no relationship when its source was committed; any relationship written later takes it off both ends | |
 | `descriptor_reference` | node | deduplication (`publish_descriptor_references`) | labelled by a reference, not a name: `the count`, `Prince Andrew's wife`, and of any type `the army`, `the village` | |
 | `low_plausibility` | node | per-chunk plausibility filter | its name scored below the bar; kept because it carries evidence | `plausibility` (the score) |
 | `unplaced_type` | node | per-chunk type rescue (and the commit and the CCX import, through `type_rescue.core_typed`) | no core type answers to the type the model wrote; kept as a `Concept` | `written_type` |

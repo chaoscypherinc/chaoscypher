@@ -111,6 +111,14 @@ async with adapter.session_scope():
 Raises:
     RuntimeError: if the adapter is not connected.
 
+#### `thread_session_scope() -> Iterator[SafeSession]`
+
+`session_scope` for a worker thread: the thread that uses the session also closes it.
+
+For blocking work that may outlive the task waiting for it. A scope the task
+holds would close the session under the running statement, which stops the event
+loop until the statement ends and rolls back half of the thread's work.
+
 #### `transaction() -> Iterator[None]`
 
 Group multiple repository writes into a single database transaction.
@@ -148,7 +156,7 @@ so no other writer commits in between. The one implementation is
 
 Inside `session_scope()` returns the ContextVar-bound session
 unique to the current async task — but only when that session is
-bound to THIS adapter's engine. An adapter created for a
+bound to THIS adapter's database. An adapter created for a
 different database inside someone else's scope (the task-database
 rebind pattern in the queue handlers) must resolve to its own
 `_fallback_session`, or every query it runs silently lands in

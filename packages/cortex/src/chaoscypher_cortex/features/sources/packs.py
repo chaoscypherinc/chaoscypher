@@ -9,7 +9,7 @@ A source extracts with the floor every source has plus the packs it chooses
 sends ``domain`` keeps working: ``"__auto__"`` (or neither) detects,
 ``"generic"`` is the floor alone. :func:`forced_packs` is the one reading; the
 rule itself is Core's
-(:func:`~chaoscypher_core.services.sources.engine.extraction.domains.packs.requested_packs`).
+(:func:`~chaoscypher_core.services.sources.engine.extraction.domain_resolver.registered_packs`).
 """
 
 from __future__ import annotations
@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
-from chaoscypher_core.services.sources.engine.extraction.domains.packs import requested_packs
+from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.app_config.engine_factory import build_engine_settings
+from chaoscypher_core.services.sources.engine.extraction.domain_resolver import registered_packs
 
 
 if TYPE_CHECKING:
@@ -42,9 +44,10 @@ def forced_packs(packs: Sequence[str] | None, domain: str | None) -> tuple[str, 
     Raises:
         InvalidPacksError: (a ``ValidationError``, HTTP 400, ``field="packs"``)
             When both fields name packs, the auto sentinel is mixed with
-            packs, or a name is not a pack name.
+            packs, or a name is not a registered pack (``GET /sources/domains``
+            lists them).
     """
-    return requested_packs(packs, domain)
+    return registered_packs(packs, domain, settings=build_engine_settings(get_settings()))
 
 
 class PacksFields(BaseModel):

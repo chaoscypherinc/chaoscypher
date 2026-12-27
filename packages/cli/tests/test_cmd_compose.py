@@ -26,6 +26,7 @@ from chaoscypher_cli.commands.compose.build import build
 from chaoscypher_cli.commands.compose.down import down
 from chaoscypher_cli.commands.compose.run import run
 from chaoscypher_cli.commands.compose.up import up
+from chaoscypher_cli.utils.console import echo_wait
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +162,9 @@ class TestBuildHappyPath:
             mock_svc_cls.assert_called_once()
             # The documented default: a bare `compose build` is a full
             # rebuild, matching ComposeService.build/GraphMerger.merge.
-            mock_service_instance.build.assert_called_once_with(compose_cfg, clean=True)
+            mock_service_instance.build.assert_called_once_with(
+                compose_cfg, clean=True, replace_unmarked=False
+            )
 
     def test_happy_path_output_mentions_composition_name(self, tmp_path: Path) -> None:
         config_file = tmp_path / "axiomatize.yaml"
@@ -202,7 +205,9 @@ class TestBuildHappyPath:
         ):
             mock_cfg_cls.from_yaml.return_value = compose_cfg
             runner.invoke(build, ["--config", str(config_file), "--clean"])
-            mock_service_instance.build.assert_called_once_with(compose_cfg, clean=True)
+            mock_service_instance.build.assert_called_once_with(
+                compose_cfg, clean=True, replace_unmarked=False
+            )
 
     def test_no_clean_flag_forwarded_to_service(self, tmp_path: Path) -> None:
         """`--no-clean` is the only way to get the upsert build."""
@@ -223,7 +228,9 @@ class TestBuildHappyPath:
         ):
             mock_cfg_cls.from_yaml.return_value = compose_cfg
             runner.invoke(build, ["--config", str(config_file), "--no-clean"])
-            mock_service_instance.build.assert_called_once_with(compose_cfg, clean=False)
+            mock_service_instance.build.assert_called_once_with(
+                compose_cfg, clean=False, replace_unmarked=False
+            )
 
     def test_with_auth_creates_service_with_credentials(self, tmp_path: Path) -> None:
         config_file = tmp_path / "axiomatize.yaml"
@@ -245,7 +252,7 @@ class TestBuildHappyPath:
             mock_cfg_cls.from_yaml.return_value = compose_cfg
             runner.invoke(build, ["--config", str(config_file)])
             mock_svc_cls.assert_called_once_with(
-                auth=mock_auth, lexicon_url="https://lexicon.example.com"
+                auth=mock_auth, lexicon_url="https://lexicon.example.com", say=echo_wait
             )
 
     def test_warnings_printed_when_present(self, tmp_path: Path) -> None:
@@ -1367,6 +1374,23 @@ _MCP_SERVICE = "chaoscypher_cli.commands.compose.mcp.ComposeService"
 class TestComposeMcp:
     """compose mcp — build if needed, then exec into `chaoscypher mcp`."""
 
+    def test_a_half_built_database_is_built_again(self, tmp_path: Path) -> None:
+        from chaoscypher_cli.commands.compose.mcp import mcp
+
+        compose_cfg = _make_compose_config(name="test-comp")
+        compose_cfg.resolved_output_dir = tmp_path / "out"
+        (tmp_path / "out" / "databases" / "default").mkdir(parents=True)
+        service = MagicMock(build=_make_async(_make_success_result()))
+        with (
+            patch(_MCP_CONFIG) as mock_cfg_cls,
+            patch(_MCP_SERVICE, return_value=service),
+            patch("chaoscypher_cli.commands.compose.mcp.os.execve"),
+        ):
+            mock_cfg_cls.from_yaml.return_value = compose_cfg
+            result = CliRunner().invoke(mcp, ["-c", str(self._config_file(tmp_path))])
+        assert result.exit_code == 0, result.output
+        assert service.build.await_args.kwargs == {"clean": False, "only_if_needed": True}
+
     def _config_file(self, tmp_path: Path) -> Path:
         cfg = tmp_path / "axiomatize.yaml"
         cfg.write_text("name: test-comp\n", encoding="utf-8")
@@ -1379,6 +1403,7 @@ class TestComposeMcp:
         compose_cfg = _make_compose_config(name="test-comp")
         compose_cfg.resolved_output_dir = tmp_path / "out"
         (tmp_path / "out" / "databases" / "default").mkdir(parents=True)
+        (tmp_path / "out" / "composition.json").write_text("{}", encoding="utf-8")
 
         with (
             patch(_MCP_CONFIG) as mock_cfg_cls,
@@ -1463,6 +1488,7 @@ class TestComposeMcp:
         compose_cfg = _make_compose_config(name="test-comp")
         compose_cfg.resolved_output_dir = tmp_path / "out"
         (tmp_path / "out" / "databases" / "default").mkdir(parents=True)
+        (tmp_path / "out" / "composition.json").write_text("{}", encoding="utf-8")
 
         with (
             patch(_MCP_CONFIG) as mock_cfg_cls,

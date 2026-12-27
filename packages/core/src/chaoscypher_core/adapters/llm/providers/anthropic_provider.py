@@ -10,7 +10,6 @@ Supports chat completion, streaming, and tool calling.
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import structlog
-from langchain_anthropic import ChatAnthropic
 
 from chaoscypher_core.adapters.llm.providers.base import (
     BaseLLMProvider,
@@ -23,10 +22,12 @@ from chaoscypher_core.adapters.llm.providers.base import (
 from chaoscypher_core.adapters.llm.utils import (
     convert_to_langchain_messages,
     format_tool_calls_response,
+    message_chars,
 )
 from chaoscypher_core.exceptions import LLMError
 from chaoscypher_core.plugins.base import PluginMetadata
 from chaoscypher_core.utils.decoding import effective_temperature
+from chaoscypher_core.utils.first_use import FirstUse
 from chaoscypher_core.utils.stream_errors import (
     ProviderErrorPatterns,
     classify_provider_error,
@@ -39,10 +40,12 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+ChatAnthropic = FirstUse("langchain_anthropic", "ChatAnthropic")
+
 # Anthropic-specific error indicator patterns
 _PATTERNS = ProviderErrorPatterns(
     provider="anthropic",
-    rate_limit=("429", "rate limit", "too many requests", "overloaded"),
+    rate_limit=("429", "rate limit", "too many requests"),
     auth=(
         "401",
         "403",
@@ -193,7 +196,8 @@ class AnthropicProvider(BaseLLMProvider):
                         "anthropic_request_sent",
                         provider="anthropic",
                         model=self.chat_model,
-                        messages=messages,
+                        message_count=len(messages),
+                        message_chars=message_chars(messages),
                         tools=bool(tools),
                     )
                     result = await self._make_sync_request(
@@ -211,7 +215,8 @@ class AnthropicProvider(BaseLLMProvider):
                     "anthropic_request_sent",
                     provider="anthropic",
                     model=self.chat_model,
-                    messages=messages,
+                    message_count=len(messages),
+                    message_chars=message_chars(messages),
                     tools=bool(tools),
                     priority_disabled=True,
                 )
@@ -266,10 +271,7 @@ class AnthropicProvider(BaseLLMProvider):
         # Invoke LangChain model
         response = await llm_with_tools.ainvoke(lc_messages)
 
-        # Extract tool calls if present
-        tool_calls = None
-        if hasattr(response, "tool_calls") and response.tool_calls:
-            tool_calls = format_tool_calls_response(response.tool_calls)
+        tool_calls = format_tool_calls_response(response)
 
         # Usage through the one reader both paths share (None-safe).
         usage = extract_streaming_usage(response)
@@ -347,9 +349,7 @@ class AnthropicProvider(BaseLLMProvider):
 
             # Tool-call arguments arrive as input_json_delta fragments;
             # only the summed chunk parses to a complete call.
-            aggregated_tool_calls = getattr(aggregated, "tool_calls", None)
-            if aggregated_tool_calls:
-                tool_calls = format_tool_calls_response(aggregated_tool_calls)
+            tool_calls = format_tool_calls_response(aggregated)
 
             # Extract usage from the summed chunks' metadata (input tokens
             # ride message_start, output tokens message_delta).

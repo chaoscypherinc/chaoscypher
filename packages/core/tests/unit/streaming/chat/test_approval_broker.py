@@ -11,9 +11,13 @@ decision within the timeout means denial.
 
 from __future__ import annotations
 
+import asyncio
+
+import pytest
 from fakeredis import aioredis
 
 from chaoscypher_core.streaming.chat.approval_broker import (
+    _TAKE_DECISION_SCRIPT,
     PENDING_SENTINEL,
     ValkeyApprovalBroker,
     _approval_key,
@@ -45,13 +49,17 @@ class _FakeValkey:
     async def delete(self, key: str) -> None:
         self.store.pop(key, None)
 
-    async def eval(self, script: str, numkeys: int, *keys_and_args: str) -> int:
-        """Emulate the Valkey EVAL command for the broker's string-CAS script.
+    async def eval(self, script: str, numkeys: int, *keys_and_args: str) -> int | str | None:
+        """Emulate the Valkey EVAL command for the broker's two scripts.
 
         This mirrors ``valkey.asyncio.Valkey.eval`` (server-side Lua), not
         Python's builtin ``eval`` — the ``script`` text is never executed
-        here; the fake applies the known CAS semantics to the store.
+        here; the fake applies the known semantics to the store.
         """
+        if script == _TAKE_DECISION_SCRIPT:
+            if self.store.get(keys_and_args[0]) in ("approve", "reject"):
+                return self.store.pop(keys_and_args[0])
+            return None
         key, expected, new = keys_and_args[0], keys_and_args[1], keys_and_args[2]
         if self.store.get(key) == expected:
             self.store[key] = new
@@ -222,3 +230,26 @@ async def test_wait_honours_decision_that_won_the_cas_at_the_deadline() -> None:
 
     assert await _broker(valkey).wait("c1", "tc-buzzer", timeout_s=0) == "approve"  # type: ignore[arg-type]
     assert await valkey.exists(key) == 0
+
+
+@pytest.mark.parametrize("timeout_s", [0, 0.3])
+async def test_one_approval_goes_to_one_of_two_waiters(timeout_s: float) -> None:
+    """At the poll and at the deadline: read and delete are one step.
+
+    Every reply takes a turn of the loop here, as a network round trip does, so
+    two waiters that read before either deleted would both get the approval.
+    """
+    valkey = aioredis.FakeRedis()
+    execute = valkey.execute_command
+
+    async def _slow(*args: object, **kwargs: object) -> object:
+        reply = await execute(*args, **kwargs)
+        await asyncio.sleep(0.01)
+        return reply
+
+    valkey.execute_command = _slow  # type: ignore[method-assign]
+    key = _approval_key("c1", "one")
+    await valkey.set(key, "approve", ex=600)
+    broker = _broker(valkey)  # type: ignore[arg-type]
+    answers = await asyncio.gather(*(broker.wait("c1", "one", timeout_s) for _ in range(2)))
+    assert sorted(answers) == ["approve", "timeout"]

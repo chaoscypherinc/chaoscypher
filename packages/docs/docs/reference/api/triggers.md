@@ -18,7 +18,7 @@ GET /api/v1/triggers
 Returns all triggers with optional filters. The response contains summary data only -- use the detail endpoint for full trigger configuration including `filters` and `workflow_inputs`.
 
 ```bash
-curl http://localhost/api/v1/triggers?event_source=node.create&enabled=true
+curl "http://localhost/api/v1/triggers?event_source=node.create&enabled=true"
 ```
 
 | Parameter | Type | Required | Default | Description |
@@ -27,6 +27,7 @@ curl http://localhost/api/v1/triggers?event_source=node.create&enabled=true
 | `page_size` | int | No | `50` | Items per page (max 1000) |
 | `event_source` | string | No | `null` | Filter by event source (e.g. `node.create`) |
 | `enabled` | bool | No | `null` | Filter by enabled flag |
+| `switched_off_by_update` | bool | No | `null` | Filter by whether an update switched the trigger off |
 
 **Response** `200 OK`
 
@@ -40,6 +41,7 @@ curl http://localhost/api/v1/triggers?event_source=node.create&enabled=true
       "workflow_id": "system_workflow_generate_embeddings_v1",
       "enabled": true,
       "priority": 0,
+      "switched_off_by_update": false,
       "created_at": "2026-03-01T12:00:00",
       "updated_at": "2026-03-01T12:00:00"
     }
@@ -87,23 +89,17 @@ curl http://localhost/api/v1/triggers/trg_abc123/stats
   "successful_executions": 40,
   "failed_executions": 2,
   "success_rate": 0.9524,
-  "average_duration_ms": 0
+  "average_duration_ms": 1250
 }
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `total_executions` | int | Total number of times this trigger has fired |
+| `total_executions` | int | Runs in the history: the newest 100 (`pagination.trigger_history_limit`) |
 | `successful_executions` | int | Executions that completed successfully |
 | `failed_executions` | int | Executions that failed |
 | `success_rate` | float | Ratio of successful to total executions |
-| `average_duration_ms` | int | Average execution duration in ms |
-
-:::note
-
-`average_duration_ms` always returns `0` in this release — execution-duration tracking is planned but not yet persisted.
-
-:::
+| `average_duration_ms` | int | Average duration of the successful executions in ms |
 
 **Errors:** `404` if the trigger does not exist.
 
@@ -141,7 +137,7 @@ curl -X POST http://localhost/api/v1/triggers \
 | `workflow_id` | string | Yes | -- | ID of the workflow to execute when the trigger fires |
 | `workflow_inputs` | object | No | `null` | Static inputs passed to the workflow on each execution |
 | `enabled` | bool | No | `true` | Whether the trigger is active |
-| `priority` | int | No | `0` | Execution priority (lower values execute first) |
+| `priority` | int | No | `0` | Execution priority (higher values run first) |
 
 **Response** `201 Created`
 
@@ -155,6 +151,7 @@ curl -X POST http://localhost/api/v1/triggers \
   "workflow_inputs": null,
   "enabled": true,
   "priority": 0,
+  "switched_off_by_update": false,
   "created_at": "2026-03-01T12:00:00",
   "updated_at": "2026-03-01T12:00:00"
 }
@@ -192,6 +189,7 @@ curl http://localhost/api/v1/triggers/trg_abc123
   "workflow_inputs": null,
   "enabled": true,
   "priority": 0,
+  "switched_off_by_update": false,
   "created_at": "2026-03-01T12:00:00",
   "updated_at": "2026-03-01T12:00:00"
 }
@@ -229,6 +227,9 @@ curl -X PATCH http://localhost/api/v1/triggers/trg_abc123 \
 | `workflow_inputs` | object | No | Static workflow inputs (replaces existing) |
 | `enabled` | bool | No | Active flag |
 | `priority` | int | No | Execution priority |
+| `switched_off_by_update` | bool | No | Only `false`: takes the mark off a trigger that stays off. Switching a trigger on does it too |
+
+An explicit `null` is a `422` for every field except `workflow_inputs`; leave a field out to keep its value.
 
 **Response** `200 OK` -- returns the updated `TriggerResponse`.
 
@@ -335,6 +336,7 @@ Returned by **Get**, **Create**, and **Update** endpoints.
 | `workflow_inputs` | object \| null | Static inputs passed to the workflow |
 | `enabled` | bool | Whether the trigger is active |
 | `priority` | int | Execution priority |
+| `switched_off_by_update` | bool | An update switched it off (see [Upgrading](../../getting-started/upgrading.md#triggers-switched-off-by-an-update)) |
 | `created_at` | datetime | Creation timestamp |
 | `updated_at` | datetime | Last update timestamp |
 
@@ -350,5 +352,6 @@ Returned by the **List** endpoint. Same as `TriggerResponse` but excludes `filte
 | `workflow_id` | string | ID of the linked workflow |
 | `enabled` | bool | Whether the trigger is active |
 | `priority` | int | Execution priority |
+| `switched_off_by_update` | bool | An update switched it off (see [Upgrading](../../getting-started/upgrading.md#triggers-switched-off-by-an-update)) |
 | `created_at` | datetime | Creation timestamp |
 | `updated_at` | datetime | Last update timestamp |

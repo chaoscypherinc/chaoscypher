@@ -38,6 +38,7 @@ import { ProcessingBanner } from './components/banners/ProcessingBanner';
 import { DeleteSourceDialog } from './components/DeleteSourceDialog';
 import { SourcePacksDialog } from './components/header/SourcePacksDialog';
 import { useExtractionDomains } from '../../services/api/useSources';
+import { sourcePacks } from '../../utils/packs';
 import { RecoveryEventsPanel } from './components/RecoveryEventsPanel';
 
 export default function SourcePage() {
@@ -66,7 +67,6 @@ export default function SourcePage() {
     toggleEnabled,
     abortProcessing,
     resetToIndexed,
-    finalizePartial,
     chatWithSource,
     retrySource,
     reExtract,
@@ -231,7 +231,6 @@ export default function SourcePage() {
         <McpExtractionBanner
           source={source}
           onReset={resetToIndexed}
-          onFinalize={finalizePartial}
         />
       )}
       {/* Paused Banner */}
@@ -292,7 +291,8 @@ export default function SourcePage() {
       {(loadError || actionError) && (
         <Alert
           severity="error"
-          onClose={() => { clearActionError(); }}
+          // Only a failed action can be put away: a failed load is still so.
+          onClose={actionError ? clearActionError : undefined}
           sx={{ ...ghostErrorAlertSx, mb: 2 }}
         >
           {actionError || loadError}
@@ -358,6 +358,7 @@ export default function SourcePage() {
           entitiesCount={source.extraction_entities_count}
           relationshipsCount={source.extraction_relationships_count}
           templatesCount={source.commit_templates_created}
+          packs={sourcePacks(source)}
         />
       )}
       {/* Delete Confirmation Dialog */}

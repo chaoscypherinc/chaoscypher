@@ -30,6 +30,7 @@ from chaoscypher_core.exceptions import (
     OperationError,
     ValidationError,
 )
+from chaoscypher_core.models import StepToolType
 from chaoscypher_core.utils.id import generate_id
 
 
@@ -38,6 +39,10 @@ if TYPE_CHECKING:
     from chaoscypher_core.ports.types import WorkflowDict, WorkflowStepDict
 
 logger = structlog.get_logger(__name__)
+
+# What an imported step must carry: _create_workflow_entities reads each by key.
+_REQUIRED_STEP_FIELDS = ("step_number", "name", "tool_type", "tool_id")
+_ON_DUPLICATE_MODES = ("fail", "skip", "rename")
 
 
 class WorkflowPortabilityService:
@@ -297,6 +302,17 @@ class WorkflowPortabilityService:
         if "steps" not in workflow_data:
             msg = "Invalid workflow data: missing 'steps' field"
             raise ValidationError(msg, field="steps")
+        steps = workflow_data["steps"]
+        if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+            msg = "Invalid workflow data: 'steps' must be a list of step objects"
+            raise ValidationError(msg, field="steps")
+        for index, step in enumerate(steps, start=1):
+            _validate_step(step, index)
+        ids = [step["id"] for step in steps if step.get("id")]
+        duplicated = sorted({i for i in ids if ids.count(i) > 1})
+        if duplicated:
+            msg = f"Invalid workflow data: step ids used twice: {', '.join(duplicated)}"
+            raise ValidationError(msg, field="steps.id")
 
         # Check version compatibility
         if workflow_data["version"] != "1.0":
@@ -305,10 +321,25 @@ class WorkflowPortabilityService:
 
         # Validate required workflow fields
         workflow_dict = workflow_data["workflow"]
+        if not isinstance(workflow_dict, dict):
+            msg = "Invalid workflow data: 'workflow' must be an object"
+            raise ValidationError(msg, field="workflow")
         required_fields = ["name", "input_schema", "output_schema"]
         for field in required_fields:
             if field not in workflow_dict:
                 msg = f"Invalid workflow data: missing '{field}' field in workflow"
+                raise ValidationError(msg, field=field)
+        for field, valid, wanted in (
+            ("name", isinstance(workflow_dict["name"], str), "a string"),
+            ("input_schema", isinstance(workflow_dict["input_schema"], dict), "an object"),
+            (
+                "output_schema",
+                isinstance(workflow_dict["output_schema"], dict | None),
+                "an object or null",
+            ),
+        ):
+            if not valid:
+                msg = f"Invalid workflow data: workflow '{field}' must be {wanted}"
                 raise ValidationError(msg, field=field)
 
     def _handle_duplicate_name(self, name: str, on_duplicate: str) -> str | dict[str, Any] | None:
@@ -325,8 +356,16 @@ class WorkflowPortabilityService:
 
         Raises:
             ConflictError: If on_duplicate="fail" and name exists.
+            ValidationError: If on_duplicate is not one of the three modes.
 
         """
+        if on_duplicate not in _ON_DUPLICATE_MODES:
+            msg = (
+                f"Unknown on_duplicate '{on_duplicate}'. "
+                f"Expected one of: {', '.join(_ON_DUPLICATE_MODES)}"
+            )
+            raise ValidationError(msg, field="on_duplicate")
+
         # Check for duplicates (storage returns list of dicts)
         existing_workflows = self.repository.list_workflows(
             database_name=self.database_name,
@@ -383,10 +422,20 @@ class WorkflowPortabilityService:
         # Create a set of all tool IDs
         all_tool_ids = {t["id"] for t in system_tools} | {t["id"] for t in user_tools}
 
-        # Check each step's tool_id
+        # Check each step's tool_id. A nested-workflow step's tool_id is a workflow
+        # id, never a tool id: it is checked against the workflows instead.
         for step in steps_data:
             tool_id = step.get("tool_id")
-            if tool_id and tool_id not in all_tool_ids:
+            if not tool_id:
+                continue
+            if step.get("tool_type") == StepToolType.WORKFLOW:
+                if not self.repository.get_workflow(tool_id):
+                    msg = (
+                        f"Nested workflow not found: {tool_id}. "
+                        "Import the workflow this step runs before importing this one."
+                    )
+                    raise ValidationError(msg, field="tool_id")
+            elif tool_id not in all_tool_ids:
                 msg = f"Tool not found: {tool_id}. Please install required tools before importing."
                 raise ValidationError(msg, field="tool_id")
 
@@ -420,7 +469,9 @@ class WorkflowPortabilityService:
             "name": final_name,
             "description": workflow_dict.get("description"),
             "category": workflow_dict.get("category"),
-            "is_system": workflow_dict.get("is_system", False),
+            # A copy is the operator's own, whatever the file says: a system
+            # workflow's steps cannot be edited, and neither could its copy's.
+            "is_system": False,
             "is_active": is_active,
             "expose_as_ai_tool": workflow_dict.get("expose_as_ai_tool", False),
             "input_schema": workflow_dict["input_schema"],
@@ -463,7 +514,7 @@ class WorkflowPortabilityService:
                 "description": step_data.get("description"),
                 "tool_type": step_data["tool_type"],
                 "tool_id": step_data["tool_id"],
-                "configuration": _remap_step_refs(step_data.get("configuration", {}), new_ids),
+                "configuration": _remap_step_refs(step_data.get("configuration") or {}, new_ids),
                 "condition": _remap_step_refs(step_data.get("condition"), new_ids),
                 "retry_on_failure": step_data.get("retry_on_failure", False),
                 "timeout_seconds": step_data.get("timeout_seconds"),
@@ -477,6 +528,40 @@ class WorkflowPortabilityService:
             self.repository.create_workflow_step(step_dict)
 
         return workflow_id
+
+
+def _validate_step(step: dict[str, Any], index: int) -> None:
+    """Refuse an imported step (the ``index``-th, from 1) that cannot be stored as written.
+
+    Raises:
+        ValidationError: If a required field is missing or a field has the wrong shape.
+
+    """
+    for field in _REQUIRED_STEP_FIELDS:
+        if field not in step:
+            msg = f"Invalid workflow data: step {index} is missing '{field}'"
+            raise ValidationError(msg, field=f"steps.{field}")
+
+    number, configuration = step["step_number"], step.get("configuration")
+    depends_on = step.get("depends_on")
+    shapes = {
+        # bool is an int to isinstance, and true is not a step number.
+        "step_number": (isinstance(number, int) and not isinstance(number, bool), "an integer"),
+        "name": (isinstance(step["name"], str), "a string"),
+        "tool_type": (isinstance(step["tool_type"], str), "a string"),
+        "tool_id": (isinstance(step["tool_id"], str), "a string"),
+        "id": (isinstance(step.get("id"), str | None), "a string"),
+        "configuration": (isinstance(configuration, dict | None), "an object"),
+        "depends_on": (
+            depends_on is None
+            or (isinstance(depends_on, list) and all(isinstance(d, str) for d in depends_on)),
+            "a list of step ids",
+        ),
+    }
+    for field, (valid, wanted) in shapes.items():
+        if not valid:
+            msg = f"Invalid workflow data: step {index} '{field}' must be {wanted}"
+            raise ValidationError(msg, field=f"steps.{field}")
 
 
 _STEP_REF = re.compile(r"(\{\{\s*steps\.)([^.}\s]+)")

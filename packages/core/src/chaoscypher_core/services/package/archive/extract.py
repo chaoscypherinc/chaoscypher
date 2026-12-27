@@ -80,6 +80,12 @@ def _validate_zip_member(member: zipfile.ZipInfo, dest_dir: Path) -> None:
         ArchiveSecurityError: If the member is unsafe.
 
     """
+    # Only the deflate decoder can be told how much to return. The others return all that
+    # one read makes, a million times what was read, before any size cap can count it.
+    if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        msg = f"Unsupported compression in archive (only deflate is): {member.filename}"
+        raise ArchiveSecurityError(msg)
+
     # Reject Unix-side symlinks / devices / FIFOs before any path work.
     unix_mode = _zip_member_unix_mode(member)
     if unix_mode in _BLOCKED_FILE_TYPES:

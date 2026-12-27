@@ -1,7 +1,7 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { sourcesApi, getRecommendedNormalization } from '../services/api/sources';
 import { buildUrlImportOptions } from '../services/api/sourceProcessing';
@@ -11,6 +11,7 @@ import { logger } from '../utils/logger';
 import { useAppConfig } from '../contexts/useAppConfig';
 import { useUploadWizard } from './useUploadWizard';
 import type { UseUploadWizardReturn } from './useUploadWizard';
+import type { AnalysisDepth } from '../types';
 
 /** Format a byte count as a human-readable size for upload-cap UI. */
 function formatUploadCap(bytes: number): string {
@@ -40,7 +41,7 @@ interface UseSourcesUploadReturn {
   importingUrl: boolean;
   selectedFiles: File[];
   extractEntities: boolean;
-  analysisDepth: 'quick' | 'full';
+  analysisDepth: AnalysisDepth;
   enableNormalization: boolean;
   enableVision: boolean;
   /** The chosen packs; `null` leaves them to detection (`[]` = the floor alone). */
@@ -49,7 +50,7 @@ interface UseSourcesUploadReturn {
   contentFiltering: boolean;
   skipDuplicates: boolean;
   setExtractEntities: (value: boolean) => void;
-  setAnalysisDepth: (value: 'quick' | 'full') => void;
+  setAnalysisDepth: (value: AnalysisDepth) => void;
   setEnableNormalization: (value: boolean) => void;
   setEnableVision: (value: boolean) => void;
   setSelectedPacks: (packs: string[] | null) => void;
@@ -95,7 +96,7 @@ export function useSourcesUpload(
   }, []);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [extractEntities, setExtractEntities] = useState(true);
-  const [analysisDepth, setAnalysisDepth] = useState<'quick' | 'full'>('full');
+  const [analysisDepth, setAnalysisDepth] = useState<AnalysisDepth>('full');
   const [enableNormalization, setEnableNormalization] = useState(true);
   const [enableVision, setEnableVision] = useState(true);
   const [selectedPacks, setSelectedPacks] = useState<string[] | null>(null);
@@ -279,6 +280,31 @@ export function useSourcesUpload(
     wizard,
   ]);
 
+  // The dialog's choices, as one page's import and a whole site's both send them.
+  const urlImportOptions = useMemo(
+    () =>
+      buildUrlImportOptions({
+        extractEntities,
+        analysisDepth,
+        enableNormalization,
+        enableVision,
+        packs: selectedPacks,
+        filteringMode,
+        contentFiltering,
+        skipDuplicates,
+      }),
+    [
+      extractEntities,
+      analysisDepth,
+      enableNormalization,
+      enableVision,
+      selectedPacks,
+      filteringMode,
+      contentFiltering,
+      skipDuplicates,
+    ],
+  );
+
   const handleUrlImport = useCallback(async (url: string) => {
     if (!url) return;
 
@@ -287,16 +313,7 @@ export function useSourcesUpload(
 
       // The fetch is queued: the worker creates the source (or skips a
       // duplicate) when it runs, and the sources list shows the outcome.
-      await sourcesApi.importUrl(
-        url,
-        extractEntities,
-        analysisDepth,
-        enableNormalization,
-        selectedPacks,
-        filteringMode || undefined,
-        contentFiltering,
-        skipDuplicates,
-      );
+      await sourcesApi.importUrl(url, urlImportOptions);
 
       // Reload sources list
       await onUploadComplete();
@@ -306,32 +323,13 @@ export function useSourcesUpload(
     } finally {
       setImportingUrl(false);
     }
-  }, [
-    selectedPacks,
-    extractEntities,
-    analysisDepth,
-    enableNormalization,
-    filteringMode,
-    contentFiltering,
-    skipDuplicates,
-    onUploadComplete,
-    onError,
-  ]);
+  }, [urlImportOptions, onUploadComplete, onError]);
 
   const handleSiteImport = useCallback(async (url: string, exclude: string[]) => {
     try {
       setImportingUrl(true);
       await sitesApi.create(url, exclude, {
-        ...buildUrlImportOptions({
-          extractEntities,
-          analysisDepth,
-          enableNormalization,
-          enableVision,
-          packs: selectedPacks,
-          filteringMode,
-          contentFiltering,
-          skipDuplicates,
-        }),
+        ...urlImportOptions,
         // A site is many pages: each extracts with the packs detected for it
         // (or the ones chosen here) instead of waiting for a confirmation.
         auto_confirm: true,
@@ -346,14 +344,7 @@ export function useSourcesUpload(
       setImportingUrl(false);
     }
   }, [
-    selectedPacks,
-    extractEntities,
-    analysisDepth,
-    enableNormalization,
-    enableVision,
-    filteringMode,
-    contentFiltering,
-    skipDuplicates,
+    urlImportOptions,
     queryClient,
     onUploadComplete,
     onError,

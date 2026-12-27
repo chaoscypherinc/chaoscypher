@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlmodel import SQLModel, select
@@ -34,12 +34,22 @@ from chaoscypher_core.adapters.sqlite.models import (
     GraphNode,
     GraphNodeSource,
     GraphTemplate,
+    HeldPersonEdits,
     RelationshipCitation,
     SourceCitation,
     SourceRow,
 )
 from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_repository import GraphRepository
-from chaoscypher_core.models import EdgeCreate, NodeCreate, SourceStatus, TemplateCreate
+from chaoscypher_core.models import (
+    EdgeCreate,
+    EdgeUpdate,
+    NodeCreate,
+    NodeUpdate,
+    SourceStatus,
+    TemplateCreate,
+)
+from chaoscypher_core.services.graph.management.edge import EdgeService
+from chaoscypher_core.services.graph.management.node import NodeService
 from chaoscypher_core.services.graph.management.release import refresh_after_release
 from chaoscypher_core.services.graph.management.source import SourceService
 from chaoscypher_core.services.reset.data_reset import DataResetService
@@ -381,6 +391,42 @@ def test_no_merge_node_cited_by_two_sources_survives_deleting_one(tmp_path: Path
     adapter.disconnect()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("door", ["delete", "re_extract"])
+@pytest.mark.parametrize("resolving", [True, False])
+async def test_a_release_merges_nodes_only_when_resolution_is_on(
+    tmp_path: Path, resolving: bool, door: str
+) -> None:
+    """``graph.resolve_identities`` off means no merge, on a release as after a commit.
+
+    The Pierre a and b share is rebuilt when a goes; b's second "Pierre", stored since, is
+    a name for the same person, so the pass after the release merges the two when it runs.
+    """
+    adapter, repo = await _merged(tmp_path, f"gate_{door}_{resolving}")
+    shared = _merged_pierre(_state(adapter))
+    repo.create_node(
+        NodeCreate(
+            template_id="character_b", label="Pierre", entity_type="character", source_id="b"
+        ),
+        custom_id="late_pierre",
+    )
+    adapter.session.commit()
+    settings = _settings()
+    settings.graph.resolve_identities = resolving
+    if door == "delete":
+        svc = SourceService(repository=adapter, database_name=DB, settings=settings)  # type: ignore[arg-type]
+        released = svc.delete_source("a").released
+    else:
+        released = force_re_extract(
+            source_id="a", database_name=DB, storage_adapter=adapter, settings=settings
+        )
+    assert shared in released.touched_node_ids
+    await refresh_after_release(adapter, DB, released, embedder=None, search=None)
+    pierres = {shared, "late_pierre"} & set(_state(adapter)["nodes"])
+    assert len(pierres) == (1 if resolving else 2)
+    adapter.disconnect()
+
+
 # --- PR #624's cases, on main's design --------------------------------------------------
 
 
@@ -660,6 +706,7 @@ def _stub_provider() -> SimpleNamespace:
             side_effect=lambda texts: SimpleNamespace(embeddings=[[0.1, 0.2]] * len(texts))
         ),
         embed=AsyncMock(return_value=SimpleNamespace(embedding=[0.1, 0.2])),
+        model_name="stub",
     )
 
 
@@ -760,6 +807,252 @@ async def test_real_recommit_b_then_delete_a_keeps_b_whole(tmp_path: Path) -> No
     assert st["nodes"][pierre]["label"] == "Pierre Bezúkhov"
     for n in st["nodes"].values():
         assert "as source a tells it" not in str(n["props"]), f"A's text stranded on {n['label']}"
+    adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_recommit_keeps_what_a_person_changed(tmp_path: Path) -> None:
+    """The re-commit deletes B's Dolokhov and his edge and writes them again: the edits go back on."""
+    adapter, repo, _pierre = await _committed(tmp_path, "recommit_edits")
+    (dolokhov,) = [i for i, n in _state(adapter)["nodes"].items() if n["label"] == "Dolokhov"]
+    (duels,) = [i for i, e in _state(adapter)["edges"].items() if e[1] == "duels"]
+    NodeService(repo, MagicMock(), _settings(), sources=adapter).update_node(
+        dolokhov, NodeUpdate(label="Fyodor Dolokhov")
+    )
+    EdgeService(repo).update_edge(duels, EdgeUpdate(label="fights a duel with"))
+    adapter.session.commit()
+    _ready_to_commit(adapter, "b")
+
+    await _commit(adapter, "b")
+
+    st = _state(adapter)
+    assert st["nodes"][dolokhov]["label"] == "Fyodor Dolokhov"
+    assert st["nodes"][dolokhov]["props"]["description"] == "Dolokhov as source b tells it"
+    assert "fights a duel with" in {e[1] for e in st["edges"].values()}
+    assert _delete(adapter, repo, "b") is None
+    assert dolokhov not in _state(adapter)["nodes"], "an edit holds no node alive"
+    adapter.disconnect()
+
+
+MINE = "Fyodor Ivanovich, as a person wrote it"
+
+
+async def _corrected_then_re_extracted(
+    tmp_path: Path, name: str
+) -> tuple[SqliteAdapter, GraphRepository, str]:
+    """B's Dolokhov and his duel corrected by hand, B re-extracted, and the process killed there.
+
+    Returns a new process's adapter and repository, and Dolokhov's id.
+    """
+    adapter, repo, _pierre = await _committed(tmp_path, name)
+    (dolokhov,) = [i for i, n in _state(adapter)["nodes"].items() if n["label"] == "Dolokhov"]
+    (duels,) = [i for i, e in _state(adapter)["edges"].items() if e[1] == "duels"]
+    NodeService(repo, MagicMock(), _settings(), sources=adapter).update_node(
+        dolokhov, NodeUpdate(label=MINE)
+    )
+    EdgeService(repo).update_edge(duels, EdgeUpdate(label="fights a duel with"))
+    adapter.session.commit()
+    force_re_extract(source_id="b", database_name=DB, storage_adapter=adapter, settings=_settings())
+    adapter.disconnect()
+
+    adapter = SqliteAdapter(str(tmp_path / f"{name}.db"), database_name=DB)
+    adapter.connect()
+    assert dolokhov not in _state(adapter)["nodes"]
+    assert {h.row_id for h in adapter.session.exec(select(HeldPersonEdits)).all()} >= {dolokhov}
+    return adapter, GraphRepository(adapter.session, database_name=DB), dolokhov
+
+
+def _nothing_held(adapter: SqliteAdapter) -> bool:
+    return adapter.session.exec(select(HeldPersonEdits)).all() == []
+
+
+@pytest.mark.asyncio
+async def test_a_re_extraction_keeps_what_a_person_changed(tmp_path: Path) -> None:
+    """Killed between the release and the commit, and failed once inside it: the edits wait."""
+    adapter, _repo, dolokhov = await _corrected_then_re_extracted(tmp_path, "reextract_edits")
+    _ready_to_commit(adapter, "b")
+    with (
+        patch.object(
+            SourceCommitService,
+            "_create_relationship_citations",
+            side_effect=RuntimeError("killed after the edits went back on"),
+        ),
+        pytest.raises(RuntimeError, match="killed"),
+    ):
+        await _commit(adapter, "b")
+    assert not _nothing_held(adapter)
+
+    _ready_to_commit(adapter, "b")
+    await _commit(adapter, "b")
+
+    st = _state(adapter)
+    assert st["nodes"][dolokhov]["label"] == MINE
+    assert st["nodes"][dolokhov]["props"]["description"] == "Dolokhov as source b tells it"
+    assert "fights a duel with" in {e[1] for e in st["edges"].values()}
+    assert _nothing_held(adapter)
+    adapter.disconnect()
+
+
+async def _drawn_then_re_extracted(
+    tmp_path: Path, name: str
+) -> tuple[SqliteAdapter, GraphRepository, str]:
+    """A person linked B's Dolokhov to the merged Pierre, B was re-extracted, the process killed."""
+    adapter, repo, pierre = await _committed(tmp_path, name)
+    (dolokhov,) = [i for i, n in _state(adapter)["nodes"].items() if n["label"] == "Dolokhov"]
+    (template_id,) = {e.template_id for e in repo.list_edges() if e.label == "duels"}
+    drawn = EdgeService(repo).create_edge(
+        EdgeCreate(
+            template_id=template_id,
+            source_node_id=dolokhov,
+            target_node_id=pierre,
+            label=MINE,
+        )
+    )
+    adapter.session.commit()
+    force_re_extract(source_id="b", database_name=DB, storage_adapter=adapter, settings=_settings())
+    adapter.disconnect()
+
+    adapter = SqliteAdapter(str(tmp_path / f"{name}.db"), database_name=DB)
+    adapter.connect()
+    assert MINE not in str(_state(adapter)), "it cascaded with Dolokhov"
+    return adapter, GraphRepository(adapter.session, database_name=DB), str(drawn["id"])
+
+
+@pytest.mark.asyncio
+async def test_a_re_extraction_keeps_a_relationship_a_person_drew(tmp_path: Path) -> None:
+    """Killed after the release, then failed inside the commit: the drawn edge waits for the next."""
+    adapter, repo, drawn = await _drawn_then_re_extracted(tmp_path, "reextract_drawn")
+    _ready_to_commit(adapter, "b")
+    with (
+        patch.object(
+            SourceCommitService,
+            "_create_relationship_citations",
+            side_effect=RuntimeError("killed after it was drawn again"),
+        ),
+        pytest.raises(RuntimeError, match="killed"),
+    ):
+        await _commit(adapter, "b")
+    assert not _nothing_held(adapter)
+
+    _ready_to_commit(adapter, "b")
+    await _commit(adapter, "b")
+    edge = repo.get_edge(drawn)
+    assert edge is not None
+    st = _state(adapter)
+    ends = {st["nodes"][i]["label"] for i in (edge.source_node_id, edge.target_node_id)}
+    assert ends == {"Dolokhov", "Pierre Bezúkhov"}
+    assert (edge.label, edge.person_made) == (MINE, True)
+    assert _nothing_held(adapter)
+
+    _ready_to_commit(adapter, "b")  # a commit retry: released and written in one go
+    await _commit(adapter, "b")
+    assert repo.get_edge(drawn) is not None
+    adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_type_put_back_with_a_drawn_relationship_gets_its_vector(tmp_path: Path) -> None:
+    """The type went with B, and B's new reading does not write it: semantic search needs it back."""
+    adapter, repo, pierre = await _committed(tmp_path, "reextract_drawn_type")
+    (dolokhov,) = [i for i, n in _state(adapter)["nodes"].items() if n["label"] == "Dolokhov"]
+    repo.create_template(
+        TemplateCreate(name="Owes money to", template_type="edge", source_id="b"),
+        custom_id="owes",
+    )
+    drawn = EdgeService(repo).create_edge(
+        EdgeCreate(template_id="owes", source_node_id=dolokhov, target_node_id=pierre, label="owes")
+    )
+    adapter.session.commit()
+    force_re_extract(source_id="b", database_name=DB, storage_adapter=adapter, settings=_settings())
+    assert repo.get_template("owes") is None
+
+    _ready_to_commit(adapter, "b")
+    await _commit(adapter, "b")
+
+    edge = repo.get_edge(str(drawn["id"]))
+    assert edge is not None
+    assert edge.template_id == "owes"
+    adapter.session.expire_all()
+    row = adapter.session.get(GraphTemplate, "owes")
+    assert row is not None
+    assert row.embedding is not None
+    adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_deleting_another_source_takes_its_names_out_of_a_held_relationship(
+    tmp_path: Path,
+) -> None:
+    """The merged Pierre is A's too: A is deleted, through the real delete, while B is read again."""
+    adapter, repo, _drawn = await _drawn_then_re_extracted(tmp_path, "reextract_drawn_other")
+
+    def called() -> set[str]:
+        """Every source that an end of a held relationship names."""
+        held = adapter.session.exec(select(HeldPersonEdits)).all()
+        return {
+            sid
+            for h in held
+            if "drawn" in h.item
+            for side in ("from", "to")
+            for sid in h.item[side]["called"]
+        }
+
+    assert called() == {"a", "b"}
+    assert _delete(adapter, repo, "a") is None
+    assert called() == {"b"}
+    adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_drawn_relationship_goes_with_its_deleted_source(tmp_path: Path) -> None:
+    adapter, repo, drawn = await _drawn_then_re_extracted(tmp_path, "reextract_drawn_deleted")
+    assert not _nothing_held(adapter)
+    assert _delete(adapter, repo, "b") is None
+    assert _nothing_held(adapter)
+    assert repo.get_edge(drawn) is None
+    adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", [["Pierre Bezúkhov", "Natasha"], []])
+async def test_an_item_the_new_extraction_leaves_out_takes_its_edits_with_it(
+    tmp_path: Path, left: list[str]
+) -> None:
+    adapter, _repo, dolokhov = await _corrected_then_re_extracted(tmp_path, "reextract_gone")
+    _ready_to_commit(adapter, "b")
+    entities = [e for e in COMMITS["b"]["entities"] if e["name"] in left]
+    await _committer(adapter).commit(
+        "b",
+        {"entities": entities, "relationships": []},
+        {"id": "b", "database_name": DB, "filtering_mode": "unfiltered"},
+    )
+    adapter.session.commit()
+    st = _state(adapter)
+    assert dolokhov not in st["nodes"]
+    assert MINE not in str(st)
+    assert _nothing_held(adapter)
+    adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_source_being_read_again_deletes_its_held_edits(tmp_path: Path) -> None:
+    adapter, repo, _dolokhov = await _corrected_then_re_extracted(tmp_path, "reextract_deleted")
+    assert _delete(adapter, repo, "b") is None
+    assert _nothing_held(adapter)
+    assert MINE not in str(_state(adapter))
+    adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_source_for_good_holds_nothing(tmp_path: Path) -> None:
+    adapter, repo, _pierre = await _committed(tmp_path, "deleted_edits")
+    (dolokhov,) = [i for i, n in _state(adapter)["nodes"].items() if n["label"] == "Dolokhov"]
+    NodeService(repo, MagicMock(), _settings(), sources=adapter).update_node(
+        dolokhov, NodeUpdate(label=MINE)
+    )
+    assert _delete(adapter, repo, "b") is None
+    assert _nothing_held(adapter)
+    assert MINE not in str(_state(adapter))
     adapter.disconnect()
 
 

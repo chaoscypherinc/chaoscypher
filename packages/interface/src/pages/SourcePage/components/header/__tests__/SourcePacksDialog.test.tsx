@@ -41,18 +41,18 @@ function renderDialog(s: Source, onConfirm = vi.fn()) {
 }
 
 describe('SourcePacksDialog', () => {
-  it('starts from the packs the source was extracted with and warns of the re-extraction', () => {
+  it('starts from the packs the source was extracted with and warns of the re-extraction', async () => {
     renderDialog(source());
-    const area = screen.getByRole('combobox', { name: /packs/i }).closest('.MuiAutocomplete-root') as HTMLElement;
+    const area = (await screen.findByRole('combobox', { name: /packs/i })).closest('.MuiAutocomplete-root') as HTMLElement;
     expect(within(area).getByRole('button', { name: /literary/i })).toBeInTheDocument();
     expect(screen.getByText(/re-extracts this source/i)).toHaveTextContent(/graph data .* is deleted first/i);
     // unchanged: nothing to re-extract
     expect(screen.getByRole('button', { name: /re-extract with these packs/i })).toBeDisabled();
   });
 
-  it('confirms a changed choice (here: the floor alone)', () => {
+  it('confirms a changed choice (here: the floor alone)', async () => {
     const onConfirm = renderDialog(source());
-    const area = screen.getByRole('combobox', { name: /packs/i }).closest('.MuiAutocomplete-root') as HTMLElement;
+    const area = (await screen.findByRole('combobox', { name: /packs/i })).closest('.MuiAutocomplete-root') as HTMLElement;
     fireEvent.click(within(within(area).getByRole('button', { name: /literary/i })).getByTestId('CancelIcon'));
     fireEvent.click(screen.getByRole('button', { name: /re-extract with these packs/i }));
     expect(onConfirm).toHaveBeenCalledWith([]);
@@ -63,9 +63,9 @@ describe('SourcePacksDialog', () => {
     expect(screen.getByText(/re-extracts this source/i)).not.toHaveTextContent(/deleted first/i);
   });
 
-  it('keeps the picker, with no detect switch or explainer', () => {
+  it('keeps the picker, with no detect switch or explainer', async () => {
     renderDialog(source());
-    expect(screen.getByRole('combobox', { name: /packs/i })).toBeEnabled();
+    expect(await screen.findByRole('combobox', { name: /packs/i })).toBeEnabled();
     expect(screen.queryByRole('switch', { name: /detect packs automatically/i })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('What are packs?')).not.toBeInTheDocument();
   });

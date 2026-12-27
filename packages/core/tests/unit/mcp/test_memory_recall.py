@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -57,6 +57,23 @@ async def test_recall_runs_no_graph_search_and_no_chat_call(
     assert "User: Pierre Bezukhov moved to Lyon." in text
     broken.assert_not_called()
     chat.assert_not_called()
+
+
+async def test_recall_never_reads_the_wide_source_rows(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scope is read once and narrow: a page of whole rows at a time took 13 s at 40,000."""
+
+    def refuse(*_: object, **__: object) -> None:
+        raise AssertionError("recall read the whole source rows")
+
+    monkeypatch.setattr(world.storage, "list_sources", refuse)
+    narrow = Mock(wraps=world.storage.list_source_scopes)
+    monkeypatch.setattr(world.storage, "list_source_scopes", narrow)
+    text = await call(world.server, "recall", {"query": "Where does Pierre live?"})
+    assert "User: Pierre Bezukhov moved to Lyon." in text
+    assert "[doc book.txt]" in text
+    assert narrow.call_count == 1
 
 
 async def test_a_memory_not_linked_yet_is_recalled(empty: SimpleNamespace) -> None:

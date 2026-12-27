@@ -34,7 +34,7 @@ import {
   ghostTableRowSx,
 } from '../../theme/ghostStyles';
 import type { WorkflowExecution } from '../../services/api/workflows';
-import { formatDurationMs } from '../../utils/formatters';
+import { formatDurationMs, parseServerTime } from '../../utils/formatters';
 
 const STATUS_ICONS: Record<string, React.ReactNode> = {
   pending: <HourglassEmptyIcon fontSize="small" />,
@@ -53,10 +53,16 @@ const STATUS_COLORS: Record<string, 'default' | 'primary' | 'secondary' | 'error
 };
 
 interface ExecutionHistoryTableProps {
+  /** The runs of this page. */
   executions: WorkflowExecution[];
+  /** How many runs match the status filter, on all pages. */
+  total: number;
+  /** The rows are the last page's, until this one has loaded. */
+  isUpdating: boolean;
   statusFilter: string;
   page: number;
   rowsPerPage: number;
+  rowsPerPageOptions: number[];
   onStatusFilterChange: (status: string) => void;
   onPageChange: (page: number) => void;
   onRowsPerPageChange: (rowsPerPage: number) => void;
@@ -65,9 +71,12 @@ interface ExecutionHistoryTableProps {
 
 export const ExecutionHistoryTable: React.FC<ExecutionHistoryTableProps> = ({
   executions,
+  total,
+  isUpdating,
   statusFilter,
   page,
   rowsPerPage,
+  rowsPerPageOptions,
   onStatusFilterChange,
   onPageChange,
   onRowsPerPageChange,
@@ -77,25 +86,18 @@ export const ExecutionHistoryTable: React.FC<ExecutionHistoryTableProps> = ({
 
   const formatTime = (timestamp?: string): string => {
     if (!timestamp) return '-';
-    return new Date(timestamp).toLocaleString();
+    return parseServerTime(timestamp).toLocaleString();
   };
-
-  const filteredExecutions = statusFilter === 'all'
-    ? executions
-    : executions.filter(e => e.status === statusFilter);
-
-  const paginatedExecutions = filteredExecutions.slice(
-    page * rowsPerPage,
-    page * rowsPerPage + rowsPerPage
-  );
 
   return (
     <>
       {/* Filter Controls */}
       <Box sx={{ display: 'flex', gap: 2, mb: 2 }}>
         <FormControl size="small" sx={{ minWidth: 150, ...ghostInputSx }}>
-          <InputLabel>Status</InputLabel>
+          <InputLabel id="execution-status-label">Status</InputLabel>
           <Select
+            labelId="execution-status-label"
+            id="execution-status"
             value={statusFilter}
             label="Status"
             onChange={(e) => {
@@ -114,7 +116,7 @@ export const ExecutionHistoryTable: React.FC<ExecutionHistoryTableProps> = ({
       </Box>
       {/* Executions Table */}
       <TableContainer sx={{ ...glassPanelSx, bgcolor: 'transparent', borderRadius: '8px' }}>
-        <Table>
+        <Table aria-busy={isUpdating}>
           <TableHead>
             <TableRow>
               <TableCell sx={ghostTableHeadCellSx}>Status</TableCell>
@@ -125,8 +127,8 @@ export const ExecutionHistoryTable: React.FC<ExecutionHistoryTableProps> = ({
               <TableCell align="right" sx={ghostTableHeadCellSx}>Actions</TableCell>
             </TableRow>
           </TableHead>
-          <TableBody>
-            {paginatedExecutions.length === 0 ? (
+          <TableBody sx={{ opacity: isUpdating ? 0.5 : 1 }}>
+            {executions.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={6} align="center" sx={{ py: 4, borderColor: 'rgba(255, 255, 255, 0.04)' }}>
                   <Typography sx={{
@@ -137,7 +139,7 @@ export const ExecutionHistoryTable: React.FC<ExecutionHistoryTableProps> = ({
                 </TableCell>
               </TableRow>
             ) : (
-              paginatedExecutions.map((execution) => (
+              executions.map((execution) => (
                 <TableRow
                   key={execution.id}
                   sx={{ cursor: 'pointer', ...ghostTableRowSx }}
@@ -183,7 +185,7 @@ export const ExecutionHistoryTable: React.FC<ExecutionHistoryTableProps> = ({
         </Table>
         <TablePagination
           component="div"
-          count={filteredExecutions.length}
+          count={total}
           page={page}
           onPageChange={(_, newPage) => onPageChange(newPage)}
           rowsPerPage={rowsPerPage}
@@ -191,7 +193,7 @@ export const ExecutionHistoryTable: React.FC<ExecutionHistoryTableProps> = ({
             onRowsPerPageChange(parseInt(e.target.value, 10));
             onPageChange(0);
           }}
-          rowsPerPageOptions={[10, 25, 50]}
+          rowsPerPageOptions={rowsPerPageOptions}
           sx={{
             borderTop: '1px solid rgba(255, 255, 255, 0.06)',
             color: 'rgba(255, 255, 255, 0.5)',

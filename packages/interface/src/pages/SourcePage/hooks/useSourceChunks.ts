@@ -4,15 +4,16 @@
 /**
  * TanStack Query hooks backing the ChunksTab on the Source detail page.
  *
- * Migrated from raw fetch+useState+useEffect. Three reads:
+ * Migrated from raw fetch+useState+useEffect. Four reads:
  *
  *   - `useSourceChunks(sourceId, page, pageSize)` — the paginated chunk
  *     list (`['source', sourceId, 'chunks', page, pageSize]`). Each page
  *     is its own cache entry so paginating back and forth is instant.
- *   - `useChunkOutputFeeds(sourceId)` — the once-per-tab entities +
- *     relationships + extraction-task feeds that the per-chunk OUTPUT
- *     view filters by `chunk_index`. One combined query so the three
- *     calls fire together (mirrors the old `Promise.all`).
+ *   - `useGroupTasks(sourceId)` — the extraction tasks, one per chunk
+ *     group: which groups have an OUTPUT to show.
+ *   - `useChunkOutputFeeds(sourceId)` — every entity and relationship of
+ *     the source, which an open OUTPUT view filters by `chunk_index`.
+ *     Large: only an open OUTPUT view may mount it.
  *   - `useResolveHighlightChunkPage(sourceId, highlightChunkId, pageSize)`
  *     — resolves a deep-linked chunk id to the page it lives on so the
  *     list opens on the right page. Returns `{ page, resolved }`.
@@ -41,6 +42,8 @@ const sourceChunksQueryKey = (sourceId: string, page: number, pageSize: number) 
 
 const chunkOutputFeedsQueryKey = (sourceId: string) =>
   ['source', sourceId, 'chunk-output-feeds'] as const;
+
+const groupTasksQueryKey = (sourceId: string) => ['source', sourceId, 'group-tasks'] as const;
 
 const highlightChunkPageQueryKey = (sourceId: string, chunkId: string) =>
   ['source', sourceId, 'highlight-chunk-page', chunkId] as const;
@@ -82,13 +85,12 @@ export function useSourceChunks(
 }
 
 // ========================================
-// OUTPUT-view feeds (entities + relationships + extraction tasks)
+// Extraction tasks, and the OUTPUT-view feeds (entities + relationships)
 // ========================================
 
 export interface ChunkOutputFeeds {
   entities: ExtractedEntity[];
   relationships: InferredRelationship[];
-  tasks: ExtractionTask[];
 }
 
 // Rows requested per feed page. The backend clamps to its configured
@@ -112,11 +114,27 @@ async function fetchAllFeedPages<T>(
   return all;
 }
 
+/** The source's extraction tasks, without their prompt and answer text. */
+export function useGroupTasks(sourceId: string) {
+  return useQuery<ExtractionTask[]>({
+    queryKey: groupTasksQueryKey(sourceId),
+    queryFn: () =>
+      fetchAllFeedPages(async (page) => {
+        const r = await sourcesApi.getExtractionTasks(sourceId, {
+          page,
+          page_size: FEED_PAGE_SIZE,
+          include_content: false,
+        });
+        // The tasks list response carries flat page/page_size/total
+        // instead of a pagination block — derive has_next from those.
+        return { items: r.tasks, hasNext: r.page * r.page_size < r.total };
+      }),
+  });
+}
+
 /**
- * Tab-level OUTPUT feeds loaded once and filtered per-chunk by
- * `chunk_index` in the chunk row body. A single combined query keeps the
- * three calls firing together like the old `Promise.all` did and yields
- * empty arrays on failure so the rest of the tab keeps working.
+ * The source's entities and relationships, loaded once for every open
+ * OUTPUT view and filtered there by `chunk_index`.
  *
  * Each feed pages through `has_next` rather than trusting one oversized
  * request: the backend clamps page size server-side, and a truncated feed
@@ -127,7 +145,7 @@ export function useChunkOutputFeeds(sourceId: string) {
   return useQuery<ChunkOutputFeeds>({
     queryKey: chunkOutputFeedsQueryKey(sourceId),
     queryFn: async () => {
-      const [entities, relationships, tasks] = await Promise.all([
+      const [entities, relationships] = await Promise.all([
         fetchAllFeedPages(async (page) => {
           const r = await sourcesApi.getEntities(sourceId, page, FEED_PAGE_SIZE);
           return { items: r.entities, hasNext: r.pagination?.has_next ?? false };
@@ -136,18 +154,8 @@ export function useChunkOutputFeeds(sourceId: string) {
           const r = await sourcesApi.getRelationships(sourceId, page, FEED_PAGE_SIZE);
           return { items: r.relationships, hasNext: r.pagination?.has_next ?? false };
         }),
-        fetchAllFeedPages(async (page) => {
-          const r = await sourcesApi.getExtractionTasks(sourceId, {
-            page,
-            page_size: FEED_PAGE_SIZE,
-            include_content: false,
-          });
-          // The tasks list response carries flat page/page_size/total
-          // instead of a pagination block — derive has_next from those.
-          return { items: r.tasks, hasNext: r.page * r.page_size < r.total };
-        }),
       ]);
-      return { entities, relationships, tasks };
+      return { entities, relationships };
     },
   });
 }

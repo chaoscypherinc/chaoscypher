@@ -118,6 +118,57 @@ async def test_embeds_in_bounded_waves(adapter: SqliteAdapter) -> None:
 
 
 @pytest.mark.asyncio
+async def test_vector_search_off_indexes_keyword_only_and_on_again_embeds(
+    adapter: SqliteAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off: indexed with no vector and no recorded dimension. On again: a first pass."""
+    from chaoscypher_core.operations.importing import embedding_handler
+    from chaoscypher_core.operations.importing.embedding_handler import (
+        _embed_unembedded_chunks,
+        _run_embedding,
+    )
+
+    monkeypatch.setattr(embedding_handler, "_queue_post_indexing_analysis", AsyncMock())
+
+    _seed_chunks(adapter, 3)
+    service = MagicMock()
+    service.settings.search.vector_dimensions = 384
+    service.embed_chunks = AsyncMock(side_effect=lambda *, chunks, **_k: len(chunks))
+    service.embedding_service = None
+
+    await _run_embedding(
+        source_id="src-wave",
+        file_info={"filename": "doc.pdf"},
+        adapter=adapter,
+        indexing_service=service,
+        settings=MagicMock(),
+        database_name="default",
+        task_id=None,
+    )
+
+    service.embed_chunks.assert_not_awaited()
+    row = adapter.get_source("src-wave", "default")
+    assert row is not None
+    assert (row["status"], row["embedding_model"], row["embedding_dimensions"]) == (
+        "indexed",
+        "",
+        0,
+    )
+    assert adapter.count_unembedded_chunks(source_id="src-wave", database_name="default") == 3
+
+    service.embedding_service = MagicMock()
+    await _embed_unembedded_chunks(
+        source_id="src-wave",
+        database_name="default",
+        adapter=adapter,
+        indexing_service=service,
+        wave_size=5,
+    )
+    # 0 is no earlier pass's dimension: the new vectors are not held to it.
+    assert service.embed_chunks.await_args.kwargs["expected_dimensions"] is None
+
+
+@pytest.mark.asyncio
 async def test_every_chunk_embedded_exactly_once(adapter: SqliteAdapter) -> None:
     """Across waves, each chunk is embedded once and all end up marked."""
     from chaoscypher_core.operations.importing.embedding_handler import (

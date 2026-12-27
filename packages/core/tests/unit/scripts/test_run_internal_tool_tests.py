@@ -57,12 +57,6 @@ def test_every_suite_runs_and_the_first_failure_is_the_steps(
     assert calls[1][-2:] == ["-n", "auto"]  # the benchmark tools' suite runs in parallel
 
 
-_PY311 = [
-    "uv", "run", "--no-project", "--python", "3.11", "--with", "pytest", "--with", "pyyaml",
-    "python", "-m", "pytest",
-]  # fmt: skip
-
-
 def test_py311_runs_only_the_scripts_suite_under_python_311(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -85,7 +79,9 @@ def test_py311_runs_only_the_scripts_suite_under_python_311(
     monkeypatch.setenv("KEEP_ME", "1")
     scripts = (tmp_path / "internal" / "scripts" / "tests").resolve()
     assert _TOOL.main(["--root", str(tmp_path), "--py311"]) == 0
-    assert calls == [[*_PY311, str(scripts), "-q", "-p", "no:cacheprovider"]]
+    command = _TOOL._PY311_CMD
+    assert command[command.index("--python") + 1] == "3.11" and "--no-project" in command
+    assert calls == [[*command, str(scripts), "-q", "-p", "no:cacheprovider"]]
     (env,) = envs
     assert not {"CI_TEST_SHARD", "CI_TEST_DURATIONS", "CI_TEST_DURATIONS_OUT"} & set(env)
     assert env["KEEP_ME"] == "1"
@@ -180,7 +176,7 @@ def test_the_ci_step_and_make_target_both_run_it() -> None:
         "run_internal_tool_tests" in command for command, _ in run_ci._STEPS["lint-internal-refs"]
     )
     makefile = (root / "Makefile").read_text(encoding="utf-8")
-    recipe = makefile.split("\ninternal-tool-tests:\n", 1)[1].split("\n\n", 1)[0]
+    recipe = makefile.split("\ninternal-tool-tests:", 1)[1].split("\n\n", 1)[0]
     assert "uv run python scripts/run_internal_tool_tests.py" in recipe
     import yaml
 

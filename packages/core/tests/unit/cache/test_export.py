@@ -11,10 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from chaoscypher_core.cache.export import export_store, file_sha256, import_store
+from chaoscypher_core.cache.export import export_store, import_store
 from chaoscypher_core.cache.sqlite_store import SqliteCacheStore
 from chaoscypher_core.cache.store import CacheEntry, decode_value, encode_value
 from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 _MB = 1024 * 1024

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 import structlog
 
 from chaoscypher_core.exceptions import ExtractionIncomplete, ValidationError
+from chaoscypher_core.services.embedding_skips import embed_readable
 from chaoscypher_core.services.sources.engine.deduplication import EntityProcessor
 from chaoscypher_core.services.sources.engine.deduplication.service import (
     publish_descriptor_references,
@@ -38,6 +39,7 @@ from chaoscypher_core.services.sources.engine.extraction.utils.post_extraction i
 
 
 if TYPE_CHECKING:
+    from chaoscypher_core.services.quality.counters import QualityCounter
     from chaoscypher_core.services.sources.engine.extraction.utils.filtering_config import (
         FilteringConfig,
     )
@@ -401,9 +403,8 @@ async def run_deduplication(
     domain_resolver: Any = None,
     domain_extraction_limits: dict[str, Any] | None = None,
     filtering_config: Any = None,
-    adapter: Any = None,
+    quality_counts: dict[QualityCounter, int] | None = None,
     source_id: str | None = None,
-    database_name: str | None = None,
     precomputed_embeddings: list[list[float]] | None = None,
     semantic_dedup: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any], dict[str, Any]]:
@@ -433,12 +434,9 @@ async def run_deduplication(
             similarity threshold for semantic dedup. Falls back to
             ``settings.extraction.semantic_dedup_threshold`` when neither
             source provides a value (legacy callers).
-        adapter: Optional storage adapter forwarded to
-            :meth:`EntityProcessor.deduplicate_entities_semantic` for
-            quality counter writes on fallback. When ``None``, no counter
-            is written.
-        source_id: Source row ID forwarded for quality counter writes.
-        database_name: Database name forwarded for quality counter writes.
+        quality_counts: Counts the caller writes to the source's counters once the
+            result is stored; a semantic pass that failed is added to it.
+        source_id: Source row ID, for the log.
         precomputed_embeddings: Caller-supplied embedding vectors aligned with
             ``entities`` to avoid re-embedding. Passed through to
             :meth:`EntityProcessor.deduplicate_entities_semantic`. When
@@ -521,7 +519,9 @@ async def run_deduplication(
         require_type_compatibility=require_type_compat,
         filtering_log=filtering_log,
     )
-    remapped = entity_processor.remap_relationship_indices(relationships, index_mapping)
+    remapped = entity_processor.remap_relationship_indices(
+        relationships, index_mapping, entities=entities, filtering_log=filtering_log
+    )
 
     logger.info(
         "exact_dedup_complete",
@@ -551,6 +551,7 @@ async def run_deduplication(
                     slots[new_idx] = precomputed_embeddings[old_idx]
             if all(s is not None for s in slots):
                 remapped_embeddings = [s for s in slots if s is not None]
+        exact_survivors = deduplicated
         (
             deduplicated,
             semantic_mapping,
@@ -561,12 +562,13 @@ async def run_deduplication(
             dedup_threshold,
             require_type_compatibility=require_type_compat,
             filtering_log=filtering_log,
-            adapter=adapter,
+            quality_counts=quality_counts,
             source_id=source_id,
-            database_name=database_name,
             precomputed_embeddings=remapped_embeddings,
         )
-        remapped = entity_processor.remap_relationship_indices(remapped, semantic_mapping)
+        remapped = entity_processor.remap_relationship_indices(
+            remapped, semantic_mapping, entities=exact_survivors, filtering_log=filtering_log
+        )
 
     logger.info(
         "deduplication_complete",
@@ -766,14 +768,13 @@ async def generate_embeddings(
         texts = [entity_processor.entity_to_embedding_text(entity) for entity in entities]
 
         # Generate embeddings using embedding provider
-        batch_result = await embedding_service.batch_embed(texts)
-        embeddings = batch_result.embeddings
+        embeddings, _too_long = await embed_readable(embedding_service, texts)
 
         cached_count = 0
 
     # Get embedding model info
     embedding_model = get_embedding_model_name(settings)
-    embedding_dimensions = len(embeddings[0]) if embeddings else 0
+    embedding_dimensions = max(map(len, embeddings), default=0)
 
     return {
         "count": len(embeddings),

@@ -153,8 +153,13 @@ class OutputManager:
                 if not found and "default" in prop_schema:
                     final_output[prop_name] = prop_schema["default"]
                 elif not found:
-                    # Set to type-aware default
-                    final_output[prop_name] = self._get_default_value(prop_schema)
+                    # Set to type-aware default. A type with no neutral value
+                    # (a string) is left out: ``None`` is not a string, and writing
+                    # it failed the whole run on an optional output no step produced.
+                    # Left out, the schema's own ``required`` decides.
+                    default_value = self._get_default_value(prop_schema)
+                    if default_value is not None:
+                        final_output[prop_name] = default_value
 
         # Validate assembled output against the declared schema
         self._validate_against_schema(final_output, output_schema)
@@ -164,7 +169,7 @@ class OutputManager:
     def _validate_against_schema(
         final_output: dict[str, Any], output_schema: dict[str, Any]
     ) -> None:
-        """Validate ``final_output`` against ``output_schema`` via jsonschema.
+        """Validate ``final_output`` against ``output_schema`` via :func:`check_json`.
 
         Args:
             final_output: The assembled workflow output.
@@ -172,14 +177,16 @@ class OutputManager:
 
         Raises:
             SchemaValidationError: On any schema violation.
+            InvalidSchemaError: If the schema itself cannot be used.
 
         """
         import jsonschema
 
         from chaoscypher_core.exceptions import SchemaValidationError
+        from chaoscypher_core.utils.json_schema import check_json
 
         try:
-            jsonschema.validate(instance=final_output, schema=output_schema)
+            check_json(final_output, output_schema)
         except jsonschema.ValidationError as exc:
             path = [str(p) for p in exc.absolute_path]
             path_suffix = f" at '{'.'.join(path)}'" if path else ""
@@ -201,9 +208,8 @@ class OutputManager:
         ("processing_time", ("statistics", "processing_time_ms"), "value"),
         # Control flow — raw values
         ("branch_taken", ("branch_taken",), "value"),
-        ("result", ("result",), "value"),
+        ("result_length", ("result",), "len"),
         ("selected_index", ("index",), "value"),
-        ("source", ("source",), "value"),
         # Chunks
         ("chunk_count", ("chunk_count",), "value"),
         ("chunks", ("chunks",), "list_len"),

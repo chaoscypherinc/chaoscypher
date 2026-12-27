@@ -24,8 +24,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -103,59 +105,6 @@ class ExclusionRule(BaseModel):
         return f"{self.description}: {quoted}"
 
 
-class DomainNormalizerOverrides(BaseModel):
-    """Per-domain overrides for individual ``NormalizerSettings`` boolean flags.
-
-    A ``None`` value means "no domain-level override; use the global default".
-    Only fields explicitly set in the domain's JSONLD config will take effect —
-    all others transparently fall through to the operator's global setting.
-
-    Example JSONLD usage::
-
-        {
-          "normalizer_overrides": {
-            "enable_ocr_cleaning": false
-          }
-        }
-
-    Use case: a ``medical_records`` domain can disable OCR cleaning even when
-    the global ``enable_ocr_cleaning`` setting is ``true``, because
-    medical PDFs are typically generated (not scanned) and OCR artifact removal
-    can strip legitimate hyphenated clinical terms.
-    """
-
-    enable_encoding_fix: bool | None = Field(
-        default=None,
-        description="Override ftfy encoding-fix step. None = use global default.",
-    )
-    enable_unicode_normalize: bool | None = Field(
-        default=None,
-        description="Override NFC unicode normalisation. None = use global default.",
-    )
-    enable_control_char_removal: bool | None = Field(
-        default=None,
-        description="Override control-character removal. None = use global default.",
-    )
-    enable_whitespace_normalize: bool | None = Field(
-        default=None,
-        description="Override whitespace normalisation. None = use global default.",
-    )
-    enable_ocr_cleaning: bool | None = Field(
-        default=None,
-        description="Override OCR artifact cleaning. None = use global default.",
-    )
-    enable_duplicate_removal: bool | None = Field(
-        default=None,
-        description="Override duplicate-paragraph removal. None = use global default.",
-    )
-    enable_markdown_normalize: bool | None = Field(
-        default=None,
-        description="Override Markdown output normalisation. None = use global default.",
-    )
-
-    model_config = ConfigDict(extra="forbid")
-
-
 class NameFormSpec(BaseModel):
     """One name-form ending of a ``name_forms`` table (the name rule's surname fold).
 
@@ -176,13 +125,26 @@ class RelationVocabularyEntry(BaseModel):
 
     A word may be a phrase ("engaged to"), matched as consecutive whole
     words; a word or phrase made only of function words ("with", "of the")
-    states nothing and is refused.
+    states nothing and is refused. ``single_valued`` says the relation holds one object at
+    a time, so a later memory's fact closes the earlier one.
     """
 
     labels: list[str] = Field(..., min_length=1, description="Edge labels stating this relation")
     words: list[str] = Field(..., min_length=1, description="Words prose uses for the relation")
+    single_valued: bool = Field(
+        default=False,
+        description="One object at a time: a later memory's fact replaces the earlier one",
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_serializer(mode="wrap")
+    def _flag_only_when_set(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave an unset ``single_valued`` out: the domain fingerprint hashes the dump."""
+        entry: dict[str, Any] = handler(self)
+        if not self.single_valued:
+            entry.pop("single_valued", None)
+        return entry
 
     @field_validator("words")
     @classmethod
@@ -590,13 +552,23 @@ class DomainConfigModel(BaseModel):
         )
         return problems
 
+    def ignored_settings(self) -> list[str]:
+        """What this config sets that nothing reads, a line each: said, never a reason to refuse it."""
+        from chaoscypher_core.services.sources.engine.extraction.utils.filtering_config import (
+            VALID_FIELDS,
+        )
+
+        return [
+            f"extraction_limits {key!r} is not a setting: it is ignored"
+            for key in sorted(self.extraction_limits.keys() - VALID_FIELDS)
+        ]
+
 
 __all__ = [
     "FLOOR_ONLY_KEYS",
     "REMOVED_KEYS",
     "ContentExclusions",
     "DomainConfigModel",
-    "DomainNormalizerOverrides",
     "EdgeTemplateModel",
     "ExclusionRule",
     "NameFormSpec",

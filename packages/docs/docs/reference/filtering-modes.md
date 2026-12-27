@@ -34,9 +34,9 @@ Three knobs move monotonically as you slide the mode up:
 | `semantic_dedup_threshold` | 0.99 | 0.97 | 0.93 | 0.90 | 0.87 | 0.85 |
 | `minimum_alias_length` | 1 | 1 | 2 | 2 | 3 | 3 |
 
-`loop_max_entity_count` aborts a chunk whose LLM stream emits more
-entity lines than the cap (catches degenerate loops earlier in stricter
-modes). `semantic_dedup_threshold` is the cosine-similarity bar for
+`loop_max_entity_count` is the number of entities in one answer from which
+it is checked for entities written again. Only an answer that repeats itself is
+stopped; one that names new entities goes on. Stricter modes look earlier. `semantic_dedup_threshold` is the cosine-similarity bar for
 merging two entities; lower means more aggressive merging.
 `minimum_alias_length` drops short aliases like "AI" or "ML" in stricter
 modes to keep the alias index focused on full names.

@@ -40,11 +40,11 @@ class _LegacyFullScanHandlers(AnalyticsToolHandlers):
     sort_by_id = True
 
     def _incident_edges(
-        self, node_id: str, edge_types: list[str] | None
+        self, node_id: str, edge_types: list[str] | None, source_ids: list[str] | None = None
     ) -> tuple[list[Any], list[Any]]:
         outgoing: dict[str, list[Any]] = defaultdict(list)
         incoming: dict[str, list[Any]] = defaultdict(list)
-        all_edges = self._load_edges()
+        all_edges = list(self.graph.list_edges_minimal(limit=self._edge_limit))
         if self.sort_by_id:
             all_edges.sort(key=lambda e: e.id)
         for edge in all_edges:

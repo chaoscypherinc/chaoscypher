@@ -109,11 +109,11 @@ npm run size:why      # Explain which modules contribute to a chunk
 
 ### Bundle-size budget
 
-`packages/interface/.size-limit.json` enforces brotli'd byte budgets on
-the production build. Run `make bundle-size` from the repo root (or
-`npm run size` here after building) to check. Budgets and baseline
-composition are documented at `packages/interface/.size-limit.json`. The
-gate also runs as part of `make ci`.
+`packages/interface/.size-limit.js` holds brotli'd byte budgets for the
+production build: the first load (the entry and everything it imports
+statically), the icon chunk and the total. Run `make bundle-size` from the
+repo root (or `npm run size` here after building) to check. The gate also
+runs as part of `make ci`.
 
 ### Adding New Features
 

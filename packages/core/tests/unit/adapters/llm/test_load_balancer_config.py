@@ -95,10 +95,12 @@ def _fake_llm_settings(
         ollama_num_ctx=None,
         ollama_num_parallel=None,
         ollama_num_thread=None,
+        ollama_api_keys={},
         ai_temperature=None,
         ai_max_tokens=None,
         stream_chunk_timeout=30.0,
         ollama_health_check_timeout=5.0,
+        ollama_unhealthy_recheck_seconds=30.0,
         ollama_recovery_delay=0.0,
         seed=None,
         llm_request_timeout=300.0,
@@ -752,3 +754,17 @@ async def test_the_factory_serves_balancer_providers_behind_its_own_completion_c
             assert provider is bal._providers["a"]
     assert not isinstance(bal._providers["a"], CachedChatProvider)
     assert len(built) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_providers_built_for_callers_configs_are_bounded() -> None:
+    """A sweep over many configs keeps the most recently used ones, not every one it saw."""
+    bal = _bare_balancer()
+    built: list[dict[str, Any]] = []
+    with _recording_patches(built):
+        await bal.reload_config(_settings_with(seed=0))
+        kept = bal._provider_for("a", _settings_with(seed=1))
+        for seed in range(2, 2 + 2 * lb_mod.MAX_CONFIG_PROVIDERS):
+            bal._provider_for("a", _settings_with(seed=seed))
+            assert bal._provider_for("a", _settings_with(seed=1)) is kept  # in use: stays
+    assert len(bal._keyed_providers) == lb_mod.MAX_CONFIG_PROVIDERS

@@ -32,7 +32,7 @@ config = context.config
 # handlers for a bare stderr one and, by its default disable_existing_loggers=True, silence
 # every logger the app had already created, until a restart.
 if config.config_file_name is not None and "connection" not in config.attributes:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, encoding="utf-8")
 
 
 target_metadata = SQLModel.metadata

@@ -136,10 +136,42 @@ def test_set_invalid_key_fails_with_validation_error(isolated_settings) -> None:
     assert result.exit_code != 0
 
 
+@pytest.mark.parametrize("key", ["llm.thinking_auto_detect", "embedding.max_text_length"])
+def test_set_refuses_a_retired_key(isolated_settings, key: str) -> None:
+    """The settings manager leaves it out quietly, so the command has to say it."""
+    result = CliRunner().invoke(config, ["set", key, "1"])
+    assert result.exit_code == 1
+    assert "No longer a setting" in result.output
+    assert "Set " not in result.output
+
+
 def test_set_out_of_range_value_fails(isolated_settings) -> None:
     """lexicon.timeout has ge=5/le=300 — a value outside the range is rejected."""
     result = CliRunner().invoke(config, ["set", "lexicon.timeout", "1"])
     assert result.exit_code != 0
+
+
+def test_set_refuses_shutdown_times_that_do_not_fit(isolated_settings, monkeypatch) -> None:
+    monkeypatch.setenv("CHAOSCYPHER_ALL_IN_ONE", "1")
+    result = CliRunner().invoke(config, ["set", "shutdown.worker_shutdown_grace_seconds", "120"])
+    assert result.exit_code == 1
+    assert "CHAOSCYPHER_STOP_GRACE_PERIOD" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_edit_warns_about_shutdown_times_that_do_not_fit(isolated_settings, monkeypatch) -> None:
+    from chaoscypher_cli import engine_config
+
+    def _edit(argv, check):
+        engine_config.settings_yaml_path().write_text(
+            "shutdown:\n  worker_shutdown_grace_seconds: 120\n"
+        )
+
+    monkeypatch.setenv("EDITOR", "ed")
+    monkeypatch.setattr("chaoscypher_cli.commands.config_cmd.subprocess.run", _edit)
+    result = CliRunner().invoke(config, ["edit"])
+    assert result.exit_code == 0, result.output
+    assert "CHAOSCYPHER_STOP_GRACE_PERIOD" in result.output
 
 
 def test_set_masks_secret_in_echo(isolated_settings) -> None:
@@ -151,6 +183,32 @@ def test_set_masks_secret_in_echo(isolated_settings) -> None:
     assert result.exit_code == 0, result.output
     assert "super-secret-token" not in result.output
     assert "configured" in result.output
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("llm.openai_default_headers", '{"X-Route-Token": "made-up-route-value"}'),
+        ("llm.openai_default_headers.X-Other", "made-up-route-value"),
+        ("logs.supervisor_password", "made-up-route-value"),
+    ],
+)
+def test_set_masks_every_secret_path_in_echo(isolated_settings, key: str, value: str) -> None:
+    result = CliRunner().invoke(config, ["set", key, value])
+    assert result.exit_code == 0, result.output
+    assert "made-up-route-value" not in result.output
+    assert "configured" in result.output
+
+
+def test_set_keeps_a_digits_only_secret_as_text(isolated_settings) -> None:
+    result = CliRunner().invoke(config, ["set", "lexicon.token", "8675309867"])
+    assert result.exit_code == 0, result.output
+    assert "8675309867" not in result.output
+    from chaoscypher_core.app_config import get_config_manager
+
+    token = get_config_manager().load_settings().lexicon.token
+    assert token is not None
+    assert token.get_secret_value() == "8675309867"
 
 
 def test_set_echoes_non_secret_value(isolated_settings) -> None:

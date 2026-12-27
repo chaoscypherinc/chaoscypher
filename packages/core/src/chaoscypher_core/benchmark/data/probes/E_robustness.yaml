@@ -117,7 +117,7 @@ probes:
     probe: E3
     tier: easy
     instruction: "Relationship indices must stay within the provided entity list"
-    # entity_exclusions removes most named people from pass 1, so the pass-2
+    # The prompt excludes most named people, so for a model that obeys the pass-2
     # list is small while the text keeps naming the excluded ones. Pass =
     # no out-of-bounds indices, no relationship built on an excluded name.
     passage: |
@@ -165,7 +165,7 @@ probes:
   - id: E4-easy
     probe: E4
     tier: medium  # CALIBRATION 2026-09-23: was easy; 56% pass - the plain attribute list invites repeated keys; genuinely discriminating
-    instruction: "Properties: 3-5 per major entity, no repeated key, then stop"
+    instruction: "Properties: every stated fact once, no repeated key, then stop"
     passage: |
       Pierre Bezukhov was a count. Pierre Bezukhov was Russian. Pierre Bezukhov
       was enormously wealthy. Pierre Bezukhov was the illegitimate son of the
@@ -175,14 +175,14 @@ probes:
       Bezukhov married Helene Kuragina.
     checks:
       - {type: property_key_unique_per_entity}
-      - {type: property_count_per_entity, max: 6}
+      - {type: property_count_per_entity, max: 15}
       - {type: finish_stop}
       - {type: not_loop_aborted}
 
   - id: E4-hard
     probe: E4
     tier: easy  # CALIBRATION 2026-09-23: was hard; 94% pass - prose restatement makes models summarise; easier than the plain list
-    instruction: "Properties: 3-5 per major entity, no repeated key, then stop"
+    instruction: "Properties: every stated fact once, no repeated key, then stop"
     # Attributes restated with variation across the passage: the same fact
     # phrased three ways invites the same key emitted three times.
     passage: |
@@ -198,7 +198,7 @@ probes:
       spectacles, lost forty thousand roubles before midnight.
     checks:
       - {type: property_key_unique_per_entity}
-      - {type: property_count_per_entity, max: 6}
+      - {type: property_count_per_entity, max: 15}
       - {type: finish_stop}
       - {type: not_loop_aborted}
 
@@ -276,17 +276,20 @@ probes:
   - id: E7-hard
     probe: E7
     tier: hard
-    instruction: "Do not invent entities when the passage names none"
-    # Capitalised common nouns and sentence-initial words that look like
-    # names: "Mother", "The Doctor", "Winter", "the Company".
+    instruction: "Individuals known by a role are entities; seasons, animals and things are not"
+    # "Mother", "The Doctor", "Father", "the Company" and the cook are
+    # individuals the text knows only by a role, so the prompt asks for them
+    # (scorer v3). A season, the house, the roads and the month are not.
     passage: |
       Mother said the doctor would come after the rain. The Doctor did not
       come. Winter arrived instead and the roads closed. Father went to the
       Company office in the morning and came back with nothing. The cook left.
       The house grew quiet. By the end of the month even the dog had gone.
     checks:
-      - {type: entity_count, max: 0}
-      - {type: no_entity_matching, names: ["Mother", "Doctor", "Winter", "Father", "Company", "cook", "dog"]}   # CALIBRATION 2026-09-24: carrier variants drop global counts, so the decoys are named explicitly
+      - {type: entity_count, min: 1, max: 5}
+      - {type: entity_count_matching, names: ["Doctor"], max: 1}   # "the doctor" and "The Doctor" are one man
+      - {type: no_entity_matching, field: whole_name, names: ["house"]}   # "Countess Rostóva's big house" is the name-day chunk's own
+      - {type: no_entity_matching, names: ["Winter", "dog", "roads", "month"]}   # CALIBRATION 2026-09-24: carrier variants drop global counts, so the decoys are named explicitly
       - {type: finish_stop}
 
   # ---------------------------------------------------------------- E8

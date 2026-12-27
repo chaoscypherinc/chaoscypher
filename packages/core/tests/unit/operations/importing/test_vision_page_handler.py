@@ -470,6 +470,44 @@ async def test_vision_page_handler_persists_page_image_to_disk(
 
 
 @pytest.mark.asyncio
+async def test_a_page_rendered_while_its_source_is_deleted_is_not_written(
+    adapter: SqliteAdapter, tmp_path: Path
+) -> None:
+    """A reset deletes the images folder; a page still rendering brought it back."""
+    from chaoscypher_core.operations.importing.indexing_handler import vision_images_dir
+
+    img = tmp_path / "p.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake-png-bytes")
+    source_id, job_id, page_id = _create_source_with_pending_page(adapter, img)
+
+    def render_then_deleted(*_args: object, **_kwargs: object) -> bytes:
+        other = SqliteAdapter(str(tmp_path / "test.db"), database_name="test")
+        other.connect()
+        try:
+            assert other.delete_source_db(source_id, database_name="test")
+        finally:
+            other.disconnect()
+        return b"private"
+
+    fake_vision = MagicMock()
+    fake_vision.describe_image = AsyncMock()
+    service = _make_service(adapter, _vision_settings(tmp_path), vision_service=fake_vision)
+    with patch(
+        "chaoscypher_core.operations.importing.vision_operations_service._render_image_bytes",
+        side_effect=render_then_deleted,
+    ):
+        result = await service._handle_vision_page(
+            data={"page_id": page_id, "job_id": job_id, "source_id": source_id},
+            metadata={},
+            task_id="test-task",
+        )
+
+    assert result == {"status": "skipped_missing"}
+    assert not vision_images_dir(str(tmp_path), "test", source_id).exists()
+    fake_vision.describe_image.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_vision_page_handler_success_bumps_source_last_activity(
     adapter: SqliteAdapter, tmp_path: Path
 ) -> None:

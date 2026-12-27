@@ -3,8 +3,8 @@
 
 """Graph Analysis Algorithms (rustworkx-accelerated).
 
-Implements community detection, PageRank, betweenness centrality,
-and clustering coefficient calculations using rustworkx compiled
+Implements community detection, PageRank and clustering coefficient
+calculations using rustworkx compiled
 Rust graph algorithms for performance at scale.
 
 Extracted from graph_analytics.py for SRP compliance.
@@ -171,47 +171,6 @@ def calculate_pagerank(
     }
 
 
-def calculate_betweenness_centrality(nodes: list[Any], edges: list[Any]) -> dict[str, Any]:
-    """Calculate betweenness centrality using rustworkx compiled Brandes algorithm.
-
-    Betweenness measures how often a node appears on shortest paths
-    between other nodes. Uses compiled Rust implementation for O(V*E)
-    performance instead of pure Python.
-
-    Args:
-        nodes: List of node objects.
-        edges: List of edge objects.
-
-    Returns:
-        Dict with betweenness scores.
-
-    """
-    if not nodes:
-        return {"betweenness_scores": {}, "top_nodes": []}
-
-    graph, _id_to_idx, idx_to_id = build_graph(nodes, edges)
-
-    # rustworkx returns CentralityMapping {node_idx: score}
-    scores = rx.betweenness_centrality(graph, normalized=True)
-
-    betweenness: dict[str, float] = {}
-    for idx, score in scores.items():
-        betweenness[idx_to_id[idx]] = score
-
-    node_labels = {node.id: node.label for node in nodes}
-
-    ranked_nodes = sorted(
-        [
-            {"id": nid, "label": node_labels[nid], "betweenness": score}
-            for nid, score in betweenness.items()
-        ],
-        key=lambda x: x["betweenness"],
-        reverse=True,
-    )
-
-    return {"betweenness_scores": betweenness, "top_nodes": ranked_nodes[:20]}
-
-
 def calculate_clustering_coefficient(nodes: list[Any], edges: list[Any]) -> dict[str, Any]:
     """Calculate clustering coefficient.
 
@@ -238,7 +197,9 @@ def calculate_clustering_coefficient(nodes: list[Any], edges: list[Any]) -> dict
     clustering = {}
 
     for node in nodes:
-        neighbors = list(adjacency_sets[node.id])
+        # A node's own self-loop does not make it one of its neighbours.
+        neighbor_set = adjacency_sets[node.id] - {node.id}
+        neighbors = list(neighbor_set)
         k = len(neighbors)
 
         if k < 2:
@@ -247,7 +208,6 @@ def calculate_clustering_coefficient(nodes: list[Any], edges: list[Any]) -> dict
 
         # Count edges between distinct neighbours: each is seen from both ends,
         # and a neighbour's self-loop is not an edge to another neighbour.
-        neighbor_set = adjacency_sets[node.id]
         edges_between = (
             sum(len(neighbor_set & adjacency_sets[u]) - (u in adjacency_sets[u]) for u in neighbors)
             // 2

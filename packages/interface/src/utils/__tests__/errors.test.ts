@@ -99,6 +99,18 @@ describe('getApiErrorMessage (envelope precedence)', () => {
     ).toBe(rule);
   });
 
+  it.each([
+    ['missing', ['body', 'limits', 0, 'name'], 'Field required', 'limits.0.name: Field required'],
+    ['tag_rule', ['body', 'name'], 'tag "A B" is not allowed', 'tag "A B" is not allowed'],
+    ['missing', ['body'], 'Field required', 'Field required'],
+  ])('a %s error at %j reads %j', (type, loc, msg, shown) => {
+    expect(
+      getApiErrorMessage({
+        response: { status: 422, data: { error: 'VALIDATION_FAILED', details: { errors: [{ type, loc, msg }] } } },
+      }),
+    ).toBe(shown);
+  });
+
   it('keeps the top message when a 422 carries no field message', () => {
     expect(
       getApiErrorMessage({

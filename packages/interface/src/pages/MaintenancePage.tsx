@@ -183,7 +183,7 @@ export function MaintenancePage() {
       <Card sx={{ maxWidth: 720, width: '100%' }}>
         <CardContent>
           <Typography variant="h4" gutterBottom>
-            Database upgrade required
+            {data.put_back ? 'Database put back to before the upgrade' : 'Database upgrade required'}
           </Typography>
           {data.message && (
             <Typography variant="body1" color="text.secondary" sx={{ mb: 3 }}>
@@ -245,7 +245,7 @@ export function MaintenancePage() {
               size="large"
               onClick={onApply}
             >
-              Apply upgrade
+              {data.put_back ? 'Upgrade again' : 'Apply upgrade'}
             </Button>
             {data.last_backup && (
               <Button

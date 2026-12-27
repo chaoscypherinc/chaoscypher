@@ -14,10 +14,12 @@ export interface OllamaInstance {
   last_error?: string | null;
 }
 
+/** Who may reach this installation; `unanswered` is one from before the setup asked. */
+export type NetworkAccess = 'unanswered' | 'this_computer' | 'home_network';
+
 export interface Settings {
   app_name: string;
   current_database: string;
-  data_dir: string;
   dark_mode: boolean;
   auto_enable: boolean;
   /** First-run wizard completion flag. False until every wizard step is done. */
@@ -111,10 +113,13 @@ export interface Settings {
   embedding: {
     provider: string;
     model: string;
-    api_key?: string | null;
-    api_base?: string | null;
+    openai_api_key?: string | null;
+    gemini_api_key?: string | null;
+    ollama_api_base?: string | null;
+    openai_api_base?: string | null;
+    gemini_api_base?: string | null;
     ollama_instance_id: string;
-    max_text_length: number;
+    ollama_num_ctx?: number | null;
   };
 
   // Search Settings (Nested)
@@ -195,8 +200,9 @@ export interface Settings {
     backup_dir: string;
   };
 
-  // Security Settings — Host header allow-list + external-access toggle
+  // Who may reach this installation, and the names it answers to (Host header)
   security?: {
+    network_access: NetworkAccess;
     allowed_hosts: string[];
     allow_external_access: boolean;
   };

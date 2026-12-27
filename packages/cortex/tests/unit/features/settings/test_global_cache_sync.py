@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """SettingsService.update_settings must sync the module-global singleton.
 
-``HostHeaderCheckMiddleware`` (and any future hot-reloading middleware)
+``NetworkAccessMiddleware`` (and any future hot-reloading middleware)
 resolves its config via ``get_settings()`` per-request. ``get_settings`` is
 ``@lru_cache``'d on top of a module-global ``_settings``. ``ConfigManager``
 updates only its own instance cache when ``update_settings`` is called —
@@ -47,7 +47,7 @@ async def test_update_settings_propagates_to_global_get_settings(
 ) -> None:
     """PATCH-equivalent flow must invalidate the module-global cache.
 
-    Without this, ``HostHeaderCheckMiddleware``'s
+    Without this, ``NetworkAccessMiddleware``'s
     ``settings_provider = lambda: get_settings().security``
     will continue to return the pre-PATCH value indefinitely.
     """
@@ -70,7 +70,7 @@ async def test_update_settings_propagates_to_global_get_settings(
     after = get_settings()
     assert after.security.allow_external_access is True, (
         "SettingsService.update_settings did not invalidate the module-global "
-        "_settings / get_settings cache. HostHeaderCheckMiddleware will serve "
+        "_settings / get_settings cache. NetworkAccessMiddleware will serve "
         "stale allow-list policy until process restart."
     )
 

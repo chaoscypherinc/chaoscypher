@@ -118,7 +118,8 @@ export function createCrudApi<T, TCreate = Partial<T>, TUpdate = Partial<T>>(
  * Automatically loops through all pages and returns combined results
  *
  * @param fetchFn - Function that fetches a single page given page number
- * @param initialPageSize - Page size to use (default: 100)
+ * @param initialPageSize - Page size to ask for (default: 100). The server may
+ *   give smaller pages (`pagination.max_page_size`), so it says how many there are.
  * @returns Combined array of all items across all pages
  */
 export async function fetchAllPages<T>(
@@ -133,10 +134,7 @@ export async function fetchAllPages<T>(
     return allItems;
   }
 
-  const total = firstResponse.pagination.total;
-  const totalPages = Math.ceil(total / initialPageSize);
-
-  if (totalPages <= 1) return allItems;
+  const totalPages = firstResponse.pagination.total_pages;
 
   // Fetch pages 2..N in parallel
   const pagePromises: Promise<ListResponse<T>>[] = [];
@@ -150,4 +148,21 @@ export async function fetchAllPages<T>(
   }
 
   return allItems;
+}
+
+/**
+ * Every item of a list endpoint, however many pages it takes. For the short
+ * lists a page filters, groups and counts itself; a list that can grow without
+ * end is shown a page at a time instead.
+ *
+ * @param client - API client instance to use for requests
+ * @param endpoint - List endpoint (e.g., '/triggers')
+ * @param filters - The endpoint's own query parameters
+ */
+export function listAll<T>(client: ApiClient, endpoint: string, filters?: object): Promise<T[]> {
+  return fetchAllPages<T>((page, pageSize) =>
+    client
+      .get<ListResponse<T>>(endpoint, { params: { ...filters, page, page_size: pageSize } })
+      .then((r) => r.data),
+  );
 }

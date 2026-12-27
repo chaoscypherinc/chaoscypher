@@ -4,14 +4,14 @@
 /**
  * Node property state management hook.
  *
- * Synchronizes local editing state (title, properties, tags) with the
- * selected graph node data and handles template loading for property
- * field definitions.
+ * Shows the selected node with the person's unsaved edits on top, and loads
+ * the template for the property field definitions.
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useCallback } from 'react';
 import type { GraphNodeData } from '../types';
 import { isSyntheticNode } from '../types';
+import type { Edits } from '../../../services/api/edits';
 import { useTemplate } from '../../../services/api/useTemplates';
 import { useNode } from '../../../services/api/useNodes';
 import type { Template } from '../../../types';
@@ -39,100 +39,105 @@ interface UseNodePropertyStateReturn {
   handleDeleteTag: (tag: string) => void;
   /** Whether the editor has unsaved changes. */
   hasChanges: boolean;
-  /** Mark changes as saved. */
-  clearChanges: () => void;
-  /** Mark that a change was made. */
-  markChanged: () => void;
+  /** What the person changed and has not saved. */
+  edits: Edits;
+  /** Drop the edits of a node that were saved; ones made since then stay. */
+  markSaved: (nodeId: string, sent: Edits) => void;
   /** Loaded template for the current node, or null. */
   template: Template | null;
   /** Whether the template is currently loading. */
   loadingTemplate: boolean;
 }
 
+/** The unsaved edits of one node, kept apart from the data they change. */
+interface NodeDraft {
+  nodeId: string | null;
+  title?: string;
+  properties: Record<string, unknown>;
+  tags?: string[];
+}
+
 /**
  * Hook that manages all editable state for a selected graph node.
  *
- * Resets local state whenever `selectedNodeData` changes, loads the
- * template for template-driven property fields, and tracks whether
- * unsaved changes exist.
+ * The node's data arrives twice (the canvas's minimal copy, then the full
+ * node) and can be refetched at any time, so edits are never written into it:
+ * they live in a draft laid over whatever data there is. Selecting another
+ * node drops the draft.
  *
  * @param selectedNodeData - The currently selected node's data, or null.
  */
 export function useNodePropertyState(
   selectedNodeData: GraphNodeData | null,
 ): UseNodePropertyStateReturn {
-  const [nodeTitle, setNodeTitle] = useState('');
-  const [nodeProperties, setNodeProperties] = useState<Record<string, unknown>>({});
-  const [nodeTags, setNodeTags] = useState<string[]>([]);
+  const selectedId = selectedNodeData?.nodeId ?? null;
+  const [stored, setDraft] = useState<NodeDraft>({ nodeId: selectedId, properties: {} });
   const [newTag, setNewTag] = useState('');
-  const [hasChanges, setHasChanges] = useState(false);
+  const draft = stored.nodeId === selectedId ? stored : { nodeId: selectedId, properties: {} };
+  if (draft !== stored) setDraft(draft);
 
-  // Template (for property field definitions) and full node data (canvas
-  // payload is minimal) are now server state via TanStack Query. Both stay
-  // disabled until the relevant id is present.
   // A synthetic node (source root, Unresolved hub) is no API node: fetch nothing for it.
   const realNode =
     selectedNodeData && !isSyntheticNode(selectedNodeData.nodeId) ? selectedNodeData : null;
-  const templateId = realNode?.templateId;
-  const nodeId = realNode?.nodeId;
-  const { data: templateData, isFetching: loadingTemplate } = useTemplate(templateId);
-  const { data: fullNode } = useNode(nodeId);
+  const { data: templateData, isFetching: loadingTemplate } = useTemplate(realNode?.templateId);
+  const { data: fetched } = useNode(realNode?.nodeId);
   const template: Template | null = templateData ?? null;
 
-  // Reset the editor to the (minimal) canvas data whenever the selected node
-  // changes. Rich properties/tags from the full-node query are layered on by
-  // the effect below once they resolve.
-  useEffect(() => {
-    if (selectedNodeData) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setNodeTitle(selectedNodeData.title || '');
-      setNodeProperties(selectedNodeData.content || {});
-      setNodeTags(selectedNodeData.tags || []);
-      setHasChanges(false);
-    }
-  }, [selectedNodeData]);
+  // The canvas payload is minimal: the full node wins where it has something.
+  const fullNode = fetched?.id === realNode?.nodeId ? fetched : undefined;
+  const savedTitle = fullNode?.title || fullNode?.label || selectedNodeData?.title || '';
+  const savedProperties =
+    fullNode?.properties && Object.keys(fullNode.properties).length > 0
+      ? fullNode.properties
+      : (selectedNodeData?.content ?? {});
+  const savedTags = fullNode?.tags?.length ? fullNode.tags : (selectedNodeData?.tags ?? []);
+  const nodeTags = draft.tags ?? savedTags;
 
-  // When the full node resolves for the current selection, overlay its richer
-  // properties/tags onto the editor (the canvas payload only carries minimal
-  // data). Guarded on the resolved node's id so a stale cached node from the
-  // previous selection never bleeds into the new one. Mirrors the legacy
-  // fetch-then-setState behaviour.
-  useEffect(() => {
-    if (!fullNode || fullNode.id !== nodeId) return;
-    if (fullNode.properties && Object.keys(fullNode.properties).length > 0) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setNodeProperties(fullNode.properties);
-    }
-    if (fullNode.tags && fullNode.tags.length > 0) {
-      setNodeTags(fullNode.tags);
-    }
-  }, [fullNode, nodeId]);
+  const setNodeTitle = useCallback(
+    (title: string) => setDraft((prev) => ({ ...prev, title })),
+    [],
+  );
 
   const handlePropertyChange = useCallback((propName: string, value: unknown) => {
-    setNodeProperties(prev => ({ ...prev, [propName]: value }));
-    setHasChanges(true);
+    setDraft((prev) => ({ ...prev, properties: { ...prev.properties, [propName]: value } }));
   }, []);
 
-  const handleAddTag = useCallback(() => {
-    if (newTag.trim() && !nodeTags.includes(newTag.trim())) {
-      setNodeTags(prev => [...prev, newTag.trim()]);
+  const setNodeTags = useCallback(
+    (tags: string[]) => setDraft((prev) => ({ ...prev, tags })),
+    [],
+  );
+
+  const handleAddTag = () => {
+    const tag = newTag.trim();
+    if (tag && !nodeTags.includes(tag)) {
+      setNodeTags([...nodeTags, tag]);
       setNewTag('');
-      setHasChanges(true);
     }
-  }, [newTag, nodeTags]);
+  };
 
-  const handleDeleteTag = useCallback((tagToDelete: string) => {
-    setNodeTags(prev => prev.filter(tag => tag !== tagToDelete));
-    setHasChanges(true);
+  const handleDeleteTag = (tagToDelete: string) =>
+    setNodeTags(nodeTags.filter((tag) => tag !== tagToDelete));
+
+  const markSaved = useCallback((nodeId: string, sent: Edits) => {
+    setDraft((prev) => {
+      if (prev.nodeId !== nodeId) return prev;
+      const properties = Object.fromEntries(
+        Object.entries(prev.properties).filter(
+          ([key, value]) => !(sent.properties && key in sent.properties) || sent.properties[key] !== value,
+        ),
+      );
+      return { nodeId, properties, title: prev.title === sent.label ? undefined : prev.title };
+    });
   }, []);
 
-  const clearChanges = useCallback(() => setHasChanges(false), []);
-  const markChanged = useCallback(() => setHasChanges(true), []);
+  const edits: Edits = {};
+  if (draft.title !== undefined) edits.label = draft.title;
+  if (Object.keys(draft.properties).length > 0) edits.properties = draft.properties;
 
   return {
-    nodeTitle,
+    nodeTitle: draft.title ?? savedTitle,
     setNodeTitle,
-    nodeProperties,
+    nodeProperties: { ...savedProperties, ...draft.properties },
     handlePropertyChange,
     nodeTags,
     setNodeTags,
@@ -140,9 +145,9 @@ export function useNodePropertyState(
     setNewTag,
     handleAddTag,
     handleDeleteTag,
-    hasChanges,
-    clearChanges,
-    markChanged,
+    hasChanges: Object.keys(edits).length > 0 || draft.tags !== undefined,
+    edits,
+    markSaved,
     template,
     loadingTemplate,
   };

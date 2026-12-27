@@ -97,6 +97,8 @@ class ExtractionRepository:
 
         records: list[dict[str, Any]] = []
         for metadata, embedding in zip(entity_metadata, embeddings, strict=False):
+            if len(embedding) == 0:  # its text is longer than the model may read
+                continue
             # Accept either np.ndarray (the typed signature, normal path)
             # or list[float] (the cached-embeddings path, where the
             # extractor surfaces the values it loaded out of

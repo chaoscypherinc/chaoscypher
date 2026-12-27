@@ -199,4 +199,72 @@ describe('NodeDetailPage', () => {
     });
     expect(await screen.findByText('Entities List')).toBeTruthy();
   });
+
+  it('keeps what is typed on the Raw JSON tab until it is JSON, then saves it', async () => {
+    mockHappyPath();
+    mockedApiClient.patch.mockResolvedValue({ data: NODE });
+    renderPage();
+    await screen.findByText('Ada Lovelace');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Raw JSON' }));
+
+    const field = screen.getByPlaceholderText('{}');
+    fireEvent.change(field, { target: { value: '{"occupation": ' } });
+    expect(field).toHaveValue('{"occupation": ');
+    // Half a JSON text cannot be saved, on this tab or another.
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('tab', { name: 'Details' }));
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('tab', { name: 'Raw JSON' }));
+    expect(screen.getByPlaceholderText('{}')).toHaveValue('{"occupation": ');
+
+    fireEvent.change(screen.getByPlaceholderText('{}'), { target: { value: '{"occupation": "poet"}' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mockedApiClient.patch).toHaveBeenCalled());
+    expect(mockedApiClient.patch.mock.calls[0][1]).toMatchObject({ properties: { occupation: 'poet' } });
+  });
+
+  it.each([
+    ['Connections', '/nodes/n1/connections', /no connections found/i],
+    ['Sources', '/nodes/n1/citations', /no source citations found/i],
+  ])('a failed load on the %s tab says so and can be tried again', async (tab, failingUrl, empty) => {
+    mockHappyPath();
+    const answer = mockedApiClient.get.getMockImplementation() as (url: string) => Promise<unknown>;
+    mockedApiClient.get.mockImplementation((url: string) =>
+      url === failingUrl ? Promise.reject(new Error('the server is down')) : answer(url),
+    );
+    renderPage();
+    await screen.findByText('Ada Lovelace');
+    fireEvent.click(screen.getByRole('tab', { name: new RegExp(`^${tab}`) }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('the server is down');
+    expect(screen.queryByText(empty)).not.toBeInTheDocument();
+
+    mockHappyPath();
+    fireEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText(empty)).toBeInTheDocument();
+  });
+
+  it('shows the citations past the first page', async () => {
+    const citation = (n: number) => ({
+      id: `c${n}`, confidence: 1, extraction_method: 'llm',
+      source: { id: `s${n}`, title: `Document ${n}`, source_type: 'pdf' }, chunk: { content: `text ${n}` },
+    });
+    mockHappyPath();
+    const answer = mockedApiClient.get.getMockImplementation() as (url: string) => Promise<unknown>;
+    mockedApiClient.get.mockImplementation((url: string, config?: { params?: { page?: number } }) => {
+      if (url !== '/nodes/n1/citations') return answer(url);
+      const page = config?.params?.page ?? 1;
+      return Promise.resolve({
+        data: { data: [citation(page)], pagination: { total: 2, page, page_size: 1, total_pages: 2, has_next: page < 2, has_prev: page > 1 } },
+      });
+    });
+    renderPage();
+    await screen.findByText('Ada Lovelace');
+    fireEvent.click(screen.getByRole('tab', { name: /^Sources/ }));
+    expect(await screen.findByText('Document 1')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show More' }));
+    expect(await screen.findByText('Document 2')).toBeInTheDocument();
+  });
 });

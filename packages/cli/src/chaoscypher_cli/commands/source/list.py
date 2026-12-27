@@ -9,18 +9,17 @@ from datetime import datetime
 from typing import Any
 
 import click
-from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.sources.tag_options import match_option, tag_option
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
 from chaoscypher_cli.utils.display import get_quality_color, get_status_color
 from chaoscypher_core.models import SourceStatus, TagMatch
 
 
-console = Console()
+console = CommandConsole()
 
 # The widest the Tags and Summary cells grow; longer text is cut with an ellipsis.
 TAGS_COLUMN_WIDTH = 24
@@ -154,9 +153,7 @@ def list_files(
 
         elif output_format == "yaml":
             try:
-                import yaml
-
-                console.print(yaml.dump(files, default_flow_style=False))
+                print_yaml(files)
             except ImportError:
                 console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
                 print_json(json.dumps(files, indent=2, default=str))
@@ -165,11 +162,10 @@ def list_files(
             if not files:
                 console.print("[dim]No ingested files found.[/dim]")
                 if status:
-                    console.print(f"[dim]Filter: status={status}[/dim]")
+                    console.print(f"[dim]Filter: status={escape(status)}[/dim]")
                 if tag_names:
-                    console.print(
-                        f"[dim]Filter: tags={', '.join(tag_names)} (match {tag_match})[/dim]"
-                    )
+                    names = escape(", ".join(tag_names))
+                    console.print(f"[dim]Filter: tags={names} (match {tag_match})[/dim]")
                 console.print("\nAdd files with: chaoscypher source add <file>")
                 return
 

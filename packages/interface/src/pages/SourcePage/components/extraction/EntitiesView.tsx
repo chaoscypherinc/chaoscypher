@@ -43,6 +43,8 @@ interface EntitiesViewProps {
   setSortOrder: (order: string) => void;
   pageSize: number;
   templateNameMap: Map<string, SourceTemplate>;
+  /** The packs the source was extracted with (`sourcePacks`). */
+  packs: string[] | null;
 }
 
 /** Card grid of extracted entities with sorting and expandable details. */
@@ -57,10 +59,11 @@ export function EntitiesView({
   setSortOrder,
   pageSize,
   templateNameMap,
+  packs,
 }: EntitiesViewProps) {
   const [expandedEntities, setExpandedEntities] = useState<Set<number>>(new Set());
   const { data: domains } = useExtractionDomains();
-  const iconsBySubtype = useMemo(() => subtypeIcons(domains), [domains]);
+  const iconsBySubtype = useMemo(() => subtypeIcons(domains, packs), [domains, packs]);
 
   return (
     <Box>

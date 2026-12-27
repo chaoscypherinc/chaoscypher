@@ -31,11 +31,7 @@ import chaoscypher_core.adapters.llm.load_balancer as lb_mod
 from chaoscypher_core.adapters.llm.limit import PrioritySemaphore
 from chaoscypher_core.adapters.llm.load_balancer import OllamaLoadBalancer
 from chaoscypher_core.exceptions import LLMError
-
-
-# Every await in these tests is bounded by this many seconds so a regression
-# surfaces as a failure instead of a hung suite.
-_BOUND = 2.0
+from chaoscypher_core.testing.waiting import WAIT_SECONDS, until
 
 
 def _balancer(drain_max_wait: int = 2) -> OllamaLoadBalancer:
@@ -73,13 +69,10 @@ def _install_instance(
 
 
 async def _wait_until_parked(sem: PrioritySemaphore, count: int = 1) -> None:
-    """Block until ``count`` requests sit queued on ``sem`` (bounded by _BOUND)."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _BOUND
-    while sem.high_priority_waiters.qsize() + sem.low_priority_waiters.qsize() < count:
-        if loop.time() > deadline:
-            raise AssertionError(f"no request parked on the semaphore within {_BOUND}s")
-        await asyncio.sleep(0.01)
+    """Block until ``count`` requests sit queued on ``sem``."""
+    await until(
+        lambda: sem.high_priority_waiters.qsize() + sem.low_priority_waiters.qsize() >= count
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -162,19 +155,19 @@ async def test_waiter_woken_after_drain_raises_llm_error_not_keyerror() -> None:
             return instance_id
 
     holder = asyncio.create_task(_holder())
-    await asyncio.wait_for(holder_acquired.wait(), timeout=_BOUND)
+    await asyncio.wait_for(holder_acquired.wait(), timeout=WAIT_SECONDS)
 
     waiter = asyncio.create_task(_waiter())
     await _wait_until_parked(sem)
 
-    await asyncio.wait_for(bal._drain_and_remove_instance("a"), timeout=_BOUND)
+    await asyncio.wait_for(bal._drain_and_remove_instance("a"), timeout=WAIT_SECONDS)
     assert "a" not in bal._providers
 
     release_holder.set()
-    await asyncio.wait_for(holder, timeout=_BOUND)
+    await asyncio.wait_for(holder, timeout=WAIT_SECONDS)
 
     with pytest.raises(LLMError):
-        await asyncio.wait_for(waiter, timeout=_BOUND)
+        await asyncio.wait_for(waiter, timeout=WAIT_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -200,18 +193,18 @@ async def test_waiter_woken_after_drain_reselects_surviving_instance() -> None:
             return instance_id, provider
 
     holder = asyncio.create_task(_holder())
-    await asyncio.wait_for(holder_acquired.wait(), timeout=_BOUND)
+    await asyncio.wait_for(holder_acquired.wait(), timeout=WAIT_SECONDS)
 
     # Pin selection to "a" so the waiter definitely queues on the doomed instance.
     with patch.object(bal, "_select_instance", side_effect=["a", "b"]):
         waiter = asyncio.create_task(_waiter())
         await _wait_until_parked(drained_sem)
 
-        await asyncio.wait_for(bal._drain_and_remove_instance("a"), timeout=_BOUND)
+        await asyncio.wait_for(bal._drain_and_remove_instance("a"), timeout=WAIT_SECONDS)
         release_holder.set()
-        await asyncio.wait_for(holder, timeout=_BOUND)
+        await asyncio.wait_for(holder, timeout=WAIT_SECONDS)
 
-        instance_id, provider = await asyncio.wait_for(waiter, timeout=_BOUND)
+        instance_id, provider = await asyncio.wait_for(waiter, timeout=WAIT_SECONDS)
 
     assert instance_id == "b"
     assert provider is survivor
@@ -263,27 +256,27 @@ async def test_waiter_parked_across_url_change_holds_the_new_semaphore() -> None
             await release_waiter.wait()
 
     holder = asyncio.create_task(_holder())
-    await asyncio.wait_for(holder_acquired.wait(), timeout=_BOUND)
+    await asyncio.wait_for(holder_acquired.wait(), timeout=WAIT_SECONDS)
 
     waiter = asyncio.create_task(_waiter())
     await _wait_until_parked(old_sem)
 
     # URL change: drain then re-add under the same id (reload_config's path).
     new_provider = MagicMock(name="provider-new")
-    await asyncio.wait_for(bal._drain_and_remove_instance("a"), timeout=_BOUND)
+    await asyncio.wait_for(bal._drain_and_remove_instance("a"), timeout=WAIT_SECONDS)
     new_sem = _install_instance(bal, "a", new_provider)
     assert new_sem is not old_sem
 
     release_holder.set()
-    await asyncio.wait_for(holder, timeout=_BOUND)
-    await asyncio.wait_for(waiter_running.wait(), timeout=_BOUND)
+    await asyncio.wait_for(holder, timeout=WAIT_SECONDS)
+    await asyncio.wait_for(waiter_running.wait(), timeout=WAIT_SECONDS)
 
     assert observed["provider"] is new_provider
     assert observed["new_sem_active"] == 1, "waiter ran without holding the new semaphore"
     assert observed["old_sem_active"] == 0, "waiter still held the retired semaphore"
 
     release_waiter.set()
-    await asyncio.wait_for(waiter, timeout=_BOUND)
+    await asyncio.wait_for(waiter, timeout=WAIT_SECONDS)
     assert new_sem.active_count == 0
 
 

@@ -31,13 +31,17 @@ The launch install path is the all-in-one image published to the GitHub
 Container Registry:
 
 ```bash
-docker run -d --name chaoscypher \
-  -p 80:80 \
-  -p 443:443 \
+docker run -d --name chaoscypher --stop-timeout 60 \
+  -p 127.0.0.1:80:80 \
+  -p 127.0.0.1:443:443 \
+  -e CHAOSCYPHER_PUBLISHED_ON=127.0.0.1 \
   -v chaoscypher-data:/data \
   --add-host=host.docker.internal:host-gateway \
   ghcr.io/chaoscypherinc/chaoscypher:latest
 ```
+
+The setup wizard opens at [http://localhost](http://localhost). Only this computer can reach the
+installation; [Who can reach it](#who-can-reach-it) says how to open it to your home network.
 
 Port `443` is published so HTTPS keeps working if you later enable TLS under
 **Settings → General → TLS / HTTPS**; until then only `80` is served.
@@ -51,8 +55,11 @@ services:
     image: ghcr.io/chaoscypherinc/chaoscypher:latest
     container_name: chaoscypher
     ports:
-      - "80:80"
-      - "443:443"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    environment:
+      # Tells the setup where the ports above are published
+      - CHAOSCYPHER_PUBLISHED_ON=127.0.0.1
     volumes:
       - chaoscypher-data:/data
     extra_hosts:
@@ -73,6 +80,75 @@ the semver tags plus `latest`.
 
 :::
 
+### Who can reach it
+
+Two things decide, and other computers get in only if both say yes:
+
+1. **The published port.** `-p 127.0.0.1:80:80` is reachable from this computer only, `-p 80:80` from your whole network.
+2. **The answer in the setup**, *Let other computers on my home network reach this installation*. It is not
+   ticked by default. You can change it later under **Settings → General → Network access**.
+
+If this computer has a public internet address, as a rented server does, "other computers" includes the internet.
+
+`CHAOSCYPHER_PUBLISHED_ON` tells the setup where the port is published, because a container cannot see that itself.
+Give it the address from `-p`. It opens nothing.
+
+For **other computers too**, start the container without `127.0.0.1:` and without the `-e` line:
+
+```bash
+docker run -d --name chaoscypher --stop-timeout 60 \
+  -p 80:80 \
+  -p 443:443 \
+  -v chaoscypher-data:/data \
+  --add-host=host.docker.internal:host-gateway \
+  ghcr.io/chaoscypherinc/chaoscypher:latest
+```
+
+The setup now asks for a **setup code** before it creates the account, so that nobody on your network can be faster than
+you. The code is in the container's log:
+
+```bash
+docker logs chaoscypher
+```
+
+Tick the box in the setup. Then open `http://<address of this computer>` on the other computer and sign in.
+
+If the container runs already, remove it (`docker rm -f chaoscypher`) and start it with the other command. Your data is
+in the volume and stays.
+
+To reach it from outside your home, use a VPN such as WireGuard or Tailscale on your own devices.
+
+### Podman
+
+Rootless Podman needs other ports and three more flags than Docker:
+
+```bash
+podman run -d --name chaoscypher --stop-timeout 60 \
+  -p 127.0.0.1:8080:80 \
+  -p 127.0.0.1:8443:443 \
+  -e CHAOSCYPHER_PUBLISHED_ON=127.0.0.1 \
+  -v chaoscypher-data:/data \
+  --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+  --network pasta:--map-guest-addr,10.0.2.3 \
+  --add-host=host.docker.internal:10.0.2.3 \
+  ghcr.io/chaoscypherinc/chaoscypher:latest
+```
+
+Open [http://localhost:8080](http://localhost:8080). For other computers too, leave out `127.0.0.1:` twice and the `-e` line, as
+above; the setup code is in `podman logs chaoscypher`. On this computer, open `http://127.0.0.1:8080` then: Podman also
+opens the port for `localhost` over IPv6, and nothing answers there.
+
+- `--sysctl` lets the web server in the container use port 80, as Docker does by itself.
+- `--network` and `--add-host` are for an Ollama server on the same computer. Podman gives the computer the
+  address `169.254.1.2` in the container, which is in the range of the cloud metadata services. Chaos Cypher
+  never connects to that range, so the Ollama server shows as offline. The two flags give the computer another
+  address; take one that your network does not use. The computer's own LAN address does not work from inside the
+  container.
+- Ollama must listen on more than loopback (`OLLAMA_HOST=0.0.0.0`).
+
+For an Ollama server on another computer you need neither `--network` nor `--add-host`: set its address under
+**Settings → Models**.
+
 ### Build from source (alternative / development)
 
 No published image required — clone the repository and build the all-in-one
@@ -83,6 +159,9 @@ git clone https://github.com/chaoscypherinc/chaoscypher.git
 cd chaoscypher
 make docker-up
 ```
+
+Without a `.env` file, Compose publishes the ports to your whole network and the setup asks for the setup code (`docker
+compose logs`). For this computer only, first copy the example: `cp packages/docker/.env.example packages/docker/.env`.
 
 `make docker-up` builds the all-in-one image from `packages/docker/Dockerfile`
 and starts it via `docker compose`.
@@ -178,10 +257,9 @@ npm run dev
 
 :::note[Valkey required]
 
-The worker (Neuron) requires Valkey. Start it separately, and point the queue client at it — the queue host defaults to `valkey` (the compose service name), so a bare `cc-cortex start` / `cc-neuron` cannot reach a local instance without the override:
+The worker (Neuron) requires Valkey. Start it separately. Cortex and the worker look for it on this computer (`127.0.0.1`); set `QUEUE_HOST` if it runs elsewhere:
 ```bash
-docker run -d -p 6379:6379 valkey/valkey:8.1.6-alpine
-export QUEUE_HOST=localhost
+docker run -d -p 127.0.0.1:6379:6379 valkey/valkey:8.1.6-alpine
 ```
 
 :::
@@ -202,19 +280,22 @@ chaoscypher --help
 
 ## LLM Provider Setup
 
-Chaos Cypher requires an LLM provider for chat and entity extraction. Embeddings are generated locally on the CPU and do not require an LLM provider.
+Chaos Cypher needs an LLM provider for chat and entity extraction, and an embedding model for search. The setup wizard of the web app and `chaoscypher setup` configure both; this section says what each provider needs.
 
 <Tabs>
 <TabItem value="ollama-local" label="Ollama (Local)">
 
 
-Install [Ollama](https://ollama.com/) and pull the default models:
+Install [Ollama](https://ollama.com/). It is the default provider and needs no key.
+
+Which models to pull depends on your GPU memory: the setup wizard asks for it and chooses a chat, an extraction and a vision model, and an Ollama embedding model. The web wizard can download them for you. The [preset table](../reference/cli/setup.md#vram-presets-ollama) lists them all; for a 16 GB card:
 
 ```bash
-ollama pull qwen3:30b-instruct
+ollama pull qwen3.5:9b               # chat
+ollama pull gemma4:12b               # extraction
+ollama pull qwen3-vl:8b              # images and scanned pages
+ollama pull qwen3-embedding:4b       # search
 ```
-
-No additional configuration needed — Ollama is the default provider.
 
 :::note[Linux: reaching host Ollama from Docker]
 
@@ -228,13 +309,11 @@ docker run ... --add-host=host.docker.internal:host-gateway ...
 
 :::
 
-:::warning[This pull is the longest part of setup]
+:::warning[The models are the longest part of setup]
 
-`qwen3:30b-instruct` is a large model — roughly **18–20 GB** at the default quantization (exact size depends on the quant). This download is the single biggest time and disk cost of the install, so start it **in parallel** with the container build/startup to save time.
+[Ollama's library](https://ollama.com/library) lists the four models for a 16 GB card at 6.6, 7.6, 6.2 and 2.5 GB, about 23 GB together. The web app adds documents and answers in chat only once every chat, extraction and vision model you chose is there; until then a banner names what is missing.
 
-The pull must finish before entity extraction and chat will work. Because extraction runs automatically on your first upload (`auto_extract_entities` defaults to on), an upload will appear stuck in the **extracting** stage until the model has finished downloading.
-
-For a faster first run, you can point the `ollama_chat_model` setting at a smaller model (e.g. a smaller `qwen3` variant) instead.
+To start sooner, choose smaller models in the wizard or under **Settings → Models**, or set the vision model to **None (Disabled)**.
 
 :::
 
@@ -276,7 +355,7 @@ llm:
 
 :::note[Embeddings]
 
-Vector embeddings are generated locally on the CPU using sentence-transformers. No LLM provider configuration is needed for embeddings — they work automatically and offline.
+Search uses an embedding model of its own, which need not come from the LLM provider. With Ollama for chat the wizard proposes an Ollama embedding model. Without any choice, embeddings are made locally on the CPU with sentence-transformers: no key and no Ollama, only a one-time model download. You can choose either in the wizard's **Embeddings** step.
 
 :::
 

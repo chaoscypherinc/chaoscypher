@@ -8,6 +8,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.utils.console import print_caught_error
@@ -41,11 +42,8 @@ def update(
     try:
         ctx = get_context(database_name=database)
 
-        # First, get the existing node
+        # First, get the existing node (raises NotFoundError if missing)
         existing = ctx.node_service.get_node(node_id)
-        if not existing:
-            console.print(f"[red]Node not found:[/red] {node_id}")
-            sys.exit(1)
 
         # Build updates
         updates: dict[str, Any] = {}
@@ -63,7 +61,7 @@ def update(
                     key, value = prop.split("=", 1)
                     properties[key] = value
                 else:
-                    console.print(f"[red]Invalid property format:[/red] {prop}")
+                    console.print(f"[red]Invalid property format:[/red] {escape(str(prop))}")
                     console.print("  Use: --set key=value")
                     sys.exit(1)
 
@@ -72,7 +70,7 @@ def update(
                 if key in properties:
                     del properties[key]
                 else:
-                    console.print(f"[yellow]Property not found:[/yellow] {key}")
+                    console.print(f"[yellow]Property not found:[/yellow] {escape(str(key))}")
 
             updates["properties"] = properties
 
@@ -83,7 +81,7 @@ def update(
         # Apply updates - import model here to avoid slow startup
         from chaoscypher_core.models import NodeUpdate
 
-        console.print(f"[cyan]Updating node:[/cyan] {node_id}")
+        console.print(f"[cyan]Updating node:[/cyan] {escape(str(node_id))}")
 
         node_update = NodeUpdate(
             label=updates.get("label"),
@@ -94,13 +92,13 @@ def update(
         console.print("[green]✓ Node updated successfully![/green]")
 
         if label:
-            console.print(f"  [dim]Label:[/dim] {result.get('label')}")
+            console.print(f"  [dim]Label:[/dim] {escape(str(result.get('label')))}")
 
         if set_property:
-            console.print(f"  [dim]Properties set:[/dim] {', '.join(set_property)}")
+            console.print(f"  [dim]Properties set:[/dim] {escape(', '.join(set_property))}")
 
         if unset:
-            console.print(f"  [dim]Properties removed:[/dim] {', '.join(unset)}")
+            console.print(f"  [dim]Properties removed:[/dim] {escape(', '.join(unset))}")
 
     except Exception as e:
         print_caught_error(e, console=console)

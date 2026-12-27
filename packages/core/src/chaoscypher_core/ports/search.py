@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from chaoscypher_core.models import TagMatch
 
@@ -135,6 +135,16 @@ class SearchHits(list[tuple[str, float]]):
         return self.candidates_seen < self.k
 
 
+class IndexCounts(NamedTuple):
+    """What a full rebuild left in the indexes."""
+
+    nodes: int
+    node_vectors: int
+    chunk_vectors: int
+    skipped: int
+    """Stored vectors left out: unreadable, or of another dimension."""
+
+
 class SearchRepositoryProtocol(Protocol):
     """Interface for search operations.
 
@@ -147,6 +157,9 @@ class SearchRepositoryProtocol(Protocol):
     - semantic_search: Text-to-embedding-to-vector search (async, needs callback)
     - hybrid_search: Keyword and vector rankings fused by reciprocal rank (async)
     """
+
+    vector_dim: int
+    """The dimension of the vectors the index takes."""
 
     def keyword_search(
         self,
@@ -360,6 +373,23 @@ class SearchRepositoryProtocol(Protocol):
         """
         ...
 
+    @property
+    def erase_owed(self) -> bool:
+        """Whether a deleted memory left words that are not cleared from disk yet."""
+        ...
+
+    def erase_deleted_text(self, *, wait_ms: int | None = None) -> tuple[str, ...]:
+        """Clear what deleted memories left in the search index and the log.
+
+        Args:
+            wait_ms: How long to wait for other processes; the database's own waits when None.
+
+        Returns:
+            What could not be cleared: ``index``, ``log``, or ``free_space`` (copies an
+            older version may have left in the database file).
+        """
+        ...
+
     def delete_nodes_batch(
         self, node_ids: list[str], *, session: TransactionalSession | None = None
     ) -> int:
@@ -388,16 +418,15 @@ class SearchRepositoryProtocol(Protocol):
         """
         ...
 
-    def reindex_all_nodes(
-        self, nodes: list[Node], *, session: TransactionalSession | None = None
-    ) -> None:
-        """Reindex all nodes (useful after bulk import or index corruption).
+    def rebuild_all_indices(self) -> IndexCounts:
+        """Rebuild the node full-text index and every vector table from the database, or change nothing.
 
-        See :meth:`index_node` for the ``session`` contract.
+        Atomic: readers see the old index until the new one is complete, a
+        failure raises with the old one intact, and rows committed while it
+        runs are indexed.
 
-        Args:
-            nodes: List of all nodes to reindex
-            session: Optional caller session to share a transaction with.
+        Returns:
+            What the indexes hold afterwards.
 
         """
         ...
@@ -562,6 +591,20 @@ class SearchRepositoryProtocol(Protocol):
                 which per-type vec0 table to delete from.
             session: Optional caller session to share a transaction with.
 
+        """
+        ...
+
+    def remove_embeddings_batch(
+        self,
+        item_ids: list[str],
+        item_type: str,
+        *,
+        session: TransactionalSession | None = None,
+    ) -> int:
+        """Remove several embeddings from the per-type vector index; how many went.
+
+        See :meth:`remove_embedding` for the arguments and :meth:`index_node`
+        for the ``session`` contract.
         """
         ...
 

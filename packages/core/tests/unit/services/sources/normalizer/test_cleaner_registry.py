@@ -61,9 +61,9 @@ def test_registry_user_plugin_overrides_built_in(tmp_path: Path) -> None:
     assert ocr.metadata.version == "override-1"
 
 
-def test_registry_lists_applicable_in_priority_order(tmp_path: Path) -> None:
-    """list_applicable orders by metadata.priority descending, filters by applies_to."""
+def test_registry_lists_cleaners_in_priority_order(tmp_path: Path) -> None:
+    """by_priority orders by metadata.priority descending."""
     registry = CleanerRegistry(settings=_make_settings(tmp_path))
-    applicable = registry.list_applicable(source_metadata={"file_type": "txt"})
-    priorities = [c.metadata.priority for c in applicable]
+    priorities = [c.metadata.priority for c in registry.by_priority()]
+    assert len(priorities) == 3
     assert priorities == sorted(priorities, reverse=True)

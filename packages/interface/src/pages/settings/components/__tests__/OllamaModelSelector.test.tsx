@@ -37,13 +37,14 @@ vi.mock('../ModelConfig', () => ({
     options: { id: string; name: string; description: string; usable?: boolean; score?: number }[];
     otherInstalledModels?: { id: string; name: string }[];
     installedModels?: Set<string>;
+    missing?: boolean;
     onChange: (v: string) => void;
     onInputChange: (v: string) => void;
     onPull?: (id: string) => void;
     onRemove?: (id: string) => void;
     onShowInfo?: (id: string) => void;
   }) => (
-    <div data-testid={`autocomplete-${props.label}`}>
+    <div data-testid={`autocomplete-${props.label}`} data-missing={props.missing}>
       <span data-testid={`autocomplete-value-${props.label}`}>{props.value}</span>
       <span data-testid={`autocomplete-options-count-${props.label}`}>{props.options.length}</span>
       <span data-testid={`autocomplete-options-${props.label}`}>
@@ -127,7 +128,9 @@ function defaultHookValue() {
   return {
     modelsData: null,
     loading: false,
+    error: null as string | null,
     installedModels: new Set<string>(['qwen3:30b', 'custom-model:7b']),
+    isMissing: (model: string) => model === 'phi4:14b',
     pullProgress: {},
     refresh: vi.fn(),
     pullModel: vi.fn(),
@@ -173,6 +176,24 @@ describe('OllamaModelSelector — render shape', () => {
     expect(screen.getByTestId('autocomplete-Chat Model')).toBeInTheDocument();
     expect(screen.getByTestId('autocomplete-Extraction Model')).toBeInTheDocument();
     expect(screen.getByTestId('autocomplete-Vision Model (Optional)')).toBeInTheDocument();
+  });
+
+  it('says when an Ollama cannot be read, and which picked model is missing', () => {
+    mockUseOllamaModels.mockReturnValue({
+      ...defaultHookValue(),
+      error: 'Cannot reach Ollama at http://gpu:11434.',
+    });
+    render(
+      <OllamaModelSelector
+        settings={makeSettings()}
+        setSettings={vi.fn()}
+        showAdvanced={false}
+        currentPreset={preset}
+      />,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('Cannot reach Ollama at http://gpu:11434.');
+    expect(screen.getByTestId('autocomplete-Chat Model')).toHaveAttribute('data-missing', 'false');
+    expect(screen.getByTestId('autocomplete-Extraction Model')).toHaveAttribute('data-missing', 'true');
   });
 
   it('links every model picker to the leaderboard, in a new tab', () => {

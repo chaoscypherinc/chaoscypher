@@ -302,10 +302,12 @@ class TestDomainRow:
         with patch(
             "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
             return_value=fake_registry,
-        ):
+        ) as registry_of:
             result = _invoke(ctx)
         assert result.exit_code == 0, result.output
         assert "changed since extraction" in result.output
+        # The settings name the folder of the user's own packs.
+        registry_of.assert_called_once_with(ctx.settings, database_name=ctx.database_name)
 
     def test_domain_changed_false_when_registry_raises(self) -> None:
         ctx = _make_ctx(

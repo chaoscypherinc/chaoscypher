@@ -6,6 +6,12 @@ import { createCrudApi, fetchAllPages } from '../crudApiFactory';
 import type { PaginationMetadata } from '../crudApiFactory';
 import { apiClient } from './client';
 import type { Node, NodeCreateRequest, CitationListResponse, ConnectionsResponse } from '../../types';
+import type { paths } from '../../types/generated/api';
+
+type ListQuery = NonNullable<paths['/api/v1/nodes']['get']['parameters']['query']>;
+
+/** What the server can order a list of nodes by. */
+export type NodeSort = NonNullable<ListQuery['sort_by']>;
 
 const nodeCrudApi = createCrudApi<Node, NodeCreateRequest, Partial<Node>>('/nodes', apiClient);
 
@@ -48,13 +54,27 @@ export const nodeApi = {
   listPaginated: async (
     page: number = 1,
     pageSize: number = DEFAULT_PUBLIC_SETTINGS.pagination_default_page_size,
-    options?: ListOptions
+    options?: ListOptions & {
+      /** Only nodes whose label contains this text. */
+      search?: string;
+      /** False leaves out the nodes the app keeps for itself (workflows, lenses). */
+      includeSystem?: boolean;
+      /** Order the whole list, before it is paged. */
+      sortBy?: NodeSort;
+      sortOrder?: 'asc' | 'desc';
+    }
   ): Promise<PaginatedNodesResponse> => {
     const params: Record<string, unknown> = { page, page_size: pageSize };
     if (options?.templateId) params.template_id = options.templateId;
     if (options?.sourceIds) params.source_ids = options.sourceIds;
     if (options?.minimal) params.minimal = true;
     if (options?.includeStats) params.include_stats = true;
+    if (options?.search) params.search = options.search;
+    if (options?.includeSystem === false) params.include_system = false;
+    if (options?.sortBy) {
+      params.sort_by = options.sortBy;
+      params.sort_order = options.sortOrder ?? 'asc';
+    }
 
     const response = await apiClient.get<PaginatedNodesResponse>('/nodes', { params });
     return response.data;

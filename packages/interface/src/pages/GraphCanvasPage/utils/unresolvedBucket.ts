@@ -32,6 +32,9 @@ import {
 } from '../types';
 import { UNRESOLVED_HUB_SIZE, addHubEdge, centroidOf, hubNodeAttributes } from './transformers';
 
+/** Distance between neighbouring members around a hub, in graph units. */
+const MEMBER_SPACING = 24;
+
 /** The hub's name. */
 const UNRESOLVED_BUCKET_TITLE = 'Unresolved';
 
@@ -99,6 +102,20 @@ export function groupUnresolvedBySource(
   return hubs;
 }
 
+/** Where a new hub starts: its members' centroid, or beside a member that sits right there. */
+function newHubPosition(
+  graph: Graph<NodeAttributes, EdgeAttributes>,
+  memberIds: string[],
+): { x: number; y: number } {
+  const center = centroidOf(graph, memberIds) ?? { x: 0, y: 0 };
+  const covered = memberIds.some((id) => {
+    const { x, y } = graph.getNodeAttributes(id);
+    return Math.hypot(x - center.x, y - center.y) < UNRESOLVED_HUB_SIZE;
+  });
+  // The side a layout puts it on: its first member goes one spacing to the right
+  return covered ? { x: center.x - MEMBER_SPACING, y: center.y } : center;
+}
+
 /** Add or recount one hub, link its members (moving any from another hub) and its root. */
 function syncHub(
   graph: Graph<NodeAttributes, EdgeAttributes>,
@@ -107,7 +124,7 @@ function syncHub(
 ): void {
   const label = unresolvedBucketLabel(memberIds.length);
   if (!graph.hasNode(hubId)) {
-    const center = centroidOf(graph, memberIds) ?? { x: 0, y: 0 };
+    const { x, y } = newHubPosition(graph, memberIds);
     graph.addNode(
       hubId,
       hubNodeAttributes({
@@ -118,8 +135,8 @@ function syncHub(
         color: ChaosCypherNeutrals.textTertiary,
         image: getIconDataUri('QuestionMark'),
         size: UNRESOLVED_HUB_SIZE,
-        x: center.x,
-        y: center.y,
+        x,
+        y,
       }),
     );
   } else if (graph.getNodeAttribute(hubId, 'label') !== label) {
@@ -151,7 +168,7 @@ function syncHub(
  * Make the hubs and their edges match the graph's unresolved nodes.
  *
  * One hub per source with unresolved nodes (and one for those with no
- * known source), each added at its members' centroid, recounted, linked to
+ * known source), each added among its members, recounted, linked to
  * its members and to its document root when the root is on the canvas;
  * a hub with no member left is dropped with its edges. Idempotent: with
  * nothing to change it touches nothing.
@@ -203,8 +220,6 @@ interface Point {
   y: number;
 }
 
-/** Distance between neighbouring members around a hub, in graph units. */
-const MEMBER_SPACING = 24;
 /** Sunflower angle: successive members never line up. */
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 

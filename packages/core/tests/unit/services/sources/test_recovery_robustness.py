@@ -977,7 +977,7 @@ def test_fail_extraction_job_orphans_non_terminal_tasks(
     # task-4: failed
     in_memory_adapter.mark_chunk_task_queued("task-o-4", "qt-o-4")
     in_memory_adapter.start_chunk_task("task-o-4")
-    in_memory_adapter.fail_chunk_task("task-o-4", error_message="llm timeout")
+    in_memory_adapter.fail_chunk_task("task-o-4", error_message="llm timeout", attempt=0)
 
     # -- Act -----------------------------------------------------------------
     in_memory_adapter.fail_extraction_job(job_id, "some error")

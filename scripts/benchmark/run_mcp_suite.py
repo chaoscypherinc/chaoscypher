@@ -175,7 +175,13 @@ def _run_task(
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
-async def _main() -> int:
+def _progressed(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Whether a session answered a stage: ``submitted`` alone counts whole tasks, not a probe's first stage."""
+    keys = ("submitted", "pending")
+    return bool(after.get("success")) and any(before.get(k) != after.get(k) for k in keys)
+
+
+def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -210,8 +216,11 @@ async def _main() -> int:
         help="Consecutive sessions with no progress before giving up",
     )
     ap.add_argument("--resume", help="Run id to continue instead of starting a new run")
-    args = ap.parse_args()
+    return ap.parse_args()
 
+
+async def _main() -> int:
+    args = _parse_args()
     from chaoscypher_cli.benchmark.naive_retrieval import naive_retriever_factory
     from chaoscypher_core.app_config import get_settings
     from chaoscypher_core.app_config.engine_factory import build_engine_settings
@@ -238,16 +247,21 @@ async def _main() -> int:
     if args.resume:
         run_id = args.resume
     else:
-        started = await bridge.start(
-            args.suite,
-            args.client,
-            args.model,
-            label=args.label,
-            only=args.only,
-            client_settings=client_settings,
-            reference=args.reference,
-            retrieval=retrieval,
-        )
+        try:
+            started = await bridge.start(
+                args.suite,
+                args.client,
+                args.model,
+                label=args.label,
+                only=args.only,
+                client_settings=client_settings,
+                reference=args.reference,
+                retrieval=retrieval,
+            )
+        finally:
+            # Only the first prompt retrieves here: every later one is built by the
+            # session's own server, which opens the pack's database itself.
+            await bridge.aclose()
         if not started.get("success"):
             print(json.dumps(started, indent=1))
             return 2
@@ -280,7 +294,7 @@ async def _main() -> int:
             )
             await bridge.record_session(run_id, attempting)
             after = await bridge.progress(run_id)
-            if after.get("submitted", 0) > submitted:
+            if _progressed(progress, after):
                 stalls = 0
                 print(f"  {after['submitted']}/{total}", flush=True)
             else:

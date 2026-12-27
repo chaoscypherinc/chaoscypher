@@ -8,7 +8,7 @@
  */
 
 import { apiClient } from './client';
-import type { PaginationMetadata } from '../crudApiFactory';
+import { listAll, type PaginationMetadata } from '../crudApiFactory';
 import type { components } from '../../types/generated/api';
 
 export type WorkflowExecutionStatus = components['schemas']['WorkflowExecutionStatus'];
@@ -44,6 +44,7 @@ interface WorkflowCreate {
   input_schema?: Record<string, unknown>;
   output_schema?: Record<string, unknown>;
   expose_as_ai_tool?: boolean;
+  is_active?: boolean;
   timeout_seconds?: number;
   max_retries?: number;
   tags?: string[];
@@ -175,14 +176,9 @@ interface ExecutionListParams {
   status?: string;
 }
 
-interface PaginatedWorkflowExecutionsResponse {
+export interface PaginatedWorkflowExecutionsResponse {
   data: WorkflowExecution[];
-  pagination: {
-    page: number;
-    page_size: number;
-    total_items: number;
-    total_pages: number;
-  };
+  pagination: PaginationMetadata;
 }
 
 export interface ExecuteWorkflowResponse {
@@ -212,13 +208,8 @@ export interface WorkflowTrigger {
 
 export const workflowsApi = {
   // Workflow CRUD
-  list: (params?: WorkflowListParams & { page?: number; page_size?: number }) =>
-    apiClient
-      .get<{ data: Workflow[]; pagination: PaginationMetadata }>(
-        '/workflows',
-        { params }
-      )
-      .then((r) => r.data.data),
+  /** Every workflow, all pages. */
+  list: (params?: WorkflowListParams) => listAll<Workflow>(apiClient, '/workflows', params),
 
   get: (workflowId: string) =>
     apiClient.get<Workflow>(`/workflows/${workflowId}`).then((r) => r.data),
@@ -265,10 +256,19 @@ export const workflowsApi = {
   getExecution: (workflowId: string, executionId: string) =>
     apiClient.get<WorkflowExecutionDetail>(`/workflows/${workflowId}/executions/${executionId}`).then((r) => r.data),
 
+  /** One page of a workflow's runs, newest first. */
   listExecutions: (workflowId: string, params?: ExecutionListParams) =>
     apiClient
       .get<PaginatedWorkflowExecutionsResponse>(`/workflows/${workflowId}/executions`, { params })
-      .then((r) => r.data.data),
+      .then((r) => r.data),
+
+  /** How many runs are recorded. */
+  countExecutions: (workflowId: string) =>
+    apiClient
+      .get<PaginatedWorkflowExecutionsResponse>(`/workflows/${workflowId}/executions`, {
+        params: { page_size: 1 },
+      })
+      .then((r) => r.data.pagination.total),
 
   cancelExecution: (workflowId: string, executionId: string) =>
     apiClient.post(`/workflows/${workflowId}/executions/${executionId}/cancel`),

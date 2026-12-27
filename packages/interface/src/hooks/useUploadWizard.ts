@@ -39,7 +39,7 @@ import { useQuery } from '@tanstack/react-query';
 import { sourcesApi } from '../services/api/sources';
 import type { ConfirmExtractionOptions } from '../services/api/sourceProcessing';
 import { useConfirmExtraction } from '../services/api/useSources';
-import type { Source, UnifiedSource } from '../types';
+import type { AnalysisDepth, Source, UnifiedSource } from '../types';
 import type { RankedDomain } from '../types/source';
 import { getApiErrorMessage, isAbortError } from '../utils/errors';
 import { logger } from '../utils/logger';
@@ -83,7 +83,7 @@ export interface WizardStartResult {
 export interface WizardUploadParams {
   file: File;
   extractEntities: boolean;
-  analysisDepth: 'quick' | 'full';
+  analysisDepth: AnalysisDepth;
   enableNormalization: boolean;
   enableVision: boolean;
   /** filteringMode '' is treated as "use default" (sent as undefined). */

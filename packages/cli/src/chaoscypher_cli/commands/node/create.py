@@ -3,15 +3,17 @@
 
 """Create node command - Add a new node to the knowledge graph."""
 
-import json
 import sys
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm, Prompt
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.utils.console import print_caught_error
+from chaoscypher_cli.utils.properties import parse_properties
+from chaoscypher_cli.utils.templates import find_template
 
 
 console = Console()
@@ -19,7 +21,9 @@ console = Console()
 
 @click.command()
 @click.option(
-    "--template", "-t", help="Template ID to use for the node (required unless --interactive)"
+    "--template",
+    "-t",
+    help="Template for the node: its ID or exact name (required unless --interactive)",
 )
 @click.option("--label", "-l", help="Label/name of the node (required unless --interactive)")
 @click.option(
@@ -41,9 +45,9 @@ def create(
     Creates a node using either an interactive wizard or command-line flags.
 
     Example:
-        chaoscypher graph node create -t Person -l "John Doe"
-        chaoscypher graph node create -t Person -l "Jane" -p role=CEO -p department=Executive
-        chaoscypher graph node create -t Event -l "Meeting" -j '{"date": "2024-01-15"}'
+        chaoscypher graph node create -t system_template_person -l "John Doe"
+        chaoscypher graph node create -t system_template_person -l "Jane" -p role=CEO -p department=Executive
+        chaoscypher graph node create -t system_template_event -l "Meeting" -j '{"date": "2024-01-15"}'
         chaoscypher graph node create --interactive
     """
     try:
@@ -54,7 +58,7 @@ def create(
             console.print("[cyan]Interactive Node Creation Wizard[/cyan]\n")
 
             # List available templates
-            templates_result = ctx.template_service.list_templates()
+            templates_result = ctx.template_service.list_templates(template_type="node")
             templates = templates_result.get("data", [])
 
             if not templates:
@@ -64,15 +68,15 @@ def create(
 
             console.print("[dim]Available templates:[/dim]")
             for t in templates:
-                console.print(f"  • {t['id']} - {t['name']}")
+                console.print(f"  • {escape(str(t['id']))} - {escape(str(t['name']))}")
+            more = templates_result.get("pagination", {}).get("total", 0) - len(templates)
+            if more > 0:
+                console.print(f"  … {more} more: chaoscypher graph template list --type node")
 
-            template_id = Prompt.ask(
-                "\nTemplate ID", default=templates[0]["id"] if templates else ""
-            )
+            chosen = Prompt.ask("\nTemplate ID or name", default=templates[0]["id"])
+            template_id, template_data = find_template(ctx.template_service, chosen, "node")
             node_label = Prompt.ask("Node label")
 
-            # Get template properties
-            template_data = ctx.template_service.get_template(template_id)
             if template_data:
                 props_def = template_data.get("properties", [])
                 if props_def:
@@ -84,9 +88,9 @@ def create(
                         required = prop.get("required", False)
                         default = prop.get("default_value")
 
-                        prompt_text = f"  {prop_name} ({prop_type})"
+                        prompt_text = f"  {escape(str(prop_name))} ({escape(str(prop_type))})"
                         if required:
-                            prompt_text += " [required]"
+                            prompt_text += escape(" [required]")
 
                         value = Prompt.ask(prompt_text, default=default or "")
                         if value:
@@ -105,31 +109,11 @@ def create(
         else:
             if not template or not label:
                 console.print("[red]Error:[/red] --template and --label are required")
-                console.print("  Use: --template <id> --label <label> or --interactive")
+                console.print("  Use: --template <id or name> --label <label> or --interactive")
                 sys.exit(1)
-            template_id, node_label = template, label
-
-            # Parse properties from command line
-            properties = {}
-
-            # From -p flags
-            for prop in property:
-                if "=" in prop:
-                    key, value = prop.split("=", 1)
-                    properties[key] = value
-                else:
-                    console.print(f"[red]Invalid property format:[/red] {prop}")
-                    console.print("  Use: --property key=value")
-                    sys.exit(1)
-
-            # From JSON
-            if json_props:
-                try:
-                    json_properties = json.loads(json_props)
-                    properties.update(json_properties)
-                except json.JSONDecodeError as e:
-                    print_caught_error(e, label="Invalid JSON", console=console)
-                    sys.exit(1)
+            properties = parse_properties(property, json_props, console)
+            template_id, _ = find_template(ctx.template_service, template, "node")
+            node_label = label
 
         # Create the node - import model here to avoid slow startup
         from chaoscypher_core.models import NodeCreate
@@ -144,14 +128,14 @@ def create(
         result = ctx.node_service.create_node(node_create)
 
         console.print("[green]✓ Node created successfully![/green]")
-        console.print(f"  [dim]ID:[/dim] {result['id']}")
-        console.print(f"  [dim]Template:[/dim] {result['template_id']}")
-        console.print(f"  [dim]Label:[/dim] {result['label']}")
+        console.print(f"  [dim]ID:[/dim] {escape(str(result['id']))}")
+        console.print(f"  [dim]Template:[/dim] {escape(str(result['template_id']))}")
+        console.print(f"  [dim]Label:[/dim] {escape(str(result['label']))}")
 
         if result.get("properties"):
             console.print("  [dim]Properties:[/dim]")
             for k, v in result["properties"].items():
-                console.print(f"    • {k}: {v}")
+                console.print(f"    • {escape(str(k))}: {escape(str(v))}")
 
     except Exception as e:
         print_caught_error(e, console=console)

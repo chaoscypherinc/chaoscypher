@@ -9,11 +9,14 @@ Extracted from tool_executor.py for SRP compliance.
 """
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, get_args
 
 import structlog
 
-from chaoscypher_core.models import PropertyDefinition, TemplateCreate
+from chaoscypher_core.exceptions import AuthorizationError, ConflictError, ValidationError
+from chaoscypher_core.models import ElementKind, PropertyDefinition, TemplateCreate
+from chaoscypher_core.services.graph.engine.validator import TemplateValidator
+from chaoscypher_core.services.graph.management.template import TemplateService
 from chaoscypher_core.services.workflows.tools.engine.handlers.decorators import tool_handler
 
 
@@ -77,7 +80,7 @@ class TemplateToolHandlers:
     async def create_template(
         self,
         name: str,
-        template_type: str,
+        template_type: ElementKind,
         description: str = "",
         properties: list[dict[str, Any]] | None = None,
     ) -> dict:
@@ -85,10 +88,18 @@ class TemplateToolHandlers:
         if properties is None:
             properties = []
 
+        try:
+            TemplateValidator.validate_not_system_prefix(name)
+            if template_type not in get_args(ElementKind):
+                msg = f"template_type is node or edge, not {template_type!r}"
+                raise ValidationError(msg, field="template_type")
+        except ValidationError as error:
+            return {"success": False, "error": error.message, "code": "INVALID_INPUT"}
+
         # Convert property dicts to PropertyDefinition objects
         prop_defs = [PropertyDefinition(**prop) for prop in properties]
 
-        template = self.graph.create_template(
+        template = TemplateService(self.graph).create_template(
             TemplateCreate(
                 name=name,
                 template_type=template_type,
@@ -100,16 +111,23 @@ class TemplateToolHandlers:
         return {
             "success": True,
             "message": f"Created template: {name}",
-            "template_id": template.id,
+            "template_id": template["id"],
         }
 
     @tool_handler("delete_template_failed")
     async def delete_template(self, template_id: str) -> dict:
-        """Delete a template."""
-        success = self.graph.delete_template(template_id)
-        if success:
-            return {"success": True, "message": f"Deleted template: {template_id}"}
-        return {"success": False, "error": "Failed to delete template"}
+        """Delete a template of the database's own that nothing uses."""
+        try:
+            TemplateService(self.graph).delete_template(template_id)
+        except AuthorizationError as error:
+            return {"success": False, "error": error.message, "code": "BUILT_IN_TEMPLATE"}
+        except ConflictError:
+            return {
+                "success": False,
+                "error": "Not done: nodes or edges still use this template.",
+                "code": "TEMPLATE_IN_USE",
+            }
+        return {"success": True, "message": f"Deleted template: {template_id}"}
 
     @tool_handler("search_templates_failed")
     async def search_templates(

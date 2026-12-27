@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, act, within } from '@testing-library/react';
 import { Routes, Route } from 'react-router';
 import { installApiClientMock } from '../../test/mocks/apiClient';
 import { makeWrapper } from '../../test/renderWithProviders';
@@ -20,6 +20,9 @@ const mockedApiClient = apiClient as unknown as ReturnType<
 // ---------------------------------------------------------------------------
 // Shared source fixtures
 // ---------------------------------------------------------------------------
+
+/** What the server answers when no site was imported. */
+const NO_SITES = { data: [], pagination: { total: 0 } };
 
 const PAGINATED_SOURCES = {
   data: [
@@ -80,6 +83,7 @@ function makeGetRouter(sourcesData: unknown) {
     if (url === '/settings') return Promise.resolve({ data: {} });
     if (url === '/llm/stats') return Promise.resolve({ data: {} });
     if (url === '/sources/tags') return Promise.resolve({ data: [] });
+    if (url === '/sources/sites') return Promise.resolve({ data: NO_SITES });
     return Promise.resolve({ data: {} });
   };
 }
@@ -102,7 +106,7 @@ describe('SourcesPage', () => {
     mockedApiClient.get.mockImplementation((url: string) =>
       url === '/sources'
         ? Promise.resolve({ data: PAGINATED_SOURCES })
-        : Promise.resolve({ data: url === '/sources/tags' ? [] : {} }),
+        : Promise.resolve({ data: url === '/sources/tags' ? [] : url === '/sources/sites' ? NO_SITES : {} }),
     );
 
     renderPage();
@@ -116,7 +120,7 @@ describe('SourcesPage', () => {
         ? Promise.resolve({
             data: { data: [], pagination: { total: 0, page: 1, page_size: 50, total_pages: 0, has_next: false, has_prev: false } },
           })
-        : Promise.resolve({ data: url === '/sources/tags' ? [] : {} }),
+        : Promise.resolve({ data: url === '/sources/tags' ? [] : url === '/sources/sites' ? NO_SITES : {} }),
     );
 
     renderPage();
@@ -245,6 +249,7 @@ describe('SourcesPage — upload wizard entry point', () => {
         return Promise.resolve({ data: { verified: true, missing_models: [] } });
       }
       if (url === '/sources/tags') return Promise.resolve({ data: [] });
+      if (url === '/sources/sites') return Promise.resolve({ data: NO_SITES });
       return Promise.resolve({ data: {} });
     });
 
@@ -393,7 +398,7 @@ describe('SourcesPage — bulk confirm flow', () => {
           created_at: '2026-05-28T01:00:00Z',
           file_size: 1024,
           confirmation_required: true,
-          detection_ranking: [{ domain: 'legal', score: 3.1 }],
+          detection_ranking: [{ domain: 'science', score: 3.1 }],
           detection_low_confidence: false,
         },
       ],
@@ -447,5 +452,83 @@ describe('SourcesPage — bulk confirm flow', () => {
 
     // Dialog stays open because there were failures.
     expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The list tells the truth
+// ---------------------------------------------------------------------------
+
+describe('SourcesPage — what the list says', () => {
+  const page = (data: unknown[], total = data.length) => ({
+    data,
+    pagination: { total, page: 1, page_size: 200, total_pages: 1, has_next: false, has_prev: false },
+  });
+  const source = (id: string) => ({ ...PAGINATED_SOURCES.data[0], id, title: `Source ${id}` });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('a failed load says so, offers another try, and does not look like an empty library', async () => {
+    let down = true;
+    const answer = makeGetRouter(PAGINATED_SOURCES);
+    mockedApiClient.get.mockImplementation((url: string) =>
+      url === '/sources' && down ? Promise.reject(new Error('the server is down')) : answer(url),
+    );
+    renderPage();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('the server is down');
+    expect(screen.queryByText(/No sources found/i)).not.toBeInTheDocument();
+
+    down = false;
+    fireEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Migrated Source')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('says how many sources the list leaves out', async () => {
+    mockedApiClient.get.mockImplementation(makeGetRouter(page([source('a'), source('b')], 512)));
+    renderPage();
+    expect(await screen.findByText(/newest 2 of 512 sources/i)).toBeInTheDocument();
+  });
+
+  it('a filter that finds nothing does not say the library is empty', async () => {
+    mockedApiClient.get.mockImplementation(((url: string, config?: { params?: { status?: string } }) =>
+      url === '/sources' && config?.params?.status === 'error'
+        ? Promise.resolve({ data: page([]) })
+        : makeGetRouter(PAGINATED_SOURCES)(url)) as typeof mockedApiClient.get);
+    render(
+      <Routes>
+        <Route path="/sources" element={<SourcesPage />} />
+      </Routes>,
+      { wrapper: makeWrapper({ initialEntries: ['/sources?status=error'] }) },
+    );
+    expect(await screen.findByText(/no sources match/i)).toBeInTheDocument();
+  });
+
+  it('a ticked source that leaves the list is no longer selected', async () => {
+    let listed = [source('a'), source('b')];
+    mockedApiClient.get.mockImplementation((url: string) => makeGetRouter(page(listed))(url));
+    renderPage();
+    const row = (await screen.findByText('Source a')).closest('tr') as HTMLElement;
+    fireEvent.click(within(row).getByRole('checkbox'));
+    expect(await screen.findByText('1 of 2 selected')).toBeInTheDocument();
+
+    listed = [source('b')];
+    fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
+    await waitFor(() => expect(screen.queryByText('Source a')).not.toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /delete selected/i })).not.toBeInTheDocument();
+  });
+
+  it('a failed load of the imported sites is said too', async () => {
+    const answer = makeGetRouter(page([]));
+    mockedApiClient.get.mockImplementation((url: string) =>
+      url === '/sources/sites' ? Promise.reject(new Error('the server is down')) : answer(url),
+    );
+    renderPage();
+    expect(await screen.findByRole('alert')).toHaveTextContent('the server is down');
+    expect(screen.queryByText(/No sources found/i)).not.toBeInTheDocument();
   });
 });

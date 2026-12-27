@@ -58,8 +58,8 @@ async def fetch_model_build(model: ModelConfig) -> dict[str, Any] | None:
     run's settings): the model digest, the server version, the Modelfile
     defaults and ``num_batch``/``num_thread``/``num_parallel`` as requested,
     with ``options_sent`` saying which of them reached the model
-    (``ChatOllama`` drops ``num_batch`` and ``num_parallel``:
-    ``OLLAMA_OPTIONS_NOT_SENT``, audit wave 5). A cloud model
+    (``ChatOllama`` drops ``num_parallel``:
+    ``ollama_options_not_sent``, audit wave 5). A cloud model
     reports none of them: None. Audit wave 4 (2026-10-06): an ``ollama pull``
     between a baseline and a variant changed the weights with no row field
     moving.
@@ -71,15 +71,19 @@ async def fetch_model_build(model: ModelConfig) -> dict[str, Any] | None:
         ollama_runtime_options_record,
     )
     from chaoscypher_core.app_config import get_settings
+    from chaoscypher_core.utils.ollama_auth import ollama_auth
 
-    llm = get_settings().llm
+    settings = get_settings()
+    llm = settings.llm
     record = ollama_runtime_options_record(llm)
     build = await ollama_model_build(
         llm.primary_ollama_url,
         model.model,
         options={name: entry["value"] for name, entry in record.items()},
+        timeout=settings.cache.model_build_timeout,
+        auth=ollama_auth(llm),
     )
-    # requested is not sent: ChatOllama drops num_batch and num_parallel (audit wave 5)
+    # requested is not sent: ChatOllama drops num_parallel (audit wave 5)
     build["options_sent"] = {name: entry["sent"] for name, entry in record.items()}
     return build
 

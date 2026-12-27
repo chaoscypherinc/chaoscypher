@@ -18,13 +18,13 @@ Example:
 from __future__ import annotations
 
 import sys
-import urllib.error
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli import engine_config
 from chaoscypher_cli.commands.health import (
@@ -33,9 +33,18 @@ from chaoscypher_cli.commands.health import (
     WARN,
     check_ollama,
     connect_context_stats,
+    print_llm_checks,
 )
 from chaoscypher_cli.utils.paths import get_config_dir
 from chaoscypher_core.app_config import get_settings, reload_settings
+from chaoscypher_core.app_config.stop_window import stop_window_warnings
+from chaoscypher_core.utils.checked_http import checked_sync_client
+from chaoscypher_core.utils.first_use import load_own_modules
+from chaoscypher_core.utils.url_safety import LEXICON_URL_SETTING, why_not_allowed
+
+
+if TYPE_CHECKING:
+    from chaoscypher_core.app_config import Settings
 
 
 console = Console()
@@ -49,21 +58,17 @@ def check_lexicon_hub(base_url: str, timeout: float) -> tuple[bool, str | None]:
         success and a short human string on failure.
     """
     try:
-        req = urllib.request.Request(base_url, method="HEAD")  # noqa: S310
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-            # 2xx/3xx all count as reachable — the hub frontend may
-            # 301 the root path. We're not validating the hub's API
-            # shape, only that something HTTP is responding.
-            if 200 <= resp.status < 400:
-                return True, None
-            return False, f"HTTP {resp.status}"
-    except urllib.error.HTTPError as exc:
-        # 4xx/5xx still proves the host is reachable; treat as a warn,
-        # not a hard fail. (E.g., a hub deploy returning 404 on HEAD /
-        # is still a connectable hub.)
-        return True, f"HTTP {exc.code}"
+        with checked_sync_client(
+            LEXICON_URL_SETTING, timeout=timeout, follow_redirects=True
+        ) as client:
+            status = client.head(base_url).status_code
+        # We're not validating the hub's API shape, only that something HTTP is
+        # responding. 4xx/5xx still proves the host is reachable; treat as a
+        # warn, not a hard fail. (E.g., a hub deploy returning 404 on HEAD / is
+        # still a connectable hub.)
+        return True, None if status < 400 else f"HTTP {status}"
     except Exception as exc:
-        return False, type(exc).__name__
+        return False, why_not_allowed(base_url, LEXICON_URL_SETTING) or type(exc).__name__
 
 
 def check_cortex(candidate_urls: list[str], timeout: float) -> tuple[bool, str | None]:
@@ -120,9 +125,9 @@ def check_stale_config_files() -> list[str]:
     """Report leftover, no-longer-read files in the config directory.
 
     The 2026-06 config unification retired ``cli.yaml`` (settings moved to
-    settings.yaml) and ``credentials.json`` (lexicon login state moved to
-    auth.json). A pure existence check — deliberately no imports of the
-    lexicon subsystem — so an old file is flagged as safe to delete.
+    settings.yaml) and ``credentials.json`` (an old lexicon login). A pure
+    existence check — deliberately no imports of the lexicon subsystem — so an
+    old file is flagged as safe to delete.
 
     Returns:
         A list of human-readable notices, one per stale file found.
@@ -138,12 +143,39 @@ def check_stale_config_files() -> list[str]:
     ]
 
 
+def check_domain_packs(settings: Settings) -> list[str]:
+    """Name every domain pack file that was refused, and what a pack sets that is ignored.
+
+    Returns:
+        One line per finding, refused packs first; empty when every pack is
+        loaded and read whole.
+    """
+    from chaoscypher_core.app_config.engine_factory import build_engine_settings
+    from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
+
+    try:
+        registry = get_domain_registry(
+            build_engine_settings(settings), database_name=settings.current_database
+        )
+    except Exception as exc:
+        return [f"The packs could not be read: {type(exc).__name__}: {exc}"]
+    return [
+        *(f"{name!r} refused: {why}" for name, why in sorted(registry.load_errors().items())),
+        *(
+            f"{name!r}: {line}"
+            for name, lines in sorted(registry.load_warnings().items())
+            for line in lines
+        ),
+    ]
+
+
 @click.command()
 def doctor() -> None:
     """Comprehensive system diagnostics for Chaos Cypher.
 
     Runs every probe ``health`` runs, plus Lexicon hub reachability,
-    local Cortex API reachability, and CLI config file presence.
+    local Cortex API reachability, CLI config file presence, and domain
+    packs that did not load.
 
     Use ``chaoscypher health`` for the faster scripted-friendly subset.
 
@@ -159,9 +191,6 @@ def doctor() -> None:
 
     # Engine config (LLM, embedding, lexicon) reads from settings.yaml as of
     # the 2026-06 config unification; cli.yaml no longer carries these.
-    base_url = settings.llm.primary_ollama_url
-    chat_model = settings.llm.ollama_chat_model
-    extraction_model = settings.llm.ollama_extraction_model or settings.llm.ollama_chat_model
     embedding_model_name = settings.embedding.model
     lexicon_url = settings.lexicon.url
 
@@ -177,8 +206,13 @@ def doctor() -> None:
     )
     cortex_timeout = settings.cli.ollama_connect_timeout_seconds
 
+    load_own_modules()  # the checks run in threads
     pool = ThreadPoolExecutor(max_workers=settings.cli.health_check_workers)
-    ollama_future: Future[tuple[bool, str | None, list[str]]] = pool.submit(check_ollama, base_url)
+    ollama_future = (
+        pool.submit(check_ollama, settings.llm.primary_ollama_url)
+        if settings.llm.chat_provider == "ollama"
+        else None
+    )
     db_future: Future[dict[str, Any]] = pool.submit(connect_context_stats)
     hub_future: Future[tuple[bool, str | None]] = pool.submit(
         check_lexicon_hub, lexicon_url, cortex_timeout
@@ -187,37 +221,8 @@ def doctor() -> None:
         check_cortex, cortex_candidates, cortex_timeout
     )
 
-    reachable, _version, installed = ollama_future.result()
-
-    # 1. Ollama
-    if reachable:
-        console.print(f"  {OK} Ollama          Connected at {base_url}")
-    else:
-        console.print(f"  {FAIL} Ollama          Not reachable ({base_url})")
-        issues += 1
-
-    # 2. Chat model
-    if reachable and chat_model in installed:
-        console.print(f"  {OK} Chat Model      {chat_model}")
-    elif reachable:
-        console.print(f"  {FAIL} Chat Model      {chat_model} NOT INSTALLED")
-        issues += 1
-    else:
-        console.print(f"  {FAIL} Chat Model      {chat_model} (Ollama unreachable)")
-        issues += 1
-
-    # 3. Extraction model
-    if extraction_model:
-        if reachable and extraction_model in installed:
-            console.print(f"  {OK} Extraction      {extraction_model}")
-        elif reachable:
-            console.print(f"  {FAIL} Extraction      {extraction_model} NOT INSTALLED")
-            issues += 1
-        else:
-            console.print(f"  {FAIL} Extraction      {extraction_model} (Ollama unreachable)")
-            issues += 1
-    else:
-        console.print(f"  {WARN} Extraction      Not configured (using chat model)")
+    # 1-3. The chat provider and its models
+    issues += print_llm_checks(settings, ollama_future.result() if ollama_future else None, console)
 
     # 4. Embeddings
     short_name = (
@@ -299,6 +304,14 @@ def doctor() -> None:
     # 9b. Stale, no-longer-read files left behind by the config unification.
     for notice in check_stale_config_files():
         console.print(f"  {WARN} Stale File      {notice}")
+
+    # 9c. Shutdown times against Docker's stop window (shown only when they do not fit)
+    for stop_warning in stop_window_warnings(settings.shutdown):
+        console.print(f"  {WARN} Stop Window     {stop_warning}")
+
+    # 9d. Domain packs that did not load, or set something nothing reads
+    for notice in check_domain_packs(settings):
+        console.print(f"  {WARN} Domain Pack     {escape(notice)}", soft_wrap=True)
 
     pool.shutdown(wait=False)
 

@@ -1,6 +1,9 @@
 # Chaos Cypher All-in-One — Single container with Nginx, Valkey, Cortex, Neuron
 # Usage: docker build -f packages/docker/Dockerfile -t chaoscypher/chaoscypher .
 
+# uv only reads uv.lock during the build (see config/install-locked.sh); it is not in the image.
+FROM ghcr.io/astral-sh/uv:0.12.21@sha256:a7aed3216253ee804de3e2d8afa5073baa1a177335345d43845cd4165e43b711 AS uv
+
 # Stage 1: Produce openapi.json from the FastAPI app so the frontend stage
 # can generate TypeScript types without a host-side `make types` step.
 FROM python:3.14.10-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS types-builder
@@ -11,27 +14,18 @@ ENV PIP_ROOT_USER_ACTION=ignore
 
 WORKDIR /build
 
-COPY packages/core/pyproject.toml /build/packages/core/pyproject.toml
+# uv reads the lock, pip installs from it. Every workspace member's pyproject.toml is
+# needed to read the lock, also those of packages this image does not contain.
+COPY --from=uv /uv /usr/local/bin/uv
+COPY packages/docker/config/install-locked.sh /usr/local/bin/install-locked.sh
+COPY pyproject.toml uv.lock /build/
+COPY packages/core/pyproject.toml   /build/packages/core/pyproject.toml
 COPY packages/cortex/pyproject.toml /build/packages/cortex/pyproject.toml
-
-RUN mkdir -p /build/packages/core/src/chaoscypher_core /build/packages/cortex/src/chaoscypher_cortex && \
-    touch /build/packages/core/src/chaoscypher_core/__init__.py \
-          /build/packages/cortex/src/chaoscypher_cortex/__init__.py
-
-# Bump pip to latest so subsequent installs don't emit the "new release
-# available" notice on every cold build.
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --upgrade pip
-
-# CPU-only torch matches the main Python stage — pulled in transitively via
-# sentence-transformers. Using the same wheel keeps the pip cache warm for
-# stage 3.
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
+COPY packages/neuron/pyproject.toml /build/packages/neuron/pyproject.toml
+COPY packages/cli/pyproject.toml    /build/packages/cli/pyproject.toml
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -e /build/packages/core && \
-    pip install -e /build/packages/cortex
+    install-locked.sh /usr/local chaoscypher-core chaoscypher-cortex
 
 COPY packages/core/src /build/packages/core/src
 COPY packages/cortex/src /build/packages/cortex/src
@@ -43,7 +37,7 @@ RUN CHAOSCYPHER_SCHEMA_ONLY=1 \
     python -c "import json; from chaoscypher_cortex.main import app; open('/build/openapi.json', 'w').write(json.dumps(app.openapi()))"
 
 # Stage 2: Build React frontend
-FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS frontend-builder
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS frontend-builder
 
 WORKDIR /app
 # Bump npm to latest so `npm ci` below doesn't emit a "new major version"
@@ -67,33 +61,27 @@ ENV PIP_ROOT_USER_ACTION=ignore \
 
 WORKDIR /build
 
-# Bring in only the workspace pyprojects first — they rarely change relative
-# to the source tree. Source COPYs are deferred until after the heavyweight
-# torch install below, so source edits don't invalidate that ~200 MB layer.
+# Dependencies first, from the manifests alone: they change rarely compared with the
+# source tree, and this layer holds torch.
 # The standalone `chaoscypher` CLI (packages/cli/) is intentionally excluded
 # — it's distributed via PyPI for host installs, not bundled into the
 # container runtime.
+# uv reads the lock, pip installs from it. Every workspace member's pyproject.toml is
+# needed to read the lock, also those of packages this image does not contain.
+COPY --from=uv /uv /usr/local/bin/uv
+COPY packages/docker/config/install-locked.sh /usr/local/bin/install-locked.sh
+COPY pyproject.toml uv.lock /build/
 COPY packages/core/pyproject.toml   /build/packages/core/pyproject.toml
 COPY packages/cortex/pyproject.toml /build/packages/cortex/pyproject.toml
 COPY packages/neuron/pyproject.toml /build/packages/neuron/pyproject.toml
+COPY packages/cli/pyproject.toml    /build/packages/cli/pyproject.toml
 
 # Bump pip + install the PEP 517 build frontend used below.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip build
 
-# Pre-install torch from the CPU-only PyTorch index into /install. Placed
-# BEFORE the source COPYs so source edits don't invalidate this ~200 MB
-# layer — torch changes rarely.
-#
-# --ignore-installed is critical: pip otherwise treats packages already
-# present in /usr/local/lib/python3.14/site-packages (notably `packaging`
-# and `setuptools`, dragged in by `pip install build` above) as satisfied
-# and skips writing them into /install. The runtime image then crashes on
-# `from packaging.version import parse` when langchain_core boots.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --prefix=/install --ignore-installed \
-        --index-url https://download.pytorch.org/whl/cpu \
-        torch==2.10.0
+    install-locked.sh /install chaoscypher-core chaoscypher-cortex chaoscypher-neuron
 
 # Now bring in source + READMEs — needed by `python -m build` below. Anything
 # under packages/{core,cortex,neuron}/src lands in site-packages via the
@@ -105,29 +93,15 @@ COPY packages/cortex/src       /build/packages/cortex/src
 COPY packages/neuron/README.md /build/packages/neuron/README.md
 COPY packages/neuron/src       /build/packages/neuron/src
 
-# Build wheels for the three workspace packages bundled into the image. We
-# deliberately use the stdlib-friendly `python -m build` instead of
-# `uv build` here so the final image doesn't need uv installed — `pip
-# install` in the next layer resolves inter-package deps from the local
-# wheel directory via --find-links.
+# Build wheels for the three workspace packages bundled into the image.
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m build --wheel --outdir /wheels /build/packages/core && \
     python -m build --wheel --outdir /wheels /build/packages/cortex && \
     python -m build --wheel --outdir /wheels /build/packages/neuron
 
-# Install the three workspace wheels + their PyPI dependencies into
-# /install. --find-links=/wheels lets pip pick up chaoscypher-core when
-# resolving the cortex/neuron wheels' inter-package requirement on it. We
-# pass the PyPI mirror as the default index and keep the PyTorch index
-# available so any torch sub-deps (already installed above) match
-# version-wise.
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --prefix=/install --ignore-installed \
-        --find-links=/wheels \
-        --extra-index-url https://download.pytorch.org/whl/cpu \
-        /wheels/chaoscypher_core-*.whl \
-        /wheels/chaoscypher_cortex-*.whl \
-        /wheels/chaoscypher_neuron-*.whl
+# Add the three workspace packages themselves. --no-deps: everything they need came
+# from the lock above, and nothing may be resolved here.
+RUN pip install --prefix=/install --ignore-installed --no-deps /wheels/*.whl
 
 # Strip build-time artifacts that get pulled into /install as transitive deps
 # of the workspace packages but serve no purpose at runtime:
@@ -192,11 +166,8 @@ COPY --from=frontend-builder /app/dist /app/static
 
 # Copy configs
 # supervisord.conf, nginx-http.conf, nginx-https.conf, and proxy-common.conf
-# are now rendered at container start by chaoscypher_core.services.orchestration
-# (see entrypoint.sh). The supervisord.conf build-time stub is still copied as
-# a fallback target the entrypoint overwrites; the nginx confs are written
-# directly into /etc/nginx/conf.d/ at startup.
-COPY packages/docker/config/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
+# are rendered at container start by chaoscypher_core.services.orchestration
+# (see entrypoint.sh).
 COPY packages/docker/config/nginx-startup.conf /etc/nginx/nginx-startup.conf
 COPY packages/docker/config/edge-auth-proxy.conf /etc/nginx/edge-auth-proxy.conf
 COPY packages/docker/config/edge-unauthorized.conf /etc/nginx/edge-unauthorized.conf
@@ -208,9 +179,12 @@ COPY packages/docker/config/error.html /usr/share/nginx/html/error.html
 COPY packages/interface/public/logo.png /usr/share/nginx/html/logo.png
 COPY packages/docker/config/entrypoint.sh /entrypoint.sh
 COPY packages/docker/config/log-prefix.sh /usr/local/bin/log-prefix
+COPY packages/docker/config/run-logged.sh /usr/local/bin/run-logged
 COPY packages/docker/config/valkey-startup.sh /usr/local/bin/valkey-startup
 COPY packages/docker/config/logrotate.conf /etc/logrotate.d/chaoscypher
-RUN chmod +x /entrypoint.sh /usr/local/bin/log-prefix /usr/local/bin/valkey-startup
+# logrotate refuses a rules file that others can write, whatever the checkout's umask was.
+RUN chmod +x /entrypoint.sh /usr/local/bin/log-prefix /usr/local/bin/run-logged /usr/local/bin/valkey-startup && \
+    chmod 0644 /etc/logrotate.d/chaoscypher
 
 # Set up Nginx config layout.
 # /etc/nginx/conf.d/default.conf is a static root-owned file that just
@@ -242,7 +216,7 @@ RUN groupadd -g 1000 appuser && \
     chmod 644 /run/chaoscypher/edge-auth-token-var.conf && \
     chown -R appuser:appuser /var/lib/nginx && \
     chown -R appuser:appuser /var/log/nginx && \
-    touch /run/nginx.pid && chown appuser:appuser /run/nginx.pid && \
+    sed -i 's|^pid .*|pid /run/chaoscypher/nginx.pid;|' /etc/nginx/nginx.conf && \
     sed -i 's/^user www-data;/# user www-data;  # Disabled: running as appuser via supervisord/' /etc/nginx/nginx.conf
 
 # Environment
@@ -266,11 +240,14 @@ RUN groupadd -g 1000 appuser && \
 # container "localhost" is the container itself — the host's Ollama lives
 # at host.docker.internal. First-boot only: an existing settings.yaml
 # keeps whatever URL it persisted.
+# CHAOSCYPHER_ALL_IN_ONE: all services share this container and its stop window, so
+# their shutdown times must fit into it together (app_config/stop_window.py).
 ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
     APP_NAME=web_ui \
     STATIC_DIR=/app/static \
     CHAOSCYPHER_DATA_DIR=/data \
+    CHAOSCYPHER_ALL_IN_ONE=1 \
     CHAOSCYPHER_OLLAMA_URL=http://host.docker.internal:11434 \
     PYTHONWARNINGS="ignore::UserWarning:langchain_core._api.deprecation"
 

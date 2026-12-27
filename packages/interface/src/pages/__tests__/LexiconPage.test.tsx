@@ -13,7 +13,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Routes, Route } from 'react-router';
 import { installApiClientMock } from '../../test/mocks/apiClient';
 import { makeWrapper } from '../../test/renderWithProviders';
@@ -114,6 +114,119 @@ describe('LexiconPage', () => {
       ),
     );
     expect(await screen.findByText(/import of acme\/graph-essentials queued/i)).toBeInTheDocument();
+  });
+
+  it('asks for a new sign-in when the hub refused the stored one', async () => {
+    let refused = false;
+    mockedApiClient.get.mockImplementation((url: string) => {
+      if (url === '/lexicon/auth/status') {
+        return Promise.resolve({
+          data: { authenticated: !refused, username: 'jane', lexicon_url: null, token_present: true },
+        });
+      }
+      if (url.startsWith('/lexicon/search')) {
+        refused = true;
+        return Promise.reject(
+          Object.assign(new Error('Your sign-in to the hub expired or was refused. Sign in again.'), {
+            isApiError: true,
+            status: 409,
+            code: 'LEXICON_SIGN_IN_NEEDED',
+          }),
+        );
+      }
+      return Promise.resolve({ data: {} });
+    });
+    renderPage();
+
+    expect(await screen.findByRole('button', { name: /sign in again/i })).toBeInTheDocument();
+    expect(screen.getByText(/expired or was refused/i)).toBeInTheDocument();
+  });
+
+  it('says why a stored sign-in is not sent', async () => {
+    mockedApiClient.get.mockImplementation((url: string) =>
+      Promise.resolve({
+        data:
+          url === '/lexicon/auth/status'
+            ? { authenticated: true, username: 'jane', token_present: true, note: 'Not sent.' }
+            : { packages: [], total: 0 },
+      }),
+    );
+    renderPage();
+    expect(await screen.findByText('Not sent.')).toBeInTheDocument();
+  });
+
+  describe('signing in', () => {
+    const DEVICE = {
+      device_code: 'd',
+      user_code: 'ABCD',
+      verification_uri: 'https://hub.example/device',
+      verification_uri_complete: null,
+      expires_in: 900,
+      interval: 0.01,
+    };
+    const refusal = (status: number, message: string) =>
+      Object.assign(new Error(message), { isApiError: true, status, code: 'UNKNOWN' });
+
+    async function signIn(device: unknown, poll: () => Promise<unknown>) {
+      mockPopular();
+      const polled = vi.fn(poll);
+      mockedApiClient.post.mockImplementation((url: string) => {
+        if (url === '/lexicon/auth/poll') return polled();
+        return device instanceof Error ? Promise.reject(device) : Promise.resolve({ data: device });
+      });
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: /login to lexicon/i }));
+      return polled;
+    }
+
+    it('says why the hub cannot be signed in to', async () => {
+      await signIn(refusal(400, 'Use its https:// address.'), () => Promise.resolve({}));
+      expect(await screen.findByText('Use its https:// address.')).toBeInTheDocument();
+    });
+
+    it.each([
+      [403, 1],
+      [503, 3],
+    ])('stops asking after a refusal (%i)', async (status, times) => {
+      const polled = await signIn(DEVICE, () => Promise.reject(refusal(status, 'No.')));
+      expect(await screen.findByText('No.')).toBeInTheDocument();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(polled).toHaveBeenCalledTimes(times);
+      expect(screen.queryByText('ABCD')).not.toBeInTheDocument();
+    });
+
+    it('says when another token stays in use', async () => {
+      await signIn(DEVICE, () =>
+        Promise.resolve({ data: { success: true, message: 'ok', note: 'Another one stays.' } }),
+      );
+      expect(await screen.findByText('Another one stays.')).toBeInTheDocument();
+    });
+
+    it.each(['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x'])(
+      'does not open %s',
+      async (address) => {
+        const open = vi.spyOn(window, 'open').mockReturnValue(null);
+        await signIn(
+          { ...DEVICE, interval: 100, verification_uri_complete: address },
+          () => Promise.resolve({}),
+        );
+        fireEvent.click(await screen.findByRole('button', { name: 'Open in Browser' }));
+        expect(open).toHaveBeenCalledWith(DEVICE.verification_uri, '_blank', 'noopener,noreferrer');
+        expect(screen.getByRole('link')).toHaveAttribute('href', DEVICE.verification_uri);
+      },
+    );
+
+    it('opens nothing without a web address', async () => {
+      const open = vi.spyOn(window, 'open').mockReturnValue(null);
+      await signIn(
+        { ...DEVICE, interval: 100, verification_uri: 'javascript:alert(1)' },
+        () => Promise.resolve({}),
+      );
+      expect(await screen.findByText('javascript:alert(1)')).toBeInTheDocument();
+      expect(screen.queryByRole('link')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Open in Browser' })).toBeDisabled();
+      expect(open).not.toHaveBeenCalled();
+    });
   });
 
   it('renders the "service unavailable" panel when the lexicon endpoint returns 503', async () => {

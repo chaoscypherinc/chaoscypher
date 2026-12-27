@@ -88,12 +88,12 @@ class ChatStorageProtocol(Protocol):
         """Create chat message."""
         ...
 
-    def get_messages(self, chat_id: str, limit: int = 500) -> list[MessageDict]:
+    def get_messages(self, chat_id: str, limit: int | None = 500) -> list[MessageDict]:
         """Get messages for a chat, ordered by timestamp.
 
         Args:
             chat_id: Chat ID to retrieve messages for.
-            limit: Maximum number of messages to return (most recent).
+            limit: Maximum number of messages to return (most recent), None for all.
         """
         ...
 

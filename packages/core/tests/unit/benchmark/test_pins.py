@@ -15,7 +15,6 @@ from chaoscypher_core.benchmark.pins import (
     QueryVectorCache,
     RetrievalPins,
     dir_digest,
-    file_sha256,
     find_pins,
     index_digest,
     new_pins,
@@ -23,10 +22,13 @@ from chaoscypher_core.benchmark.pins import (
     router_model_record,
 )
 from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from chaoscypher_core.testing.recipe_watch import RecipeWatch
 
 EMB = "ollama/qwen3-embedding:4b"
 
@@ -307,9 +309,15 @@ def test_the_fingerprint_follows_the_reindex_recipe(monkeypatch: pytest.MonkeyPa
 def test_a_renderer_change_moves_every_rungs_fingerprint(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """Pins built under another renderer are not found; the naive rung's [S] labels count too."""
+    """Pins built under another renderer are not found; the naive rung's [S] labels count too.
+
+    The retrieval sample is held fixed, as in the word lists' test: the claim is the renderer's.
+    """
+    from chaoscypher_core.benchmark import pins, retrieval_sample
     from chaoscypher_core.services.workflows.tools.engine import context_render
 
+    monkeypatch.setattr(retrieval_sample, "sample_retrievals", lambda: ["the fixed sample"])
+    monkeypatch.setattr(pins, "_RECIPE_MEMO", {})
     settings = EngineSettings()
     before = retrieval_fingerprint(mode, EMB, settings)
     original = context_render.render_retrieved_context
@@ -335,17 +343,14 @@ def test_a_renderer_change_moves_every_rungs_fingerprint(
     ],
 )
 def test_the_recipe_moves_with_the_splitter_and_the_chunk_formatter(
-    monkeypatch: pytest.MonkeyPatch, module: str, name: str
+    retrieval_watch: RecipeWatch, monkeypatch: pytest.MonkeyPatch, module: str, name: str
 ) -> None:
     import importlib
 
-    from chaoscypher_core.benchmark.pins import retrieval_recipe
-
-    before = retrieval_recipe()
     target = importlib.import_module(module)
     original = getattr(target, name)
     monkeypatch.setattr(target, name, lambda *a, **kw: (original(*a, **kw), "changed"))
-    assert retrieval_recipe() != before
+    assert retrieval_watch.moved()
 
 
 def test_the_recipe_moves_with_the_handlers_word_lists(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -542,30 +547,31 @@ async def test_the_vector_cache_is_per_size_and_refuses_a_vector_of_another(
     ],
 )
 def test_the_recipe_moves_with_the_keyword_arm_and_the_fusion(
-    monkeypatch: pytest.MonkeyPatch, module: str, name: str, value: Any
+    retrieval_watch: RecipeWatch,
+    monkeypatch: pytest.MonkeyPatch,
+    module: str,
+    name: str,
+    value: Any,
 ) -> None:
     import importlib
 
-    from chaoscypher_core.benchmark.pins import retrieval_recipe
-
-    before = retrieval_recipe()
     monkeypatch.setattr(importlib.import_module(module), name, value)
-    assert retrieval_recipe() != before
+    assert retrieval_watch.moved()
 
 
-def test_the_recipe_moves_with_the_hybrid_reserve_rule(monkeypatch: pytest.MonkeyPatch) -> None:
-    from chaoscypher_core.benchmark.pins import retrieval_recipe
+def test_the_recipe_moves_with_the_hybrid_reserve_rule(
+    retrieval_watch: RecipeWatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from chaoscypher_core.services.workflows.tools.engine.handlers.graphrag_handlers import (
         GraphRAGToolHandlers,
     )
 
-    before = retrieval_recipe()
     monkeypatch.setattr(
         GraphRAGToolHandlers,
         "_reserve_hybrid_hits",
         staticmethod(lambda kept, rest, order, reserve, evidence_ids=(): list(kept)),
     )
-    assert retrieval_recipe() != before
+    assert retrieval_watch.moved()
 
 
 # ---------------------------------------------------------------------------
@@ -824,14 +830,15 @@ def _reverse_scores(original: Any) -> Any:
     ],
 )
 def test_the_recipe_moves_with_every_stage_of_the_retrieval(
-    monkeypatch: pytest.MonkeyPatch, module: str, name: str, replace: Any
+    retrieval_watch: RecipeWatch,
+    monkeypatch: pytest.MonkeyPatch,
+    module: str,
+    name: str,
+    replace: Any,
 ) -> None:
-    """Each stage replaced on its own moves the recipe; restored, the recipe is back."""
+    """Each stage replaced on its own moves the recipe (restored, it is back: the watch's last check)."""
     import importlib
 
-    from chaoscypher_core.benchmark.pins import retrieval_recipe
-
-    before = retrieval_recipe()
     owner: Any = importlib.import_module(module)
     attr = name
     if "." in name:
@@ -841,8 +848,7 @@ def test_the_recipe_moves_with_every_stage_of_the_retrieval(
     unwrapped = original.__func__ if isinstance(original, staticmethod) else original
     with monkeypatch.context() as m:
         m.setattr(owner, attr, replace(unwrapped))
-        assert retrieval_recipe() != before, name
-    assert retrieval_recipe() == before
+        assert retrieval_watch.moved(), name
 
 
 def test_the_reserve_sample_is_one_the_rule_decides() -> None:
@@ -1091,7 +1097,7 @@ def test_the_retrieval_sample_covers_the_retrieval_code() -> None:
     cov = coverage.Coverage(include=[path], data_file=None)
     cov.start()
     try:
-        sample_retrievals()
+        list(sample_retrievals())
     finally:
         cov.stop()
     _, statements, _, missing, _ = cov.analysis2(path)

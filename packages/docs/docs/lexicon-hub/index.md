@@ -1,10 +1,11 @@
 ---
 title: Lexicon Hub
-description: Lexicon Hub is a community registry for CCX knowledge packages — share extracted entities, relationships, templates, and workflows, or pull packages to jumpstart your graph.
+description: Lexicon Hub is a community registry for CCX knowledge packages — share extracted entities, relationships, templates and sources, or pull packages to jumpstart your graph.
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 import PreviewBanner from "@site/src/components/PreviewBanner";
 
 <PreviewBanner service="Lexicon Hub" />
@@ -13,7 +14,9 @@ import PreviewBanner from "@site/src/components/PreviewBanner";
 
 <p className="tagline" style={{textAlign: "center", fontSize: "1.2rem", opacity: 0.8, marginBottom: "2rem"}}>Share, discover, and reuse knowledge packages from the community</p>
 
-Lexicon Hub is a central registry for **CCX knowledge packages** — portable archives containing templates, entities, relationships, and workflows extracted from documents. Publish your extracted knowledge for others to build on, or pull community packages to jumpstart your own projects.
+Lexicon Hub is a central registry for **CCX knowledge packages** — portable archives containing templates, entities, relationships and the sources they came from. Publish your extracted knowledge for others to build on, or pull community packages to jumpstart your own projects.
+
+<CallingTheApi />
 
 ## How It Works
 
@@ -40,10 +43,12 @@ time — this is a description of contents, not a hub filter):
 
 | Contents | Description | Use Case |
 |----------|-------------|----------|
-| **Full** | Complete knowledge graph — templates, entities, relationships | Share a fully extracted knowledge base |
+| **Full** | Complete knowledge graph — templates, entities, relationships, sources | Share a fully extracted knowledge base |
 | **Templates** | Node and edge type definitions only | Share domain schemas (medical, legal, technical) |
 | **Knowledge** | Graph entities and relationships | Share extracted data without schema definitions |
-| **Workflows** | Automation definitions and triggers | Share processing pipelines |
+| **Sources** | Document text, citations and tags | Let others check where a fact comes from |
+
+Workflows are not shared through packages: a package holds [trigger rows only](../reference/ccx-format.md#10-producer-notes-chaoscypher), and an import skips them.
 
 Packages advertise **conformance classes** (e.g. `ccx-core`) describing which
 parts of the CCX spec they satisfy; the hub's search filters on
@@ -64,7 +69,7 @@ chaoscypher lexicon search "medical ontology"
 # Download a package
 chaoscypher pull john/medical-ontology
 
-# Import into your database
+# Import into your database (the pulled file is found by name)
 chaoscypher graph package load john-medical-ontology.ccx
 
 # Or mount it straight into an AI assistant over MCP (pull + import + serve)
@@ -76,8 +81,8 @@ chaoscypher mount john/medical-ontology
 
 
 1. Navigate to **Lexicon** in the sidebar
-2. Search for packages by keyword, author, or tag
-3. Click **Pull** to download and import
+2. Search for packages by keyword
+3. Click **Import** to download and import one
 
 </TabItem>
 <TabItem value="api" label="API">
@@ -85,10 +90,10 @@ chaoscypher mount john/medical-ontology
 
 ```bash
 # Search packages
-curl "http://localhost:8080/api/v1/lexicon/search?query=medical&sort_by=stars"
+curl "http://localhost/api/v1/lexicon/search?query=medical&sort_by=stars"
 
 # Get package details
-curl "http://localhost:8080/api/v1/lexicon/r/john/medical-ontology"
+curl "http://localhost/api/v1/lexicon/r/john/medical-ontology"
 ```
 
 </TabItem>
@@ -118,7 +123,7 @@ chaoscypher push my-knowledge.ccx --message "Initial release"
 
 ```bash
 # Upload a package (requires authentication)
-curl -X POST "http://localhost:8080/api/v1/lexicon/upload?public=true&message=Initial+release" \
+curl -X POST "http://localhost/api/v1/lexicon/upload?public=true&message=Initial+release" \
   -F "file=@my-knowledge.ccx"
 ```
 
@@ -138,7 +143,7 @@ my-package.ccx
 ├── knowledge.jsonld                      # Graph nodes and edges (default graph)
 ├── graphs/
 │   ├── chaoscypher.templates.jsonld      # Node and edge type definitions
-│   ├── chaoscypher.workflows.jsonld      # Automation definitions
+│   ├── chaoscypher.workflows.jsonld      # Workflow trigger rows (an import skips them)
 │   └── chaoscypher.statistics.jsonld     # Cached package statistics
 ├── sources.jsonl                         # Source records
 ├── shapes.ttl                            # SHACL shapes (optional)

@@ -11,7 +11,9 @@
 
 import { useCallback } from 'react';
 import type Graph from 'graphology';
+import type { Edits } from '../../../services/api/edits';
 import { nodeApi } from '../../../services/api/nodes';
+import { useUpdateNode } from '../../../services/api/useNodes';
 import { edgeApi } from '../../../services/api/edges';
 import { templateApi } from '../../../services/api/templates';
 import { addApiNodeToGraph, addApiEdgeToGraph } from '../utils/transformers';
@@ -21,15 +23,8 @@ import { getColorForTemplate } from '../../../utils/colorUtils';
 import { logger } from '../../../utils/logger';
 import { getApiErrorMessage } from '../../../utils/errors';
 
-interface NodeUpdatePayload {
-  label?: string;
-  title?: string;
-  content?: Record<string, unknown>;
-  properties?: Record<string, unknown>;
+interface NodeUpdatePayload extends Edits {
   position?: { x: number; y: number };
-  template_id?: string;
-  type?: string;
-  tags?: string[];
 }
 
 interface UseNodeEdgeManagerProps {
@@ -97,9 +92,12 @@ export function useNodeEdgeManager({
     [graph, setError],
   );
 
+  const { mutateAsync: updateNode } = useUpdateNode();
+
+  /** Save a node's edits; whether they were saved, so the editor knows what is still unsaved. */
   const handleNodeUpdate = useCallback(
-    async (nodeId: string, updates: NodeUpdatePayload) => {
-      if (isSyntheticNode(nodeId)) return;
+    async (nodeId: string, updates: NodeUpdatePayload): Promise<boolean> => {
+      if (isSyntheticNode(nodeId)) return false;
       try {
         // Preserve position
         let currentPosition: { x: number; y: number } | undefined;
@@ -113,7 +111,7 @@ export function useNodeEdgeManager({
           position: updates.position || currentPosition,
         };
 
-        const updatedNode = await nodeApi.update(nodeId, updateWithPosition);
+        const updatedNode = await updateNode({ id: nodeId, edits: updateWithPosition });
 
         // Update graph node attributes
         if (graph.hasNode(nodeId)) {
@@ -142,12 +140,14 @@ export function useNodeEdgeManager({
             y: currentPosition?.y ?? prev.y,
           }));
         }
+        return true;
       } catch (err) {
         logger.error('Error updating node:', err);
         setError(getApiErrorMessage(err) || 'Failed to update node');
+        return false;
       }
     },
-    [graph, setError],
+    [graph, setError, updateNode],
   );
 
   const handleNodeDelete = useCallback(
@@ -209,6 +209,12 @@ export function useNodeEdgeManager({
         });
 
         addApiEdgeToGraph(graph, newEdge);
+        // The server takes the orphan flag off both ends of a new edge; show it without a reload.
+        for (const id of new Set([sourceId, targetId])) {
+          if (!graph.hasNode(id)) continue;
+          const { orphan, ...rest } = graph.getNodeAttribute(id, 'content');
+          if (orphan === true) graph.setNodeAttribute(id, 'content', rest);
+        }
         return newEdge.id;
       } catch (err) {
         logger.error('Error creating edge:', err);

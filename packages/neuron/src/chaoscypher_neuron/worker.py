@@ -21,10 +21,13 @@ from typing import TYPE_CHECKING, Any
 
 from chaoscypher_core.adapters.sqlite import SqliteAdapter
 from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.app_config.stop_window import shutdown_in_use, warn_about_stop_window
 from chaoscypher_core.constants import QUEUE_LLM, QUEUE_OPERATIONS
 from chaoscypher_core.exceptions import RecoveryTimeoutError
 from chaoscypher_core.queue import QueueWorker, queue_client
+from chaoscypher_core.queue.service import register_task_binder
 from chaoscypher_core.services.sources.recovery import SourceRecovery
+from chaoscypher_core.utils.first_use import load_own_modules
 
 # Configure logging early
 from chaoscypher_core.utils.logging.app_config import (
@@ -32,6 +35,7 @@ from chaoscypher_core.utils.logging.app_config import (
     get_logger,
 )
 from chaoscypher_core.utils.task_callbacks import log_task_exception
+from chaoscypher_neuron.background_pass import run_background_pass
 
 # Import worker config using proper package import
 from chaoscypher_neuron.config import load_worker_config
@@ -48,6 +52,7 @@ from chaoscypher_neuron.setup import (
     setup_operations_handlers,
     setup_shared,
 )
+from chaoscypher_neuron.task_databases import install_task_databases
 
 
 if TYPE_CHECKING:
@@ -237,17 +242,19 @@ async def _orphan_files_cleanup_loop(
     *,
     adapter: Any,
     staging_dir: Path,
+    data_dir: Path,
     database_name: str,
     retention_days: int,
     interval_seconds: int,
     pass_timeout_seconds: int,
 ) -> None:
-    """Periodic cleanup of orphaned source files in the staging directory.
+    """Periodic cleanup of orphaned source files: uploads and page images.
 
     Runs at start, then on a fixed interval (default 24h, configured via
     ``SourceRecoverySettings.orphan_files_cleanup_interval_seconds``),
-    removing ``staging_dir/<source_id>/`` directories with no matching
-    ``SourceRow.id`` whose mtime is older than ``retention_days`` ago.
+    removing ``staging_dir/<source_id>/`` and ``images/<source_id>/``
+    directories with no matching ``SourceRow.id`` whose mtime is older
+    than ``retention_days`` ago.
 
     Orphan directories arise when a hard kill (SIGKILL/OOM/container
     crash) lands between the file write and the row commit in
@@ -261,35 +268,35 @@ async def _orphan_files_cleanup_loop(
         adapter: SqliteAdapter instance exposing ``list_source_ids``.
         staging_dir: ``settings.database_dir / "sources"`` for the
             active database.
+        data_dir: The application's data folder.
         database_name: Active database name (multi-DB isolation).
         retention_days: Directories older than this many days are
             considered orphaned and eligible for removal.
         interval_seconds: Sleep between passes.
-        pass_timeout_seconds: Hard cap on a single cleanup pass.
-            ``cleanup_orphan_source_files`` runs in a worker thread; a
-            wedged filesystem would otherwise stall the loop forever.
+        pass_timeout_seconds: How long a pass may take before it is asked to
+            stop after the directory it is at (``run_background_pass``).
     """
     from chaoscypher_core.services.sources.orphan_files import cleanup_orphan_source_files
 
+    retention_seconds = retention_days * 86400
     while True:
         try:
-            retention_seconds = retention_days * 86400
-            # Per-pass session scope: the sweep touches adapter.session inside
-            # the worker thread, which inherits this scope via the context copy
-            # asyncio.to_thread performs — so it never shares the singleton
+            # A session of its own per pass: it never shares the singleton
             # _fallback_session with concurrent loops/handlers.
-            async with adapter.session_scope():
-                deleted_count = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        cleanup_orphan_source_files,
-                        staging_dir=staging_dir,
-                        adapter=adapter,
-                        database_name=database_name,
-                        retention_seconds=retention_seconds,
-                    ),
-                    timeout=pass_timeout_seconds,
-                )
-            if deleted_count > 0:
+            deleted_count = await run_background_pass(
+                adapter,
+                lambda should_stop: cleanup_orphan_source_files(
+                    staging_dir=staging_dir,
+                    data_dir=data_dir,
+                    adapter=adapter,
+                    database_name=database_name,
+                    retention_seconds=retention_seconds,
+                    should_stop=should_stop,
+                ),
+                name="orphan_files_cleanup",
+                timeout_seconds=pass_timeout_seconds,
+            )
+            if deleted_count:
                 logger.info(
                     "periodic_orphan_files_cleanup_acted",
                     deleted_count=deleted_count,
@@ -302,12 +309,6 @@ async def _orphan_files_cleanup_loop(
                 )
         except asyncio.CancelledError:
             return
-        except TimeoutError:
-            logger.warning(
-                "orphan_files_cleanup_loop_timeout",
-                timeout_seconds=pass_timeout_seconds,
-                staging_dir=str(staging_dir),
-            )
         except Exception as exc:
             logger.exception(
                 "orphan_files_cleanup_loop_error",
@@ -327,6 +328,7 @@ async def _orphan_task_cleanup_loop(
     adapter: Any,
     retention_days: int,
     interval_seconds: int,
+    pass_timeout_seconds: float,
 ) -> None:
     """Periodic cleanup of orphaned chunk extraction tasks.
 
@@ -345,19 +347,23 @@ async def _orphan_task_cleanup_loop(
             database operations).
         retention_days: Tasks older than this many days are deleted.
         interval_seconds: Sleep between passes.
+        pass_timeout_seconds: How long a pass may take before a warning is
+            logged; the statement is waited for (``run_background_pass``).
     """
+    older_than_seconds = retention_days * 86400
     while True:
         try:
-            older_than_seconds = retention_days * 86400
-            # Per-pass session scope (inherited into the worker thread via
-            # asyncio.to_thread's context copy) keeps this DELETE off the
-            # shared _fallback_session.
-            async with adapter.session_scope():
-                deleted_count = await asyncio.to_thread(
-                    adapter.cleanup_orphaned_chunk_tasks,
-                    older_than_seconds=older_than_seconds,
-                )
-            if deleted_count > 0:
+            # A session of its own per pass keeps this DELETE off the shared
+            # _fallback_session. One statement: it has no point to stop at.
+            deleted_count = await run_background_pass(
+                adapter,
+                lambda _should_stop: adapter.cleanup_orphaned_chunk_tasks(
+                    older_than_seconds=older_than_seconds
+                ),
+                name="orphan_task_cleanup",
+                timeout_seconds=pass_timeout_seconds,
+            )
+            if deleted_count:
                 logger.info(
                     "periodic_orphan_task_cleanup_acted",
                     deleted_count=deleted_count,
@@ -475,6 +481,9 @@ async def _warmup_embedding_model() -> None:
         from chaoscypher_core.repo_factories import get_embedding_service
 
         service = get_embedding_service()
+        if service is None:
+            logger.info("embedding_warmup_skipped_vector_search_off")
+            return
         # Trigger model load via a throwaway embedding. Bounded by
         # llm_embedding_wait so a hung Ollama / corrupt local cache
         # doesn't pin a provider connection until shutdown.
@@ -619,6 +628,9 @@ def _setup_orphan_task_cleanup(ctx: WorkerContext) -> asyncio.Task[None] | None:
             adapter=storage_adapter,
             retention_days=ctx["settings"].source_recovery.orphan_task_retention_days,
             interval_seconds=ctx["settings"].source_recovery.orphan_task_cleanup_interval_seconds,
+            pass_timeout_seconds=ctx[
+                "settings"
+            ].source_recovery.orphan_task_cleanup_timeout_seconds,
         )
     )
     task.add_done_callback(log_task_exception)
@@ -628,9 +640,8 @@ def _setup_orphan_task_cleanup(ctx: WorkerContext) -> asyncio.Task[None] | None:
 def _setup_orphan_files_cleanup(ctx: WorkerContext) -> asyncio.Task[None] | None:
     """Start the periodic orphan source-file cleanup background task.
 
-    Sweeps ``staging_dir/<source_id>/`` directories with no matching
-    SourceRow.id (orphaned by a hard kill between file write and row
-    commit in upload_source).
+    Sweeps upload and page-image directories with no matching SourceRow.id
+    (see ``_orphan_files_cleanup_loop``).
 
     Args:
         ctx: Typed worker context with shared services.
@@ -655,6 +666,7 @@ def _setup_orphan_files_cleanup(ctx: WorkerContext) -> asyncio.Task[None] | None
         _orphan_files_cleanup_loop(
             adapter=storage_adapter,
             staging_dir=staging_dir,
+            data_dir=Path(settings.paths.data_dir),
             database_name=settings.current_database,
             retention_days=settings.source_recovery.orphan_files_retention_days,
             interval_seconds=settings.source_recovery.orphan_files_cleanup_interval_seconds,
@@ -699,6 +711,7 @@ def _setup_search_sweep(ctx: WorkerContext) -> asyncio.Task[None] | None:
             search_repo=search_repo,
             interval_seconds=interval,
             max_attempts=max_attempts,
+            pass_timeout_seconds=ctx["settings"].intervals.search_sweep_timeout_seconds,
         )
     )
     task.add_done_callback(log_task_exception)
@@ -783,26 +796,65 @@ def _setup_health_monitor(ctx: WorkerContext) -> asyncio.Task[None] | None:
     return task
 
 
+async def _stop_when_blocked(ctx: WorkerContext, worker: QueueWorker) -> None:
+    """Stop the worker once its database is blocked on an upgrade.
+
+    A rollback, or an old backup restored, puts the database back to an older schema
+    under a running worker. :func:`run_worker` then returns True and is run again: it
+    waits at its upgrade gate until the block is gone. Two reads in a row have to say
+    so, because a restore that blocks nothing is under way for a moment too.
+    """
+    from chaoscypher_core.database.engine import get_db_path
+    from chaoscypher_core.database.migrations.gate import serving_state
+
+    blocked_reads = 0
+    while True:
+        await asyncio.sleep(get_settings().intervals.upgrade_poll_seconds)
+        try:
+            # The worker follows a database switch, so the name is read each time.
+            db_path = get_db_path(ctx["current_database"])
+            state = await asyncio.to_thread(serving_state, db_path)
+        except Exception as exc:
+            logger.warning("upgrade_gate_read_failed", error_type=type(exc).__name__)
+            continue
+        blocked_reads = 0 if state.ready else blocked_reads + 1
+        if blocked_reads == 2:
+            logger.warning("worker_stopping_for_upgrade", blocked_on=state.blocked_on)
+            worker.request_shutdown()
+            return
+
+
 # ============================================================================
 # Entry Point
 # ============================================================================
 
 
-async def run_worker() -> None:  # noqa: PLR0915
-    """Main entry point — initialise everything and start QueueWorker."""
-    logger.info("unified_worker_starting")
+async def _start_worker(  # noqa: PLR0915
+    ctx: WorkerContext, loops: list[asyncio.Task[Any] | None]
+) -> tuple[QueueWorker, asyncio.Task[None]]:
+    """Set everything up, up to a worker that is ready to run.
 
+    Args:
+        ctx: Filled with the shared services as they are made.
+        loops: Gets each background loop as it starts, so that a setup that
+            fails half way leaves none behind.
+
+    Returns:
+        The worker and the loop that stops it when its database is blocked.
+
+    Raises:
+        RuntimeError: The queue is not connected after startup.
+    """
     # Load configs for both queues
     llm_config = load_worker_config("llm_worker")
     ops_config = load_worker_config("operations_worker")
-
-    ctx: WorkerContext = {}
 
     # Shared setup (database, config, LLM, Valkey).
     # setup_shared() runs init_database which invokes the tier-aware
     # migration runner; tier-2 migrations set ready=False and we'll
     # sleep-loop below until the operator clicks Apply.
     await setup_shared(ctx)
+    warn_about_stop_window(ctx["settings"])
 
     # Upgrade gate — if the DB is blocked on a NEEDS_CONFIRMATION
     # migration, sleep-loop until an operator (via Cortex /upgrade/apply
@@ -810,10 +862,10 @@ async def run_worker() -> None:  # noqa: PLR0915
     # off on registering queue handlers so no work gets claimed while
     # the schema is mid-upgrade.
     from chaoscypher_core.database.engine import get_db_path
-    from chaoscypher_core.database.migrations.state import get_upgrade_state
+    from chaoscypher_core.database.migrations.gate import serving_state
 
     _upgrade_db_path = get_db_path(ctx["current_database"])
-    _upgrade_state = get_upgrade_state(_upgrade_db_path)
+    _upgrade_state = serving_state(_upgrade_db_path)
     if not _upgrade_state.ready:
         logger.warning(
             "worker_blocked_on_upgrade",
@@ -825,7 +877,7 @@ async def run_worker() -> None:  # noqa: PLR0915
         # (operator via /upgrade/apply or `chaoscypher db migrate apply`), so
         # there is no in-process event to await on — asyncio.Event does not
         # apply. See ADR on cross-process upgrade gating.
-        while not get_upgrade_state(_upgrade_db_path).ready:  # noqa: ASYNC110
+        while not serving_state(_upgrade_db_path).ready:  # noqa: ASYNC110
             await asyncio.sleep(get_settings().intervals.upgrade_poll_seconds)
         logger.info("worker_resumed_after_upgrade")
 
@@ -836,6 +888,8 @@ async def run_worker() -> None:  # noqa: PLR0915
     # Register handlers for both queues
     await setup_llm_handlers(ctx)
     await setup_operations_handlers(ctx)
+    # Each task then runs on the database it was queued for, not on the current one.
+    await install_task_databases(ctx)
 
     # Validate handlers were registered for both queues
     llm_handlers = queue_client.handlers.get(QUEUE_LLM, {})
@@ -848,9 +902,8 @@ async def run_worker() -> None:  # noqa: PLR0915
         )
 
     # Start background settings listener
-    settings_listener_task = asyncio.create_task(listen_for_settings_changes(ctx))
-    settings_listener_task.add_done_callback(log_task_exception)
-    ctx["settings_listener_task"] = settings_listener_task
+    ctx["settings_listener_task"] = asyncio.create_task(listen_for_settings_changes(ctx))
+    ctx["settings_listener_task"].add_done_callback(log_task_exception)
 
     # Run extraction recovery
     await _run_startup_recovery(ctx)
@@ -922,7 +975,7 @@ async def run_worker() -> None:  # noqa: PLR0915
         # bounds (and supervisord's stopwaitsecs mirrors) — not the LLM
         # instance-drain knob (`timeouts.instance_drain_max_wait`), which
         # the load balancer owns and which merely defaulted to the same 30 s.
-        drain_timeout=ctx["settings"].shutdown.worker_shutdown_grace_seconds,
+        drain_timeout=shutdown_in_use(ctx["settings"].shutdown).worker_shutdown_grace_seconds,
         semaphore_acquire_timeout=ctx["settings"].timeouts.queue_semaphore_acquire,
         poller_error_delay=ctx["settings"].backoff.queue_poller_error_delay,
         queue_client=queue_client,
@@ -946,76 +999,129 @@ async def run_worker() -> None:  # noqa: PLR0915
     )
 
     # Source-level recovery: immediate startup pass + periodic background loop
-    source_recovery_task = await _setup_source_recovery(ctx)
+    loops.append(await _setup_source_recovery(ctx))
 
     # Orphaned chunk task cleanup: periodic background loop (default 24h)
-    orphan_cleanup_task = _setup_orphan_task_cleanup(ctx)
+    loops.append(_setup_orphan_task_cleanup(ctx))
 
     # Orphan source-file cleanup: periodic background loop (default 24h).
     # Sweeps staging_dir entries with no matching SourceRow.
-    orphan_files_cleanup_task = _setup_orphan_files_cleanup(ctx)
+    loops.append(_setup_orphan_files_cleanup(ctx))
 
     # Search-index sweep: orphan cleanup + pending_search_index drain (default 5 min)
-    search_sweep_task = _setup_search_sweep(ctx)
+    loops.append(_setup_search_sweep(ctx))
 
     # Warm up the embedding model in the background (avoids 2+ minute delay on
     # first embedding request). The worker starts processing queues immediately
     # while the model loads in parallel.
     warmup_task = asyncio.create_task(_warmup_embedding_model())
     warmup_task.add_done_callback(log_task_exception)
+    loops.append(warmup_task)
 
     # Health monitor: auto-pause when disk space / queue health degrades
-    health_monitor_task = _setup_health_monitor(ctx)
+    loops.append(_setup_health_monitor(ctx))
 
+    upgrade_gate_task = asyncio.create_task(_stop_when_blocked(ctx, worker))
+    upgrade_gate_task.add_done_callback(log_task_exception)
+    loops.append(upgrade_gate_task)
+    return worker, upgrade_gate_task
+
+
+async def _finish_trigger_events(ctx: WorkerContext) -> None:
+    """Handle the trigger events that wait: they are only in memory. For a short time."""
+    waits = [dispatcher.finish() for dispatcher in ctx.get("trigger_dispatchers", {}).values()]
+    task_databases = ctx.get("task_databases")
+    if task_databases is not None:
+        waits.append(task_databases.finish())
     try:
-        await worker.run()
-    finally:
-        # Stop the trigger dispatcher's event loop and cancel its task.
-        trigger_dispatcher = ctx.get("trigger_dispatcher")
-        if trigger_dispatcher is not None:
-            with contextlib.suppress(Exception):
-                await trigger_dispatcher.stop()
-        warmup_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await warmup_task
-        if source_recovery_task is not None:
-            source_recovery_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await source_recovery_task
-        if orphan_cleanup_task is not None:
-            orphan_cleanup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await orphan_cleanup_task
-        if orphan_files_cleanup_task is not None:
-            orphan_files_cleanup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await orphan_files_cleanup_task
-        if search_sweep_task is not None:
-            search_sweep_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await search_sweep_task
-        if health_monitor_task is not None:
-            health_monitor_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await health_monitor_task
-        # Cleanup — timeout prevents hanging if pubsub is stuck in I/O
+        async with asyncio.timeout(get_settings().timeouts.trigger_events_shutdown):
+            await asyncio.gather(*waits, return_exceptions=True)
+    except TimeoutError:
+        logger.warning("trigger_events_dropped_at_shutdown")
+
+
+async def _release_worker(
+    ctx: WorkerContext, loops: list[asyncio.Task[Any] | None], *, finish_events: bool = True
+) -> None:
+    """Stop and close what ``_start_worker`` made, as far as it came.
+
+    ``finish_events`` is False when the database may not be used any more.
+    """
+    started = [task for task in loops if task is not None]
+    for task in started:
+        task.cancel()
+    # What a loop ended with is logged where it ended; nothing here may skip the rest.
+    await asyncio.gather(*started, return_exceptions=True)
+    if finish_events:
+        await _finish_trigger_events(ctx)
+    # Stop the trigger dispatchers' event loops.
+    for dispatcher in list(ctx.get("trigger_dispatchers", {}).values()):
+        with contextlib.suppress(Exception):
+            await dispatcher.stop()
+    task_databases = ctx.get("task_databases")
+    if task_databases is not None:
+        with contextlib.suppress(Exception):
+            await task_databases.close()
+        # Nothing may be routed through what is closed here.
+        register_task_binder(None)
+    # Cleanup — timeout prevents hanging if pubsub is stuck in I/O
+    settings_listener_task = ctx.get("settings_listener_task")
+    if settings_listener_task is not None:
         settings_listener_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-            await asyncio.wait_for(
-                settings_listener_task,
-                timeout=ctx["settings"].timeouts.settings_listener_shutdown,
-            )
+        await asyncio.wait(
+            [settings_listener_task],
+            timeout=ctx["settings"].timeouts.settings_listener_shutdown,
+        )
 
-        # Close SqliteAdapter (also closes the shared session used by
-        # worker_session and graph_repository)
-        storage_adapter = ctx.get("storage_adapter")
-        if storage_adapter is not None and isinstance(storage_adapter, SqliteAdapter):
-            with contextlib.suppress(Exception):
-                storage_adapter.disconnect()
-                logger.debug("storage_adapter_closed")
+    # Close SqliteAdapter (also closes the shared session used by
+    # worker_session and graph_repository)
+    storage_adapter = ctx.get("storage_adapter")
+    if storage_adapter is not None and isinstance(storage_adapter, SqliteAdapter):
+        with contextlib.suppress(Exception):
+            storage_adapter.disconnect()
+            logger.debug("storage_adapter_closed")
 
-        await queue_client.disconnect()
-        logger.info("unified_worker_shutdown_complete")
+    await queue_client.disconnect()
+    logger.info("unified_worker_shutdown_complete")
+
+
+async def run_worker() -> bool:
+    """Main entry point — initialise everything and start QueueWorker.
+
+    Returns:
+        True when the worker stopped because its database is blocked on an upgrade:
+        run it again, and it waits at the gate again. False on a shutdown, also one
+        whose worker failed on the way: a process told to end is not started again.
+    """
+    logger.info("unified_worker_starting")
+    load_own_modules("chaoscypher_core.services.llm")  # tasks work in threads
+
+    ctx: WorkerContext = {}
+    loops: list[asyncio.Task[Any] | None] = []
+    worker: QueueWorker | None = None
+    blocked = False
+    failure: Exception | None = None
+    try:
+        worker, upgrade_gate_task = await _start_worker(ctx, loops)
+        try:
+            await worker.run()
+        finally:
+            blocked = upgrade_gate_task.done() and upgrade_gate_task.exception() is None
+    except Exception as exc:
+        failure = exc
+    finally:
+        await _release_worker(ctx, loops, finish_events=not blocked)
+    # Read last: a SIGTERM during the cleanup above counts too.
+    if worker is not None and worker.signalled:
+        if failure is not None:
+            logger.error("worker_failed_while_stopping", exc_info=failure)
+        return False
+    if worker is not None and (blocked or failure is not None):
+        # The process goes on without this worker: a signal ends it again.
+        worker.release_signal_handlers()
+    if failure is not None:
+        raise failure
+    return blocked
 
 
 async def _run_worker_with_circuit_breaker() -> None:
@@ -1029,9 +1135,9 @@ async def _run_worker_with_circuit_breaker() -> None:
     ``run_worker_max_consecutive_failures`` consecutive failures so the
     container restart takes over under genuine breakage.
 
-    A clean ``return`` from ``run_worker()`` exits the loop entirely
-    (the unified worker is meant to run forever — a clean return is
-    itself unusual and is the only "healthy" signal we have). The
+    A clean shutdown of ``run_worker()`` exits the loop entirely. One that
+    stopped because its database is blocked on an upgrade is run again at
+    once, and waits for the upgrade; it is no failure. The
     consecutive-failure counter is intentionally NOT reset on partial
     progress.
     """
@@ -1047,8 +1153,9 @@ async def _run_worker_with_circuit_breaker() -> None:
     consecutive_failures = 0
     while True:
         try:
-            await run_worker()
-            return
+            if not await run_worker():
+                return
+            logger.info("worker_waiting_for_upgrade")
         except Exception as exc:
             consecutive_failures += 1
             if consecutive_failures >= max_failures:

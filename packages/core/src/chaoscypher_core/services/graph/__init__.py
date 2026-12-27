@@ -9,7 +9,7 @@ This package contains services for basic graph operations:
 - TemplateService - Template (schema) CRUD
 - SourceService - Source and citation tracking
 
-For graph analytics and algorithms, see graph_analytics package.
+For graph analytics and algorithms, see ``services.graph.engine``.
 """
 
 from chaoscypher_core.services.graph.management.edge import EdgeService

@@ -12,12 +12,12 @@
 
 import { Box, Typography } from '@mui/material';
 import type { UnifiedSource } from '../../../types';
-import { formatFileSize, formatCompactNumber , formatDurationNullable } from '../../../utils/formatters';
+import { formatFileSize, formatCompactNumber , formatDurationNullable, parseServerTime } from '../../../utils/formatters';
 import { StatusColors } from '../../../theme/colors';
 
 /** Format full date + time for tooltip display. */
 function formatFullDateTime(dateString: string): string {
-  return new Date(dateString).toLocaleString('en-US', {
+  return parseServerTime(dateString).toLocaleString('en-US', {
     dateStyle: 'medium',
     timeStyle: 'short',
   });

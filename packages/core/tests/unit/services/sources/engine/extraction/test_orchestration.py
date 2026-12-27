@@ -15,10 +15,12 @@ import pytest
 from chaoscypher_core.services.sources.engine.extraction.content_categories import (
     CategoryMatcher,
 )
+from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
 from chaoscypher_core.services.sources.engine.extraction.domains.registry import (
     PackProposal,
     RankedDomain,
 )
+from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 from chaoscypher_core.services.sources.engine.extraction.orchestration import (
     aggregate_chunk_results,
     build_extraction_groups,
@@ -699,16 +701,12 @@ class TestAggregateChunkResults:
 
 
 def _make_domain(name: str) -> Any:
-    """A domain stub exposing the guidance methods detect_extraction_domain calls."""
-    dom = MagicMock()
-    dom.name = name
-    dom.get_entity_guidance.return_value = f"{name}-entities"
-    dom.get_relationship_guidance.return_value = f"{name}-rels"
-    return dom
+    """The shipped domain ``name``."""
+    return get_domain_registry(None).get_domain(name)
 
 
 class _FakeRegistry:
-    """Minimal registry exposing the methods detect_extraction_domain uses."""
+    """The shipped domains under a scripted detection (what detect_extraction_domain uses)."""
 
     def __init__(
         self,
@@ -716,12 +714,10 @@ class _FakeRegistry:
         ranking: list[tuple[Any, float]],
         packs: tuple[str, ...] = (),
         confidence: float = 0.1,
-        by_name: dict[str, Any] | None = None,
     ) -> None:
         self._ranking = ranking
         self._packs = packs
         self._confidence = confidence
-        self._by_name = by_name or {}
 
     def rank_domains(
         self, text: str, filename: str, metadata: dict[str, Any]
@@ -740,7 +736,7 @@ class _FakeRegistry:
         return self._confidence
 
     def get_domain(self, name: str) -> Any:
-        return self._by_name.get(name)
+        return get_domain_registry(None).get_domain(name)
 
 
 class TestDetectExtractionDomainRanking:
@@ -754,7 +750,6 @@ class TestDetectExtractionDomainRanking:
             ranking=[(bio, 1.20), (hist, 1.05)],
             packs=("biographical", "historical"),
             confidence=1.0,
-            by_name={"biographical": bio},
         )
         result = detect_extraction_domain(registry, None, "sample", "x.txt", {})
         assert result["packs"] == ("biographical", "historical")
@@ -789,26 +784,15 @@ class TestDetectExtractionDomainRanking:
             {"domain": "generic", "score": pytest.approx(0.10)},
         ]
 
-    def test_auto_path_no_domains_registered(self) -> None:
-        """No domains at all: no domain object, the floor's name, low confidence, ranking[0] defined."""
-        registry = _FakeRegistry(ranking=[], packs=(), confidence=0.10)
-        result = detect_extraction_domain(registry, None, "sample", "x.txt", {})
-        assert result["domain"] is None
-        assert result["detected_domain"] == "generic"
-        assert result["low_confidence"] is True
-        assert result["ranking"] == [{"domain": "generic", "score": pytest.approx(0.10)}]
-
     def test_forced_path_includes_ranking_and_not_low_confidence(self) -> None:
         """Forced domain is confidence 1.0, never low_confidence, but still carries
         the unconditionally-computed recommendation ranking for the bypass surfaces.
         """
-        forced = _make_domain("technical")
         # A different auto recommendation exists; it must still be exposed.
         bio = _make_domain("biographical")
         registry = _FakeRegistry(
             ranking=[(bio, 1.30)],
             packs=("biographical",),
-            by_name={"technical": forced},
         )
         result = detect_extraction_domain(registry, "technical", "sample", "x.txt", {})
         assert result["packs"] == ("technical",)
@@ -816,8 +800,8 @@ class TestDetectExtractionDomainRanking:
         assert result["confidence"] == 1.0
         assert result["low_confidence"] is False
         assert result["reason"] == "forced"
-        assert result["entity_guidance"] == "technical-entities"
-        assert result["relationship_guidance"] == "technical-rels"
+        stack = DomainStack.resolve(get_domain_registry(None), ["technical"])
+        assert (result["entity_guidance"], result["relationship_guidance"]) == stack.guidance()
         # The auto recommendation is computed unconditionally and surfaced.
         assert result["ranking"] == [
             {"domain": "biographical", "score": pytest.approx(1.30)},
@@ -839,7 +823,7 @@ class TestDetectExtractionDomainRanking:
     def test_forced_packs_win_over_the_forced_domain_and_keep_their_order(self) -> None:
         """``forced_packs`` is the list form; it keeps its order (the first is the domain object) and the old name is ignored."""
         lit = _make_domain("literary")
-        registry = _FakeRegistry(ranking=[], by_name={"literary": lit})
+        registry = _FakeRegistry(ranking=[])
         result = detect_extraction_domain(
             registry, "technical", "s", "x.txt", {}, forced_packs=["literary", "historical"]
         )

@@ -39,8 +39,8 @@ async def test_reconciler_skips_source_paused(in_memory_adapter) -> None:
     queue.task_exists_for_source = AsyncMock(return_value=False)
 
     _seed_non_terminal(in_memory_adapter, "src-p1")
-    in_memory_adapter.set_source_paused(
-        source_id="src-p1",
+    in_memory_adapter.bulk_set_sources_paused(
+        source_ids=["src-p1"],
         database_name="default",
         is_paused=True,
         reason="test",

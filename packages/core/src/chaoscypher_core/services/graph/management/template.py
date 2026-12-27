@@ -10,12 +10,13 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.exceptions import NotFoundError
+from chaoscypher_core.exceptions import AuthorizationError, NotFoundError
 from chaoscypher_core.services.graph.engine.validator import TemplateValidator
+from chaoscypher_core.utils.template_words import template_embedding_text
 
 
 if TYPE_CHECKING:
-    from chaoscypher_core.models import TemplateCreate, TemplateUpdate
+    from chaoscypher_core.models import Template, TemplateCreate, TemplateUpdate
     from chaoscypher_core.ports.graph import GraphRepositoryProtocol
 
 logger = structlog.get_logger(__name__)
@@ -36,6 +37,17 @@ class TemplateService:
 
         """
         self.graph_repository = graph_repository
+        self._reworded: dict[str, None] = {}
+
+    def take_reworded(self) -> list[str]:
+        """The templates whose words changed since the last call: their vector is gone, embed them.
+
+        The caller does it, once for all its updates: through the queue
+        (``queue_template_embeddings``) or on the spot (``embed_template``).
+        """
+        reworded = list(self._reworded)
+        self._reworded.clear()
+        return reworded
 
     def list_templates(
         self,
@@ -43,6 +55,8 @@ class TemplateService:
         page: int = 1,
         page_size: int = 50,
         source_id: str | None = None,
+        *,
+        include_usage: bool = True,
     ) -> dict[str, Any]:
         """List templates with pagination.
 
@@ -51,6 +65,9 @@ class TemplateService:
             page: Page number (1-indexed)
             page_size: Items per page
             source_id: Filter by source ID (optional)
+            include_usage: Count each template's nodes and edges
+                (``node_count``, ``edge_count``); False leaves both out and
+                skips the two queries
 
         Returns:
             Dict with keys:
@@ -73,9 +90,17 @@ class TemplateService:
 
         total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
-        # Get usage counts for paginated templates only
-        template_ids = [t.id for t in paginated]
-        usage_counts = self.graph_repository.get_template_usage_counts(template_ids)
+        usage: dict[str, dict[str, int]] = {}
+        if include_usage:
+            # Only for the templates of this page
+            counts = self.graph_repository.get_template_usage_counts([t.id for t in paginated])
+            usage = {
+                t.id: {
+                    "node_count": counts.get(t.id, {}).get("nodes", 0),
+                    "edge_count": counts.get(t.id, {}).get("edges", 0),
+                }
+                for t in paginated
+            }
 
         return {
             "data": [
@@ -89,8 +114,7 @@ class TemplateService:
                     "icon": t.icon,
                     "color": t.color,
                     "source_id": t.source_id,
-                    "node_count": usage_counts.get(t.id, {}).get("nodes", 0),
-                    "edge_count": usage_counts.get(t.id, {}).get("edges", 0),
+                    **usage.get(t.id, {}),
                     "created_at": t.created_at,
                     "updated_at": t.updated_at,
                 }
@@ -167,8 +191,25 @@ class TemplateService:
             "updated_at": template.updated_at,
         }
 
+    def _require_own(self, template_id: str) -> Template:
+        """The template, unless it ships with the app: reseeding restores a missing one, never an edited one.
+
+        Raises:
+            NotFoundError: If template not found
+            AuthorizationError: If the template is a built-in one
+
+        """
+        template = self.graph_repository.get_template(template_id)
+        if not template:
+            msg = "Template"
+            raise NotFoundError(msg, template_id)
+        if template.is_system:
+            msg = "Built-in templates cannot be changed or deleted"
+            raise AuthorizationError(msg)
+        return template
+
     def update_template(self, template_id: str, template_update: TemplateUpdate) -> dict[str, Any]:
-        """Update template.
+        """Update template; one whose words changed waits in :meth:`take_reworded`.
 
         Args:
             template_id: Template ID
@@ -179,9 +220,13 @@ class TemplateService:
 
         Raises:
             NotFoundError: If template not found
+            AuthorizationError: If the template is a built-in one
             ValidationError: If name uses system prefix
 
         """
+        before = self._require_own(template_id)
+        words = template_embedding_text(before.name, before.description)
+
         # Validate name if being updated
         if template_update.name:
             TemplateValidator.validate_not_system_prefix(template_update.name)
@@ -190,6 +235,8 @@ class TemplateService:
         if not template:
             msg = "Template"
             raise NotFoundError(msg, template_id)
+        if template_embedding_text(template.name, template.description) != words:
+            self._reworded[template_id] = None
 
         return {
             "id": template.id,
@@ -209,12 +256,16 @@ class TemplateService:
 
         Args:
             template_id: Template ID
-            force: Force delete even if in use
+            force: Delete the nodes and edges using it too, instead of refusing
 
         Raises:
             NotFoundError: If template not found
+            AuthorizationError: If the template is a built-in one, ``force`` or not
+            ConflictError: If nodes or edges use it and ``force`` is not set
 
         """
+        self._require_own(template_id)
+
         success = self.graph_repository.delete_template(template_id, force=force)
         if not success:
             msg = "Template"

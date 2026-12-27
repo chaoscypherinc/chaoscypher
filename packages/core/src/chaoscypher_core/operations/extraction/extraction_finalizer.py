@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
     from chaoscypher_core.adapters.sqlite.repos import GraphRepository
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from chaoscypher_core.operations.extraction.chunk_extraction_service import (
         ChunkExtractionOperationsService,
     )
+    from chaoscypher_core.services.quality.counters import QualityCounter
     from chaoscypher_core.settings import EngineSettings
 
 import structlog
@@ -35,7 +36,9 @@ import structlog
 from chaoscypher_core.constants import (
     OP_FINALIZE_EXTRACTION,
     QUEUE_LLM,
+    WAITING_SINCE_KEY,
 )
+from chaoscypher_core.operations.pause_guard import check_paused
 from chaoscypher_core.queue import queue_client
 from chaoscypher_core.services.events import event_bus
 from chaoscypher_core.services.sources import source_heartbeat
@@ -43,12 +46,6 @@ from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     forced_packs_of,
     job_pack_labels,
     stored_packs,
-)
-from chaoscypher_core.services.sources.engine.extraction.utils.entity_cleaner import (
-    TYPE_MISMATCH_STAGE_COUNT,
-    UNMATCHED_LABEL_STAGE_COUNT,
-    capped_relationships,
-    type_constraint_flags,
 )
 
 
@@ -472,7 +469,7 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
             )
 
             _dom_version, _dom_hash = resolve_domain_fingerprint(
-                forced_domain or detected_domain, database_name
+                forced_domain or detected_domain, database_name, engine_settings
             )
 
             def _run_empty_extraction_complete_txn() -> None:
@@ -550,32 +547,20 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
             completed_chunks=len(completed_tasks),
         )
 
-        # Workstream 2 (2026-05-08): surface aggregator-dropped relationships
-        # as a row-level quality counter.  aggregate_chunk_results silently
-        # drops malformed-index relationships as a defensive guard against bad
-        # LLM output (out-of-bounds or bool source/target).  Drops are counted
-        # in the return dict so we can surface them without adding adapter
-        # access to the pure orchestration function.
-        agg_dropped = aggregated.get("dropped_relationships_invalid_index", 0)
-        if agg_dropped:
-            from chaoscypher_core.services.quality.counters import (
-                QualityCounter,
-                increment_quality_counter,
-            )
+        from chaoscypher_core.services.quality.counters import QualityCounter
 
-            await increment_quality_counter(
-                adapter=adapter,
-                source_id=source_id,
-                database_name=database_name,
-                counter=QualityCounter.AGGREGATOR_RELATIONSHIPS_DROPPED,
-                n=agg_dropped,
+        # What this finalize adds to the source's counters. ``_complete_finalization``
+        # writes it once the result is stored: a finalize that fails or is cancelled
+        # before that runs again whole. The aggregator drops relationships whose index
+        # is malformed (out of bounds, or a bool).
+        quality_counts: dict[QualityCounter, int] = {
+            QualityCounter.AGGREGATOR_RELATIONSHIPS_DROPPED: aggregated.get(
+                "dropped_relationships_invalid_index", 0
             )
+        }
 
         # Step 2: Deduplication (code-only, no LLM calls during finalization)
-        from chaoscypher_core.services.quality.counters import (
-            QualityCounter,
-            increment_quality_counter,
-        )
+        from chaoscypher_core.services.quality.finalization import finalization_counts
         from chaoscypher_core.services.sources.engine.extraction.extractor import (
             run_deduplication,
         )
@@ -643,9 +628,8 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
             embedding_service=embedding_service,
             domain_resolver=extraction_service,
             filtering_config=pre_dedup_filtering_config,
-            adapter=adapter,
+            quality_counts=quality_counts,
             source_id=source_id,
-            database_name=database_name,
             precomputed_embeddings=precomputed_embeddings,
         )
 
@@ -656,25 +640,6 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
             entities_after=len(deduplicated),
             relationships_after=len(remapped),
         )
-
-        # Workstream 2 (2026-05-08): surface the merged-entity count as a
-        # row-level quality counter. ``run_deduplication`` returns the
-        # filtering log as a serialized dict; sum ``removed_count`` across
-        # the dedup stages (exact + semantic) since both represent merges
-        # into surviving entities. Best-effort — never block finalization.
-        dedup_merged_count = sum(
-            int(s.get("removed_count", 0) or 0)
-            for s in dedup_filtering_log.get("stages", [])
-            if s.get("stage") in {"exact_entity_dedup", "semantic_entity_dedup"}
-        )
-        if dedup_merged_count > 0:
-            await increment_quality_counter(
-                adapter=adapter,
-                source_id=source_id,
-                database_name=database_name,
-                counter=QualityCounter.DEDUP_ENTITIES_MERGED,
-                n=dedup_merged_count,
-            )
 
         # Step 2b: Cross-chunk relationship filtering (Phase 6 reorder).
         # Type-constraint validation and relationship-limit enforcement
@@ -704,126 +669,8 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
             relationships_after=len(remapped),
         )
 
-        # Workstream 2 (2026-05-08): surface relationship drops from the
-        # cross-chunk filters as row-level counters. Counters:
-        #   * INVALID        — index validation + dedup (malformed indices)
-        #   * TYPE_UNMATCHED — the edges the strict type check kept flagged since
-        #                      2026-10-08 (before, the ones it dropped): the sum of
-        #                      UNMATCHED_LABEL_KEPT and TYPE_MISMATCH_KEPT
-        #   * CAPPED         — degree / total-count limit enforcement (kept flagged
-        #                      ``capped`` since 2026-10-07: nothing is dropped)
-        #   * DIRECTION_CORRECTED — source<->target swaps (always; not a drop)
-        # ``relationship_type_constraint`` is carved out of INVALID into its own
-        # counter so operators can distinguish schema violations from type mismatches.
-        # ``relationship_direction_corrected`` uses removed_count as a carry field
-        # (not a removal — the stage name disambiguates).
-        # Read straight from the merged filtering-log dict so the wiring
-        # stays single-sourced with what the UI's "Filtering" tab shows.
-        if dedup_filtering_log:
-            stages = dedup_filtering_log.get("stages", []) or []
-            # INVALID: malformed-index drops + dedup — does NOT include type-constraint
-            invalid_stages = {
-                "relationship_index_validation",
-                "relationship_dedup",
-            }
-            invalid_count = sum(
-                int(s.get("removed_count", 0) or 0)
-                for s in stages
-                if s.get("stage") in invalid_stages
-            )
-            # Since 2026-10-08 the type check drops nothing: the counters count the
-            # edges it kept flagged ``unmatched_label`` or ``type_mismatch``.
-            type_flags = type_constraint_flags(stages)
-            type_unmatched_count = sum(type_flags.values())
-            # Since 2026-10-07 the caps drop nothing: the counter counts the edges
-            # each cap kept flagged ``capped``.
-            capped_count = capped_relationships(stages)
-            direction_corrected_count = sum(
-                int(s.get("removed_count", 0) or 0)
-                for s in stages
-                if s.get("stage") == "relationship_direction_corrected"
-            )
-            # Type-constraint check counters (audit 2026-05-20). Each
-            # stage carries the rescue count as its ``removed_count`` field
-            # — not a removal, the stage name disambiguates (same pattern
-            # as relationship_direction_corrected above).
-            fuzzy_matched_count = sum(
-                int(s.get("removed_count", 0) or 0)
-                for s in stages
-                if s.get("stage") == "relationship_type_fuzzy_matched"
-            )
-            fell_through_count = sum(
-                int(s.get("removed_count", 0) or 0)
-                for s in stages
-                if s.get("stage") == "relationship_type_fell_through"
-            )
-            if invalid_count > 0:
-                await increment_quality_counter(
-                    adapter=adapter,
-                    source_id=source_id,
-                    database_name=database_name,
-                    counter=QualityCounter.RELATIONSHIPS_DROPPED_INVALID,
-                    n=invalid_count,
-                )
-            if type_unmatched_count > 0:
-                await increment_quality_counter(
-                    adapter=adapter,
-                    source_id=source_id,
-                    database_name=database_name,
-                    counter=QualityCounter.RELATIONSHIPS_DROPPED_TYPE_UNMATCHED,
-                    n=type_unmatched_count,
-                )
-            for counter, n in (
-                (
-                    QualityCounter.RELATIONSHIPS_UNMATCHED_LABEL_KEPT,
-                    type_flags[UNMATCHED_LABEL_STAGE_COUNT],
-                ),
-                (
-                    QualityCounter.RELATIONSHIPS_TYPE_MISMATCH_KEPT,
-                    type_flags[TYPE_MISMATCH_STAGE_COUNT],
-                ),
-            ):
-                if n > 0:
-                    await increment_quality_counter(
-                        adapter=adapter,
-                        source_id=source_id,
-                        database_name=database_name,
-                        counter=counter,
-                        n=n,
-                    )
-            if capped_count > 0:
-                await increment_quality_counter(
-                    adapter=adapter,
-                    source_id=source_id,
-                    database_name=database_name,
-                    counter=QualityCounter.RELATIONSHIPS_DROPPED_CAPPED,
-                    n=capped_count,
-                )
-            if direction_corrected_count > 0:
-                await increment_quality_counter(
-                    adapter=adapter,
-                    source_id=source_id,
-                    database_name=database_name,
-                    counter=QualityCounter.RELATIONSHIPS_DIRECTION_CORRECTED,
-                    n=direction_corrected_count,
-                )
-            if fuzzy_matched_count > 0:
-                await increment_quality_counter(
-                    adapter=adapter,
-                    source_id=source_id,
-                    database_name=database_name,
-                    counter=QualityCounter.RELATIONSHIPS_TYPE_FUZZY_MATCHED,
-                    n=fuzzy_matched_count,
-                )
-            if fell_through_count > 0:
-                await increment_quality_counter(
-                    adapter=adapter,
-                    source_id=source_id,
-                    database_name=database_name,
-                    counter=QualityCounter.RELATIONSHIPS_TYPE_FELL_THROUGH,
-                    n=fell_through_count,
-                )
-
+        stages = (dedup_filtering_log or {}).get("stages") or []
+        if stages:
             # Surface stages that wiped out a majority of their input as a
             # structured warning. Filed 2026-05-20 after a single source
             # dropped 39/40 relationships at relationship_type_constraint —
@@ -861,8 +708,7 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
         # domain target (e.g. ``Class`` for ``technical``) when the
         # description matches a domain rule. Production parity with
         # ``extract_entities_from_groups`` (Workstream 3, Tasks
-        # 3.1+3.2). The structural-filtered counter still increments
-        # here so quality dashboards reflect the worker pipeline.
+        # 3.1+3.2).
         resolved_domain_obj = extraction_service._resolve_domain(effective_domain)  # noqa: SLF001 - finalizer composes the same domain resolution path as extraction_service
         normalization_rules = extraction_service.get_domain_normalization_rules(effective_domain)
         deduplicated, remapped, structural_filtered = apply_structural_and_normalization(
@@ -872,14 +718,8 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
             filtering_config=resolved_filtering_config,
             normalization_rules=normalization_rules,
         )
+        quality_counts.update(finalization_counts(stages, structural_filtered=structural_filtered))
         if structural_filtered > 0:
-            await increment_quality_counter(
-                adapter=adapter,
-                source_id=source_id,
-                database_name=database_name,
-                counter=QualityCounter.STRUCTURAL_ENTITIES_FILTERED,
-                n=structural_filtered,
-            )
             logger.info(
                 "structural_entities_filtered",
                 job_id=job_id,
@@ -908,6 +748,7 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
             cached_embeddings=cached_embeddings,
             completed_chunks=len(completed_tasks),
             cross_chunk_filtering_log=dedup_filtering_log,
+            quality_counts=quality_counts,
         )
 
     except asyncio.CancelledError:
@@ -924,8 +765,9 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
             error_message=str(exc),
         )
 
+        settled_here = True
         try:
-            adapter.fail_extraction_job(job_id, str(exc))
+            settled_here = adapter.fail_extraction_job(job_id, str(exc))
         except Exception as fail_exc:
             logger.warning(
                 "fail_handler_raised",
@@ -937,6 +779,10 @@ async def _finalize_extraction_inner(  # noqa: C901, PLR0912 - finalizer orchest
                 fail_exception_type=type(fail_exc).__name__,
                 fail_exception_message=str(fail_exc),
             )
+        if not settled_here:
+            # Cancelled or failed meanwhile: whoever settled the job set the
+            # source's status and gave its slot away.
+            raise
         try:
             adapter.fail_extraction(source_id, str(exc))
         except Exception as fail_exc:
@@ -997,6 +843,7 @@ async def _complete_finalization(
     cross_chunk_filtering_log: dict[str, Any] | None = None,
     forced_packs: Sequence[str] | None = None,
     detected_packs: Sequence[str] | None = None,
+    quality_counts: Mapping[QualityCounter, int] | None = None,
 ) -> dict[str, Any]:
     """Shared completion steps: normalize, suggest templates, embed, commit.
 
@@ -1022,12 +869,14 @@ async def _complete_finalization(
         cross_chunk_filtering_log: Cross-chunk pipeline filtering diagnostics.
         forced_packs: The forced packs as a list, for the source row.
         detected_packs: The detected packs as a list, for the source row.
+        quality_counts: What to add to the source's counters once the result is stored.
 
     Returns:
         Result dictionary with final extraction statistics.
 
     """
     from chaoscypher_core.repo_factories import get_embedding_service
+    from chaoscypher_core.services.quality.finalization import record_counts
     from chaoscypher_core.services.sources.engine.extraction.orchestration import (
         cache_quality_scores,
     )
@@ -1114,6 +963,7 @@ async def _complete_finalization(
         relationships=remapped_relationships,
         domain_name=forced_domain or detected_domain,
         database_name=database_name,
+        settings=engine_settings,
         chunk_count=source_chunk_count,
     )
 
@@ -1140,7 +990,7 @@ async def _complete_finalization(
     )
 
     _dom_version, _dom_hash = resolve_domain_fingerprint(
-        forced_domain or detected_domain, database_name
+        forced_domain or detected_domain, database_name, engine_settings
     )
 
     # Offloaded to a worker thread so SafeSession._retry_delay
@@ -1165,6 +1015,13 @@ async def _complete_finalization(
             adapter.update_step_progress(source_id, 0, 0, "")
 
     await asyncio.to_thread(_run_complete_finalize_txn)
+    # Only now: the job is complete, so this finalize cannot run (and count) again.
+    await record_counts(
+        quality_counts or {},
+        adapter=adapter,
+        source_id=source_id,
+        database_name=database_name,
+    )
 
     await _queue_commit_phase(
         adapter,
@@ -1323,6 +1180,7 @@ def _apply_post_dedup_filters(
     )
     from chaoscypher_core.services.sources.engine.extraction.utils.filtering_log import (
         FilteringLog,
+        extended_log,
     )
 
     extraction_config: dict[str, Any] = {}
@@ -1364,16 +1222,7 @@ def _apply_post_dedup_filters(
         filtering_log=cross_filter_log,
     )
 
-    new_log_dict = cross_filter_log.to_dict()
-    if existing_filtering_log is None:
-        merged_log: dict[str, Any] | None = new_log_dict if new_log_dict.get("stages") else None
-    else:
-        merged_log = existing_filtering_log
-        if new_log_dict and new_log_dict.get("stages"):
-            merged_log.setdefault("stages", []).extend(new_log_dict["stages"])
-            merged_log["total_removed"] = merged_log.get("total_removed", 0) + new_log_dict.get(
-                "total_removed", 0
-            )
+    merged_log = extended_log(existing_filtering_log, cross_filter_log)
 
     return entities, filtered_relationships, merged_log, filtering_config
 
@@ -1469,8 +1318,14 @@ async def _handle_finalize_cancellation(
     _cancel_src_msg = (
         f"Extraction failed: finalization cancelled after {current_retries + 1} attempts"
     )
+    result = {
+        "success": False,
+        "job_id": job_id,
+        "error": f"Finalization cancelled after {current_retries + 1} attempts",
+        "max_retries_exceeded": True,
+    }
     try:
-        adapter.fail_extraction_job(job_id, _cancel_job_msg)
+        settled_here = adapter.fail_extraction_job(job_id, _cancel_job_msg)
     except Exception as fail_exc:
         logger.warning(
             "fail_handler_raised",
@@ -1483,6 +1338,8 @@ async def _handle_finalize_cancellation(
             fail_exception_message=str(fail_exc),
         )
         raise
+    if not settled_here:
+        return result  # whoever settled the job settled the source and its slot
     try:
         adapter.fail_extraction(source_id, _cancel_src_msg)
     except Exception as fail_exc:
@@ -1512,12 +1369,7 @@ async def _handle_finalize_cancellation(
             exc_info=True,
         )
 
-    return {
-        "success": False,
-        "job_id": job_id,
-        "error": f"Finalization cancelled after {current_retries + 1} attempts",
-        "max_retries_exceeded": True,
-    }
+    return result
 
 
 def _store_entity_embeddings(
@@ -1625,6 +1477,31 @@ async def _queue_commit_phase(
     )
 
 
+async def dispatch_next_waiting_extraction(
+    adapter: SqliteAdapter,
+    database_name: str,
+    settings: Settings,
+) -> None:
+    """:func:`trigger_next_waiting_extraction` after a user's action that already succeeded.
+
+    A cancel or a resume must not fail because the next source could not be
+    queued: that is logged, and the source waits on.
+
+    Args:
+        adapter: SQLite adapter for database operations.
+        database_name: Database context.
+        settings: Application settings.
+    """
+    try:
+        await trigger_next_waiting_extraction(adapter, database_name, settings)
+    except Exception as exc:
+        logger.warning(
+            "trigger_next_waiting_extraction_failed",
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+
+
 async def trigger_next_waiting_extraction(
     adapter: SqliteAdapter,
     database_name: str,
@@ -1633,7 +1510,9 @@ async def trigger_next_waiting_extraction(
     """Trigger extraction for the next waiting source.
 
     Called after extraction completes (success or failure) to process
-    the next source in the queue.
+    the next source in the queue. Two releases can come together (a cancel
+    and the job's own end), so the waiter is taken before it is queued, and
+    put back when it could not be queued.
 
     Args:
         adapter: SQLite adapter for database operations.
@@ -1649,8 +1528,19 @@ async def trigger_next_waiting_extraction(
         )
         return
 
-    file_info = next_source.get("extraction_pending_file_info", {})
+    file_info = {
+        **(next_source.get("extraction_pending_file_info") or {}),
+        WAITING_SINCE_KEY: next_source["extraction_queued_at"],
+    }
     source_id = next_source["id"]
+
+    # The handler skips a paused source, and would leave a taken one in no line.
+    if check_paused(source_id=source_id, database_name=database_name, adapter=adapter).paused:
+        logger.info("next_waiting_extraction_paused", source_id=source_id)
+        return
+    if not adapter.take_waiting_extraction(source_id):
+        logger.info("next_waiting_extraction_taken", source_id=source_id)
+        return
 
     logger.info(
         "triggering_next_waiting_extraction",
@@ -1663,15 +1553,20 @@ async def trigger_next_waiting_extraction(
         queue_import_analysis,
     )
 
-    await queue_import_analysis(
-        file_id=source_id,
-        file_info=file_info,
-        analysis_depth=file_info.get("analysis_depth", "full"),
-        database_name=database_name,
-        generate_embeddings=file_info.get("generate_embeddings", True),
-        priority=settings.priorities.background,
-        extra_metadata={"triggered_by": "extraction_queue"},
-    )
+    try:
+        await queue_import_analysis(
+            file_id=source_id,
+            file_info=file_info,
+            analysis_depth=file_info.get("analysis_depth", "full"),
+            database_name=database_name,
+            generate_embeddings=file_info.get("generate_embeddings", True),
+            priority=settings.priorities.background,
+            extra_metadata={"triggered_by": "extraction_queue"},
+        )
+    except BaseException:
+        adapter.mark_extraction_waiting(source_id, file_info)
+        raise
+    adapter.clear_taken_extraction(source_id)
 
     logger.info(
         "next_extraction_queued",

@@ -101,6 +101,12 @@ class TestWarningCapture:
         self._emit(capture, "extraction_failed for chunk 3")
         assert capture.captured == ["Entity extraction failed for a chunk"]
 
+    def test_names_that_were_not_merged_are_said(self) -> None:
+        capture = _WarningCapture()
+        self._emit(capture, "identity_resolution_failed_non_fatal file_id=x")
+        assert len(capture.captured) == 1
+        assert "may not be merged" in capture.captured[0]
+
     def test_unknown_event_is_ignored(self) -> None:
         capture = _WarningCapture()
         self._emit(capture, "some_internal_noise happened")

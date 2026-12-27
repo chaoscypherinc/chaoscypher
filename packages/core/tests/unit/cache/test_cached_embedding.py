@@ -11,9 +11,12 @@ import pytest
 
 from chaoscypher_core.cache.embedding import EMBEDDINGS_NAMESPACE, CachedEmbeddingProvider
 from chaoscypher_core.cache.sqlite_store import SqliteCacheStore
+from chaoscypher_core.cache.wiring import erase_vectors, open_store
 from chaoscypher_core.exceptions import LLMError, ValidationError
 from chaoscypher_core.models import BatchEmbedResult, EmbedResult
 from chaoscypher_core.ports.embedding import EmbeddingHealthStatus, EmbeddingProviderProtocol
+from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.utils.logging.privacy import private_text
 
 
 _BUILD = "ollama:qwen3-embedding:4b:sha256:abc@0.12.1"
@@ -130,7 +133,9 @@ async def test_disabled_passes_through_and_records_bypasses(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_the_model_build_is_resolved_lazily_once(tmp_path: Path) -> None:
+async def test_the_model_build_is_resolved_lazily_and_confirmed_before_a_store(
+    tmp_path: Path,
+) -> None:
     inner = _FakeEmbedder()
     asked: list[int] = []
 
@@ -142,7 +147,26 @@ async def test_the_model_build_is_resolved_lazily_once(tmp_path: Path) -> None:
     assert asked == []  # no network at wrap time
     await cached.embed("a")
     await cached.embed("a")
-    assert asked == [1] and inner.calls == [["a"]]
+    assert asked == [1, 1] and inner.calls == [["a"]]  # the second read confirmed the store
+
+
+@pytest.mark.asyncio
+async def test_new_weights_vectors_are_never_stored_under_the_old_build(tmp_path: Path) -> None:
+    inner = _FakeEmbedder()
+    served = [_BUILD]
+
+    async def resolve() -> str | None:
+        return served[0]
+
+    cached = CachedEmbeddingProvider(inner, _store(tmp_path), resolve_build=resolve)
+    await cached.embed("a")
+    served[0] = "another build"
+    await cached.embed("b")  # asked under the old build
+    served[0] = _BUILD
+    again = CachedEmbeddingProvider(inner, _store(tmp_path), resolve_build=resolve)
+    await again.embed("a")
+    await again.embed("b")
+    assert inner.calls == [["a"], ["b"], ["b"]]
 
 
 @pytest.mark.asyncio
@@ -163,6 +187,43 @@ async def test_an_unresolvable_build_bypasses_instead_of_keying_on_nothing(
 
 
 @pytest.mark.asyncio
+async def test_a_memorys_vectors_are_not_stored(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    provider = CachedEmbeddingProvider(_FakeEmbedder(), store, model_build="b")
+    with private_text():
+        await provider.batch_embed(["alice lives in Porto", "alice"])
+        await provider.embed("alice")
+    stats = store.stats("embeddings", 1)
+    assert (stats.entries, stats.bypasses) == (0, 3)
+    replay = CachedEmbeddingProvider(_FakeEmbedder(), store, model_build="b", require_hit=True)
+    with private_text(), pytest.raises(ValidationError, match="private text"):
+        await replay.embed("alice")
+
+
+def test_erasing_vectors_creates_no_cache_file(llm_cache_in_tmp: Path) -> None:
+    assert erase_vectors(EngineSettings(), ["alice lives in Porto"])
+    assert not list(llm_cache_in_tmp.iterdir())
+
+
+async def test_a_texts_vectors_are_erased_whichever_model_made_them() -> None:
+    """What a re-embed cached before a model change is found too: another build, another size."""
+    settings = EngineSettings()
+    settings.search.vector_dimensions = 4
+    store = open_store(settings, "embeddings")
+    providers = [
+        CachedEmbeddingProvider(_FakeEmbedder(dims=dims), store, model_build=build)
+        for build, dims in [("old", 8), (_BUILD, 6), (_BUILD, 4)]
+    ]
+    for provider in providers:
+        await provider.batch_embed(["alice lives in Porto", "a document's chunk"])
+
+    assert erase_vectors(settings, ["alice lives in Porto", "never embedded"])
+
+    for provider in providers:
+        await provider.batch_embed(["alice lives in Porto", "a document's chunk"])
+        assert provider.inner.calls[1:] == [["alice lives in Porto"]]  # the chunk's stayed
+
+
 async def test_require_hit_refuses_a_miss(tmp_path: Path) -> None:
     inner = _FakeEmbedder()
     store = _store(tmp_path)

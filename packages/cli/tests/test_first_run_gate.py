@@ -127,6 +127,60 @@ def test_gate_fires_without_the_help_bypass(
     assert excinfo.value.exit_code == 2
 
 
+def test_a_damaged_settings_file_is_named_not_called_a_first_run(
+    monkeypatch: pytest.MonkeyPatch, isolated_settings: Path
+) -> None:
+    """The gate read the file as empty, said there was none and offered the setup wizard."""
+    _stub_upgrade_guard(monkeypatch)
+    path = isolated_settings / "settings.yaml"
+    path.write_text("llm:\n  chat_provider: ollama\n bad: [\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["chaoscypher", "source", "list"])
+
+    from chaoscypher_cli.__main__ import main
+
+    result = CliRunner().invoke(main, ["source", "list"])
+
+    assert result.exit_code == 2, (result.output, result.stderr)
+    assert f"The settings file {path} cannot be read at line 3" in result.stderr
+    assert "first time" not in result.stderr
+    assert "chaoscypher setup" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("llm:\n bad: [\n", "cannot be read at line"),
+        ("embedding_settings: 1\n", "did you mean 'embedding'?"),
+        ("llm:\n  ollama_num_ctx: lots\n", "llm.ollama_num_ctx"),
+    ],
+    ids=["not-yaml", "unknown-key", "wrong-value"],
+)
+@pytest.mark.parametrize(("command", "code"), [("source", 2), ("health", 1), ("doctor", 1)])
+def test_a_settings_file_that_cannot_be_loaded_is_named(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_settings: Path,
+    body: str,
+    reason: str,
+    command: str,
+    code: int,
+) -> None:
+    """``source`` called it a first run; ``health`` and ``doctor`` ended in a traceback."""
+    _stub_upgrade_guard(monkeypatch)
+    path = isolated_settings / "settings.yaml"
+    path.write_text(body, encoding="utf-8")
+    args = [command, "list"] if command == "source" else [command]
+    monkeypatch.setattr(sys, "argv", ["chaoscypher", *args])
+
+    from chaoscypher_cli.__main__ import main
+
+    result = CliRunner().invoke(main, args)
+
+    assert isinstance(result.exception, SystemExit)
+    assert result.exit_code == code, (result.output, result.stderr)
+    assert str(path) in result.stderr and reason in result.stderr
+    assert "first time" not in result.stderr
+
+
 def test_gate_bypassed_when_setup_completed(
     monkeypatch: pytest.MonkeyPatch, isolated_settings: Path
 ) -> None:

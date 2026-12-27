@@ -48,6 +48,10 @@ export default function EmbeddingProviderConfig({
   const provider = settings.embedding?.provider || 'local';
   const isCloud = provider === 'openai' || provider === 'gemini';
   const isOllama = provider === 'ollama';
+  // Each cloud provider keeps its own key and endpoint: a switch never shows
+  // or sends one vendor's key to the other.
+  const cloudKey = isCloud ? settings.embedding[`${provider}_api_key`] : null;
+  const cloudBase = isCloud ? settings.embedding[`${provider}_api_base`] : null;
 
   const [verifyingUrl, setVerifyingUrl] = useState(false);
   const [verification, setVerification] = useState<OllamaVerifyResponse | null>(null);
@@ -237,25 +241,21 @@ export default function EmbeddingProviderConfig({
             variant="outlined"
             fullWidth
             type="password"
-            value={
-              settings.embedding?.api_key === 'configured'
-                ? ''
-                : (settings.embedding?.api_key || '')
-            }
+            value={cloudKey === 'configured' ? '' : (cloudKey || '')}
             placeholder={
-              settings.embedding?.api_key === 'configured'
+              cloudKey === 'configured'
                 ? 'API key configured (enter new value to change)'
                 : undefined
             }
-            onChange={(e) => updateEmbedding('api_key', e.target.value)}
+            onChange={(e) => updateEmbedding(`${provider}_api_key`, e.target.value)}
             helperText={`${provider === 'openai' ? 'OpenAI' : 'Gemini'} API key for embeddings (independent from chat)`}
           />
           <TextField
             label="API Base URL (optional)"
             variant="outlined"
             fullWidth
-            value={settings.embedding?.api_base || ''}
-            onChange={(e) => updateEmbedding('api_base', e.target.value)}
+            value={cloudBase || ''}
+            onChange={(e) => updateEmbedding(`${provider}_api_base`, e.target.value)}
             helperText="Custom endpoint override"
           />
         </Box>

@@ -219,11 +219,12 @@ class CitationStorageProtocol(Protocol):
         """
         ...
 
-    def get_source_stats(self, source_id: str) -> dict[str, Any]:
+    def get_source_stats(self, source_id: str, *, top_cited_entities_limit: int) -> dict[str, Any]:
         """Get statistics for a source.
 
         Args:
             source_id: Source UUID
+            top_cited_entities_limit: Most entities listed in ``top_entities``
 
         Returns:
             Dict with keys:

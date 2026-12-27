@@ -19,11 +19,13 @@ import {
 } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import ErrorIcon from '@mui/icons-material/Error';
+import CheckIcon from '@mui/icons-material/Check';
 import HubIcon from '@mui/icons-material/Hub';
 import FactCheckIcon from '@mui/icons-material/FactCheck';
 import PauseIcon from '@mui/icons-material/Pause';
 import AutorenewIcon from '@mui/icons-material/Autorenew';
 import type { UnifiedSource, SourceQualityScore } from '../../../types';
+import { isSourceInFlight } from '../../../types';
 import { ScoreBadge } from '../../../components/Quality';
 import { ContentTypeColors } from '../../../theme/colors';
 import { ProcessingStatus } from './SourceProcessingStatus';
@@ -76,6 +78,7 @@ function RecoveryBadge({ attempts }: { attempts: number }) {
  * - Error: error chip with message
  * - Active: active/disabled chip with graph stats and quality badge
  * - MCP Extracting: chunk progress with stale detection
+ * - Indexed, no extraction asked for: a chip, no progress
  * - Processing: segmented progress bar with time estimate
  */
 export function SourceStatusCell({ source, qualityScores, onConfirmExtraction }: SourceStatusCellProps) {
@@ -109,6 +112,24 @@ export function SourceStatusCell({ source, qualityScores, onConfirmExtraction }:
   if (source.status === 'awaiting_confirmation') {
     return (
       <AwaitingConfirmationStatus source={source} onConfirm={onConfirmExtraction} />
+    );
+  }
+
+  // Searchable, and no extraction was asked for: nothing more is coming.
+  if (source.status === 'indexed' && !isSourceInFlight(source)) {
+    return (
+      <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+        <Tooltip title="Searchable. Added without entity extraction." arrow>
+          <Chip
+            label="Indexed"
+            size="small"
+            color="success"
+            icon={<CheckIcon sx={{ fontSize: 14 }} />}
+            variant="outlined"
+          />
+        </Tooltip>
+        {recoveryBadge}
+      </Stack>
     );
   }
 

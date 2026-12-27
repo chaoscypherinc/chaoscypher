@@ -19,17 +19,15 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-__all__ = ["setup_llm_handlers"]
+__all__ = ["register_llm_handlers", "setup_llm_handlers"]
 
 
 async def setup_llm_handlers(ctx: WorkerContext) -> None:
     """Register (or re-register) all LLM queue handlers from context.
 
-    Shared by initial setup and hot-reload paths. Registers:
-    - Core LLM service handlers
-    - Chunk extraction handlers
-    - Template embedding handler
-    - Ollama load balancer (if applicable)
+    Shared by initial setup and hot-reload paths: the handlers
+    (:func:`register_llm_handlers`) and the Ollama load balancer (if
+    applicable).
 
     Args:
         ctx: Typed worker context with shared services.
@@ -39,6 +37,36 @@ async def setup_llm_handlers(ctx: WorkerContext) -> None:
         get_ollama_load_balancer,
         reload_load_balancer_config,
     )
+
+    register_llm_handlers(ctx)
+
+    settings = ctx["settings"]
+    # Initialize Ollama load balancer if applicable
+    ollama_instances = settings.llm.ollama_instances or []
+    if settings.llm.chat_provider == "ollama" and ollama_instances:
+        await reload_load_balancer_config(
+            settings.llm,
+            drain_max_wait=settings.timeouts.instance_drain_max_wait,
+            drain_check_interval=settings.timeouts.instance_drain_check_interval,
+        )
+        load_balancer = get_ollama_load_balancer()
+        logger.info(
+            "load_balancer_initialized",
+            instance_count=len(ollama_instances),
+            total_capacity=load_balancer.get_total_capacity(),
+            strategy=settings.llm.ollama_load_balancing,
+        )
+
+
+def register_llm_handlers(ctx: WorkerContext) -> None:
+    """Register all LLM queue handlers from context.
+
+    Core LLM service, chunk extraction, vision, template embedding and chat.
+
+    Args:
+        ctx: Typed worker context with shared services.
+
+    """
     from chaoscypher_core.operations.extraction import (
         ChunkExtractionOperationsService,
     )
@@ -77,31 +105,13 @@ async def setup_llm_handlers(ctx: WorkerContext) -> None:
     )
     vision_operations_service.register_handlers()
 
-    # Register template embedding handler (use cached engine_settings)
+    # Register template embedding handler
     register_template_embedding_handler(
         graph_repository,
         search_repository,
         settings,
         current_database,
-        engine_settings=ctx.get("engine_settings"),
-        storage_adapter=ctx["storage_adapter"],
     )
-
-    # Initialize Ollama load balancer if applicable
-    ollama_instances = settings.llm.ollama_instances or []
-    if settings.llm.chat_provider == "ollama" and ollama_instances:
-        await reload_load_balancer_config(
-            settings.llm,
-            drain_max_wait=settings.timeouts.instance_drain_max_wait,
-            drain_check_interval=settings.timeouts.instance_drain_check_interval,
-        )
-        load_balancer = get_ollama_load_balancer()
-        logger.info(
-            "load_balancer_initialized",
-            instance_count=len(ollama_instances),
-            total_capacity=load_balancer.get_total_capacity(),
-            strategy=settings.llm.ollama_load_balancing,
-        )
 
     # Register chat completion handler (background chat processing)
     register_chat_completion_handler(

@@ -336,6 +336,7 @@ class TestCreateWorkflow:
             input_schema={"type": "object"},
             tags=["research", "export"],
             allow_parallel_execution=False,
+            is_active=False,
         )
 
         await create_workflow(
@@ -348,6 +349,7 @@ class TestCreateWorkflow:
         assert payload["description"] == "A description"
         assert payload["tags"] == ["research", "export"]
         assert payload["allow_parallel_execution"] is False
+        assert payload["is_active"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -942,6 +944,36 @@ class TestListWorkflowTriggers:
 
         assert exc_info.value.status_code == 404
         mock_trigger_service.list_triggers.assert_not_called()
+
+    def test_answer_keeps_filters_and_inputs(self) -> None:
+        """The builder writes back what this route returns, so nothing may be left out."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from chaoscypher_cortex.features.workflows import api
+        from chaoscypher_cortex.shared.auth import get_current_username
+
+        trigger = {
+            **_trigger_dict("trig-1"),
+            "event_source": "node.create",
+            "filters": {"template_id": "person"},
+            "workflow_inputs": {"depth": 2},
+            "enabled": True,
+            "priority": 5,
+        }
+        trigger_service = MagicMock()
+        trigger_service.list_triggers.return_value = [trigger]
+        app = FastAPI()
+        app.include_router(api.router, prefix="/workflows")
+        app.dependency_overrides[api.get_workflow_trigger_service] = lambda: trigger_service
+        app.dependency_overrides[api.get_engine_workflow_service] = lambda: MagicMock()
+        app.dependency_overrides[get_current_username] = lambda: "test-user"
+
+        response = TestClient(app).get("/workflows/wf-1/triggers")
+
+        assert response.status_code == 200, response.text
+        assert response.json()[0]["filters"] == {"template_id": "person"}
+        assert response.json()[0]["workflow_inputs"] == {"depth": 2}
 
     @pytest.mark.asyncio
     async def test_returns_empty_list_when_no_triggers(self) -> None:

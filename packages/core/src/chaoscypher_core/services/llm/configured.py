@@ -3,11 +3,11 @@
 
 """The one "a model is configured" rule.
 
-A model is configured when setup has been done (the wizard ran, ``settings.yaml``
-names a chat provider, or ``CHAOSCYPHER_LLM_PROVIDER`` is set) and the chat
+A model is configured when setup has been done (the wizard ran, or somebody named
+a chat provider: in ``settings.yaml``, in the environment, or in code) and the chat
 provider has what it needs: OpenAI, Anthropic and Gemini their API key, Ollama
 nothing. The defaults count: a finished setup on the default Ollama provider is
-configured.
+configured. An install where nobody named one calls no model.
 
 The CLI's ``is_llm_configured`` and the import-time summary both ask
 :func:`model_configured`. The CLI's start-up gate keeps its own cheap copy of
@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 __all__ = ["llm_configured", "model_configured", "setup_completed"]
 
 SETUP_ENV_VAR = "CHAOSCYPHER_LLM_PROVIDER"
+# The form every setting has: the prefix as written, the rest in any case, as the loader reads it.
+_ENV_PREFIX = "CHAOSCYPHER_"
+_NESTED_ENV_NAME = "LLM__CHAT_PROVIDER"
 SETTINGS_FILENAME = "settings.yaml"
 
 # The key each chat provider needs; ``None``: the provider needs none.
@@ -60,6 +63,11 @@ def llm_configured(llm: LLMSettings, *, setup_done: bool) -> bool:
     return key_field is None or bool(getattr(llm, key_field, None))
 
 
+def _lower_keys(section: Any) -> dict[str, Any]:
+    """``section`` with its keys in lower case (the loader takes any); ``{}`` for no mapping."""
+    return {str(k).lower(): v for k, v in section.items()} if isinstance(section, dict) else {}
+
+
 def _read_settings_yaml(data_dir: str | Path) -> dict[str, Any]:
     """Best-effort raw parse of ``data_dir/settings.yaml``: ``{}`` on any error."""
     try:
@@ -68,25 +76,34 @@ def _read_settings_yaml(data_dir: str | Path) -> dict[str, Any]:
         raw = yaml.safe_load((Path(data_dir) / SETTINGS_FILENAME).read_text(encoding="utf-8"))
     except Exception:
         return {}
-    return raw if isinstance(raw, dict) else {}
+    return _lower_keys(raw)
 
 
 def setup_completed(data_dir: str | Path) -> bool:
     """True when the engine has been set up (CLI wizard, web wizard, or environment).
 
-    Satisfied by ``CHAOSCYPHER_LLM_PROVIDER`` in the environment, or by a
-    ``settings.yaml`` in ``data_dir`` with a truthy ``setup_completed`` or an
+    Satisfied by ``CHAOSCYPHER_LLM_PROVIDER`` or ``CHAOSCYPHER_LLM__CHAT_PROVIDER``
+    in the environment, or by a ``settings.yaml`` in ``data_dir`` with a truthy ``setup_completed`` or an
     explicit ``llm.chat_provider``.
     """
-    if os.getenv(SETUP_ENV_VAR):
+    if os.getenv(SETUP_ENV_VAR) or any(
+        value
+        and name.startswith(_ENV_PREFIX)
+        and name.removeprefix(_ENV_PREFIX).upper() == _NESTED_ENV_NAME
+        for name, value in os.environ.items()
+    ):
         return True
     data = _read_settings_yaml(data_dir)
     if data.get("setup_completed"):
         return True
-    llm = data.get("llm")
-    return isinstance(llm, dict) and bool(llm.get("chat_provider"))
+    return bool(_lower_keys(data.get("llm")).get("chat_provider"))
 
 
 def model_configured(llm: LLMSettings, data_dir: str | Path) -> bool:
-    """True when a model is configured: setup done, and the provider has what it needs."""
-    return llm_configured(llm, setup_done=setup_completed(data_dir))
+    """True when a model is configured: setup done, and the provider has what it needs.
+
+    ``llm`` holds the settings as loaded or as given in code, and knows whether its
+    provider was named or is the default.
+    """
+    named = "chat_provider" in llm.model_fields_set
+    return llm_configured(llm, setup_done=named or setup_completed(data_dir))

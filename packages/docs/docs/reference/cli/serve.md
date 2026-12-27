@@ -5,7 +5,7 @@ description: Start a local Chaos Cypher API server with chaoscypher serve — th
 
 # Serve
 
-The `serve` command starts a local API server backed by your knowledge graph database. It is the fastest way to expose Chaos Cypher's API to local tools, notebooks, or custom scripts without the full multi-container stack.
+The `serve` command starts a local API server backed by your knowledge graph database. It is meant for a quick look from local tools, notebooks or scripts, without a container.
 
 ```bash
 chaoscypher serve --help
@@ -21,7 +21,7 @@ chaoscypher serve
 
 ```
 ╭──────────────── Server ────────────────╮
-│ Chaos Cypher Local Server               │
+│ ChaosCypher Local Server               │
 │                                        │
 │ Database: default                      │
 │ API URL:  http://localhost:8081        │
@@ -42,7 +42,7 @@ Press Ctrl+C to stop
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
 | `--port` | `-p` | `8081` | Port to listen on |
-| `--host` | `-h` | `localhost` | Host address to bind to |
+| `--host` | `-h` | `localhost` | Address to listen on. After [`chaoscypher network-access home-network`](index.md#network-access) Cortex listens on all addresses. The built-in server has no sign-in and stays on `localhost`, so leave this as it is |
 | `--database` | `-d` | current database | Database to serve (see [Database selection](index.md#database-selection)) |
 | `--reload` | | off | Auto-reload on file changes (development mode) |
 
@@ -66,12 +66,6 @@ chaoscypher serve --port 9000
 chaoscypher serve --database my-project
 ```
 
-**Bind to all interfaces (LAN access):**
-
-```bash
-chaoscypher serve --host 0.0.0.0 --port 8081
-```
-
 **Development mode with auto-reload:**
 
 ```bash
@@ -82,7 +76,7 @@ chaoscypher serve --reload
 
 `chaoscypher serve` uses whichever server backend is available:
 
-1. **Full Cortex** (`chaoscypher-cortex` installed) — Launches the complete FastAPI application. All API endpoints, middleware, and authentication work exactly as in production.
+1. **Full Cortex** (`chaoscypher-cortex` installed) — Launches the complete FastAPI application, without the nginx in front of it that checks sign-ins and API keys in the containers. Calls that need a sign-in, nearly all under `/api/v1`, therefore answer `401`, with an API key too. To use the whole API, run the [container](../../getting-started/installation.md). No worker runs beside it either, so nothing is imported or extracted.
 
 2. **Built-in minimal server** (fallback) — If Cortex is not installed, a lightweight FastAPI application provides essential endpoints:
 
@@ -96,16 +90,13 @@ chaoscypher serve --reload
 | `GET /api/v1/templates` | List templates |
 | `GET /api/v1/templates/{template_id}` | Get a template by ID |
 
-:::note[Install Cortex for the full API]
+:::note[What each server needs]
 
-To get the complete API surface (search, chat, sources, workflows, etc.), install the Cortex package:
-```bash
-pip install chaoscypher-cortex
-```
-Or install the CLI with the server extra for the built-in fallback dependencies:
+The built-in server needs the CLI's server extra:
 ```bash
 pip install 'chaoscypher-cli[server]'
 ```
+It has no sign-in: whoever can reach its port can read the graph, so keep it on `localhost`. In a container, `--host 0.0.0.0` lets in everybody who reaches the published port, also under "only this computer", because the server cannot tell callers apart there: publish the port on `127.0.0.1`. `serve` starts Cortex instead when the package `chaoscypher-cortex` is installed.
 
 :::
 

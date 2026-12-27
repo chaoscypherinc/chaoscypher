@@ -121,6 +121,27 @@ def test_app_version_in_a_checkout_names_the_commit(
         current_app_version.cache_clear()
 
 
+def test_app_version_with_a_changed_file_whose_name_is_not_utf8(monkeypatch: Any) -> None:
+    """With ``core.quotepath=false`` git prints the name's bytes as they are."""
+    import subprocess
+    import sys
+
+    run = subprocess.run
+
+    def fake_git(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        out = b"abc123def\n" if "rev-parse" in argv else b" M caf\xe9.txt\n"
+        prints = f"import sys; sys.stdout.buffer.write({out!r})"
+        return run([sys.executable, "-c", prints], **{**options, "timeout": 60})
+
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/git")
+    monkeypatch.setattr(subprocess, "run", fake_git)
+    current_app_version.cache_clear()
+    try:
+        assert current_app_version().endswith("+gabc123def.dirty")
+    finally:
+        current_app_version.cache_clear()
+
+
 def test_app_version_falls_back_to_package_version_without_git(monkeypatch: Any) -> None:
     """An installed wheel (no git, or not a checkout) records the package version alone."""
     import subprocess
@@ -429,6 +450,11 @@ def test_the_same_fixture_in_another_checkout_is_the_datasets_own_question_file(
     other.write_text("version: '1.0'\nqueries: [{id: h1}]\n", encoding="utf-8")  # a holdout set
     assert resolve_queries_file(str(other), own) == other.resolve()
 
+    # the row's own sha256 decides when it has one: what the file holds today is no evidence
+    other.write_bytes(own.read_bytes())
+    assert resolve_queries_file(str(other), own) is None
+    assert resolve_queries_file(str(other), own, sha256="0" * 64) == other.resolve()
+
 
 def test_the_dataset_file_of_another_checkout_is_the_datasets_own_whatever_its_content(
     tmp_path: Path,
@@ -453,6 +479,56 @@ def test_the_dataset_file_of_another_checkout_is_the_datasets_own_whatever_its_c
     holdout.write_text("version: '1.0'\nqueries: [{id: h1}]\n", encoding="utf-8")
     assert resolve_queries_file(str(main), own) is None
     assert resolve_queries_file(str(holdout), own) == holdout.resolve()
+
+
+def test_a_holdout_file_of_a_removed_checkout_is_found_here_by_its_recorded_sha256(
+    tmp_path: Path,
+) -> None:
+    """The v5f holdout rows name a removed worktree; only the same bytes stand in for its file."""
+    from chaoscypher_core.benchmark.results import row_queries_path
+    from chaoscypher_core.utils.file_hash import file_sha256
+
+    own = tmp_path / "here" / "pkg" / "datasets" / "book" / "queries.yaml"
+    held = tmp_path / "here" / "bench" / "holdout" / "book-holdout.yaml"
+    for path in (own, held):
+        path.parent.mkdir(parents=True)
+        path.write_text(f"queries: [{{id: {path.stem}}}]\n", encoding="utf-8")
+    gone = str(tmp_path / "removed" / "bench" / "holdout" / "book-holdout.yaml")
+    row = _chat("A", queries_file=gone, queries_sha256=file_sha256(held))
+    assert row_queries_path(row, lambda _corpus: own) == held.resolve()
+
+    row = _chat("A", queries_file="bench/book-holdout.yaml", queries_sha256=file_sha256(held))
+    (tmp_path / "here" / "bench" / "book-holdout.yaml").write_bytes(held.read_bytes())
+    found = row_queries_path(row, lambda _corpus: own)  # a relative path is tried whole
+    assert found is not None and found.name == "book-holdout.yaml"
+
+    # the dataset's own bytes under another name are the dataset's questions, as for its file
+    row = _chat("A", queries_file=gone, queries_sha256=file_sha256(own))
+    assert row_queries_path(row, lambda _corpus: own) == own
+
+    row = _chat("A", queries_file=gone, queries_sha256=file_sha256(held))
+    held.write_text("queries: []\n", encoding="utf-8")  # edited since: not what the row was asked
+    with pytest.raises(FileNotFoundError):
+        row_queries_path(row, lambda _corpus: own)
+
+
+def test_a_results_file_is_written_whole_or_not_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The partial file is rewritten after every row: a kill mid-write lost the rows before it."""
+    path = tmp_path / "partial.json"
+    dump_results([_row(model_label="Émile")], path)
+    before = path.read_bytes()
+    assert load_results(path)[0].model_label == "Émile"
+
+    def killed(*_args: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("pathlib.Path.replace", killed)
+    with pytest.raises(KeyboardInterrupt):
+        dump_results([_row(), _row()], path)
+    assert path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir()] == ["partial.json"]
 
 
 def test_rows_recording_two_copies_of_one_holdout_file_are_one_question_file(

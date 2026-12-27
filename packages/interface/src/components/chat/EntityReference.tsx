@@ -9,7 +9,7 @@ import EdgeIcon from '@mui/icons-material/Link';
 import ArrowIcon from '@mui/icons-material/ArrowForward';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import TypeIcon from '@mui/icons-material/Category';
-import type { EntityReferenceSummary } from '../../types';
+import type { ElementKind, EntityReferenceSummary } from '../../types';
 import { nodeApi } from '../../services/api/nodes';
 import { edgeApi } from '../../services/api/edges';
 import { CardColors, hexToRgba } from '../../theme/cardStyles';
@@ -18,7 +18,7 @@ interface EntityReferenceProps {
   /** Entity reference data (from message metadata or API) */
   entity: EntityReferenceSummary;
   /** Callback to fetch entity data if not available */
-  onFetchEntity?: (id: string, type: 'node' | 'edge') => Promise<EntityReferenceSummary | null>;
+  onFetchEntity?: (id: string, type: ElementKind) => Promise<EntityReferenceSummary | null>;
   /** Whether entity data is currently loading */
   isLoading?: boolean;
 }
@@ -202,7 +202,7 @@ const fetchedDetailCache = new Map<string, EntityReferenceSummary>();
  */
 async function defaultFetchEntity(
   id: string,
-  type: 'node' | 'edge',
+  type: ElementKind,
 ): Promise<EntityReferenceSummary | null> {
   try {
     const raw = type === 'node' ? await nodeApi.getFull(id) : await edgeApi.get(id);

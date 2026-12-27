@@ -37,7 +37,11 @@ from typing import TYPE_CHECKING
 import httpx
 import structlog
 
+from chaoscypher_core.utils.checked_http import checked_client
+from chaoscypher_core.utils.ollama_auth import ollama_auth
 from chaoscypher_core.utils.ollama_model_tags import ollama_model_present
+from chaoscypher_core.utils.openai_server import is_openai_itself
+from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING
 
 
 if TYPE_CHECKING:
@@ -134,7 +138,9 @@ async def _ollama_pulled_models(settings: Settings) -> set[str] | None:
     # Probe every instance concurrently: this runs on every gated chat /
     # import request, so one timing-out instance must cost one timeout,
     # not one timeout per instance stacked serially.
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with checked_client(
+        OLLAMA_URL_SETTING, timeout=timeout, auth=ollama_auth(settings.llm)
+    ) as client:
         results = await asyncio.gather(*(_probe(client, url) for url in base_urls))
 
     reachable = [names for names in results if names is not None]
@@ -178,8 +184,12 @@ def _cloud_key_format_valid(provider: str, settings: Settings) -> bool:
     surfaces a key error if the key is wrong. Matches the operator
     mental model "if I filled it in, the banner should clear; if it's
     actually bad, the first import will tell me."
+
+    A person's own OpenAI-compatible server has no key format: any key will do.
     """
     llm = settings.llm
+    if provider == "openai" and not is_openai_itself(llm.openai_base_url):
+        return bool(llm.openai_api_key and llm.openai_api_key.get_secret_value().strip())
     if provider == "openai":
         key, prefix, min_len, strict_gt = (
             llm.openai_api_key,

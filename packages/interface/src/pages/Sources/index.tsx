@@ -13,6 +13,7 @@ import {
   Button,
 } from '@mui/material';
 import DeleteIcon from '@mui/icons-material/Delete';
+import { LoadFailed } from '../../components/LoadFailed';
 import { LoadingState } from '../../components/LoadingState';
 import { ghostButtonSx, ghostErrorAlertSx } from '../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../theme/palette';
@@ -43,6 +44,7 @@ import { BulkProgressDialog } from '../../components/BulkProgressDialog';
 import type { BulkProgress } from '../../components/BulkProgressDialog';
 import { logger } from '../../utils/logger';
 import { useNotification } from '../../contexts/useNotification';
+import { parseServerTime } from '../../utils/formatters';
 
 export default function SourcesPage() {
   const navigate = useNavigate();
@@ -60,9 +62,6 @@ export default function SourcesPage() {
   // Sort state
   const [sortField, setSortField] = useState<'created_at' | 'size'>('created_at');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
-
-  // Selection state
-  const selection = useSourcesSelection();
 
   // Dialog state
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
@@ -88,7 +87,7 @@ export default function SourcesPage() {
   const confirmMutation = useConfirmExtraction();
 
   // Data hook
-  const { sources, sites, loading, error, domains, queueStats, extractionCapacity, qualityScores, refresh, clearError } = useSourcesData({
+  const { sources, sites, cut, filtered, loading, ready, error, domains, queueStats, extractionCapacity, qualityScores, refresh } = useSourcesData({
     stage: stageFilter,
     status: statusFilter,
     source_type: typeFilter,
@@ -155,14 +154,17 @@ export default function SourcesPage() {
   const sortedSources = useMemo(() => {
     return [...sources].sort((a, b) => {
       if (sortField === 'created_at') {
-        const dateA = new Date(a.created_at).getTime();
-        const dateB = new Date(b.created_at).getTime();
+        const dateA = parseServerTime(a.created_at).getTime();
+        const dateB = parseServerTime(b.created_at).getTime();
         return sortDirection === 'asc' ? dateA - dateB : dateB - dateA;
       } else {
         return sortDirection === 'asc' ? a.size - b.size : b.size - a.size;
       }
     });
   }, [sources, sortField, sortDirection]);
+
+  // Ticked rows: only ever rows that are listed
+  const selection = useSourcesSelection(sortedSources);
 
   // Clear selection when filters change
   const handleStageChange = useCallback(
@@ -217,7 +219,7 @@ export default function SourcesPage() {
 
   // Bulk delete handler
   const handleBulkDeleteConfirm = useCallback(async () => {
-    const selectedSources = selection.getSelectedSources(sortedSources);
+    const { selectedSources } = selection;
     if (selectedSources.length === 0) return;
 
     setBulkDeleting(true);
@@ -250,12 +252,7 @@ export default function SourcesPage() {
       setBulkDeleting(false);
       await refresh();
     }
-  }, [selection, sortedSources, refresh]);
-
-  // Select all handler for table
-  const handleSelectAll = useCallback(() => {
-    selection.toggleAll(sortedSources);
-  }, [selection, sortedSources]);
+  }, [selection, refresh]);
 
   // Action handlers
   const handleRowClick = useCallback(
@@ -340,7 +337,7 @@ export default function SourcesPage() {
     [navigate]
   );
 
-  const handleRetrySource = useCallback(
+  const handleRequeued = useCallback(
     async (_source: UnifiedSource) => {
       await refresh();
     },
@@ -446,17 +443,23 @@ export default function SourcesPage() {
       {/* Processing Progress Summary */}
       <ProcessingProgress sources={sources} queueStats={queueStats} />
       {/* Error display */}
-      {(error || actionError) && (
+      {error != null && (
+        <LoadFailed what="sources" error={error} onRetry={() => void refresh()} />
+      )}
+      {actionError && (
         <Alert
           severity="error"
-          onClose={() => {
-            clearError();
-            setActionError(null);
-          }}
+          onClose={() => setActionError(null)}
           sx={{ ...ghostErrorAlertSx, mb: 2 }}
         >
-          {error || actionError}
+          {actionError}
         </Alert>
+      )}
+      {cut && (
+        <Typography variant="body2" sx={{ color: 'text.secondary', mb: 2 }}>
+          This list holds the newest {cut.shown} of {cut.total} sources. Search, or filter by
+          status, type or tag, to reach the others.
+        </Typography>
       )}
       {/* Bulk Action Bar - appears when items selected */}
       {selection.selectedCount > 0 && (
@@ -464,7 +467,7 @@ export default function SourcesPage() {
           <Checkbox
             indeterminate={selection.selectedCount > 0 && selection.selectedCount < sortedSources.length}
             checked={selection.selectedCount === sortedSources.length}
-            onChange={handleSelectAll}
+            onChange={selection.toggleAll}
           />
           <Typography variant="body2">
             {selection.selectedCount} of {sortedSources.length} selected
@@ -479,7 +482,7 @@ export default function SourcesPage() {
           >
             Delete Selected
           </Button>
-          {selection.getSelectedSources(sortedSources).some((s) => s.status === 'awaiting_confirmation') && (
+          {selection.selectedSources.some((s) => s.status === 'awaiting_confirmation') && (
             <Button
               variant="outlined"
               size="small"
@@ -491,12 +494,13 @@ export default function SourcesPage() {
           )}
         </Paper>
       )}
-      <SourcesTable
+      {(ready || sortedSources.length > 0 || sites.length > 0) && <SourcesTable
+        filtered={filtered}
         sources={sortedSources}
         sites={sites}
         selectedIds={selection.selectedIds}
         onSelectionChange={selection.toggle}
-        onSelectAll={handleSelectAll}
+        onSelectAll={selection.toggleAll}
         onRowClick={handleRowClick}
         onStop={handleStop}
         onDelete={handleDeleteClick}
@@ -505,10 +509,10 @@ export default function SourcesPage() {
         onViewInGraph={handleViewInGraph}
         onPauseSource={handlePauseSource}
         onResumeSource={handleResumeSource}
-        onRetrySource={handleRetrySource}
+        onRequeued={handleRequeued}
         onConfirmExtraction={handleConfirmClick}
         qualityScores={qualityScores}
-      />
+      />}
       {/* Dialogs */}
       <UploadDialog
         open={uploadDialogOpen}
@@ -567,7 +571,7 @@ export default function SourcesPage() {
       />
       <BulkDeleteDialog
         open={bulkDeleteDialogOpen}
-        sources={selection.getSelectedSources(sortedSources)}
+        sources={selection.selectedSources}
         onClose={() => setBulkDeleteDialogOpen(false)}
         onConfirm={handleBulkDeleteConfirm}
         loading={bulkDeleting}
@@ -586,7 +590,8 @@ export default function SourcesPage() {
       />
       <BulkConfirmDialog
         open={bulkConfirmOpen}
-        sources={selection.getSelectedSources(sortedSources).filter((s) => s.status === 'awaiting_confirmation')}
+        sources={selection.selectedSources.filter((s) => s.status === 'awaiting_confirmation')}
+        availableDomains={domains}
         submitting={bulkConfirmSubmitting}
         errors={bulkConfirmErrors}
         onClose={() => setBulkConfirmOpen(false)}

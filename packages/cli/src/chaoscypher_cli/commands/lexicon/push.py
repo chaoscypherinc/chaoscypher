@@ -18,14 +18,20 @@ from __future__ import annotations
 from typing import Any
 
 import click
+from rich.markup import escape
 
 
 @click.command()
 @click.argument("path", type=click.Path(exists=True))
 @click.option("--message", "-m", help="Release message")
 @click.option("--public/--private", default=True, help="Package visibility (default: public)")
+@click.option(
+    "--file-names/--no-file-names",
+    default=True,
+    help="Keep the file names that untitled documents are named by (default: yes)",
+)
 @click.option("--force", "-f", is_flag=True, help="Skip confirmation prompt")
-def push(path: str, message: str | None, public: bool, force: bool) -> None:
+def push(path: str, message: str | None, public: bool, file_names: bool, force: bool) -> None:
     """Upload a package to the Lexicon Hub.
 
     PATH must be a pre-built .ccx file. Build one first with
@@ -44,9 +50,25 @@ def push(path: str, message: str | None, public: bool, force: bool) -> None:
     import ccx
     from rich.progress import BarColumn, Progress, TextColumn, TransferSpeedColumn
 
-    from chaoscypher_cli.commands.lexicon.login import get_auth_config, get_lexicon_url
-    from chaoscypher_cli.utils.console import get_console, print_error, print_success
-    from chaoscypher_core.exceptions import ExternalServiceError
+    from chaoscypher_cli.commands.lexicon.login import (
+        get_auth_config,
+        get_lexicon_url,
+        why_not_signed_in,
+    )
+    from chaoscypher_cli.utils.console import (
+        get_console,
+        print_error,
+        print_file_named,
+        print_names,
+        print_success,
+    )
+    from chaoscypher_core.exceptions import ExternalServiceError, ValidationError
+    from chaoscypher_core.services.export.file_names import (
+        file_named_documents,
+        is_signed,
+        names_on_entities,
+        without_file_names,
+    )
     from chaoscypher_core.services.lexicon import LexiconClient, LexiconClientError
     from chaoscypher_core.services.package import format_size
 
@@ -57,7 +79,7 @@ def push(path: str, message: str | None, public: bool, force: bool) -> None:
     lexicon_url = get_lexicon_url()
 
     if not auth:
-        print_error("Not logged in")
+        print_error(why_not_signed_in())
         console.print("Run 'chaoscypher lexicon login' to authenticate first.")
         sys.exit(1)
 
@@ -91,7 +113,7 @@ def push(path: str, message: str | None, public: bool, force: bool) -> None:
     if not report.ok:
         print_error("Package validation failed:")
         for error in report.errors:
-            console.print(f"  [red]✗[/red] {error}")
+            console.print(f"  [red]✗[/red] {escape(str(error))}")
         sys.exit(1)
 
     package_name = pkg.manifest.name
@@ -106,8 +128,8 @@ def push(path: str, message: str | None, public: bool, force: bool) -> None:
         name_owner = package_name.split("/", 1)[0]
         if auth.username and name_owner != auth.username:
             console.print(
-                f"  [yellow]Note:[/yellow] package owner '[bold]{name_owner}[/bold]' "
-                f"does not match your username '[bold]{auth.username}[/bold]'. "
+                f"  [yellow]Note:[/yellow] package owner '[bold]{escape(name_owner)}[/bold]' "
+                f"does not match your username '[bold]{escape(auth.username)}[/bold]'. "
                 "The hub publishes under your username and will reject a mismatched "
                 "owner segment (HTTP 403)."
             )
@@ -116,15 +138,40 @@ def push(path: str, message: str | None, public: bool, force: bool) -> None:
 
     # Read archive for upload
     archive_bytes = archive_path.read_bytes()
+    file_named = file_named_documents(pkg)
+    # An older package's entities carry file names nobody asked to share: they go, whatever
+    # the option says. A signed package is sent as it is or not at all.
+    on_entities = names_on_entities(pkg)
+    kept_on_entities = on_entities if file_names and is_signed(pkg) else []
+    if (on_entities and not kept_on_entities) or (file_named and not file_names):
+        try:
+            archive_bytes = without_file_names(pkg, keep_titles=file_names)
+        except ValidationError as e:
+            print_error(e.message)
+            sys.exit(1)
     archive_size = len(archive_bytes)
 
-    console.print(f"\n[cyan]Pushing package:[/cyan] {package_name}")
-    console.print(f"  [dim]Version:[/dim] {package_version}")
-    console.print(f"  [dim]File:[/dim] {archive_path.name}")
+    console.print(f"\n[cyan]Pushing package:[/cyan] {escape(package_name)}")
+    console.print(f"  [dim]Version:[/dim] {escape(package_version)}")
+    console.print(f"  [dim]File:[/dim] {escape(archive_path.name)}")
     console.print(f"  [dim]Size:[/dim] {format_size(archive_size)}")
     console.print(f"  [dim]Visibility:[/dim] {'Public' if public else 'Private'}")
     if message:
-        console.print(f"  [dim]Message:[/dim] {message}")
+        console.print(f"  [dim]Message:[/dim] {escape(message)}")
+
+    if on_entities and not kept_on_entities:
+        console.print(f"  [dim]File names removed from its entities:[/dim] {len(on_entities)}")
+    if file_named and not file_names:
+        console.print(f"  [dim]File names left out:[/dim] {len(file_named)}")
+    elif file_named and not kept_on_entities:
+        print_file_named(file_named, console)
+    if kept_on_entities:
+        print_names(
+            "This package is from an earlier version and names these files on its entities",
+            "It is signed, so they cannot be removed. Export it again to leave them out",
+            kept_on_entities,
+            console,
+        )
 
     # Confirm upload unless --force
     if not force:
@@ -149,7 +196,7 @@ def push(path: str, message: str | None, public: bool, force: bool) -> None:
             TransferSpeedColumn(),
             transient=True,
         ) as progress:
-            task = progress.add_task(f"Uploading {package_name}...", total=archive_size)
+            task = progress.add_task(f"Uploading {escape(package_name)}...", total=archive_size)
 
             result = asyncio.run(do_upload())
 
@@ -163,11 +210,11 @@ def push(path: str, message: str | None, public: bool, force: bool) -> None:
         if result.job_id:
             console.print(f"  [dim]Job ID:[/dim] {result.job_id}")
         if result.message:
-            console.print(f"  [dim]{result.message}[/dim]")
+            console.print(f"  [dim]{escape(str(result.message))}[/dim]")
 
         # Show next steps
         console.print("\n[dim]Once processing completes, share with:[/dim]")
-        console.print(f"  chaoscypher pull {package_name}")
+        console.print(f"  chaoscypher pull {escape(package_name)}")
 
     except LexiconClientError as e:
         print_error(f"Upload failed: {e}")

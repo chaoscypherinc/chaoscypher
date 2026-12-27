@@ -19,12 +19,15 @@ Targets the large untested blocks in ``service.py``:
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
+from chaoscypher_core.app_config import Settings, set_settings
+from chaoscypher_core.app_config.manager import ConfigManager
 from chaoscypher_cortex.features.settings.service import SettingsService
 
 
@@ -81,6 +84,19 @@ def _resp(text: str = "", status_code: int = 200, json_data: dict | None = None)
 
 class TestVerifyOllamaUrl:
     """Exercise every error_type branch of verify_ollama_url."""
+
+    @pytest.mark.asyncio
+    async def test_a_saved_key_is_not_sent_unencrypted_over_the_internet(self) -> None:
+        """Refused before a connection is made, and the answer says what to do."""
+        url = "http://8.8.8.8:11434"
+        manager = MagicMock()
+        manager.get_settings.return_value = Settings.model_validate(
+            {"llm": {"ollama_api_keys": {url: "made-up"}}}
+        )
+        result = await _make_service(settings_manager=manager).verify_ollama_url(url, 5)
+        assert result["error_type"] == "plain_http"
+        assert "https://" in result["message"]
+        assert "made-up" not in result["message"]
 
     @pytest.mark.asyncio
     async def test_success_with_models_and_version(self) -> None:
@@ -215,17 +231,12 @@ class TestVerifyOllamaUrl:
 
         factory, _client = _make_async_client()
 
-        with (
-            patch(
-                "chaoscypher_cortex.features.settings.service.validate_url_safety",
-                return_value=False,
-            ),
-            patch("httpx.AsyncClient", factory) as patched_client,
-        ):
+        with patch("httpx.AsyncClient", factory) as patched_client:
             result = await service.verify_ollama_url("http://169.254.169.254", 5)
 
         assert result["success"] is False
         assert result["error_type"] == "blocked_url"
+        assert "set the Ollama URL" in result["message"]
         # No HTTP client should have been constructed.
         patched_client.assert_not_called()
 
@@ -235,13 +246,11 @@ class TestVerifyOllamaUrl:
 # ===========================================================================
 
 
-def _settings_with(auto_embedding: bool, *, chat_provider: str = "openai") -> MagicMock:
-    """Build a fake Settings object with the nested fields update_settings reads."""
-    s = MagicMock()
-    s.search.enable_auto_embedding = auto_embedding
-    s.llm.chat_provider = chat_provider
-    s.llm.ollama_instances = []
-    return s
+def _settings_with(auto_embedding: bool, *, chat_provider: str = "ollama") -> Settings:
+    settings = Settings()
+    settings.search.enable_auto_embedding = auto_embedding
+    settings.llm.chat_provider = chat_provider
+    return settings
 
 
 class TestUpdateSettings:
@@ -313,17 +322,47 @@ class TestUpdateSettings:
         reload_lb.assert_awaited_once_with(new)
         reload_llm.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_an_llm_change_from_elsewhere_reloads_services_too(self) -> None:
+        """The save loaded the file again, and the command line had changed it."""
+        manager = MagicMock()
+        manager.get_settings.return_value = _settings_with(True, chat_provider="ollama")
+        manager.update_settings.return_value = _settings_with(True, chat_provider="openai")
+        service = _make_service(settings_manager=manager)
+
+        with (
+            patch.object(service, "_maybe_reload_load_balancer", new=AsyncMock()),
+            patch.object(service, "_reload_llm_services") as reload_llm,
+        ):
+            await service.update_settings({"dark_mode": True})
+
+        reload_llm.assert_called_once()
+
 
 # ===========================================================================
 # get_update_warnings
 # ===========================================================================
 
 
-def _dim_settings(dim: int) -> SimpleNamespace:
-    return SimpleNamespace(search=SimpleNamespace(vector_dimensions=dim))
+def _dim_settings(dim: int, *, vectors: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(
+        search=SimpleNamespace(vector_dimensions=dim, enable_vector_search=vectors)
+    )
 
 
 class TestGetUpdateWarnings:
+    def test_vector_search_turned_on_names_what_is_missing_and_the_repair(self) -> None:
+        service = _make_service()
+        off, on = _dim_settings(768, vectors=False), _dim_settings(768)
+
+        [warning] = service.get_update_warnings(off, on)
+
+        assert (warning.field, warning.severity) == ("search.enable_vector_search", "warning")
+        assert "added while it was off have no embeddings" in warning.message
+        assert "chaoscypher source rebuild-search --embed-missing" in warning.message
+        assert service.get_update_warnings(on, off) == []
+        assert service.get_update_warnings(off, off) == []
+
     def test_no_warning_when_dimensions_unchanged(self) -> None:
         service = _make_service()
         warnings = service.get_update_warnings(_dim_settings(768), _dim_settings(768))
@@ -495,3 +534,18 @@ def test_set_logging_level_delegates() -> None:
     service = _make_service(logging_service=logging_service)
     assert service.set_logging_level("DEBUG") is sentinel
     logging_service.set_logging_level.assert_called_once_with("DEBUG")
+
+
+def test_a_saved_value_the_environment_overrides_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QUEUE_HOST", "env-queue")
+    try:
+        saved = ConfigManager(settings_path=str(tmp_path / "settings.yaml")).update_settings(
+            {"queue": {"queue_host": "chosen"}, "lexicon": {"timeout": 61}}
+        )
+        (warning,) = SettingsService.get_environment_warnings(saved)
+    finally:
+        set_settings(Settings())
+    assert warning.field == "queue.queue_host"
+    assert "was saved, but the environment's value is used" in warning.message

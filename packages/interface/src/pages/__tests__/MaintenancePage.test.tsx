@@ -72,6 +72,18 @@ describe('MaintenancePage', () => {
     expect(screen.getByRole('button', { name: /roll back/i })).toBeTruthy();
   });
 
+  it('says a rolled-back database waits for a choice, and offers no second rollback', async () => {
+    mockedApiClient.get.mockResolvedValue({
+      data: { ...PENDING, put_back: true, last_backup: null, message: 'Install the older version.' },
+    });
+    renderPage();
+
+    expect(await screen.findByText('Database put back to before the upgrade')).toBeTruthy();
+    expect(screen.getByText('Install the older version.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Upgrade again' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /roll back/i })).toBeNull();
+  });
+
   it('renders each hold line', async () => {
     const hold = ['"Work Docs" → "work-docs"', '"Q3" → "q3"'];
     mockedApiClient.get.mockResolvedValue({

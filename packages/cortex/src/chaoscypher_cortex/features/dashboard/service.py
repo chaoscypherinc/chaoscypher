@@ -13,11 +13,17 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from valkey.exceptions import ConnectionError as ValkeyConnectionError
+from valkey.exceptions import TimeoutError as ValkeyTimeoutError
+
 from chaoscypher_core.constants import SYSTEM_TEMPLATE_IDS
+from chaoscypher_core.exceptions import ExternalServiceError
 from chaoscypher_cortex.features.dashboard.models import DashboardResponse
 from chaoscypher_cortex.shared.models.summaries import (
     CountsResponse,
     GlobalWorkflowStatsResponse,
+    LLMStatsResponse,
+    QueueStatsResponse,
     SystemPauseStatusResponse,
 )
 
@@ -31,6 +37,10 @@ if TYPE_CHECKING:
     from chaoscypher_cortex.features.llm.service import LLMService
     from chaoscypher_cortex.features.pause.service import PauseService
     from chaoscypher_cortex.features.queue.service import QueueService
+
+
+# Valkey was never there, or went away.
+_NO_QUEUE = (ExternalServiceError, ValkeyConnectionError, ValkeyTimeoutError)
 
 
 class DashboardService:
@@ -73,6 +83,20 @@ class DashboardService:
         self._source_recovery = source_recovery
         self._database_name = database_name
 
+    async def _queue_stats(self) -> QueueStatsResponse:
+        """The queue's stats, or none: without a queue the rest is still worth showing."""
+        try:
+            return await self._queue.get_all_stats()
+        except _NO_QUEUE:
+            return QueueStatsResponse(queues=[], note="Queue service unavailable")
+
+    async def _llm_stats(self) -> LLMStatsResponse:
+        """The LLM numbers, which Valkey keeps, or nothing: zeros would be a false cost."""
+        try:
+            return await self._llm.get_stats()
+        except _NO_QUEUE:
+            return LLMStatsResponse(data={})
+
     async def get_dashboard(self) -> DashboardResponse:
         """Fetch and aggregate the six sibling summaries in parallel.
 
@@ -95,8 +119,8 @@ class DashboardService:
             awaiting_count,
         ) = await asyncio.gather(
             asyncio.to_thread(self._counts.get_counts, system_template_ids=SYSTEM_TEMPLATE_IDS),
-            self._llm.get_stats(),
-            self._queue.get_all_stats(),
+            self._llm_stats(),
+            self._queue_stats(),
             asyncio.to_thread(self._workflow.get_global_stats),
             self._pause.get_system_status(),
             asyncio.to_thread(

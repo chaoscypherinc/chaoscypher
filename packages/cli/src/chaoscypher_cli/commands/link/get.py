@@ -7,15 +7,15 @@ import json
 import sys
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()
@@ -41,36 +41,21 @@ def get(link_id: str, output_format: str, database: str) -> None:
     try:
         ctx = get_context(database_name=database)
 
+        # Raises NotFoundError if missing
         link = ctx.edge_service.get_edge(link_id)
 
-        if not link:
-            console.print(f"[red]Link not found:[/red] {link_id}")
-            sys.exit(1)
-
-        # Convert to dict if needed
-        if hasattr(link, "model_dump"):
-            link_dict = link.model_dump()
-        else:
-            link_dict = dict(link) if not isinstance(link, dict) else link
-
         if output_format == "json":
-            print_json(json.dumps(link_dict, indent=2, default=str))
+            print_json(json.dumps(link, indent=2, default=str))
 
         elif output_format == "yaml":
-            try:
-                import yaml
-
-                console.print(yaml.dump(link_dict, default_flow_style=False))
-            except ImportError:
-                console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
-                print_json(json.dumps(link_dict, indent=2, default=str))
+            print_yaml(link)
 
         else:  # table format
             # Display link details
-            label = link_dict.get("label", link_dict.get("relationship_type", "Unknown"))
+            label = escape(link["label"])
             console.print(
                 Panel(
-                    f"[bold]{label}[/bold]\n[dim]ID: {link_id}[/dim]",
+                    f"[bold]{label}[/bold]\n[dim]ID: {escape(str(link_id))}[/dim]",
                     title="Link",
                     border_style="cyan",
                 )
@@ -80,38 +65,26 @@ def get(link_id: str, output_format: str, database: str) -> None:
             table.add_column("Field", style="dim", width=20)
             table.add_column("Value", style="white")
 
-            table.add_row("Source Node", link_dict.get("source_node_id", ""))
-            table.add_row("Target Node", link_dict.get("target_node_id", ""))
-            table.add_row(
-                "Relationship Type", link_dict.get("relationship_type", link_dict.get("label", ""))
-            )
+            table.add_row("Source Node", link.get("source_node_id", ""))
+            table.add_row("Target Node", link.get("target_node_id", ""))
+            table.add_row("Relationship Type", label)
 
-            if link_dict.get("template_id"):
-                table.add_row("Template", link_dict.get("template_id"))
+            if link.get("template_id"):
+                table.add_row("Template", escape(link["template_id"]))
 
-            if link_dict.get("weight"):
-                table.add_row("Weight", str(link_dict.get("weight")))
+            table.add_row("Created", str(link.get("created_at", "")))
 
-            table.add_row("Created", str(link_dict.get("created_at", "")))
-
-            if link_dict.get("updated_at"):
-                table.add_row("Updated", str(link_dict.get("updated_at")))
+            if link.get("updated_at"):
+                table.add_row("Updated", str(link.get("updated_at")))
 
             console.print(table)
 
             # Show properties if present
-            properties = link_dict.get("properties", {})
+            properties = link.get("properties", {})
             if properties:
                 console.print("\n[cyan]Properties:[/cyan]")
                 for key, value in properties.items():
-                    console.print(f"  [dim]{key}:[/dim] {value}")
-
-            # Show metadata if present
-            metadata = link_dict.get("metadata", {})
-            if metadata:
-                console.print("\n[cyan]Metadata:[/cyan]")
-                for key, value in metadata.items():
-                    console.print(f"  [dim]{key}:[/dim] {value}")
+                    console.print(f"  [dim]{escape(str(key))}:[/dim] {escape(str(value))}")
 
     except Exception as e:
         print_caught_error(e, console=console)

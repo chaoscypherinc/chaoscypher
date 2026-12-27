@@ -210,7 +210,7 @@ async def test_invalid_template_names_are_skipped(
             {"name": "Untitled", "description": "Also skipped", "properties": []},
             {"name": "n/a", "description": "Skipped too", "properties": []},
             {"name": "none", "description": "Skipped", "properties": []},
-            {"name": "ValidType", "description": "Should be created", "properties": []},
+            {"name": "Person", "description": "Should be created", "properties": []},
         ],
     }
 
@@ -223,8 +223,8 @@ async def test_invalid_template_names_are_skipped(
             GraphTemplate.template_type == "node",
         )
     ).all()
-    assert len(rows) == 1, f"expected only ValidType, got {[r.name for r in rows]}"
-    assert rows[0].name == "ValidType"
+    assert len(rows) == 1, f"expected only Person, got {[r.name for r in rows]}"
+    assert rows[0].name == "Person"
     assert inserted == 1
 
 

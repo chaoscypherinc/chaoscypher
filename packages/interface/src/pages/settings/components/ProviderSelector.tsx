@@ -44,24 +44,36 @@ const isMaskedSecret = (value: string | null | undefined): boolean =>
  * "configured" placeholder — only fresh-typed keys can be probed since
  * the verify endpoint needs the raw value.
  */
-function CloudKeyTester({ provider, apiKey }: { provider: LLMProvider; apiKey: string }) {
-  // A verdict is stored with the key it describes, so typing a new key shows
-  // no verdict and a late result for an earlier key is never shown for it.
-  type Verdict = { key: string; result: LLMVerifyResponse };
+function CloudKeyTester({
+  provider,
+  apiKey,
+  baseUrl,
+}: {
+  provider: LLMProvider;
+  apiKey: string;
+  /** The server an OpenAI key is for, as the form has it. */
+  baseUrl?: string;
+}) {
+  // A verdict is stored with the key and server it describes, so typing a new
+  // one shows no verdict and a late result for an earlier one is never shown for it.
+  type Verdict = { key: string; baseUrl?: string; result: LLMVerifyResponse };
   const [state, setState] = useState<'idle' | 'testing' | Verdict>('idle');
   const canTest = apiKey.length > 0 && !isMaskedSecret(apiKey);
   const testing = state === 'testing';
-  const verdict = typeof state === 'object' && state.key === apiKey ? state.result : null;
+  const verdict =
+    typeof state === 'object' && state.key === apiKey && state.baseUrl === baseUrl
+      ? state.result
+      : null;
 
   const handleTest = async () => {
-    const askedFor = apiKey;
+    const askedFor = { key: apiKey, baseUrl };
     setState('testing');
     try {
-      const result = await settingsApi.verifyLLM(provider, askedFor);
-      setState({ key: askedFor, result });
+      const result = await settingsApi.verifyLLM(provider, apiKey, baseUrl);
+      setState({ ...askedFor, result });
     } catch {
       setState({
-        key: askedFor,
+        ...askedFor,
         result: { success: false, message: 'Test request failed', provider },
       });
     }
@@ -259,7 +271,11 @@ export default function ProviderSelector({
               fullWidth
               helperText="Your OpenAI API key (starts with sk-)"
             />
-            <CloudKeyTester provider="openai" apiKey={settings.llm.openai_api_key || ''} />
+            <CloudKeyTester
+              provider="openai"
+              apiKey={settings.llm.openai_api_key || ''}
+              baseUrl={settings.llm.openai_base_url}
+            />
             <TextField
               label="Base URL (Optional)"
               variant="outlined"

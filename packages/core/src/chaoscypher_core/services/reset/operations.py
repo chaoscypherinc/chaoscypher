@@ -9,6 +9,7 @@ types are plain ``dict[str, Any]`` so Core stays HTTP-agnostic;
 Cortex wraps them in ``ResetResponse`` at the API boundary.
 """
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -19,121 +20,111 @@ from chaoscypher_core.services.reset.graph_cleanup import GraphCleanupService
 from chaoscypher_core.services.reset.workflow_system_reset import (
     WorkflowSystemResetService,
 )
+from chaoscypher_core.services.sources.source_folders import delete_folders_of_sources
 
 
 if TYPE_CHECKING:
+    from chaoscypher_core.adapters.sqlite import SqliteAdapter
     from chaoscypher_core.app_config import ConfigManager, Settings
 
 logger = structlog.get_logger(__name__)
 
 
-def _delete_source_data(database_name: str, stats: dict[str, object]) -> None:
-    """Delete all source-related data in correct FK order.
+def _reset_knowledge_data(database_name: str, stats: dict[str, object]) -> set[str]:
+    """Empty the database of its knowledge and seed the default templates, in one transaction.
 
-    Removes source tags, citations, chunks, extraction artifacts,
-    source rows and imported docs-site rows within a single session
-    transaction.
+    Sources, graph and search index go together or not at all: a failure partway
+    leaves the knowledge base as it was, instead of an index pointing at deleted
+    sources or a graph with no templates.
 
     Args:
+        database_name: Target database name.
+        stats: Mutable stats dict, updated with the counts once they are committed.
+
+    Returns:
+        The ids of the deleted sources, whose files can go now.
+
+    """
+    from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
+    from chaoscypher_core.repo_factories import get_search_repository
+    from chaoscypher_core.repo_factories.search_factory import invalidate_search_repository
+
+    # Opened first: a new one creates its tables, which waits for our own transaction.
+    search_repo = get_search_repository(database_name=database_name)
+    counts: dict[str, object] = {}
+    adapter = get_sqlite_adapter(database_name=database_name)
+    try:
+        with adapter.transaction():
+            source_ids = adapter.list_source_ids(database_name)
+            _delete_source_data(adapter, database_name, counts)
+            _reset_knowledge_graph(adapter, database_name, counts)
+            search_repo.clear_all_indices(session=adapter.session)
+            counts["search_indices_cleared"] = True
+    except Exception:
+        logger.exception("knowledge_data_reset_failed", database_name=database_name)
+        raise
+    finally:
+        adapter.disconnect()
+    stats.update(counts)
+    invalidate_search_repository()
+    return source_ids
+
+
+def _delete_source_data(
+    adapter: SqliteAdapter, database_name: str, stats: dict[str, object]
+) -> None:
+    """Delete all source-related data in correct FK order, in the caller's transaction.
+
+    Removes source tags, citations, chunks, extraction artifacts,
+    source rows and imported docs-site rows.
+
+    Args:
+        adapter: Connected adapter whose transaction this joins.
         database_name: Target database name.
         stats: Mutable stats dict updated with ``sources_deleted``
             and ``chunks_deleted`` counts.
 
     """
-    from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
+    stats["sources_deleted"] = adapter.count_sources(database_name=database_name)
+    stats["chunks_deleted"] = adapter.count_chunks()
 
-    adapter = get_sqlite_adapter(database_name=database_name)
-    try:
-        with adapter.transaction():
-            try:
-                sources_count = adapter.count_sources(database_name=database_name)
-                chunks_count = adapter.count_chunks()
-                logger.info(
-                    "counts_before_delete",
-                    sources=sources_count,
-                    chunks=chunks_count,
-                )
-
-                # Wholesale deletes in FK order (children first). These are
-                # cross-database resets — callers expect everything under the
-                # source umbrella to be gone.
-                adapter.clear_all_tag_assignments()
-                adapter.clear_all_citations()
-                adapter.delete_all_relationship_citations()
-                adapter.clear_all_chunks()
-                adapter.clear_all_tags()
-                adapter.clear_all_embeddings()
-                adapter.clear_all_extraction_tasks()
-                adapter.clear_all_extraction_jobs()
-                delete_every_source(adapter, database_name)
-
-                stats["sources_deleted"] = sources_count
-                stats["chunks_deleted"] = chunks_count
-                logger.info("all_knowledge_data_deleted", stats=stats)
-
-            except Exception:
-                logger.exception("knowledge_data_delete_failed")
-                raise
-
-        logger.info("database_changes_committed")
-    finally:
-        adapter.disconnect()
+    # Wholesale deletes in FK order (children first). These are
+    # cross-database resets — callers expect everything under the
+    # source umbrella to be gone.
+    adapter.clear_all_tag_assignments()
+    adapter.clear_all_citations()
+    adapter.delete_all_relationship_citations()
+    adapter.clear_all_chunks()
+    adapter.clear_all_tags()
+    adapter.clear_all_embeddings()
+    adapter.clear_all_extraction_tasks()
+    adapter.clear_all_extraction_jobs()
+    delete_every_source(adapter, database_name)
 
 
-def _reset_knowledge_graph(database_name: str, stats: dict[str, object]) -> None:
-    """Clear the knowledge graph and re-seed default templates.
+def _reset_knowledge_graph(
+    adapter: SqliteAdapter, database_name: str, stats: dict[str, object]
+) -> None:
+    """Clear the graph and seed the default templates, in the caller's transaction.
 
     Args:
+        adapter: Connected adapter whose transaction this joins.
         database_name: Target database name.
         stats: Mutable stats dict updated with ``nodes_deleted``,
             ``edges_deleted``, and ``templates_deleted`` counts.
 
     """
-    try:
-        from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
-        from chaoscypher_core.database.seed import seed_default_templates
-        from chaoscypher_core.repo_factories import get_transaction_graph_repository
+    from chaoscypher_core.repo_factories import get_transaction_graph_repository
+    from chaoscypher_core.templates import default_templates
 
-        adapter = get_sqlite_adapter(database_name=database_name)
-        try:
-            with adapter.transaction():
-                graph_repo = get_transaction_graph_repository(adapter, database_name)
-                graph_result = graph_repo.clear_all()
-                stats["nodes_deleted"] = graph_result.get("nodes_removed", 0)
-                stats["edges_deleted"] = graph_result.get("edges_removed", 0)
-                stats["templates_deleted"] = graph_result.get("templates_removed", 0)
-        finally:
-            adapter.disconnect()
-
-        # The clear_all above committed inside its own transaction, so the
-        # template delete is already durable when this line runs: a seed
-        # failure here would leave the database with ZERO node templates —
-        # every node type gone — with the queue reporting "failed" and no
-        # repairer. seed_default_templates is documented idempotent, so
-        # retry once before giving up, and raise a typed error that names
-        # the recovery action instead of a bare traceback.
-        logger.info("reseeding_default_templates")
-        try:
-            seed_default_templates(database_name)
-        except Exception:
-            logger.warning("default_template_seed_failed_retrying", exc_info=True)
-            try:
-                seed_default_templates(database_name)
-            except Exception as retry_exc:
-                from chaoscypher_core.exceptions import OperationError
-
-                msg = (
-                    f"knowledge-graph reset cleared database "
-                    f"{database_name!r} but reseeding the default templates "
-                    f"failed twice — the database currently has no node "
-                    f"templates. Re-run the reset (safe: reseeding is "
-                    f"idempotent) once the underlying error is resolved."
-                )
-                raise OperationError(msg) from retry_exc
-        logger.info("default_templates_reseeded")
-    except Exception:
-        logger.exception("knowledge_graph_reset_failed")
-        raise
+    graph_repo = get_transaction_graph_repository(adapter, database_name)
+    removed = graph_repo.clear_all()
+    stats["nodes_deleted"] = removed.get("nodes_removed", 0)
+    stats["edges_deleted"] = removed.get("edges_removed", 0)
+    stats["templates_deleted"] = removed.get("templates_removed", 0)
+    graph_repo.ensure_default_templates_exist(
+        default_templates_provider=default_templates.get_all_default_templates
+    )
 
 
 async def _delete_import_files(
@@ -141,8 +132,8 @@ async def _delete_import_files(
 ) -> None:
     """Delete the legacy ``imports/`` folder for *database_name*.
 
-    Uploads are staged under ``sources/``, not here, and are not removed by
-    the reset (the worker's orphan-file sweep reaps them).
+    Uploads are staged under ``sources/``, not here; ``delete_folders_of_sources``
+    deletes them.
 
     Derives the path from ``database_name`` — ``settings.database_dir``
     resolves to the CURRENT database, which may differ from the reset
@@ -154,7 +145,6 @@ async def _delete_import_files(
         stats: Mutable stats dict updated with ``imports_directory_deleted``.
 
     """
-    import asyncio
     import shutil
     from pathlib import Path
 
@@ -173,30 +163,6 @@ async def _delete_import_files(
             stats["imports_directory_deleted"] = False
     except Exception:
         logger.exception("imports_directory_delete_failed")
-        raise
-
-
-def _reset_search_indices(database_name: str, stats: dict[str, object]) -> None:
-    """Clear all search indices and invalidate the repository cache.
-
-    Args:
-        database_name: Target database name.
-        stats: Mutable stats dict updated with ``search_indices_cleared``.
-
-    """
-    try:
-        from chaoscypher_core.repo_factories import get_search_repository
-        from chaoscypher_core.repo_factories.search_factory import (
-            invalidate_search_repository,
-        )
-
-        search_repo = get_search_repository(database_name=database_name)
-        search_repo.clear_all_indices()
-        stats["search_indices_cleared"] = True
-
-        invalidate_search_repository()
-    except Exception:
-        logger.exception("search_indices_reset_failed")
         raise
 
 
@@ -379,7 +345,8 @@ class ResetOperations:
         - Import history (Source records)
         - Knowledge graph (nodes, edges, templates)
         - Document sources (sources, chunks, citations, tags)
-        - Uploaded files (imports directory)
+        - The sources' uploaded files (what cannot be deleted is left to the
+          worker's orphan-file sweep) and the legacy imports directory
         - Search indices
 
         Preserves:
@@ -411,10 +378,17 @@ class ResetOperations:
             settings_current_database=settings.current_database,
         )
 
-        _delete_source_data(database_name, total_stats)
-        _reset_knowledge_graph(database_name, total_stats)
+        # The database first, whole; then the files, so no row ever points at a deleted one.
+        source_ids = _reset_knowledge_data(database_name, total_stats)
+        uploads = await asyncio.to_thread(
+            delete_folders_of_sources,
+            source_ids,
+            staging_dir=db_path.parent / "sources",
+            data_dir=Path(settings.paths.data_dir),
+            database_name=database_name,
+        )
+        total_stats.update(uploads)
         await _delete_import_files(settings, database_name, total_stats)
-        _reset_search_indices(database_name, total_stats)
 
         logger.info("knowledge_base_reset_complete", stats=total_stats)
 
@@ -425,7 +399,7 @@ class ResetOperations:
         }
 
     async def reset_all(self) -> dict[str, Any]:
-        """Nuclear option - delete app.db and reinitialize.
+        """Nuclear option - empty the database and start again with the defaults.
 
         WARNING: This operation cannot be undone!
 

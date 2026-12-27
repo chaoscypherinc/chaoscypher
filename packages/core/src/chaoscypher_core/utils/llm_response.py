@@ -9,6 +9,7 @@ services can consume responses without importing LLM provider code.
 """
 
 import json
+import math
 import re
 from typing import Any
 
@@ -67,6 +68,39 @@ def extract_content_with_fallback(
     error_msg = fallback_message or "LLM response was empty (no content or thinking generated)."
     logger.error("llm_response_empty", has_fallback=fallback_message is not None)
     return error_msg
+
+
+def _finite_number(text: str) -> float:
+    """The number ``text`` writes; NaN, Infinity and one too large (``1e999``) raise."""
+    number = float(text)
+    if not math.isfinite(number):
+        msg = "not a finite number"
+        raise ValueError(msg)
+    return number
+
+
+def parse_json_object(text: Any) -> dict[str, Any] | None:
+    """Read a tool call's arguments: the object they hold, None when they hold none.
+
+    Nothing is mended or guessed. Blank text is a call without arguments (many
+    servers send that), and a raw line break inside a string is let through. NaN
+    and Infinity are not JSON: a browser could not read the call they are in.
+    """
+    if isinstance(text, dict):
+        return text
+    if text is None:
+        return {}
+    if not isinstance(text, str):
+        return None
+    if not text.strip():
+        return {}
+    try:
+        parsed = json.loads(
+            text, strict=False, parse_constant=_finite_number, parse_float=_finite_number
+        )
+    except ValueError, RecursionError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _extract_json_from_text(text: str) -> str | None:

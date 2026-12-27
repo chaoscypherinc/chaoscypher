@@ -22,6 +22,7 @@ from typing import Any, get_args
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli.sources.domains import EXTRACT_DOMAIN_CHOICES, chosen_packs, pack_option
 from chaoscypher_cli.utils.console import print_caught_error
@@ -112,7 +113,7 @@ def extract_cmd(
             # --- Lookup source ---
             source = service.get_file_status(source_id)
             if source is None:
-                console.print(f"[red]Source not found:[/red] {source_id}")
+                console.print(f"[red]Source not found:[/red] {escape(source_id)}")
                 sys.exit(1)
 
             source_status = source.get("status", "")
@@ -144,7 +145,7 @@ def extract_cmd(
 
             # --- Destructive confirmation for committed+force ---
             if source_status == SourceStatus.COMMITTED and force:
-                filename = source.get("filename", source_id)
+                filename = escape(source.get("filename") or source_id)
                 if not yes and not Confirm.ask(
                     f"[red]Re-extracting [bold]{filename}[/bold] will delete its existing "
                     "graph nodes and edges. Continue?[/red]",
@@ -175,7 +176,7 @@ def extract_cmd(
                     sys.exit(1)
 
             # --- Run extraction ---
-            filename = source.get("filename", source_id)
+            filename = escape(source.get("filename") or source_id)
             effective_depth = depth or source.get("extraction_depth") or "full"
             if not quiet:
                 console.print(
@@ -291,7 +292,7 @@ def _run_extraction(
 
     def on_domain(domain_name: str) -> None:
         detected_domain.append(domain_name)
-        console.print(f"  [dim]Domain:[/dim] [magenta]{domain_name}[/magenta]")
+        console.print(f"  [dim]Domain:[/dim] [magenta]{escape(domain_name)}[/magenta]")
 
     with progress:
         extract_result, llm_summary = service.extract_entities(

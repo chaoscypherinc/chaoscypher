@@ -26,13 +26,22 @@ interface HttpLikeError {
   name?: string;
 }
 
+/** Error types whose sentence we wrote ourselves; it already says what it is about. */
+const OWN_RULES = new Set(['tag_rule', 'value_error', 'assertion_error']);
+
+/** The field a validation error is about ("limits.0.name"), without where it was sent ("body"). */
+function fieldOf(loc: unknown): string {
+  return Array.isArray(loc) ? loc.slice(1).join('.') : '';
+}
+
 /**
  * The first field message of a 422 validation envelope, when there is one.
  *
  * The API's validation handler answers `{error: "VALIDATION_FAILED", message:
  * "Request body failed validation", details: {errors: [{msg, loc, ...}]}}`:
  * the top message is generic and the words the user needs (a tag rule's
- * refusal, say) are in the first error's `msg`. Shared by the API client's
+ * refusal, say) are in the first error's `msg`. Pydantic's own sentences
+ * ("Field required") do not name the field, so it is put in front of them. Shared by the API client's
  * error normaliser and {@link getApiErrorMessage} so both show the same text.
  */
 export function firstValidationMessage(data: unknown): string | undefined {
@@ -44,7 +53,10 @@ export function firstValidationMessage(data: unknown): string | undefined {
   const first: unknown = errors[0];
   if (!first || typeof first !== 'object') return undefined;
   const msg = (first as { msg?: unknown }).msg;
-  return typeof msg === 'string' && msg.trim() ? msg : undefined;
+  if (typeof msg !== 'string' || !msg.trim()) return undefined;
+  const { type, loc } = first as { type?: unknown; loc?: unknown };
+  const field = typeof type === 'string' && !OWN_RULES.has(type) ? fieldOf(loc) : '';
+  return field ? `${field}: ${msg}` : msg;
 }
 
 /**
@@ -96,6 +108,16 @@ export function getApiErrorMessage(err: unknown): string {
   }
 }
 
+/** The stable machine code of a caught API error, or undefined. */
+export function getApiErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const data = (err as HttpLikeError).response?.data;
+  return (
+    data?.error ??
+    (data?.detail && typeof data.detail === 'object' ? data.detail.code : undefined)
+  );
+}
+
 /**
  * True when a caught error is the templates API's 409 "template in use"
  * conflict (machine code `TEMPLATE_IN_USE` in the unified envelope).
@@ -109,10 +131,7 @@ export function isTemplateInUseError(err: unknown): boolean {
   const e = err as HttpLikeError & { status?: number | null };
   const status = e.status ?? e.response?.status ?? null;
   if (status !== 409) return false;
-  const data = e.response?.data;
-  const code =
-    data?.error ??
-    (data?.detail && typeof data.detail === 'object' ? data.detail.code : undefined);
+  const code = getApiErrorCode(err);
   // A 409 from a template delete without a readable code still means "in
   // use" — the endpoint has no other conflict cause.
   return code === undefined || code === 'TEMPLATE_IN_USE';

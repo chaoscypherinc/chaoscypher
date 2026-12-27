@@ -17,6 +17,7 @@ the callee an argument it no longer accepts fails the test instead of
 being swallowed.
 """
 
+import asyncio
 import inspect
 from unittest.mock import MagicMock
 
@@ -81,13 +82,14 @@ async def test_sync_dispatch_kwargs_bind_against_real_execute_workflow_task_sign
     )
 
     assert len(calls) == 1, "execute_workflow_fn should have bound and been called once"
-    assert executor.stats_tracker.trigger_stats["t-1"].successful == 1
-    assert executor.stats_tracker.trigger_stats["t-1"].failed == 0
+    [recorded] = executor.trigger_service.record_execution.call_args_list
+    assert recorded.kwargs["error"] is None
+    assert recorded.kwargs["workflow_execution_id"] == calls[0]["execution_id"]
 
 
 @pytest.mark.asyncio
 async def test_async_dispatch_kwargs_bind_against_real_execute_workflow_task_signature() -> None:
-    """_execute_workflow_async's fire-and-forget (auto-embed) call site must
+    """The fire-and-forget (auto-embed) call site must
     invoke execute_workflow_fn with kwargs the real execute_workflow_task accepts.
     """
     workflow_service = MagicMock()
@@ -104,13 +106,15 @@ async def test_async_dispatch_kwargs_bind_against_real_execute_workflow_task_sig
         "workflow_id": "system_workflow_generate_embeddings_v1",
     }
 
-    await executor._execute_workflow_async(
+    await executor._dispatch_trigger_workflow(
         trigger=trigger,
-        merged_inputs={"entity_id": "n2"},
-        event_source="node.created",
-        start_time=0.0,
+        event_data={"entity_id": "n2"},
+        event_source="node.create",
+        is_auto_embed=True,
     )
+    await asyncio.gather(*executor._background_tasks)
 
     assert len(calls) == 1, "execute_workflow_fn should have bound and been called once"
-    assert executor.stats_tracker.trigger_stats["t-2"].successful == 1
-    assert executor.stats_tracker.trigger_stats["t-2"].failed == 0
+    [recorded] = executor.trigger_service.record_execution.call_args_list
+    assert recorded.kwargs["error"] is None
+    assert recorded.kwargs["workflow_execution_id"] == calls[0]["execution_id"]

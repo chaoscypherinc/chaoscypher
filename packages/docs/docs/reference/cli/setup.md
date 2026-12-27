@@ -37,9 +37,9 @@ Select provider [1]:
 
 How much GPU VRAM do you have?
 
-  [1]  16GB  (RTX 4080, 5080)        → qwen3.5:9b     → qwen2.5:14b-instruct
-  [2]  20GB  (RTX A4000, A4500)      → qwen3.5:9b     → qwen2.5:14b-instruct
-  [3]  24GB  (RTX 4090, 3090)        → qwen3.8:27b    → gemma4:26b
+  [1]  16GB  (RTX 4080, 5080)        → qwen3.5:9b     → gemma4:12b
+  [2]  20GB  (RTX A4000, A4500)      → qwen3.5:9b     → gemma4:12b
+  [3]  24GB  (RTX 4090, 3090)        → qwen3.8:27b    → muse-glimmer-1.5:30b
   [4]  32GB  (RTX 5090)              → qwen3.6:35b-a3b → gemma4:31b
   [5]  48GB  (A6000, 2x 4090)        → qwen3.6:35b-a3b → gemma4:31b
   [6]  96GB  (RTX 6000 Pro)          → gpt-oss:120b   → gemma4:31b
@@ -51,7 +51,7 @@ Select VRAM tier [3]:
 
 Applying 24GB VRAM preset...
   Chat model: qwen3.8:27b
-  Extraction model: gemma4:26b
+  Extraction model: muse-glimmer-1.5:30b
   Vision model: qwen3-vl:30b
   Context window: 16384
 
@@ -63,7 +63,7 @@ Configure embedding provider? [y/N]:
 │  Provider          ollama                               │
 │  URL               http://localhost:11434               │
 │  Chat Model        qwen3.8:27b                          │
-│  Extraction Model  gemma4:26b                           │
+│  Extraction Model  muse-glimmer-1.5:30b                 │
 │  Context Window    16384                                │
 │                                                         │
 │  Embedding Provider  ollama                             │
@@ -99,13 +99,13 @@ The wizard configures separate models for chat (interactive conversation) and ex
 
 ## VRAM Presets (Ollama)
 
-When using Ollama, select a VRAM tier to automatically apply the optimal model configuration for your hardware. Each preset configures the chat, extraction, and vision models plus the context window (`llm.ollama_num_ctx`):
+When using Ollama, select a VRAM tier to automatically apply a suggested model configuration for your hardware. Each preset configures the chat, extraction, and vision models plus the context window (`llm.ollama_num_ctx`):
 
 | VRAM | Example GPUs | Chat Model | Extraction Model | Vision Model | Context Window |
 |------|-------------|------------|------------------|--------------|----------------|
-| 16 GB | RTX 4080, 5080 | qwen3.5:9b | qwen2.5:14b-instruct | qwen3-vl:8b | 16384 |
-| 20 GB | RTX A4000, A4500 | qwen3.5:9b | qwen2.5:14b-instruct | qwen3-vl:8b | 24576 |
-| 24 GB | RTX 4090, 3090 | qwen3.8:27b | gemma4:26b | qwen3-vl:30b | 16384 |
+| 16 GB | RTX 4080, 5080 | qwen3.5:9b | gemma4:12b | qwen3-vl:8b | 16384 |
+| 20 GB | RTX A4000, A4500 | qwen3.5:9b | gemma4:12b | qwen3-vl:8b | 24576 |
+| 24 GB | RTX 4090, 3090 | qwen3.8:27b | muse-glimmer-1.5:30b | qwen3-vl:30b | 16384 |
 | 32 GB | RTX 5090 | qwen3.6:35b-a3b | gemma4:31b | qwen3-vl:30b | 32768 |
 | 48 GB | A6000, 2x 4090 | qwen3.6:35b-a3b | gemma4:31b | qwen3-vl:30b | 49152 |
 | 96 GB | RTX 6000 Pro | gpt-oss:120b | gemma4:31b | qwen3-vl:30b | 49152 |
@@ -130,6 +130,12 @@ chaoscypher setup --provider ollama --vram 24
 chaoscypher setup --provider openai
 ```
 
+## Who can reach the server
+
+At the end the wizard asks *Let other computers on your home network reach this installation?* The default is No: `chaoscypher serve` then answers only this computer. Run setup again and Enter keeps your earlier answer. On an installation from before this question it says what applies today, and Enter keeps that. Change it at any time with [`chaoscypher network-access`](index.md#network-access).
+
+A run with `--non-interactive` answers No on a new installation and prints that. An installation that is already set up keeps what it has.
+
 ## Non-Interactive CI Mode
 
 Use `--non-interactive` for scripts, Docker entrypoints, or CI pipelines. In this mode the wizard detects the provider from environment variables automatically:
@@ -147,6 +153,8 @@ chaoscypher setup --non-interactive --provider ollama
 ```
 
 **Auto-detection priority:** `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `GEMINI_API_KEY` → `ollama`
+
+A cloud provider needs its key: without the environment variable, and with no key stored from an earlier setup, the command saves nothing and exits 1.
 
 In non-interactive mode the wizard reads the API key from the provider environment variable and persists it into `settings.yaml` (same as interactive setup). Keep the env var unset at runtime only if you intend the file copy to be the source of truth, and protect the settings file accordingly. Non-interactive mode runs no connection test (`--test`/`--no-test` has no effect there) and configures no embedding provider; on an install that is already set up it prints `Use --force to reconfigure.` and exits 0 without changing anything.
 

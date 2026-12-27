@@ -4,7 +4,7 @@
 /**
  * Tests for LinkCreationModal — the edge creation dialog.
  *
- * Like ItemCreationModal it does not create the edge itself: it loads edge
+ * It does not create the edge itself: it loads edge
  * templates (via the `useTemplates` query), defaults the label to the
  * template name, and delegates creation to the parent via
  * `onCreate(sourceId, targetId, templateId, label)` (wired to the canvas's

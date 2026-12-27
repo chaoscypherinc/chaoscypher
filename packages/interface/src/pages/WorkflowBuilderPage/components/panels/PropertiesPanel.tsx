@@ -5,8 +5,8 @@
  * PropertiesPanel: Right sidebar for editing selected node/edge properties
  *
  * Orchestrates per-node-type sub-panels (StepNodePanel, TriggerNodePanel,
- * ConditionalNodePanel, EdgePanel) and manages the common header, footer
- * actions, and local state via the usePropertyPanelState hook.
+ * EdgePanel) and manages the common header and footer actions. The edits not
+ * applied yet are the builder's (usePropertyPanelState), so that Save has them.
  */
 
 import React from 'react';
@@ -18,17 +18,15 @@ import BookmarkIcon from '@mui/icons-material/Bookmark';
 import type { Node, Edge } from '@xyflow/react';
 import type {
   WorkflowStepNodeData,
-  ConditionalNodeData,
   FieldSchema,
 } from '../../types';
 import type { FieldSource } from '../../utils/fieldClassification';
 import { ghostButtonSx } from '../../../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../../../theme/palette';
-import { usePropertyPanelState } from '../../hooks/usePropertyPanelState';
+import type { PropertyPanelState } from '../../hooks/usePropertyPanelState';
 import { EdgePanel } from './EdgePanel';
 import { StepNodePanel } from './StepNodePanel';
 import { TriggerNodePanel } from './TriggerNodePanel';
-import { ConditionalNodePanel } from './ConditionalNodePanel';
 
 /**
  * Get the display label for the delete button based on node type.
@@ -38,7 +36,6 @@ function getDeleteButtonLabel(nodeType: string): string {
     case 'eventTriggerNode': return 'Trigger';
     case 'triggerNode':
     case 'unifiedEntryNode': return 'Start';
-    case 'conditionalNode': return 'Condition';
     default: return 'Step';
   }
 }
@@ -46,11 +43,11 @@ function getDeleteButtonLabel(nodeType: string): string {
 interface PropertiesPanelProps {
   selectedNode: Node | null;
   selectedEdge: Edge | null;
-  onNodeUpdate: (nodeId: string, data: Partial<WorkflowStepNodeData>) => void;
+  /** The selected node's data as edited here. */
+  state: PropertyPanelState;
   onDeleteNode: () => void;
   onDeleteEdge: () => void;
   onClose: () => void;
-  onSaveAsTemplate?: (name: string, nodeData: WorkflowStepNodeData) => void;
   /** Tool input schema for dynamic form generation */
   toolSchema?: Record<string, unknown> | null;
   /** Tool output schema for displaying outputs */
@@ -62,17 +59,14 @@ interface PropertiesPanelProps {
 export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
   selectedNode,
   selectedEdge,
-  onNodeUpdate,
+  state,
   onDeleteNode,
   onDeleteEdge,
   onClose,
-  onSaveAsTemplate,
   toolSchema,
   toolOutputSchema = [],
   upstreamFields = [],
 }) => {
-  const state = usePropertyPanelState(selectedNode, onNodeUpdate, onSaveAsTemplate);
-
   // No selection state
   if (!selectedNode && !selectedEdge) {
     return (
@@ -132,19 +126,6 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
       );
     }
 
-    if (nodeType === 'conditionalNode') {
-      return (
-        <ConditionalNodePanel
-          nodeData={state.localData as unknown as ConditionalNodeData}
-          showJsonEditor={state.showJsonEditor}
-          onToggleJsonEditor={state.toggleJsonEditor}
-          onChange={state.handleChange}
-          conditionGroup={state.conditionGroup}
-          upstreamFields={upstreamFields}
-        />
-      );
-    }
-
     return null;
   };
 
@@ -160,8 +141,6 @@ export const PropertiesPanel: React.FC<PropertiesPanelProps> = ({
               ? 'Trigger Properties'
               : nodeType === 'triggerNode' || nodeType === 'unifiedEntryNode'
               ? 'Start Properties'
-              : nodeType === 'conditionalNode'
-              ? 'Condition Properties'
               : 'Step Properties'}
           </Typography>
           <IconButton aria-label="Close" size="small" onClick={onClose}>

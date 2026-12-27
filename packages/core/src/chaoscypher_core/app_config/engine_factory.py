@@ -12,7 +12,7 @@ semantics: engine consumers can never write through to the app Settings
 singleton (which ConfigManager persists), and vice versa.
 
 Cross-group mappings exist because some engine fields were historically fed
-from timeouts/backoff/retries/batching groups before they were directly
+from timeouts/backoff groups before they were directly
 settable. Each mapping is guarded: an EXPLICIT value on the target group
 (in ``model_fields_set``) wins over the legacy source.
 """
@@ -73,14 +73,10 @@ def build_engine_settings(settings: Settings) -> EngineSettings:
     _map(e.llm, "ollama_health_check_timeout", t.ollama_health_check)
     _map(e.llm, "stream_chunk_timeout", t.llm_stream_chunk_timeout)
     _map(e.llm, "llm_request_timeout", float(t.llm_operation_max))
-    _map(e.database, "connection_timeout_secs", t.sqlite_connection)
-    _map(e.database, "busy_timeout_ms", t.sqlite_busy_timeout_ms)
-    _map(e.database, "cache_size_kb", settings.batching.sqlite_cache_size_kb)
-    _map(e.database, "commit_max_retries", settings.retries.sqlite_max_attempts)
-    _map(e.database, "commit_base_delay_secs", settings.backoff.sqlite_base_delay)
     _map(e.extraction, "llm_backoff_max_seconds", settings.backoff.max_seconds)
     _map(e.extraction, "llm_backoff_multiplier", settings.backoff.llm_backoff_multiplier)
     _map(e.extraction, "llm_healthy_pause_seconds", t.llm_health_pause)
+    _map(e.loader, "whisper_timeout_seconds", max(1, t.ffmpeg_subprocess))
 
     if "rerank_cache_dir" not in settings.search.model_fields_set:
         e.search.rerank_cache_dir = str(Path(settings.paths.data_dir) / "cache" / "rerankers")

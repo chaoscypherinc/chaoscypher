@@ -12,6 +12,7 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
+import type { JsonDraft } from '../../hooks/useJsonDraft';
 import type { Template } from '../../types';
 import PropertyEditor, { PropertyDefinition } from '../../components/PropertyEditor';
 import { TemplateIconPicker } from '../../components/TemplateIconPicker';
@@ -25,6 +26,8 @@ interface TemplateEditorPanelProps {
   activeTab: number;
   onActiveTabChange: (tab: number) => void;
   onFormDataChange: (data: Partial<Template>) => void;
+  /** The property list as text, for the Raw JSON tab. */
+  json: JsonDraft;
 }
 
 export function TemplateEditorPanel({
@@ -34,6 +37,7 @@ export function TemplateEditorPanel({
   activeTab,
   onActiveTabChange,
   onFormDataChange,
+  json,
 }: TemplateEditorPanelProps) {
   return (
     <Box sx={{ ...glassPanelSx, p: 3 }}>
@@ -117,21 +121,10 @@ export function TemplateEditorPanel({
           <TextField
             multiline
             rows={15}
-            value={
-              editing
-                ? JSON.stringify(formData.properties || [], null, 2)
-                : JSON.stringify(template.properties || [], null, 2)
-            }
-            onChange={(e) => {
-              try {
-                const properties = JSON.parse(e.target.value);
-                if (Array.isArray(properties)) {
-                  onFormDataChange({ ...formData, properties });
-                }
-              } catch (_error) {
-                // Invalid JSON, don't update
-              }
-            }}
+            value={json.text}
+            onChange={(e) => json.setText(e.target.value)}
+            error={json.error !== null}
+            helperText={json.error}
             fullWidth
             disabled={!editing}
             placeholder="[]"

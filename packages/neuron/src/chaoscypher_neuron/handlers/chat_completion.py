@@ -25,6 +25,8 @@ from chaoscypher_core.utils.logging.app_config import get_logger
 
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from chaoscypher_core.adapters.sqlite import SqliteAdapter
     from chaoscypher_core.adapters.sqlite.repos import GraphRepository, SearchRepository
     from chaoscypher_core.app_config import Settings
@@ -34,6 +36,10 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = ["register_chat_completion_handler"]
+
+#: How often a running turn writes its chat row again. Well under the
+#: stuck-chat sweep's threshold (``DEFAULT_STUCK_THRESHOLD_SECONDS``).
+CHAT_ROW_REFRESH_SECONDS = 60.0
 
 
 def register_chat_completion_handler(
@@ -117,7 +123,7 @@ def register_chat_completion_handler(
                 decoding_attempt=int(data.get("decoding_attempt") or 0),
             )
 
-        except Exception:
+        except Exception as exc:
             logger.exception("chat_completion_failed", chat_id=chat_id)
 
             # Always update chat state so the user sees the error in the UI.
@@ -130,20 +136,7 @@ def register_chat_completion_handler(
             # exception always propagates.
             try:
                 await asyncio.to_thread(chat_service.update_chat_status, chat_id, "error")
-                await publish_chat_event(
-                    chat_id,
-                    "error",
-                    {
-                        "error": "An unexpected error occurred during chat completion",
-                        "error_code": "WORKER_ERROR",
-                        # A failed run persisted nothing (buffered-flush
-                        # idempotency), so re-running the turn is always safe.
-                        "error_details": {
-                            "is_retryable": True,
-                            "suggested_action": "Click Retry to run this turn again.",
-                        },
-                    },
-                )
+                await publish_chat_event(chat_id, "error", _failure_event(exc))
             except Exception:
                 logger.exception("chat_completion_error_side_effect_failed", chat_id=chat_id)
 
@@ -180,94 +173,95 @@ def register_chat_completion_handler(
     queue_client.register_handlers(QUEUE_LLM, {OP_CHAT_BACKGROUND: chat_completion_handler})
 
 
-def _spend_check(settings: Settings) -> None:
-    """Enforce the daily LLM spend cap before a background chat turn.
+def _failure_event(error: Exception) -> dict[str, Any]:
+    """What the person sees of a failed turn: the daily limit's own words, else a general line."""
+    from chaoscypher_core.exceptions import LLMSpendCapExceededError, LLMSpendCheckError
+    from chaoscypher_core.utils.stream_errors import stream_error_event
 
-    Raises :class:`LLMSpendCapExceededError` (a permanent, non-retryable
-    ``LLMError``) when a configured per-day cap is reached, so the outer handler
-    marks the chat failed without retry. Opens and closes a short-lived adapter
-    on the active database's ``app.db`` — the same pattern the LLM-queue worker
-    uses in ``LLMQueueService._chat_handler_wrapper`` (chat runs at QUEUE_LLM
-    concurrency 1, so this is one short-lived session per call; ``disconnect``
-    closes only the session, not the shared cached engine). The per-source cap
-    is skipped (chat is interactive, not tied to one source) — only the daily
-    cap applies.
+    if isinstance(error, (LLMSpendCapExceededError, LLMSpendCheckError)):
+        return stream_error_event(error)
+    return {
+        "error": "An unexpected error occurred during chat completion",
+        "error_code": "WORKER_ERROR",
+        # A failed run persisted nothing (buffered-flush idempotency), so
+        # re-running the turn is always safe.
+        "error_details": {
+            "is_retryable": True,
+            "suggested_action": "Click Retry to run this turn again.",
+        },
+    }
+
+
+def _spend_check(settings: Settings, database_name: str) -> None:
+    """Enforce the chat's database's daily spend cap before a model call of its turn.
+
+    Raises :class:`LLMSpendCapExceededError` (permanent) when the per-day cap is
+    reached, so the outer handler marks the chat failed without retry, and
+    :class:`LLMSpendCheckError` (transient) when a cap is set but the day's total
+    cannot be read.
     """
-    from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
-    from chaoscypher_core.services.llm.spend import get_llm_spend_tracker
+    from chaoscypher_core.services.llm.spend import check_daily_spend
 
-    db_name = settings.current_database
-    adapter = get_sqlite_adapter(db_name)
-    try:
-        get_llm_spend_tracker().check_and_raise(
-            source_id=None,
-            settings=settings,
-            adapter=adapter,
-            database_name=db_name,
-        )
-    finally:
-        try:
-            adapter.disconnect()
-        except Exception:
-            # A close failure raised from a ``finally`` would REPLACE an
-            # in-flight exception — for _spend_check that means the permanent
-            # LLMSpendCapExceededError is masked by an unclassified error and
-            # the turn retries against a still-exceeded cap.
-            logger.warning("spend_adapter_disconnect_failed", exc_info=True)
+    check_daily_spend(settings, database_name)
 
 
-def _spend_record(settings: Settings, total_tokens: int) -> None:
-    """Add a completed background chat turn's tokens to the persisted daily total.
+def _spend_record(database_name: str, total_tokens: int) -> None:
+    """Add a background chat call's tokens to the database's total (storage never raises)."""
+    from chaoscypher_core.services.llm.spend import record_daily_spend
 
-    No-op for non-positive ``total_tokens``. Best-effort: a storage failure is
-    swallowed by the tracker and never breaks the just-completed chat.
+    record_daily_spend(database_name, total_tokens)
+
+
+async def _record_call_spend(database_name: str, tokens: int) -> None:
+    """Record one model call of the turn against the persisted daily spend cap.
+
+    The loop calls this as each call ends (finished, failed or stopped), so a
+    turn the queue runs again has already paid for its earlier attempts.
+    Offloaded to a thread: the record opens an adapter and runs blocking SQLite
+    that must not stall the event loop.
     """
-    if total_tokens <= 0:
-        return
-    from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
-    from chaoscypher_core.services.llm.spend import get_llm_spend_tracker
-
-    db_name = settings.current_database
-    adapter = get_sqlite_adapter(db_name)
-    try:
-        get_llm_spend_tracker().record(
-            None,
-            total_tokens,
-            adapter=adapter,
-            database_name=db_name,
-        )
-    finally:
-        try:
-            adapter.disconnect()
-        except Exception:
-            # A close failure raised from a ``finally`` would REPLACE an
-            # in-flight exception — for _spend_check that means the permanent
-            # LLMSpendCapExceededError is masked by an unclassified error and
-            # the turn retries against a still-exceeded cap.
-            logger.warning("spend_adapter_disconnect_failed", exc_info=True)
+    await asyncio.to_thread(_spend_record, database_name, tokens)
 
 
-async def _record_turn_spend(
-    settings: Settings,
-    messages_for_llm: list[dict[str, Any]],
-    content: str,
-) -> None:
-    """Record this turn's estimated tokens against the persisted daily spend cap.
+def _step_boundary_check(
+    chat_id: str,
+    chat_service: ChatService,
+    is_cancel_requested: Callable[[str], Awaitable[bool]],
+) -> Callable[[], Awaitable[bool]]:
+    """Build the check the tool loop runs between its steps.
 
-    Streaming responses carry no exact usage, so tokens are estimated (~4 chars
-    per token) exactly as the interactive ``_track_streaming_tokens`` path does.
-    Best-effort: a tracking failure is logged and never breaks the
-    just-completed chat. Offloaded to a thread — the record opens an adapter and
-    runs blocking SQLite that must not stall the event loop.
+    It answers whether the person asked to stop. On the way, at most once per
+    ``CHAT_ROW_REFRESH_SECONDS``, it writes ``processing`` again so the chat's
+    ``updated_at`` moves while the turn runs: the stuck-chat sweep
+    (``chaoscypher_core.services.chat.recovery``) reads an old ``updated_at``
+    as a sign of a dead worker.
+
+    Args:
+        chat_id: Chat whose turn is running.
+        chat_service: Service that writes the chat row.
+        is_cancel_requested: Reads the chat's stop flag.
+
+    Returns:
+        The check, for ``ChatLoopDeps.cancel_check``.
+
     """
-    try:
-        from chaoscypher_core.utils.tokens import estimate_message_tokens, estimate_tokens
+    refreshed_at = time.monotonic()  # the handler has just written the row
 
-        input_tokens = estimate_message_tokens(messages_for_llm)
-        output_tokens = estimate_tokens(content)
-        await asyncio.to_thread(_spend_record, settings, input_tokens + output_tokens)
-    except Exception:
-        logger.warning("chat_completion_spend_record_failed", exc_info=True)
+    async def check() -> bool:
+        """Refresh the chat row when it is due, then read the stop flag."""
+        nonlocal refreshed_at
+        if time.monotonic() - refreshed_at > CHAT_ROW_REFRESH_SECONDS:
+            refreshed_at = time.monotonic()
+            try:
+                await asyncio.to_thread(chat_service.update_chat_status, chat_id, "processing")
+            except Exception as exc:
+                # Best effort: a busy database must not lose the stop request.
+                logger.warning(
+                    "chat_row_refresh_failed", chat_id=chat_id, error_type=type(exc).__name__
+                )
+        return await is_cancel_requested(chat_id)
+
+    return check
 
 
 async def _run_chat_completion(
@@ -298,10 +292,8 @@ async def _run_chat_completion(
             answer); the turn asks with the resampled seed for it.
 
     Returns:
-        Result dictionary with success flag and response summary.
-
-    Raises:
-        ValueError: If the chat is not found.
+        Result dictionary with success flag and response summary. A chat that
+        no longer exists ends as ``success: False`` after its one error event.
 
     """
     from chaoscypher_core.services.workflows.tools import get_tool_discovery
@@ -313,6 +305,7 @@ async def _run_chat_completion(
     from chaoscypher_core.streaming.chat.approval_broker import ValkeyApprovalBroker
     from chaoscypher_core.streaming.chat.cancellation import is_cancel_requested
     from chaoscypher_core.streaming.chat.loop import ChatLoopDeps, run_chat_tool_loop
+    from chaoscypher_core.streaming.chat.metering import MeteredProvider
     from chaoscypher_core.streaming.chat.sinks import ValkeyPubSubSink
 
     # Offloaded per this file's convention: ``get_chat`` also selects up to
@@ -322,8 +315,10 @@ async def _run_chat_completion(
         await publish_chat_event(
             chat_id, "error", {"error": "Chat not found", "error_code": "CHAT_NOT_FOUND"}
         )
-        msg = f"Chat {chat_id} not found"
-        raise ValueError(msg)
+        # Return, not raise: the outer handler would publish a second error
+        # event telling the person to click Retry on a chat that is gone.
+        logger.warning("chat_completion_chat_not_found", chat_id=chat_id)
+        return {"success": False, "chat_id": chat_id, "error": "Chat not found"}
 
     # Resolve source scope for scoped chats
     source_ids = chat.get("source_ids")
@@ -352,8 +347,20 @@ async def _run_chat_completion(
         provider_chat_callback,
     )
 
+    async def _spend_guard() -> None:
+        """Enforce the daily spend cap before spending tokens on this turn.
+
+        LLMSpendCapExceededError is permanent, so the outer handler marks
+        the chat failed without retry. Offloaded to a thread: the check
+        opens an adapter + runs blocking SQLite that must not stall the loop.
+        """
+        await asyncio.to_thread(_spend_check, settings, chat_service.database_name)
+
+    record_spend = functools.partial(_record_call_spend, chat_service.database_name)
     _factory = get_provider_factory()
-    _direct_provider = _factory.get_chat_provider()
+    # The tools' own calls (summarize, the question router) are checked and
+    # counted like the turn's.
+    _direct_provider = MeteredProvider(_factory.get_chat_provider(), record_spend, _spend_guard)
 
     chat_provider, tool_executor, available_tools = setup_chat_providers(
         settings,
@@ -411,15 +418,6 @@ async def _run_chat_completion(
         tools=available_tools or [],
     )
 
-    async def _spend_guard() -> None:
-        """Enforce the daily spend cap before spending tokens on this turn.
-
-        LLMSpendCapExceededError is permanent, so the outer handler marks
-        the chat failed without retry. Offloaded to a thread: the check
-        opens an adapter + runs blocking SQLite that must not stall the loop.
-        """
-        await asyncio.to_thread(_spend_check, settings)
-
     deps = ChatLoopDeps(
         chat_id=chat_id,
         provider=chat_provider,
@@ -431,25 +429,18 @@ async def _run_chat_completion(
         # flips the Valkey key this broker polls.
         approval=ValkeyApprovalBroker(),
         spend_guard=_spend_guard,
+        spend_record=record_spend,
         # Cross-process stop: POST /chats/{id}/cancel (cortex) sets the
-        # Valkey flag this check polls at step boundaries.
-        cancel_check=functools.partial(is_cancel_requested, chat_id),
+        # Valkey flag this check polls at step boundaries. It also keeps the
+        # chat row fresh for the stuck-chat sweep.
+        cancel_check=_step_boundary_check(chat_id, chat_service, is_cancel_requested),
         tools=available_tools,
         decoding_attempt=decoding_attempt,
     )
 
     stream_start = time.monotonic()
+    turn_start = len(messages_for_llm)
     loop_result = await run_chat_tool_loop(messages_for_llm, deps)
-
-    # Record before the error check — the tokens were spent whether or not the
-    # turn produced an answer, and the error arm below RETURNS. Deferring the
-    # record past it left an errored turn recording zero for everything it
-    # burned, so the next turn's cap guard read a counter that had not moved.
-    # This is the CLI turn's order on the same shared loop
-    # (cli/commands/chat.py: "Record before the error check — tokens were
-    # spent even on a failed turn"), pinned there by
-    # test_run_chat_turn_raises_chat_turn_error_on_loop_error.
-    await _record_turn_spend(settings, messages_for_llm, loop_result.content)
 
     if loop_result.error_occurred:
         await asyncio.to_thread(chat_service.update_chat_status, chat_id, "error")
@@ -477,6 +468,7 @@ async def _run_chat_completion(
         settings=settings,
         done_status="cancelled" if loop_result.cancelled else "completed",
         decoding=loop_result.decoding,
+        turn_start=turn_start,
     )
 
 
@@ -494,6 +486,7 @@ async def _finalize_and_publish(
     settings: Any = None,
     done_status: str = "completed",
     decoding: dict[str, Any] | None = None,
+    turn_start: int = 0,
 ) -> dict[str, Any]:
     """Finalize the answer, persist the buffered messages, publish done.
 
@@ -528,6 +521,8 @@ async def _finalize_and_publish(
             partial answer is persisted either way).
         decoding: The seed and attempt the turn asked with, recorded on the
             answer so the next regenerate counts from it.
+        turn_start: Length of ``messages_for_llm`` before the loop ran; the
+            calls after it are the ones recorded on this answer.
 
     Returns:
         Result dictionary with success flag and response summary.
@@ -543,7 +538,9 @@ async def _finalize_and_publish(
     # rendered result (graphrag_search's context_text) as text, which the
     # citation and entity enrichers cannot read.
     tool_results = [m for m in pending_messages if m.get("role") == "tool"]
-    answer = finalize_chat_content(content, thinking, messages_for_llm, tool_results=tool_results)
+    answer = finalize_chat_content(
+        content, thinking, messages_for_llm, tool_results=tool_results, turn_start=turn_start
+    )
 
     # Post-response validation (citation verdicts) — None when disabled or
     # settings are absent. Web chat never got verdicts before the loop

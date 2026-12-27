@@ -16,6 +16,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+import structlog
+
 from chaoscypher_core.services.sources.normalizer.cleaners.ocr_cleaner import (
     OCRCleaner,
 )
@@ -149,3 +152,65 @@ def test_ocr_cleaner_applies_to_false_when_flag_disabled_missing_method() -> Non
     cleaner = OCRCleaner(NormalizerSettings(enable_ocr_cleaning=False))
     assert cleaner.applies_to({}) is False
     assert cleaner.applies_to(None) is False
+
+
+def test_a_user_cleaners_metadata_gate_is_asked_per_document(tmp_path: Path) -> None:
+    """``metadata.applies_to`` sees each document, not an empty dict once per service."""
+    plugins = tmp_path / "plugins" / "cleaners"
+    plugins.mkdir(parents=True)
+    (plugins / "shout.py").write_text(
+        "from chaoscypher_core.plugins.base import PluginMetadata\n"
+        "from chaoscypher_core.services.sources.normalizer.cleaners.base import CleanerResult\n"
+        "class Shout:\n"
+        "    metadata = PluginMetadata(\n"
+        "        name='shout', applies_to=lambda m: m.get('extraction_method') == 'loud'\n"
+        "    )\n"
+        "    def clean(self, content, metadata):\n"
+        "        return CleanerResult(content=content.upper(), ops=['shout'])\n",
+        encoding="utf-8",
+    )
+    service = ContentNormalizerService(settings=_engine_settings(tmp_path))
+
+    def _normalized(method: str) -> str:
+        return service.normalize(
+            content="plain words here", metadata={"extraction_method": method}
+        ).content
+
+    assert _normalized("read_text") == "plain words here"
+    assert _normalized("loud") == "PLAIN WORDS HERE"
+    assert _normalized("read_text") == "plain words here"
+
+
+@pytest.mark.parametrize("gate", ["metadata", "method"])
+def test_a_cleaner_whose_predicate_raises_is_skipped_for_that_document(
+    tmp_path: Path, gate: str
+) -> None:
+    """One bad predicate failed the import; the cleaner is now left out and named in the log."""
+    plugins = tmp_path / "plugins" / "cleaners"
+    plugins.mkdir(parents=True)
+    metadata_gate = "lambda m: m['mood'] == 'loud'" if gate == "metadata" else "None"
+    method = (
+        "    def applies_to(self, metadata):\n        return metadata['mood'] == 'loud'\n"
+        if gate == "method"
+        else ""
+    )
+    (plugins / "shout.py").write_text(
+        "from chaoscypher_core.plugins.base import PluginMetadata\n"
+        "from chaoscypher_core.services.sources.normalizer.cleaners.base import CleanerResult\n"
+        "class Shout:\n"
+        f"    metadata = PluginMetadata(name='shout', applies_to={metadata_gate})\n"
+        f"{method}"
+        "    def clean(self, content, metadata):\n"
+        "        return CleanerResult(content=content.upper(), ops=['shout'])\n",
+        encoding="utf-8",
+    )
+    service = ContentNormalizerService(settings=_engine_settings(tmp_path))
+    with structlog.testing.capture_logs() as logs:
+        quiet = service.normalize(content="plain words here", metadata={})
+    assert quiet.content == "plain words here"
+    raised = [e for e in logs if e["event"] == "cleaner_predicate_failed"]
+    assert [(e["cleaner"], e["log_level"]) for e in raised] == [("shout", "warning")]
+    assert (
+        service.normalize(content="plain words here", metadata={"mood": "loud"}).content
+        == "PLAIN WORDS HERE"
+    )

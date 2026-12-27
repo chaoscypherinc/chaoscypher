@@ -11,7 +11,7 @@ This page covers the smaller commands for system health, the comprehensive `doct
 
 ## health
 
-Check that all Chaos Cypher system components are reachable and configured. The health check runs in parallel and reports the status of Ollama, your configured models, embeddings, the search index, and the graph database.
+Check that all Chaos Cypher system components are reachable and configured. The health check runs in parallel and reports the status of your chat provider, its models, embeddings, the search index, and the graph database.
 
 ```bash
 chaoscypher health
@@ -25,7 +25,7 @@ chaoscypher health
   -----------------------------------
   + Ollama          Connected at http://localhost:11434
   + Chat Model      qwen3.8:27b
-  + Extraction      gemma4:26b
+  + Extraction      muse-glimmer-1.5:30b
   + Embeddings      qwen3-embedding:4b configured
   + Search Index    18,432 docs / 18,432 vectors
   + Database        247 entities / 612 relationships
@@ -46,9 +46,9 @@ chaoscypher health
 
 | Check | How |
 |-------|-----|
-| **Ollama** | `GET /api/tags` at the configured URL |
-| **Chat Model** | Presence in the installed models list from Ollama |
-| **Extraction Model** | Presence in the installed models list from Ollama |
+| **Chat provider** | Ollama: `GET /api/tags` at the configured URL. OpenAI, Anthropic or Gemini: an API key is set and looks right; it is not sent anywhere, and Ollama is not checked |
+| **Chat Model** | Ollama: presence in the installed models list. A cloud provider: the configured name |
+| **Extraction Model** | The same |
 | **Embeddings** | Reads the configured embedding model name from `settings.yaml` (`embedding.model`) |
 | **Search Index** | Full-text document count and vector count from the search repository |
 | **Database** | Entity count and relationship count from the graph repository |
@@ -67,7 +67,7 @@ chaoscypher doctor
 
 ### Additional checks (beyond `health`)
 
-Alongside the Ollama, chat/extraction model, embeddings, search index, and database checks from `health`, `doctor` also reports:
+Alongside the chat provider, chat/extraction model, embeddings, search index, and database checks from `health`, `doctor` also reports:
 
 | Check | How |
 |-------|-----|
@@ -75,6 +75,7 @@ Alongside the Ollama, chat/extraction model, embeddings, search index, and datab
 | **Cortex API** | `GET /api/v1/health` against `127.0.0.1` on the port `chaoscypher serve` binds (`cli.api_port`, default 8081) and the one `cc-cortex start` / the Docker dev stack use (`ports.web_ui_api`, default 8080); informational, since the CLI works standalone |
 | **Config File** | Presence and parse status of `settings.yaml` (a parse error is reported as a failure) |
 | **Stale Files** | Leftover, no-longer-read files in the config directory (e.g. `cli.yaml`, `credentials.json`) flagged as safe to delete |
+| **Domain Packs** | Pack files that were refused, with the reason, and settings of a loaded pack that are ignored; shown only when there are any, as warnings |
 
 The same `+` / `x` / `!` status indicators are used. `doctor` exits with status 0 if all checks pass, or non-zero if any check fails.
 

@@ -80,12 +80,26 @@ class TestAuth:
         assert resp.status_code == 200
         assert resp.json()["username"] == ADMIN_USERNAME
 
-    def test_create_and_list_api_key(self, client: httpx.Client) -> None:
-        """Creating an API key returns it, listing shows it."""
+    def test_create_and_list_api_key(self, client: httpx.Client, base_url: str) -> None:
+        """Creating an API key returns a usable plaintext key once; listing never does."""
         create_resp = client.post("/api/v1/auth/keys", json={"name": "e2e-test-key"})
         assert create_resp.status_code in (200, 201)
         key_data = create_resp.json()
-        assert "raw_key" in key_data or "key" in key_data
+        plaintext_key = key_data.get("key")
+        assert isinstance(plaintext_key, str)
+        assert plaintext_key.strip()
+
+        # The one-time key must actually authenticate. Use a bare client with
+        # no session cookie: the server prefers the cookie when both are sent,
+        # so a cookie-carrying client would pass even with a broken key.
+        with httpx.Client(
+            base_url=base_url,
+            headers={"Authorization": f"Bearer {plaintext_key}"},
+            timeout=10.0,
+        ) as key_client:
+            me_resp = _get_with_retry(key_client, "/api/v1/auth/me")
+        assert me_resp.status_code == 200
+        assert me_resp.json()["username"] == ADMIN_USERNAME
 
         list_resp = client.get("/api/v1/auth/keys")
         assert list_resp.status_code == 200
@@ -98,3 +112,9 @@ class TestAuth:
         )
         key_names = [k["name"] for k in keys_list]
         assert "e2e-test-key" in key_names
+        # The listing must never carry secret material: no ``key`` field and
+        # the plaintext value appears nowhere in any item.
+        for item in keys_list:
+            assert "key" not in item
+            assert plaintext_key not in item.values()
+        assert plaintext_key not in list_resp.text

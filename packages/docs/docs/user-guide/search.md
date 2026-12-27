@@ -1,21 +1,18 @@
 ---
 id: search
 title: Search
-description: Search your Chaos Cypher knowledge graph with three modes — keyword (FTS5), semantic vector, and hybrid GraphRAG that combines graph traversal with semantic similarity.
+description: Search your Chaos Cypher knowledge graph by keyword, by meaning or both at once, and with GraphRAG in chat and MCP, which follows the graph's relationships too.
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 
 # Search
 
-Chaos Cypher provides three search modes that work across your indexed documents and knowledge graph.
+Chaos Cypher has three search modes, keyword, semantic and hybrid, for your indexed documents and knowledge graph. Chat and MCP clients also have GraphRAG search, which follows the graph's relationships.
 
-:::note[API port]
-
-The `curl` examples on this page use `http://localhost:8080`, which is the API port for the multi-container development stack. The all-in-one container (the primary install) serves the API on port **80** instead — use `http://localhost/api/v1/...` there.
-
-:::
+<CallingTheApi />
 
 ## Why GraphRAG
 
@@ -86,13 +83,13 @@ asyncio.run(main())
 
 ```bash
 # Keyword search
-curl "http://localhost:8080/api/v1/search?q=machine+learning&search_type=keyword"
+curl "http://localhost/api/v1/search?q=machine+learning&search_type=keyword"
 
 # Semantic search
-curl "http://localhost:8080/api/v1/search?q=artificial+intelligence&search_type=semantic"
+curl "http://localhost/api/v1/search?q=artificial+intelligence&search_type=semantic"
 
 # Hybrid search
-curl "http://localhost:8080/api/v1/search?q=neural+networks&search_type=hybrid"
+curl "http://localhost/api/v1/search?q=neural+networks&search_type=hybrid"
 ```
 
 </TabItem>
@@ -165,9 +162,9 @@ Matches from knowledge graph nodes. Each result includes:
 
 ## Embeddings
 
-Vector embeddings are generated locally on the CPU using [sentence-transformers](https://www.sbert.net/). No LLM provider or API key is needed for embeddings — they run entirely offline after the initial model download.
+Without a choice of yours, vector embeddings are made locally on the CPU using [sentence-transformers](https://www.sbert.net/). That needs no LLM provider or API key, and runs offline once the model is downloaded. Ollama, OpenAI and Gemini can make them instead; the setup wizard proposes an Ollama model when you choose Ollama for chat.
 
-The default model is **Qwen3 Embedding 0.6B** (1024 dimensions). You can change the model in [`settings.yaml`](../getting-started/configuration.md):
+The local default is **Qwen3 Embedding 0.6B** (1024 dimensions). You can change the model in [`settings.yaml`](../getting-started/configuration.md):
 
 ```yaml
 embedding:
@@ -177,7 +174,7 @@ search:
   vector_dimensions: 1024
 ```
 
-The model downloads automatically on first use and is cached locally.
+A local model downloads automatically on first use and is cached.
 
 ## Configuration
 
@@ -188,21 +185,20 @@ embedding:
   model: Qwen/Qwen3-Embedding-0.6B
 
 search:
-  enable_vector_search: true   # off: the CLI, the Python API and `chaoscypher mcp` run keyword-only (see below)
+  enable_vector_search: true   # off: everything runs keyword-only (see below)
   vector_dimensions: 1024
   min_similarity_threshold: 0.55
-  max_search_results: 100
   enable_rerank: true
   rerank_model_name: Alibaba-NLP/gte-reranker-modernbert-base
 ```
 
 ### With vector search off
 
-`search.enable_vector_search: false` is read by the CLI, the Python `Engine` and `chaoscypher mcp`: the engine builds no embedding provider, `semantic` search is refused with a vector-search-off error, `hybrid` runs its keyword arm alone, chat embeds nothing, and the memory tools run keyword-only. Chunks and nodes written while the switch was off have no vector; `chaoscypher source rebuild-search --embed-missing` gives them one once it is back on. The web app's search does not read the switch today.
+With `search.enable_vector_search: false` nothing builds an embedding model: not the web app and its workers, the CLI, the Python `Engine` or `chaoscypher mcp`. `semantic` search is refused with a vector-search-off error (the API answers 409), `hybrid` runs its keyword arm alone, sources are imported and extracted without vectors, chat embeds nothing, and the memory tools run keyword-only. Chunks, nodes and templates written while the switch was off have no vector; `chaoscypher source rebuild-search --embed-missing` gives them one once it is back on.
 
 ### GraphRAG Tuning
 
-The parameters in the `graphrag` section of `settings.yaml` control the GraphRAG pipeline. The defaults were chosen from the GraphRAG literature and testing across database sizes — most users never need to change them.
+The parameters in the `graphrag` section of `settings.yaml` control the GraphRAG pipeline. The defaults were chosen from the GraphRAG literature and testing across database sizes — most users never need to change them. The table has the ones you may want to try; the rest are described at `GraphRAGSettings` in `packages/core/src/chaoscypher_core/settings.py`.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
@@ -224,6 +220,19 @@ The parameters in the `graphrag` section of `settings.yaml` control the GraphRAG
 | `max_graph_nodes` | `50000` | Safety limit. If the graph exceeds this, PageRank is skipped (too expensive) and search falls back to vector-only mode. |
 | `question_aware_descriptions` | `true` | Within `entity_description_chars`, the description sentences that share a word with the question come first (in stored order), then the rest. |
 | `question_parts` | `false` | A two-part question (", and what did he say?") is searched whole and part by part in the chunk index, the hits interleaved so each part keeps its share; a one-part question is searched once. |
+| `chunk_limit` | `10` | Document chunks a GraphRAG search returns when the call names no number. |
+| `vector_reserve` | `10` | How many of those places are kept for hybrid search's own best chunks. At `10` of `10`, chunks only the graph found come in when hybrid search finds fewer than ten. `0` ranks both together. |
+| `answer_policy` | `true` | Adds rules for a grounded answer to the chat's system prompt: use every line of the context, answer every part, and don't decline after naming a candidate. |
+| `max_paths` | `10` | Paths listed when `seed_paths` is on. |
+| `dedupe_graph_lines` | `false` | Drops a relationship line that a path line already states. |
+| `entity_aliases` | `false` | Shows an entity's other names on its line. |
+| `generic_relations_last` | `false` | Ranks relationships that say little (`related_to`, `mentions`) after the specific ones, before the `max_triples` cap. |
+| `question_entities_first` | `false` | Ranks the entities the question names, and their relationships, first. |
+| `relationship_evidence` | `false` | Marks a relationship with the retrieved sentence that names both its entities, so the model can cite it. |
+| `profiles` | `{}` | Named sets of the values above, for example one for small models. |
+| `profile_rules` | `[]` | Which profile applies to which chat model, by model name, size or domain. The first rule that matches wins; with none, the plain settings apply. |
+
+The table lists the main settings. `chaoscypher config show` prints the whole section, and [Question shapes](#question-shapes) covers the ones that depend on the question.
 
 The graph context's text summary (the triple list a tool result carries) is
 budgeted to about 4,000 characters and cut **by rank**: its lines are ordered
@@ -292,7 +301,7 @@ The command auto-detects whether embeddings need regeneration: if the embedding 
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/search/indexes
+curl -X POST http://localhost/api/v1/search/indexes
 ```
 
 </TabItem>
@@ -315,7 +324,7 @@ The Web UI has no action that embeds nodes missing an embedding. **Settings** �
 <TabItem value="cli" label="CLI">
 
 ```bash
-# Embed the chunks and nodes that have no vector yet (written while vector search was off)
+# Embed the chunks, nodes and templates that have no vector yet (written while vector search was off)
 chaoscypher source rebuild-search --embed-missing
 ```
 
@@ -324,7 +333,7 @@ chaoscypher source rebuild-search --embed-missing
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/search/embeddings
+curl -X POST http://localhost/api/v1/search/embeddings
 ```
 
 </TabItem>
@@ -354,7 +363,7 @@ Index statistics are available via the API.
 
 
 ```bash
-curl http://localhost:8080/api/v1/search/stats
+curl http://localhost/api/v1/search/stats
 ```
 
 </TabItem>

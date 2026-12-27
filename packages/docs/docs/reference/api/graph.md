@@ -70,7 +70,7 @@ Poll `GET /api/v1/queue/tasks/{task_id}/result` until the task is complete. The 
 GET /api/v1/graph/source_groups
 ```
 
-Returns image-type sources with their extracted entity node IDs for graph canvas visualization. Used by the frontend to create virtual source group nodes. Only includes committed image sources that have at least one extracted entity.
+Returns committed sources of every type with their extracted entity node IDs for graph canvas visualization. Used by the frontend to create virtual source group nodes. Only includes committed sources that have at least one extracted entity.
 
 #### Example Request
 
@@ -190,8 +190,8 @@ curl "http://localhost/api/v1/graph/canvas?source_ids=src-001&source_ids=src-002
       "description": "A person entity"
     }
   ],
-  "total_nodes": 1,
-  "total_edges": 1,
+  "total_nodes": 2,
+  "total_edges": 2,
   "truncated": false
 }
 ```
@@ -209,7 +209,7 @@ curl "http://localhost/api/v1/graph/canvas?source_ids=src-001&source_ids=src-002
 
 :::info[Canvas rendering limits]
 
-Responses are capped at `canvas_max_nodes` (default 5,000) and `canvas_max_edges` (default 15,000) to prevent browser out-of-memory errors. These limits are configurable via `settings.yaml` under `pagination.canvas_max_nodes` and `pagination.canvas_max_edges`. When a cap is hit, `truncated` is `true` in the response.
+Responses are capped at `canvas_max_nodes` (default 5,000) and `canvas_max_edges` (default 15,000) to prevent browser out-of-memory errors. These limits are configurable via `settings.yaml` under `pagination.canvas_max_nodes` and `pagination.canvas_max_edges`. `truncated` is `true` when the view (with its `source_ids` filter) holds more than a cap, so some of it was left out.
 
 :::
 

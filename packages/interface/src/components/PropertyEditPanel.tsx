@@ -21,7 +21,7 @@ type PropertyEditPanelProps = Pick<
   | 'handlePropertyChange'
   | 'handleAddProperty'
   | 'handleRemoveProperty'
-  | 'handleJsonChange'
+  | 'json'
 >;
 
 /**
@@ -39,7 +39,7 @@ export default function PropertyEditPanel({
   handlePropertyChange,
   handleAddProperty,
   handleRemoveProperty,
-  handleJsonChange,
+  json,
 }: PropertyEditPanelProps) {
   return (
     <>
@@ -108,8 +108,10 @@ export default function PropertyEditPanel({
         <TextField
           multiline
           rows={8}
-          value={JSON.stringify(properties || {}, null, 2)}
-          onChange={(e) => handleJsonChange(e.target.value)}
+          value={json.text}
+          onChange={(e) => json.setText(e.target.value)}
+          error={json.error !== null}
+          helperText={json.error}
           fullWidth
           placeholder='{"key": "value"}'
           sx={{ fontFamily: 'monospace' }}

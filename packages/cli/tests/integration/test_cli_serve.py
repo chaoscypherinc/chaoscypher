@@ -75,7 +75,7 @@ class TestCliServeCommand:
         params = {p.name: p for p in serve.params}
 
         assert params["port"].type.name == "integer"
-        assert params["host_addr"].default == "localhost"
+        assert params["host_addr"].default is None  # test_serve_network_access.py says which
         assert params["database"].default == "default"
         assert params["reload"].is_flag is True
 

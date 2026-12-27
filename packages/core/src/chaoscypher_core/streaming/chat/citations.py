@@ -79,7 +79,6 @@ def extract_entity_references(content: str) -> dict[str, EntityRefData]:
     logger.info(
         "extract_entity_references_called",
         content_length=len(content),
-        content_preview=content[:200] if content else "",
         references_found=len(references),
         reference_ids=list(references.keys())[:5],
     )
@@ -395,7 +394,7 @@ def _salvage_mixed_ref_citations(
 
         logger.info(
             "citation_salvaged",
-            original=original[:120],
+            marker_length=len(original),
             salvaged_markers=len(parts),
         )
         return "".join(parts)
@@ -428,7 +427,7 @@ def strip_malformed_citations(content: str) -> str:
         strict = CHUNK_CITATION_PATTERN.fullmatch(full)
         if strict and not _ALIAS_TOKEN_RE.fullmatch(strict.group(1)):
             return full
-        logger.info("citation_stripped_malformed", marker=full[:120])
+        logger.info("citation_stripped_malformed", marker_length=len(full))
         return ""
 
     stripped = _LOOSE_CITE_PATTERN.sub(_check, content)
@@ -763,7 +762,7 @@ def correct_mismatched_citations(  # noqa: C901
             "citation_chunk_corrected",
             wrong_chunk=cited_chunk_id,
             correct_chunk=correct_id,
-            quote_preview=plain_text[:80],
+            quote_length=len(plain_text),
         )
 
         # Build the corrected citation

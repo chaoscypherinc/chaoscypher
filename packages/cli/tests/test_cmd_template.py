@@ -16,7 +16,7 @@ Covers:
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -28,7 +28,9 @@ from chaoscypher_cli.commands.template.get import get
 from chaoscypher_cli.commands.template.list import list_templates
 from chaoscypher_cli.commands.template.update import update
 from chaoscypher_cli.commands.template.utils import PROPERTY_TYPES, parse_property
+from chaoscypher_core.adapters.embedding import embedding_provider_for
 from chaoscypher_core.exceptions import NotFoundError
+from chaoscypher_core.settings import EngineSettings
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +69,7 @@ def _mock_ctx(template: dict[str, Any] | None = None) -> MagicMock:
         ts.get_template.return_value = template
         ts.create_template.return_value = template
         ts.update_template.return_value = template
+        ts.take_reworded.return_value = []
         ts.delete_template.return_value = True
         ts.list_templates.return_value = {"data": [template], "pagination": {"total": 1}}
     else:
@@ -558,6 +561,65 @@ class TestGetCommand:
 # ---------------------------------------------------------------------------
 # update.py
 # ---------------------------------------------------------------------------
+
+
+class TestUpdateEmbedsNewWords:
+    """No queue runs for the command line, so it embeds the renamed template itself."""
+
+    @staticmethod
+    def _rename(ctx: MagicMock) -> str:
+        ctx.template_service.take_reworded.return_value = ["tmpl-001"]
+        ctx.graph_repository.get_template.return_value = MagicMock(
+            id="tmpl-001", description="Someone"
+        )
+        ctx.graph_repository.get_template.return_value.name = "Individual"
+        with patch("chaoscypher_cli.commands.template.update.get_context", return_value=ctx):
+            result = CliRunner().invoke(update, ["tmpl-001", "--name", "Individual"])
+        assert result.exit_code == 0, result.output
+        assert "Template updated successfully" in result.output
+        return result.output
+
+    def test_the_new_words_are_embedded_and_indexed(self) -> None:
+        ctx = _mock_ctx(_tmpl())
+        ctx.embedding_service.embed = AsyncMock(return_value=MagicMock(embedding=[0.5]))
+
+        self._rename(ctx)
+
+        ctx.embedding_service.embed.assert_awaited_once_with("Individual. Someone")
+        ctx.search_repository.index_template.assert_called_once_with(
+            "tmpl-001", [0.5], session=ctx.graph_repository.session
+        )
+
+    def test_a_model_that_does_not_answer_keeps_the_save(self) -> None:
+        ctx = _mock_ctx(_tmpl())
+        ctx.embedding_service.embed = AsyncMock(side_effect=ConnectionError("down"))
+
+        assert "embedding model did not answer" in self._rename(ctx)
+
+        ctx.search_repository.index_template.assert_not_called()
+
+    def test_a_model_that_is_not_set_up_keeps_the_save(self) -> None:
+        """The provider itself cannot be built: a cloud provider without its key."""
+        settings = EngineSettings()
+        settings.search.enable_vector_search = True
+        settings.embedding.provider = "openai"
+        ctx = _mock_ctx(_tmpl())
+        type(ctx).embedding_service = PropertyMock(
+            side_effect=lambda: embedding_provider_for(settings)
+        )
+
+        output = " ".join(self._rename(ctx).split())
+
+        assert "The embedding model is not set up" in output
+        assert "Error" not in output
+
+    def test_nothing_is_embedded_with_vector_search_off(self) -> None:
+        ctx = _mock_ctx(_tmpl())
+        ctx.embedding_service = None
+
+        assert "embedding" not in self._rename(ctx)
+
+        ctx.search_repository.index_template.assert_not_called()
 
 
 class TestUpdateCommand:

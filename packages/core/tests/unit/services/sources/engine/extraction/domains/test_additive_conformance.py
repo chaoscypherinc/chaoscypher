@@ -35,6 +35,7 @@ from chaoscypher_core.services.sources.engine.extraction.domains.core_types impo
     is_core_type,
     subtype_key,
 )
+from chaoscypher_core.services.sources.engine.extraction.domains.packs import InvalidPacksError
 from chaoscypher_core.services.sources.engine.extraction.domains.registry import DomainRegistry
 from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 from chaoscypher_core.services.sources.engine.extraction.utils.line_parser import (
@@ -261,6 +262,39 @@ def test_a_pack_cannot_lower_a_floor_limit(tmp_path: Path) -> None:
     )
 
 
+def _user_pack(tmp_path: Path, **changes: Any) -> DomainRegistry:
+    pack = {**_plugins()["literary"], "name": "mine", **changes}
+    (tmp_path / "mine.jsonld").write_text(json.dumps(pack), encoding="utf-8")
+    return DomainRegistry(user_plugin_dirs=[tmp_path])
+
+
+def test_a_pack_limit_nothing_reads_is_dropped_and_said(tmp_path: Path) -> None:
+    """The pack keeps working without the key; the pack list says which one does nothing."""
+    limits = {"filter_structural_entities": 0, "max_relationship_ratio": 9}
+    registry = _user_pack(tmp_path, extraction_limits=limits)
+    assert registry.load_errors() == {}
+    stack = DomainStack.resolve(registry, ["mine"])
+    assert stack.packs[0].get_extraction_limits() == {"max_relationship_ratio": 9}
+    assert "filter_structural_entities" not in stack.limits()
+    info = {d["name"]: d["warnings"] for d in registry.list_domain_info()}
+    assert info["literary"] == []
+    assert info["mine"] == [
+        "extraction_limits 'filter_structural_entities' is not a setting: it is ignored"
+    ]
+    assert registry.load_warnings() == {"mine": info["mine"]}
+
+
+def test_a_refused_pack_is_named_with_its_reason_when_asked_for(tmp_path: Path) -> None:
+    registry = _user_pack(tmp_path, extraction_limits={"max_entity_degree": 1})
+    with pytest.raises(InvalidPacksError) as refused:
+        DomainStack.resolve(registry, ["mine"])
+    reason = registry.load_errors()["mine"]
+    assert "below the floor" in reason
+    assert str(refused.value) == f"'mine' is not a registered pack: its file was refused: {reason}"
+    with pytest.raises(InvalidPacksError, match=r"^'other' is not a registered pack$"):
+        DomainStack.resolve(registry, ["other"])
+
+
 @pytest.mark.parametrize("role", ["pack", "floor"])
 def test_a_user_plugin_named_generic_never_replaces_the_floor(tmp_path: Path, role: str) -> None:
     """A user pack named 'generic', or a second floor, is refused with a load error naming it."""
@@ -287,6 +321,7 @@ def test_a_user_plugin_cannot_be_the_floor(tmp_path: Path) -> None:
 def test_the_shipped_plugins_all_load(tmp_path: Path) -> None:
     registry = DomainRegistry()
     assert registry.load_errors() == {}
+    assert registry.load_warnings() == {}
     assert sorted(registry.names()) == sorted(_plugins())
 
 
@@ -460,7 +495,7 @@ def _rescued(pack: str, written: str) -> tuple[str, str | None] | None:
     from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
     from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import rescue_type
 
-    stack = DomainStack.resolve(get_domain_registry(), [pack])
+    stack = DomainStack.resolve(get_domain_registry(None), [pack])
     return rescue_type(written, stack)
 
 

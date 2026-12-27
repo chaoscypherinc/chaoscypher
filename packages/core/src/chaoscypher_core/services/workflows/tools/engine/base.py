@@ -218,6 +218,9 @@ class BaseToolPlugin(Protocol):
         - Field descriptions
         - Required vs optional outputs
 
+        A tool that answers ``success`` false fails its step only when it
+        declares ``success`` here; undeclared, the key is data like any other.
+
         Returns:
             JSON schema dict (Draft 7 spec)
 

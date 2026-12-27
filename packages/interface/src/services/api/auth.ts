@@ -10,6 +10,7 @@
  * backend.
  */
 
+import type { NetworkAccess } from '../../types/settings';
 import { apiClient } from './client';
 
 // ========================================
@@ -20,10 +21,23 @@ import { apiClient } from './client';
 interface AuthStatusResponse {
   /** First-run setup required (no admin credential exists yet). */
   setup_needed: boolean;
+  /** Creating the account from this browser needs the setup code. */
+  setup_code_needed: boolean;
   /** Current request has a valid session cookie. */
   authenticated: boolean;
   /** Username of the authenticated user, if any. */
   username: string | null;
+}
+
+/** What POST /auth/setup takes: the account, and who may reach the installation. */
+export interface SetupRequest {
+  username: string;
+  password: string;
+  network_access: Exclude<NetworkAccess, 'unanswered'>;
+  /** From the server's log; only where `setup_code_needed` says so. */
+  setup_code?: string;
+  /** "Only this computer" from another one, meant all the same. */
+  accept_losing_access?: boolean;
 }
 
 /** The authenticated user. A single-user model — no id/email/role. */
@@ -62,14 +76,12 @@ export const authApi = {
   /**
    * POST /auth/setup — first-run setup.
    *
-   * Creates the admin credential and sets the session cookie. Returns 409 if
-   * setup has already been completed.
+   * Creates the admin credential, saves who may reach the installation and sets the
+   * session cookie. 403 `SETUP_CODE_NEEDED` / `SETUP_CODE_WRONG`; 409 if setup has
+   * already been completed, or `WOULD_LOSE_ACCESS` (see `accept_losing_access`).
    */
-  setup: async (username: string, password: string): Promise<AuthUser> => {
-    const response = await apiClient.post<AuthUser>('/auth/setup', {
-      username,
-      password,
-    });
+  setup: async (request: SetupRequest): Promise<AuthUser> => {
+    const response = await apiClient.post<AuthUser>('/auth/setup', request);
     return response.data;
   },
 

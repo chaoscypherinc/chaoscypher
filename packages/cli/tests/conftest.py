@@ -33,6 +33,7 @@ import pytest
 
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import pack_columns
 from chaoscypher_core.testing import (
+    collect_in_tmp_data_dir,
     data_dir_in_tmp,  # noqa: F401 — autouse: the data directory is a tmp dir
     llm_cache_in_tmp,  # noqa: F401 — autouse: the LLM caches live in a tmp dir
     logging_left_as_found,  # noqa: F401 — autouse: each test leaves logging as it found it
@@ -42,6 +43,9 @@ from chaoscypher_core.testing import (
 from chaoscypher_core.testing.fake_web import (
     fake_site,  # noqa: F401 — `source add --site`'s fake web
 )
+
+
+collect_in_tmp_data_dir()
 
 
 @pytest.fixture(autouse=True)
@@ -75,6 +79,7 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("CHAOSCYPHER_CONFIG_DIR", str(tmp_path / "config"))
     for var in (
         "CHAOSCYPHER_LLM_PROVIDER",
+        "CHAOSCYPHER_LLM__CHAT_PROVIDER",
         "CHAOSCYPHER_DATABASE",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -315,6 +320,7 @@ def mock_cli_context(temp_dir: Path, mock_storage_adapter: MagicMock) -> MagicMo
     # Batching config needed by embedding batch operations
     settings.batching = MagicMock()
     settings.batching.embedding_api_batch_size = 64
+    settings.batching.max_upload_bytes = 10_000_000
 
     # Paths config needed by LoaderRegistry for plugin discovery
     settings.paths = MagicMock()

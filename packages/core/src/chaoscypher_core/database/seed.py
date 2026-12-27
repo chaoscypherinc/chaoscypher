@@ -6,7 +6,7 @@
 Provides idempotent seeding of default data:
 - System tools (40+ tools from registry)
 - Default workflows (3 system workflows)
-- Default triggers (1 auto-embed trigger on node.create)
+- Default triggers (1 auto-embed trigger on node.create, off)
 - The shipped templates (``templates/default_templates.py``), which every open of a
   database for writing gives it (:func:`ensure_system_templates`, called by
   ``database.engine.prepare_database``)
@@ -266,7 +266,10 @@ def seed_default_triggers(session: Session, database_name: str) -> None:
     """Seed default system triggers.
 
     Creates:
-    - Auto-embed on node create trigger
+    - Auto-embed on node create trigger, switched off: an import embeds its
+      nodes itself, so the trigger would run the workflow once more for each.
+      It was seeded on until 2026-12-23, when its workflow could not run at all;
+      one nobody has changed since it was created is switched off here.
 
     A second "Auto-Embed on Node Update" trigger (``node.update``) used to
     be seeded here, but no code path ever publishes that event — Cortex's
@@ -291,7 +294,7 @@ def seed_default_triggers(session: Session, database_name: str) -> None:
             "filters": {},
             "workflow_id": "system_workflow_generate_embeddings_v1",
             "workflow_inputs": {},
-            "enabled": True,
+            "enabled": False,
             "priority": 0,
         },
     ]
@@ -301,6 +304,10 @@ def seed_default_triggers(session: Session, database_name: str) -> None:
         existing = session.get(Trigger, trigger_data["id"])
 
         if existing:
+            untouched = (existing.updated_at - existing.created_at).total_seconds() < 1
+            if existing.enabled and not trigger_data["enabled"] and untouched:
+                existing.enabled = False
+                session.add(existing)
             logger.info(
                 "trigger_already_exists",
                 trigger_name=trigger_data["name"],
@@ -346,7 +353,7 @@ def _get_generate_embeddings_workflow(
     workflow = {
         "id": workflow_id,
         "name": "Generate Embeddings",
-        "description": "Generates embeddings for nodes (triggered on create/update)",
+        "description": "Embeds a node again and saves its vector",
         "category": "system",
         "is_system": True,
         "is_active": True,
@@ -355,12 +362,7 @@ def _get_generate_embeddings_workflow(
             "type": "object",
             "required": ["entity_id"],
             "properties": {
-                "entity_type": {
-                    "type": "string",
-                    "description": "Type of entity (node, edge, etc.)",
-                },
-                "entity_id": {"type": "string", "description": "ID of the entity"},
-                "entity": {"type": "object", "description": "Entity data"},
+                "entity_id": {"type": "string", "description": "ID of the node"},
             },
         },
         "output_schema": {
@@ -386,8 +388,7 @@ def _get_generate_embeddings_workflow(
             "tool_id": "ai.generate_embedding",
             "configuration": {
                 "entity_id": "{{inputs.entity_id}}",
-                "entity_type": "{{inputs.entity_type}}",
-                "entity": "{{inputs.entity}}",
+                "entity_type": "node",
             },
             "depends_on": [],
         }

@@ -16,7 +16,8 @@
  *
  * Each option shows its icon and name; the description and the prompt cost
  * live in a hover tooltip. The helper line carries the selection's estimated
- * prompt size and warns when it would overflow the model's context window.
+ * prompt size and warns when it would overflow the model's context window. A
+ * pack whose file sets something that is ignored says so, in the list and once chosen.
  */
 
 import { createElement, useCallback, useMemo, type ReactNode } from 'react';
@@ -71,13 +72,6 @@ function packsExplainer(packs: ExtractionDomain[], proposalReviewed: boolean): s
   );
 }
 
-/** Fixed per-request overhead (system prompt, schema, etc.) by window size. */
-function getBaseOverhead(contextWindow: number): number {
-  if (contextWindow <= 4096) return 1500;
-  if (contextWindow <= 8192) return 2000;
-  return 2500;
-}
-
 interface PackSelectProps {
   /** The chosen packs; `[]` is the floor alone; `null` leaves it to detection (`allowAuto`). */
   value: string[] | null;
@@ -124,11 +118,11 @@ export function PackSelect({
   const selected = useMemo(() => (value ?? []).filter((n) => byName.has(n)), [value, byName]);
 
   const usage = useMemo(() => {
+    // The floor's number is the whole prompt a source without packs gets; a pack's is what it adds.
     const promptTokens =
       (floor?.prompt_tokens ?? 0) +
       selected.reduce((sum, name) => sum + (byName.get(name)?.prompt_tokens ?? 0), 0);
-    const tokens =
-      getBaseOverhead(contextWindow) + promptTokens + groupSize * (inputPerChunk + outputPerChunk);
+    const tokens = promptTokens + groupSize * (inputPerChunk + outputPerChunk);
     return { tokens, pct: Math.round((tokens / contextWindow) * 100) };
   }, [floor, selected, byName, contextWindow, groupSize, inputPerChunk, outputPerChunk]);
 
@@ -229,12 +223,23 @@ export function PackSelect({
                         {pack?.builtin ? 'Built-in · ' : ''}~
                         {((pack?.prompt_tokens ?? 0) / 1000).toFixed(1)}k prompt tokens
                       </Box>
+                      {pack?.warnings?.map((warning) => (
+                        <Box key={warning} sx={{ mt: 0.5 }}>
+                          {warning}
+                        </Box>
+                      ))}
                     </Box>
                   }
                 >
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, width: '100%' }}>
                     {iconFor(name)}
                     {capitalizePack(name)}
+                    {!!pack?.warnings?.length && (
+                      <WarningAmberIcon
+                        titleAccess={pack.warnings.join('; ')}
+                        sx={{ fontSize: 16, color: 'warning.main' }}
+                      />
+                    )}
                   </Box>
                 </Tooltip>
               </li>
@@ -261,6 +266,16 @@ export function PackSelect({
           {helper}
         </Typography>
       </Box>
+      {!auto &&
+        selected.flatMap((name) =>
+          (byName.get(name)?.warnings ?? []).map((warning) => (
+            <Typography
+              key={`${name}: ${warning}`}
+              variant="caption"
+              sx={{ color: 'warning.main' }}
+            >{`${capitalizePack(name)}: ${warning}`}</Typography>
+          )),
+        )}
     </Box>
   );
 }

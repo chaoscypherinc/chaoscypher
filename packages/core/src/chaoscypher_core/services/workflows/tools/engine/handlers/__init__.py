@@ -11,6 +11,7 @@ Handler classes for different tool categories:
 - external_handlers.py: Research operations
 - summarize_handlers.py: Document summarization
 - graphrag_handlers.py: GraphRAG-enhanced retrieval
+- document_handlers.py: The documents and tags there are
 - decorators.py: Shared error-handling decorators
 
 Used by ToolExecutorService for strategy pattern delegation.
@@ -20,6 +21,9 @@ from chaoscypher_core.services.workflows.tools.engine.handlers.analytics_handler
     AnalyticsToolHandlers,
 )
 from chaoscypher_core.services.workflows.tools.engine.handlers.decorators import tool_handler
+from chaoscypher_core.services.workflows.tools.engine.handlers.document_handlers import (
+    DocumentToolHandlers,
+)
 from chaoscypher_core.services.workflows.tools.engine.handlers.edge_handlers import EdgeToolHandlers
 from chaoscypher_core.services.workflows.tools.engine.handlers.external_handlers import (
     ExternalToolHandlers,
@@ -38,6 +42,7 @@ from chaoscypher_core.services.workflows.tools.engine.handlers.template_handlers
 
 __all__ = [
     "AnalyticsToolHandlers",
+    "DocumentToolHandlers",
     "EdgeToolHandlers",
     "ExternalToolHandlers",
     "GraphRAGToolHandlers",

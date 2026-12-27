@@ -106,7 +106,11 @@ def _create(table: str, owner: str, owner_table: str) -> None:
 
 
 def _backfill(table: str, owner: str, owner_table: str, columns: str, snapshot: Any) -> None:
-    """One membership per row whose home names an existing source, streamed ``_BATCH`` rows at a time.
+    """One membership per row whose home names an existing source, ``_BATCH`` rows at a time.
+
+    Each batch is read whole before it is written: a write while a read on its own
+    connection is still open fails at once ("database is locked") when another process has
+    committed since the read began.
 
     The runner applies migrations with foreign keys off, so the source filter is
     explicit: a home of ``''`` or of a source row that is gone gets no
@@ -116,14 +120,14 @@ def _backfill(table: str, owner: str, owner_table: str, columns: str, snapshot: 
     insert = sa.text(
         f"INSERT INTO {table} ({owner}, source_id, snapshot) VALUES (:owner, :source_id, :snapshot)"
     )
-    rows = conn.execute(
-        sa.text(
-            f"SELECT id, source_id, {columns} FROM {owner_table} "
-            "WHERE source_id IS NOT NULL AND source_id <> '' "
-            "AND source_id IN (SELECT id FROM sources)"
-        )
+    batch = sa.text(
+        f"SELECT id, source_id, {columns} FROM {owner_table} "
+        "WHERE id > :after AND source_id IS NOT NULL AND source_id <> '' "
+        "AND source_id IN (SELECT id FROM sources) ORDER BY id LIMIT :size"
     )
-    while chunk := rows.fetchmany(_BATCH):
+    after = ""
+    while chunk := conn.execute(batch, {"after": after, "size": _BATCH}).fetchall():
+        after = chunk[-1].id
         conn.execute(
             insert,
             [

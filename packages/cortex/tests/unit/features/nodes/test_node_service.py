@@ -4,7 +4,7 @@
 """Tests for the cortex ``NodeService`` wrapper.
 
 The service delegates core CRUD to an engine ``NodeService`` and adds
-SQLModel-specific extensions (stats merge, source_id enrichment, citations,
+SQLModel-specific extensions (stats merge, citations,
 connections, embedding regen). ``EngineNodeService`` and
 ``build_engine_settings`` are patched at the service module path so the
 constructor builds a fully mocked engine; repositories are injected as plain
@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from chaoscypher_core.exceptions import NotFoundError
+from chaoscypher_core.exceptions import EmbeddingTextTooLongError, NotFoundError
 from chaoscypher_core.models import Node, NodeCreate, NodePosition, NodeUpdate
 from chaoscypher_cortex.features.nodes.models import (
     CitationListResponse,
@@ -29,6 +29,7 @@ from chaoscypher_cortex.features.nodes.models import (
     PaginatedNodesResponse,
 )
 from chaoscypher_cortex.features.nodes.service import NodeService
+from chaoscypher_cortex.shared.api.models import PaginationMetadata
 
 
 _NOW = datetime.now(UTC)
@@ -253,13 +254,14 @@ class TestListNodes:
 
 @pytest.mark.unit
 class TestGetNode:
-    def test_returns_node_with_stats_and_source_id(self) -> None:
+    def test_returns_node_with_stats_and_its_home_source(self) -> None:
         svc = _make_service()
-        svc.graph_node_repository.get_node.return_value = _engine_node()
+        svc.graph_node_repository.get_node.return_value = _engine_node().model_copy(
+            update={"source_id": "src-42", "person_made": True}
+        )
         svc.sql_node_repository.get_node_stats_batch.return_value = {
             "node-1": _stats(edge_count=9, incoming=4, outgoing=5, citation=6, rel_types=2)
         }
-        svc.sql_node_repository.get_source_id_for_node.return_value = "src-42"
 
         result = svc.get_node("node-1")
 
@@ -268,21 +270,30 @@ class TestGetNode:
         assert result.citation_count == 6
         assert result.relationship_type_count == 2
         assert result.source_id == "src-42"
-        svc.sql_node_repository.get_source_id_for_node.assert_called_once_with(
-            node_id="node-1",
-            node_label="Alice",
-            node_definition="A person",
-        )
+        assert result.person_made is True
 
     def test_no_stats_entry_leaves_fields_unset(self) -> None:
         svc = _make_service()
         svc.graph_node_repository.get_node.return_value = _engine_node()
         svc.sql_node_repository.get_node_stats_batch.return_value = {}
-        svc.sql_node_repository.get_source_id_for_node.return_value = None
 
         result = svc.get_node("node-1")
         assert result.edge_count is None
         assert result.source_id is None
+        assert result.corrected_fields == []
+
+    def test_names_the_fields_a_person_set(self) -> None:
+        svc = _make_service()
+        svc.graph_node_repository.get_node.return_value = _engine_node()
+        svc.sql_node_repository.get_node_stats_batch.return_value = {}
+        svc.sql_node_repository.get_source_id_for_node.return_value = None
+        svc.engine_service.graph_repository.node_person_edits.return_value = {
+            "label": "Alice",
+            "properties": {"rank": "count"},
+            "removed": ["age"],
+        }
+
+        assert svc.get_node("node-1").corrected_fields == ["label", "age", "rank"]
 
     def test_raises_not_found_when_repo_returns_none(self) -> None:
         svc = _make_service()
@@ -360,6 +371,20 @@ class TestUpdateNode:
         assert result.embedding == [3.0]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("content", [{"label": "New"}, {"properties": {"k": "v"}}])
+    async def test_a_vector_sent_with_new_content_is_kept(self, content: dict) -> None:
+        """The caller's vector was overwritten by one made here (or lost its place in the index)."""
+        svc = _make_service()
+        svc.engine_service.update_node.return_value = _node_dict("node-1", embedding=[9.0])
+
+        with _patch_embedding([1.0]) as embedder:
+            result = await svc.update_node("node-1", NodeUpdate(embedding=[9.0], **content))
+
+        assert result.embedding == [9.0]
+        embedder.embed.assert_not_awaited()
+        svc.engine_service.search_repository.index_node_embedding.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_skips_embedding_when_no_content_change(self) -> None:
         svc = _make_service()
         svc.engine_service.update_node.return_value = _node_dict("node-1", embedding=None)
@@ -407,6 +432,20 @@ class TestGenerateAndStoreEmbedding:
         svc.engine_service.search_repository.index_node_embedding.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_vector_search_off_clears_the_old_vector(self) -> None:
+        """The stored vector is of the old text; embed-missing fills only empty ones."""
+        svc = _make_service()
+        node_dict = _node_dict("node-1", embedding=None)
+
+        with patch("chaoscypher_core.repo_factories.get_embedding_service", return_value=None):
+            out = await svc._generate_and_store_embedding("node-1", node_dict)
+
+        assert out is node_dict
+        repo = svc.engine_service.graph_repository
+        repo.clear_node_embeddings.assert_called_once_with(["node-1"])
+        repo.update_node.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_exception_is_swallowed(self) -> None:
         svc = _make_service()
         node_dict = _node_dict("node-1", embedding=None)
@@ -417,6 +456,24 @@ class TestGenerateAndStoreEmbedding:
         # Failure is logged + swallowed; node_dict returned unchanged.
         assert out is node_dict
         assert out.get("embedding") is None
+
+    @pytest.mark.asyncio
+    async def test_a_text_too_long_for_the_model_is_told_and_the_old_vector_goes(self) -> None:
+        svc = _make_service()
+        node_dict = _node_dict("node-1", embedding=None)
+        refusal = EmbeddingTextTooLongError({0: 9000}, "longer than m can read", "ollama", "m")
+
+        with (
+            _patch_embedding(None, raises=refusal),
+            patch("chaoscypher_core.services.embedding_skips.event_bus") as bus,
+        ):
+            out = await svc._generate_and_store_embedding("node-1", node_dict)
+
+        assert out is node_dict
+        assert "longer than m can read" in bus.emit.call_args.kwargs["action"]
+        engine = svc.engine_service
+        engine.graph_repository.clear_node_embeddings.assert_called_once_with(["node-1"])
+        engine.search_repository.remove_embeddings_batch.assert_called_once_with(["node-1"], "node")
 
     @pytest.mark.asyncio
     async def test_update_node_returning_none_skips_dict_mutation(self) -> None:
@@ -538,10 +595,18 @@ class TestGetNodeCitations:
         assert c.source.id == "src-1"
         assert c.source.title == "My Source"
         assert c.chunk.id == "chunk-1"
-        assert result.pagination["total"] == 1
-        assert result.pagination["total_pages"] == 1
-        assert result.pagination["has_next"] is False
-        assert result.pagination["has_prev"] is False
+        assert result.pagination == PaginationMetadata(
+            total=1, page=1, page_size=10, total_pages=1, has_next=False, has_prev=False
+        )
+
+    def test_a_node_without_citations_or_connections_has_one_empty_page(self) -> None:
+        svc = _make_service()
+        svc.graph_node_repository.get_node.return_value = _engine_node()
+        svc.sql_node_repository.get_citations_for_node.return_value = ([], 0)
+        svc.sql_node_repository.get_connected_nodes.return_value = ([], 0)
+
+        assert svc.get_node_citations("node-1").pagination.total_pages == 1
+        assert svc.get_node_connections("node-1").pagination.total_pages == 1
 
     def test_source_title_falls_back_to_filename(self) -> None:
         svc = _make_service()
@@ -565,9 +630,9 @@ class TestGetNodeCitations:
 
         result = svc.get_node_citations("node-1", page=1, page_size=2)
         # total=5, page_size=2 -> total_pages=3, has_next True, has_prev False
-        assert result.pagination["total_pages"] == 3
-        assert result.pagination["has_next"] is True
-        assert result.pagination["has_prev"] is False
+        assert result.pagination.total_pages == 3
+        assert result.pagination.has_next is True
+        assert result.pagination.has_prev is False
 
     def test_enforces_max_citation_page_size(self) -> None:
         svc = _make_service(_make_settings(max_citation_page_size=20))
@@ -616,9 +681,9 @@ class TestGetNodeConnections:
         assert result.data[0].id == "node-2"
         assert result.data[0].direction == "outgoing"
         # total=10, page_size=4 -> total_pages=3, has_next True
-        assert result.pagination["total_pages"] == 3
-        assert result.pagination["has_next"] is True
-        assert result.pagination["has_prev"] is False
+        assert result.pagination.total_pages == 3
+        assert result.pagination.has_next is True
+        assert result.pagination.has_prev is False
 
     def test_has_prev_on_later_page(self) -> None:
         svc = _make_service()
@@ -627,8 +692,8 @@ class TestGetNodeConnections:
 
         result = svc.get_node_connections("node-1", page=3, page_size=4)
         # total=10, page_size=4 -> total_pages=3, page=3 -> has_next False, has_prev True
-        assert result.pagination["has_next"] is False
-        assert result.pagination["has_prev"] is True
+        assert result.pagination.has_next is False
+        assert result.pagination.has_prev is True
 
     def test_forwards_sort_and_pagination_args(self) -> None:
         svc = _make_service()

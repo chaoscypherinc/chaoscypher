@@ -58,12 +58,13 @@ export function DeviceAuthDialog({
     }
   };
 
+  // The hub chose these addresses: only a web page is opened, never a script or a file.
+  const address = [deviceCode?.verification_uri_complete, deviceCode?.verification_uri].find(
+    (uri) => uri && /^https?:\/\//i.test(uri),
+  );
+
   const handleOpenLink = () => {
-    if (deviceCode?.verification_uri_complete) {
-      window.open(deviceCode.verification_uri_complete, '_blank', 'noopener,noreferrer');
-    } else if (deviceCode?.verification_uri) {
-      window.open(deviceCode.verification_uri, '_blank', 'noopener,noreferrer');
-    }
+    if (address) window.open(address, '_blank', 'noopener,noreferrer');
   };
 
   return (
@@ -83,21 +84,25 @@ export function DeviceAuthDialog({
             </Typography>
 
             <Box sx={{ my: 2 }}>
-              <Link
-                href={deviceCode.verification_uri_complete || deviceCode.verification_uri}
-                target="_blank"
-                rel="noopener noreferrer"
-                sx={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 0.5,
-                  fontSize: '1rem',
-                  color: 'primary.main',
-                }}
-              >
-                {deviceCode.verification_uri}
-                <OpenInNew fontSize="small" />
-              </Link>
+              {address ? (
+                <Link
+                  href={address}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  sx={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 0.5,
+                    fontSize: '1rem',
+                    color: 'primary.main',
+                  }}
+                >
+                  {deviceCode.verification_uri}
+                  <OpenInNew fontSize="small" />
+                </Link>
+              ) : (
+                <Typography>{deviceCode.verification_uri}</Typography>
+              )}
             </Box>
 
             <Typography sx={{ color: 'text.disabled' }} gutterBottom>
@@ -146,6 +151,7 @@ export function DeviceAuthDialog({
               <Button
                 variant="outlined"
                 onClick={handleOpenLink}
+                disabled={!address}
                 startIcon={<OpenInNew />}
                 sx={ghostButtonSx(ChaosCypherPalette.primary)}
               >

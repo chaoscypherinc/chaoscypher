@@ -19,6 +19,7 @@ import structlog
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
 from chaoscypher_core.repo_factories import get_transaction_graph_repository
+from chaoscypher_core.services.sources.source_folders import delete_folders_of_sources
 
 
 logger = structlog.get_logger(__name__)
@@ -70,8 +71,9 @@ class DataResetService:
         - Chunk extraction jobs
         - The graph rows only sources attest (the membership release)
         - Source rows and imported docs-site rows
-        - The legacy ``imports/`` folder (files staged under ``sources/``
-          are not removed here; the worker's orphan-file sweep reaps them)
+        - The sources' uploaded files, once the rows are gone (what cannot be
+          deleted is left to the worker's orphan-file sweep)
+        - The legacy ``imports/`` folder
 
         Returns:
             Dictionary with reset statistics
@@ -88,6 +90,8 @@ class DataResetService:
         adapter = get_sqlite_adapter(database_name=self.database_name)
         try:
             with adapter.transaction():
+                source_ids = adapter.list_source_ids(self.database_name)
+
                 # Count before deletion
                 source_processing_count = adapter.count_sources(database_name=self.database_name)
                 staged_chunks_count = adapter.count_staged_chunks(database_name=self.database_name)
@@ -128,16 +132,22 @@ class DataResetService:
         finally:
             adapter.disconnect()
 
-        # Delete the legacy imports/ folder (not where uploads are staged). Derive the path from
-        # self.database_name — settings.database_dir resolves to the
-        # CURRENT database, which may differ from the reset target.
-        try:
-            imports_dir = (
-                Path(settings.paths.data_dir)
-                / settings.paths.databases_subdir
-                / self.database_name
-                / settings.paths.imports_subdir
+        # The folder is derived from self.database_name — settings.database_dir resolves
+        # to the CURRENT database, which may differ from the reset target.
+        data_dir = Path(settings.paths.data_dir)
+        database_dir = data_dir / settings.paths.databases_subdir / self.database_name
+        stats.update(
+            delete_folders_of_sources(
+                source_ids,
+                staging_dir=database_dir / "sources",
+                data_dir=data_dir,
+                database_name=self.database_name,
             )
+        )
+
+        # The legacy imports/ folder (not where uploads are staged).
+        try:
+            imports_dir = database_dir / settings.paths.imports_subdir
             if imports_dir.exists():
                 shutil.rmtree(imports_dir)
                 stats["imports_directory_deleted"] = True

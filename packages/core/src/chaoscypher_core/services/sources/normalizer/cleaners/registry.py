@@ -8,9 +8,9 @@ Scans the built-in cleaners directory plus the user plugin directory at
 with the same name as a built-in override the built-in. Also supports
 entry-point discovery via the ``chaoscypher.cleaners`` group.
 
-Selection semantics are pipeline-style: :meth:`list_applicable` returns
-every cleaner whose ``metadata.applies_to`` accepts the metadata (or whose
-``applies_to`` is ``None``), sorted by ``metadata.priority`` descending.
+Selection semantics are pipeline-style: :meth:`CleanerRegistry.by_priority`
+orders every cleaner by ``metadata.priority`` descending, and
+:func:`cleaner_applies` decides for each document which of them run.
 
 Constructor handling
 --------------------
@@ -37,10 +37,9 @@ from chaoscypher_core.services.sources.normalizer.cleaners.base import CleanerPr
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from types import ModuleType
 
-
-if TYPE_CHECKING:
     from chaoscypher_core.settings import EngineSettings
 
 
@@ -251,28 +250,25 @@ class CleanerRegistry(BaseRegistry[CleanerProtocol]):
         )
         return None
 
-    def list_applicable(self, source_metadata: Any) -> list[CleanerProtocol]:
-        """Return applicable cleaners ordered by priority descending.
-
-        A cleaner is applicable when its ``metadata.applies_to`` predicate
-        returns truthy for ``source_metadata`` — or when ``applies_to`` is
-        ``None`` (always applies).
-
-        Args:
-            source_metadata: Arbitrary source descriptor passed to each
-                cleaner's ``applies_to`` predicate.
-
-        Returns:
-            List of applicable cleaners sorted by ``metadata.priority`` in
-            descending order.
-        """
-        applicable: list[CleanerProtocol] = []
-        for cleaner in self._plugins.values():
-            predicate = cleaner.metadata.applies_to
-            if predicate is None or predicate(source_metadata):
-                applicable.append(cleaner)
-        applicable.sort(key=lambda c: c.metadata.priority, reverse=True)
-        return applicable
+    def by_priority(self) -> list[CleanerProtocol]:
+        """Every registered cleaner, by ``metadata.priority`` descending."""
+        return sorted(self._plugins.values(), key=lambda c: c.metadata.priority, reverse=True)
 
 
-__all__ = ["CleanerRegistry"]
+def cleaner_applies(cleaner: CleanerProtocol, source_metadata: Mapping[str, Any]) -> bool:
+    """Whether ``cleaner`` runs on the document ``source_metadata`` describes.
+
+    Both gates must accept the document: the ``metadata.applies_to`` predicate
+    and the cleaner's own ``applies_to`` method. A missing one always does; one
+    that raises does not (logged with the cleaner's name): a plugin's mistake
+    leaves out that cleaner for that document, it does not fail the import.
+    """
+    gates = (cleaner.metadata.applies_to, getattr(cleaner, "applies_to", None))
+    try:
+        return all(gate(source_metadata) for gate in gates if callable(gate))
+    except Exception:
+        logger.warning("cleaner_predicate_failed", cleaner=cleaner.metadata.name, exc_info=True)
+        return False
+
+
+__all__ = ["CleanerRegistry", "cleaner_applies"]

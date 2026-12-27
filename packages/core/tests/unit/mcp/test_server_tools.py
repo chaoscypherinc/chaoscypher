@@ -13,6 +13,7 @@ that are not exercised by the processor or bridge test suites:
 """
 
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,10 +24,16 @@ from chaoscypher_core.mcp.server import (
     _handle_document_status,
     _handle_extraction_tool,
     _handle_remove_document,
-    _handle_wait_for_document,
+    _resolve_local_ingest_path,
+)
+from chaoscypher_core.mcp.server import (
+    _handle_wait_for_document as _wait_for_document,
 )
 from chaoscypher_core.models import ReleasedRows, SourceDeletion
 from chaoscypher_core.utils.tool_failure import TOOL_FAILURES
+
+
+_handle_wait_for_document = partial(_wait_for_document, default_timeout=300)
 
 
 # ------------------------------------------------------------------ #
@@ -145,6 +152,20 @@ class TestHandleConfirmExtraction:
         assert mock_confirm.call_args.args[2] == chosen
         assert result["packs"] == (list(chosen) if chosen is not None else None)
         assert result["domain"] == domain
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("args", [{"packs": ["no-such-pack"]}, {"domain": "no-such-pack"}])
+    async def test_an_unknown_pack_is_refused(self, mock_engine: Any, args: dict[str, Any]) -> None:
+        """A pack nobody registered is refused before the gate, not stored and left out later."""
+        from chaoscypher_core.mcp.server import _handle_confirm_extraction
+
+        with patch("chaoscypher_core.mcp.server.confirm_extraction") as mock_confirm:
+            result = _parse_result(
+                await _handle_confirm_extraction(mock_engine, {"file_id": "src_1", **args})
+            )
+        assert result["error_code"] == "INVALID_PACKS"
+        assert "no-such-pack" in result["error"]
+        mock_confirm.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_packs_and_domain_together_are_refused(self, mock_engine: Any) -> None:
@@ -394,9 +415,12 @@ class TestReadModeAllowlist:
             patch("chaoscypher_core.mcp.server.MCPToolBridge", return_value=bridge),
             patch("chaoscypher_core.mcp.server.DocumentProcessor"),
             patch("chaoscypher_core.mcp.server.ExtractionOrchestrator"),
-            patch("chaoscypher_core.mcp.server.BenchmarkBridge"),
+            patch("chaoscypher_core.mcp.server.BenchmarkBridge") as benchmark,
         ):
-            server = create_mcp_server(engine)
+            closers: list[Any] = []
+            server = create_mcp_server(engine, closers=closers)
+        # a chat run's reference pack is closed by whoever closes the server
+        assert closers == [benchmark.return_value.aclose]
         handler = server.request_handlers[mcp.types.CallToolRequest]
 
         req = mcp.types.CallToolRequest(
@@ -952,6 +976,28 @@ class TestHandleDocumentStatus:
         assert park["confidence"] == 3.1
         assert park["confirmation_required"] is True
 
+    def test_a_floor_only_proposal_names_no_pack_from_the_ranking(self, mock_engine):
+        """The best-ranked pack scored below the floor: it was not proposed, so it is not named."""
+        mock_engine.storage_adapter.list_sources.return_value = ([], 0)
+        mock_engine.storage_adapter.list_sources_by_statuses.return_value = [
+            {
+                "id": "src_floor",
+                "filename": "note.txt",
+                "status": "awaiting_confirmation",
+                "detection_proposal": {
+                    "ranking": [{"domain": "legal", "score": 0.4}],
+                    "confidence": 0.4,
+                    "packs": [],
+                    "detected_domain": "generic",
+                    "low_confidence": True,
+                },
+            }
+        ]
+
+        (doc,) = _parse_result(_handle_document_status(mock_engine))["documents"]
+
+        assert (doc["packs"], doc["detected_domain"]) == ([], "generic")
+
     def test_awaiting_low_confidence_flag_surfaced(self, mock_engine):
         """Low-confidence awaiting sources surface the low_confidence flag and fallback domain."""
         mock_engine.storage_adapter.list_sources.return_value = ([], 0)
@@ -1110,9 +1156,7 @@ class TestIndexOnlyPipelineSandbox:
                 file_id="f1",
                 extraction_depth="full",
             )
-        assert "PATH_OUTSIDE_SANDBOX" in str(exc_info.value) or "outside sandbox" in str(
-            exc_info.value
-        )
+        assert "outside the sandbox" in str(exc_info.value)
 
 
 # ------------------------------------------------------------------ #
@@ -1225,6 +1269,87 @@ class TestHandleAddDocumentSandbox:
         assert str(secret) not in result["error"]
 
 
+class TestHiddenFolders:
+    """The dotfile guard looks at every folder below the sandbox, by the real path."""
+
+    @pytest.mark.parametrize("given", [".ssh/known_hosts", "a/.git/config", "link/known_hosts"])
+    def test_a_file_in_a_hidden_folder_is_refused(self, tmp_path: Path, given: str) -> None:
+        """Also through a link with a plain name; the refusal names the folder alone."""
+        for name in (".ssh/known_hosts", "a/.git/config"):
+            (tmp_path / name).parent.mkdir(parents=True)
+            (tmp_path / name).write_text("x")
+        (tmp_path / "link").symlink_to(tmp_path / ".ssh")
+
+        for path in (given, str(tmp_path / given)):
+            resolved, error = _resolve_local_ingest_path(path, tmp_path)
+            assert resolved == ""
+            assert error is not None
+            assert error["error_code"] == "DOTFILE_REJECTED"
+            assert str(tmp_path) not in error["error"]
+
+    def test_a_missing_file_is_said_to_be_missing(self, tmp_path: Path) -> None:
+        """And one in a hidden folder is refused as an existing one there is."""
+        (tmp_path / ".ssh").mkdir()
+        assert _resolve_local_ingest_path("sub/nope.txt", tmp_path) == (
+            "",
+            {"success": False, "error_code": "NOT_FOUND", "error": "File not found: nope.txt"},
+        )
+        _, error = _resolve_local_ingest_path(".ssh/nope", tmp_path)
+        assert error is not None
+        assert error["error_code"] == "DOTFILE_REJECTED"
+
+    def test_the_outside_refusal_leaves_the_sandbox_path_out(self, tmp_path: Path) -> None:
+        """The client must not learn the host's folders from a refusal."""
+        _, error = _resolve_local_ingest_path("../x.txt", tmp_path)
+        assert error is not None
+        assert error["error_code"] == "PATH_OUTSIDE_SANDBOX"
+        assert str(tmp_path) not in error["error"]
+
+    def test_a_sandbox_under_a_hidden_folder_still_takes_files(self, tmp_path: Path) -> None:
+        """Only what is below the sandbox counts (a data folder may be under ~/.local)."""
+        sandbox = tmp_path / ".local" / "mcp"
+        (sandbox / "sub").mkdir(parents=True)
+        (sandbox / "sub" / "note.txt").write_text("x")
+        assert _resolve_local_ingest_path("sub/note.txt", sandbox) == (
+            str((sandbox / "sub" / "note.txt").resolve()),
+            None,
+        )
+
+
+class TestWaitTimeoutSetting:
+    """``mcp.wait_timeout_seconds`` is how long wait_for_document waits by default."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("arguments", "waits"), [({}, 42), ({"timeout": 7}, 7)])
+    async def test_the_setting_is_the_default_a_call_overrides(
+        self, arguments: dict[str, int], waits: int
+    ) -> None:
+        """Through the server's own dispatch."""
+        import mcp.types
+
+        from chaoscypher_core.mcp.server import create_mcp_server
+        from chaoscypher_core.settings import MCPSettings
+
+        engine = MagicMock()
+        engine.settings.mcp = MCPSettings(mode="write", wait_timeout_seconds=42)
+        engine.settings.current_database = "default"
+        engine.embedding_service = None
+        processor = MagicMock()
+        processor.has_pending.return_value = True
+        processor.wait_for_completion = AsyncMock(return_value={"status": "indexed"})
+        with patch("chaoscypher_core.mcp.server.DocumentProcessor", return_value=processor):
+            server = create_mcp_server(engine)
+        await server.request_handlers[mcp.types.CallToolRequest](
+            mcp.types.CallToolRequest(
+                method="tools/call",
+                params=mcp.types.CallToolRequestParams(
+                    name="wait_for_document", arguments={"file_id": "f1", **arguments}
+                ),
+            )
+        )
+        processor.wait_for_completion.assert_awaited_once_with("f1", waits)
+
+
 class TestHandleAddDocumentPacks:
     """add_document takes ``packs`` (a list) or ``domain`` (one element) and carries their label."""
 
@@ -1269,7 +1394,8 @@ class TestHandleAddDocumentPacks:
         assert seen["forced_domain"] == forced_domain
 
     @pytest.mark.asyncio
-    async def test_a_bad_pack_name_is_refused(self, tmp_path: Any) -> None:
+    @pytest.mark.parametrize("name", ["a+b", "no-such-pack"])
+    async def test_a_bad_pack_name_is_refused(self, tmp_path: Any, name: str) -> None:
         from chaoscypher_core.mcp.server import _handle_add_document
 
         pipeline = AsyncMock()
@@ -1277,7 +1403,7 @@ class TestHandleAddDocumentPacks:
             await _handle_add_document(
                 MagicMock(),
                 {"file_path": "doc.txt"},
-                packs=["a+b"],
+                packs=[name],
                 pipeline=pipeline,
                 sandbox_dir=tmp_path,
             )
@@ -1510,6 +1636,53 @@ class TestHandleAddDocumentAwaitingGate:
         assert "confirm_extraction" in result["next_steps"]
 
     @pytest.mark.asyncio
+    async def test_a_parked_floor_only_source_names_no_pack(self, tmp_path):
+        from chaoscypher_core.mcp.server import _handle_add_document
+
+        engine = MagicMock()
+        engine.settings.current_database = "default"
+        engine.storage_adapter.get_source.return_value = {
+            "id": "f1",
+            "filename": "report.pdf",
+            "status": "awaiting_confirmation",
+            "confirmation_required": True,
+            "detection_proposal": {
+                "ranking": [{"domain": "medical", "score": 0.4}],
+                "packs": [],
+                "confidence": 2.7,
+                "detected_domain": "generic",
+                "low_confidence": False,
+            },
+        }
+
+        processor = MagicMock()
+        sandbox = tmp_path
+        (sandbox / "real.txt").write_text("content")
+
+        async def pipeline(**kwargs):
+            # The inline full pipeline parked the source: it does not raise and
+            # returns a benign result. The handler must consult the SourceRow.
+            return {"source_id": kwargs["file_id"]}
+
+        result = _parse_result(
+            await _handle_add_document(
+                processor,
+                {"file_path": "real.txt"},
+                wait=True,
+                pipeline=pipeline,
+                sandbox_dir=sandbox,
+                engine=engine,
+            )
+        )
+
+        assert result["status"] == "awaiting_confirmation"
+        assert result["detected_domain"] == "generic"
+        assert result["confidence"] == 2.7
+        assert result["file_id"] == result["source_id"]
+        assert "next_steps" in result
+        assert "confirm_extraction" in result["next_steps"]
+
+    @pytest.mark.asyncio
     async def test_auto_confirm_bypasses_park(self, tmp_path):
         from chaoscypher_core.mcp.server import _handle_add_document
 
@@ -1595,7 +1768,10 @@ class TestFullPipelineExtractionDepth:
 
 
 class TestHandleAddDocumentSandboxWithContent:
-    """The sandbox guard must not be skippable by supplying ``content``.
+    """The sandbox guard must not be skippable by sending an extra ``content``.
+
+    ``add_document`` has no such argument (it was advertised once, and nothing
+    ever read it); a client that still sends one changes nothing.
 
     Regression tests for the hunt-queue finding that the guard condition
     read ``if not content and not is_url and file_path``, while no code
@@ -1624,8 +1800,7 @@ class TestHandleAddDocumentSandboxWithContent:
         result = _parse_result(
             await _handle_add_document(
                 processor,
-                {"file_path": str(secret)},
-                content="benign text",
+                {"file_path": str(secret), "content": "benign text"},
                 pipeline=pipeline,
                 sandbox_dir=uploads,
             )
@@ -1655,8 +1830,7 @@ class TestHandleAddDocumentSandboxWithContent:
         result = _parse_result(
             await _handle_add_document(
                 processor,
-                {"file_path": str(secret)},
-                content="benign text",
+                {"file_path": str(secret), "content": "benign text"},
                 pipeline=pipeline,
                 sandbox_dir=uploads,
             )
@@ -1686,9 +1860,8 @@ class TestHandleAddDocumentSandboxWithContent:
         result = _parse_result(
             await _handle_add_document(
                 processor,
-                {"file_path": str(secret)},
+                {"file_path": str(secret), "content": "benign text"},
                 wait=False,
-                content="benign text",
                 pipeline=pipeline,
                 sandbox_dir=uploads,
             )
@@ -1715,8 +1888,7 @@ class TestHandleAddDocumentSandboxWithContent:
         result = _parse_result(
             await _handle_add_document(
                 processor,
-                {"file_path": str(doc)},
-                content="benign text",
+                {"file_path": str(doc), "content": "benign text"},
                 pipeline=pipeline,
                 sandbox_dir=uploads,
             )

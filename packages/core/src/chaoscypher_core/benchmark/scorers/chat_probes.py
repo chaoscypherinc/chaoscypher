@@ -2887,7 +2887,7 @@ _CHUNK_RANGE = re.compile(r"\bC(\d{1,3})\s*[-\u2013\u2014]\s*C(\d{1,3})\b")
 _CHUNK_HEADER = re.compile(r"\[CHUNK (C\d{1,3}) \|[^\]]*\]")
 
 
-def cited_chunks(answer: str) -> list[str]:
+def cited_chunks(answer: str, *, last_chunk: int | None = None) -> list[str]:
     """The chunk labels an answer cites, in order of first mention.
 
     Models cite the context's ``[CHUNK Cn | file]`` labels in many shapes
@@ -2896,6 +2896,10 @@ def cited_chunks(answer: str) -> list[str]:
     ``(e.g., in C0, C4, and C9)``, ``(chunks C0-C9)`` (hyphen or dash). A bare ``Cn`` counts
     only inside brackets or parentheses or after the word chunk, so ``vitamin
     C3`` in prose is not a citation; ``[S2]`` sentence labels never are.
+
+    ``last_chunk`` is the highest chunk number the context has: a range is
+    filled no further, and the two labels it names always count (a chunk the
+    context lacks is a wrong citation).
     """
     seen: set[str] = set()
     hits: list[tuple[int, int, str]] = []  # (position in the answer, order found, label)
@@ -2908,7 +2912,10 @@ def cited_chunks(answer: str) -> list[str]:
     for m in _CITE_GROUP.finditer(answer):
         inner, base = m.group(1) or m.group(2) or "", m.start()
         for r in _CHUNK_RANGE.finditer(inner):
-            for n in range(int(r.group(1)), int(r.group(2)) + 1):
+            start, end = int(r.group(1)), int(r.group(2))
+            if last_chunk is not None:
+                end = min(end, max(start, last_chunk))
+            for n in range(start, end + 1):
                 add(base + r.start(), f"C{n}")
         for lm in _CHUNK_LABEL.finditer(inner):
             add(base + lm.start(), f"C{int(lm.group(1))}")
@@ -2945,10 +2952,11 @@ def cites_the_answer(rec: dict[str, Any], q: LabeledQuery) -> tuple[bool | None,
     """
     if q.band == "out_of_scope":
         return None, "out of scope: no chunk is needed"
-    cited = cited_chunks(rec.get("answer") or "")
+    chunks = context_chunks(rec.get("context_text") or "")
+    last_chunk = max((int(label[1:]) for label in chunks), default=0)
+    cited = cited_chunks(rec.get("answer") or "", last_chunk=last_chunk)
     if not cited:
         return None, "uncited"
-    chunks = context_chunks(rec.get("context_text") or "")
     hits = [label for label in cited if holds_an_answer_term(chunks.get(label, ""), q)]
     return bool(hits), f"cited={cited}, holding an answer term={hits}"
 

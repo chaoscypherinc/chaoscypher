@@ -279,6 +279,13 @@ function normalizeError(
       };
     }
 
+    // 503 is "not now": the backend says which service is missing, so show that.
+    // Without the JSON envelope (nginx's own page) the general text below stays.
+    if (status === 503 && detail) {
+      logger.warn('[API] Service unavailable (503)', detail);
+      return { isApiError: true, status, message: detail, code: 'SERVER_ERROR', detail };
+    }
+
     if (status >= 500) {
       logger.error(`[API] Server error (${status})`, detail);
       return { isApiError: true, status, message: 'A server error occurred. Please try again later.', code: 'SERVER_ERROR', detail };

@@ -54,7 +54,7 @@ class TestApplyDomainTypeAliases:
             get_domain_registry,
         )
 
-        registry = get_domain_registry()
+        registry = get_domain_registry(None)
         entities = [{"name": "Funke", "type": "Historical Figure"}]
         apply_domain_type_aliases(entities, registry.get_domain("literary"))
         assert entities[0]["properties"]["entity_subtype"] == "character"

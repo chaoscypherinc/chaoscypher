@@ -516,6 +516,62 @@ def test_blended_scores_are_written_once_for_every_surface(
     assert interface["score_weights"] == page["score_weights"]
 
 
+def _ranked_row(
+    name: str, passed: int, *, tasks: int = 40, harness: str | None = None
+) -> dict[str, Any]:
+    """A finished model entry that passed the first ``passed`` of its tasks in every suite."""
+    suite = {"verdicts": {f"t{i}": int(i < passed) for i in range(tasks)}}
+    return {
+        "id": name,
+        "harness": harness,
+        "native": suite,
+        "carrier": suite,
+        "chat": suite,
+        "scores": {"overall": 100 * passed / tasks},
+    }
+
+
+def test_rows_level_with_the_top_are_marked_by_their_shared_tasks() -> None:
+    """The interval of the gap to the first row decides, not the size of the gap."""
+    script = _load_script()
+    rows = [
+        _ranked_row("top", 36),
+        _ranked_row("close", 35),
+        _ranked_row("behind", 10),
+        _ranked_row("in-a-client", 36, harness="mcp:x"),
+        _ranked_row("other-tasks", 36, tasks=41),
+        _ranked_row("no-overall", 36),
+    ]
+    rows[-1]["scores"]["overall"] = None
+    rows[4]["scores"]["overall"] = 80.0
+    script.mark_level_with_top(rows)
+    assert [r["id"] for r in rows if r.get("level_with_top")] == ["top", "close"]
+
+    # one task more on 40 is noise; the same 2.5 points on 4,000 tasks are a lead
+    many = [_ranked_row("a", 3600, tasks=4000), _ranked_row("b", 3500, tasks=4000)]
+    script.mark_level_with_top(many)
+    assert not any("level_with_top" in r for r in many)
+
+    chat_timed_out = _ranked_row("late", 36)
+    chat_timed_out["chat"] = {"timed_out": True}
+    script.mark_level_with_top([_ranked_row("top", 36), chat_timed_out])
+    assert "level_with_top" not in chat_timed_out
+    script.mark_level_with_top([])
+
+
+def test_the_export_marks_the_level_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two rows with the same answers are level in the page's file."""
+    script = _load_script()
+    ids = ("ollama/qwen3:14b", "ollama/gemma4:31b")
+    native = _write(tmp_path / "n.json", [_probe_row(i, {"A1-easy": True}) for i in ids])
+    carrier = _write(tmp_path / "c.json", [_probe_row(i, {"H1": True}, section="H") for i in ids])
+    chat = _write(tmp_path / "chat.json", [_chat_row(i, ["q1"]) for i in ids])
+    page = _export_files(
+        script, monkeypatch, tmp_path, native=[native], carrier=[carrier], chat=[chat]
+    )
+    assert [m["level_with_top"] for m in page["models"]] == [True, True]
+
+
 def test_harness_chat_row_joins_the_models_probe_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -636,6 +692,219 @@ def test_two_rows_for_one_model_pool_as_repeats(
     # an identical row read twice is one run, not two
     page = _export_files(script, monkeypatch, tmp_path, native=[first, first], carrier=[carrier])
     assert page["models"][0]["native"]["runs"] == 1
+
+
+def _stamped(
+    row: dict[str, Any],
+    *,
+    version: int,
+    prompt: str | None,
+    fixture: str = "0.1",
+    guard: str | None = "g1",
+) -> dict[str, Any]:
+    """The probe row graded by scorer ``version``, sent ``prompt`` and the passages of ``fixture``.
+
+    ``guard`` is the output guard that could stop its answers.
+    """
+    stamps = {"probe_prompt": prompt, "probe_guard": guard}
+    extras = dict(row.get("extras") or {}) | {key: v for key, v in stamps.items() if v}
+    return row | {
+        "dataset_kind": "probes",
+        "dataset_version": fixture,
+        "scorer_version": version,
+        "extras": extras,
+    }
+
+
+@pytest.mark.parametrize(
+    ("old", "differs"),
+    [
+        ({"version": 2, "prompt": "abc"}, "scorer_version"),
+        ({"version": 3, "prompt": None}, "probe_prompt"),
+        ({"version": 3, "prompt": "abc", "fixture": "0.2"}, "fixture"),
+        ({"version": 3, "prompt": "abc", "guard": "g2"}, "probe_guard"),
+        ({"version": 3, "prompt": "abc", "guard": None}, "probe_guard"),
+    ],
+)
+def test_probe_rows_of_two_scorers_or_prompts_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old: dict[str, Any], differs: str
+) -> None:
+    """Across the two suites too: the extraction score blends them."""
+    script = _load_script()
+    new = _probe_row("ollama/m:1b", {"A1-easy": True})
+    native = _write(tmp_path / "n.json", [_stamped(new, version=3, prompt="abc")])
+    other = _probe_row("ollama/n:1b", {"H1": True}, section="H")
+    carrier = _write(tmp_path / "h.json", [_stamped(other, **old)])
+    with pytest.raises(SystemExit, match=differs):
+        _export_files(script, monkeypatch, tmp_path, native=[native], carrier=[carrier])
+    assert not (tmp_path / "page.json").exists()
+    # the chat rows' flag does not let probe rows through; their own does, and the page says so
+    files = ["--native", str(native), "--carrier", str(carrier)]
+    with pytest.raises(SystemExit, match="--allow-mixed-probes"):
+        _export(script, monkeypatch, tmp_path, *files, "--allow-mixed")
+    page, _ = _export(script, monkeypatch, tmp_path, *files, "--allow-mixed-probes")
+    assert page["provenance"]["overrides"] == ["--allow-mixed-probes"]
+
+    same = _write(tmp_path / "h2.json", [_stamped(other, version=3, prompt="abc")])
+    page = _export_files(script, monkeypatch, tmp_path, native=[native], carrier=[same])
+    for suite in ("native", "carrier"):
+        assert page["suites"][suite]["scorer_versions"] == ["v3"]
+        assert page["suites"][suite]["fixtures"] == ["0.1"]
+        assert page["suites"][suite]["probe_prompts"] == ["abc"]
+        assert page["suites"][suite]["probe_guards"] == ["g1"]
+    assert script.probe_scorer_note(page["suites"]) is None
+
+
+def _harness_probe_row(verdicts: dict[str, bool], section: str = "A") -> dict[str, Any]:
+    """A Claude Code probe row, stamped as the ones from before the whole prompt."""
+    row = _probe_row("mcp/claude-code/c", verdicts, section=section)
+    row |= {"harness": "mcp:claude-code", "pins_applied": False}
+    return _stamped(row, version=1, prompt=None)
+
+
+def test_harness_rows_of_another_probe_measurement_stay_marked_and_unranked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-24: the Claude rows answered the old prompt; they stay without passing as comparable."""
+    script = _load_script()
+    local = "ollama/m:1b"
+    native = [
+        _stamped(_probe_row(local, {"A1-easy": True}), version=3, prompt="abc"),
+        _harness_probe_row({"A1-easy": True}),
+    ]
+    carrier = [
+        _stamped(_probe_row(local, {"H1": True}, section="H"), version=3, prompt="abc"),
+        _harness_probe_row({"H1": True}, section="H"),
+    ]
+    files = {
+        "native": [_write(tmp_path / "n.json", native)],
+        "carrier": [_write(tmp_path / "h.json", carrier)],
+    }
+    chat = [
+        _write(tmp_path / "c.json", [_chat_row(m, ["q1"]) for m in (local, "mcp/claude-code/c")])
+    ]
+    page = _export_files(script, monkeypatch, tmp_path, **files, chat=chat)
+    by_id = {m["id"]: m for m in page["models"]}
+    apart = by_id["mcp/claude-code/c"]
+    assert apart["probes_apart"] is True
+    assert any("tend to run higher" in n for n in apart["notes"])
+    assert apart["scores"]["extraction"] == 100.0
+    assert (apart["scores"]["overall"], apart["scores"]["overall_ci90"]) == (None, None)
+    assert "probes_apart" not in by_id[local]
+    assert by_id[local]["scores"]["overall"] is not None
+    # no override was needed, and the suites name the ranked rows' measurement
+    assert page["provenance"]["overrides"] == []
+    assert page["suites"]["native"]["probe_prompts"] == ["abc"]
+    assert page["suites"]["carrier"]["scorer_versions"] == ["v3"]
+    # harness rows still have to agree with each other
+    other = _harness_probe_row({"H1": True}, section="H") | {"scorer_version": 2}
+    files["carrier"] = [_write(tmp_path / "h2.json", [carrier[0], other])]
+    with pytest.raises(SystemExit, match="scorer_version"):
+        _export_files(script, monkeypatch, tmp_path, **files)
+    # on a board of harness rows alone nothing sets them apart
+    alone = {
+        k: [_write(tmp_path / f"{k}-only.json", [r[1]])]
+        for k, r in (("native", native), ("carrier", carrier))
+    }
+    page = _export_files(script, monkeypatch, tmp_path, **alone)
+    assert "probes_apart" not in page["models"][0]
+
+
+def test_each_probe_suite_counts_its_own_time_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A probes-all row holds both suites: the run's totals were shown against each."""
+    script = _load_script()
+
+    def record(tid: str, ms: int, finish: str = "stop", looped: bool = False) -> dict[str, Any]:
+        return {
+            "id": tid,
+            "latency_ms": ms,
+            "finish_reason": finish,
+            "aborted_by_loop": looped,
+            "output_tokens": ms // 100,
+        }
+
+    row = _row("ollama/m:1b", "M", harness=None)
+    row |= {"chunks_truncated": 1, "chunks_aborted_by_loop": 1}
+    row["extras"] = {
+        "probes": [
+            record("A1-easy", 1000),
+            record("A1-hard", 5000, looped=True),
+            record("H1-easy", 60000, finish="length"),
+        ]
+    }
+    files = {"native": [tmp_path / "r.json"], "carrier": [tmp_path / "r.json"]}
+    _write(tmp_path / "r.json", [row])
+    model = _export_files(script, monkeypatch, tmp_path, **files)["models"][0]
+    keys = ("p50_ms", "minutes", "output_tokens", "truncated", "aborted")
+    assert [model["native"][k] for k in keys] == [3000, 0.1, 60, 0, 1]
+    assert [model["carrier"][k] for k in keys] == [60000, 1.0, 600, 1, 0]
+    assert model["notes"] == ["1 stopped by the output guard isolated", "1 cut off in chunks"]
+
+    # answered from the cache: the verdicts stay, the speed is not the model's
+    for rec in row["extras"]["probes"][:2]:
+        rec["latency_ms"] = 20
+    _write(tmp_path / "r.json", [row])
+    model = _export_files(script, monkeypatch, tmp_path, **files)["models"][0]
+    for suite in ("native", "carrier"):
+        assert (model[suite]["p50_ms"], model[suite]["minutes"]) == (0, None)
+    assert model["native"]["passed"] == 1
+    assert any(n.startswith("speed not measured") for n in model["notes"])
+
+
+def _asked(model_id: str, size: int | None, *, sent: bool = True) -> dict[str, Any]:
+    """An Ollama row holding a probe of each suite, that asked for batch size ``size``."""
+    row = _probe_row(model_id, {"A1-easy": True})
+    row["metrics"]["verdicts"] += _probe_row(model_id, {"H1": True}, section="H")["metrics"][
+        "verdicts"
+    ]
+    row["extras"] = {"model_build": {"num_batch": size, "options_sent": {"num_batch": sent}}}
+    return row | {"model_label": model_id.removeprefix("ollama/")}
+
+
+@pytest.mark.parametrize(
+    ("rows", "said"),
+    [
+        ([("a", 512, True), ("b", 512, True)], None),
+        ([("a", 512, True), ("b", 1024, True)], "By size asked for: 1024: b; 512: a"),
+        ([("a", 512, True), ("b", None, False)], "By size asked for: 512: a; unknown: b"),
+        # requested in the settings and dropped by the client: nobody asked the server
+        ([("a", 512, False), ("b", 512, False)], "By size asked for: unknown: a, b"),
+        ([("a", 512, True), ("a", 1024, True)], "By size asked for: 1024: a; 512: a"),
+    ],
+)
+def test_probe_rows_of_different_or_unknown_batch_sizes_are_named(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rows: list[tuple[str, int | None, bool]],
+    said: str | None,
+) -> None:
+    """The board is written either way; harness rows, which ask no Ollama, are left out of it."""
+    script = _load_script()
+    local = [_asked(f"ollama/{name}", size, sent=sent) for name, size, sent in rows]
+    for i, row in enumerate(local):
+        row["timestamp"] = f"2026-12-25T00:00:0{i}Z"
+    path = _write(tmp_path / "r.json", [*local, _harness_probe_row({"A1-easy": True})])
+    page = _export_files(script, monkeypatch, tmp_path, native=[path], carrier=[path])
+    assert len(page["models"]) == len({name for name, _, _ in rows}) + 1
+    assert page["provenance"]["overrides"] == []
+    warned = [x for x in capsys.readouterr().out.splitlines() if "batch size" in x]
+    if said is None:
+        assert warned == []
+    else:
+        assert len(warned) == 1
+        assert warned[0].startswith("WARNING ") and warned[0].endswith(said)
+
+
+def test_an_older_board_s_probe_columns_are_noted_not_refused() -> None:
+    """The committed board predates both stamps: a note, since no rebuild can fix it."""
+    script = _load_script()
+    note = script.probe_scorer_note({"native": {"total": 65}, "carrier": {"total": 39}})
+    assert note is not None and "scorer v1" in note and "unrecorded" in note
+    regraded = {"scorer_versions": ["v3"], "probe_prompts": [script.UNRECORDED_PROBE_PROMPT]}
+    assert "does not compare" in script.probe_scorer_note({"native": regraded, "carrier": regraded})
 
 
 def test_rows_covering_different_probes_union_their_verdicts(
@@ -2596,3 +2865,83 @@ def test_check_verifies_the_review_fields(tmp_path: Path, monkeypatch: pytest.Mo
     # the file itself changed since the export
     path.write_text(json.dumps(_review_of(_value_rows())), encoding="utf-8")
     assert any(path.name in p and "sha256" in p for p in script.check_board(page))
+
+
+def test_a_row_that_ran_part_of_a_probe_suite_gets_no_overall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two rows that ran 20 of the 39 in-chunks probes once led the board on Overall."""
+    script = _load_script()
+    models = ("ollama/full:1b", "ollama/part:1b")
+    native = _write(tmp_path / "a.json", [_probe_row(m, {"A1-easy": True}) for m in models])
+    carrier = _write(
+        tmp_path / "h.json",
+        [
+            _probe_row(models[0], {"H1": True, "H2": False}, section="H"),
+            _probe_row(models[1], {"H1": True}, section="H"),
+        ],
+    )
+    chat = _write(tmp_path / "chat.json", [_chat_row(m, ["q1"]) for m in models])
+
+    page = _export_files(
+        script, monkeypatch, tmp_path, native=[native], carrier=[carrier], chat=[chat]
+    )
+
+    full, part = ({m["id"]: m["scores"] for m in page["models"]}[m] for m in models)
+    assert full["overall"] is not None
+    assert (part["overall"], part["overall_ci90"]) == (None, None)
+    # Only Overall goes: what was measured stays, with its count in the notes.
+    assert (part["extraction"], part["chat"]) == (100.0, full["chat"])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_the_page_says_which_rows_ran_part_of_a_suite(tmp_path: Path) -> None:
+    """On the committed board: a short row has a note and no Overall, a full row has no note."""
+    board = json.loads(repo_file_or_skip(BOARD_FILE).read_text(encoding="utf-8"))
+    notes = judge_boards(
+        tmp_path,
+        {"leaderboardScore": ["shortRun"]},
+        "board.models.map((m) => ['overall', 'extraction', 'speed', 'chat', 'vram']"
+        ".map((c) => shortRun(m, board.suites, c)?.short ?? null))",
+        {"board": board},
+    )["board"]
+    for model, row in zip(board["models"], notes, strict=True):
+        assert bool(model.get("probes_apart")) == bool(model["harness"]), model["id"]
+        if any("probes run" in n for n in model.get("notes") or []):
+            assert row == ["20 of 39 probes"] * 3 + [None, None], model["id"]
+            assert model["scores"]["overall"] is None, model["id"]
+        else:
+            assert row == [None] * 5, model["id"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_a_partial_score_sorts_after_every_whole_one_both_ways(tmp_path: Path) -> None:
+    """Sonnet 5's 98.5 from 20 of 39 probes led the Extraction sort."""
+    rows = [
+        {"value": 98.5, "partial": True},
+        {"value": None, "partial": False},
+        {"value": 81.5, "partial": False},
+        {"value": 19.0, "partial": False},
+        {"value": 10.0, "partial": True},
+    ]
+    order = judge_boards(
+        tmp_path,
+        {"leaderboardScore": ["compareColumn"]},
+        "Object.fromEntries(['asc', 'desc'].map((dir) => [dir,"
+        " [...board.rows].sort((a, b) => compareColumn(a, b, dir)).map((r) => r.value)]))",
+        {"rows": {"rows": rows}},
+    )["rows"]
+    assert order == {
+        "desc": [81.5, 19.0, 98.5, 10.0, None],
+        "asc": [19.0, 81.5, 10.0, 98.5, None],
+    }
+
+
+def test_a_partial_chat_run_gets_no_overall_either() -> None:
+    """Overall is built from the chat suite too; a run that timed out has no total and is not partial."""
+    ran_short = _load_script()._ran_short
+    board = {"chat": {"total": 79}}
+    assert ran_short({"chat": {"total": 40}}, "chat", board)
+    assert not ran_short({"chat": {"total": 79}}, "chat", board)
+    assert not ran_short({"chat": {"total": None}}, "chat", board)
+    assert not ran_short({}, "chat", board)

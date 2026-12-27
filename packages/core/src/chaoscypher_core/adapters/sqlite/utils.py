@@ -109,8 +109,12 @@ def page_by_id(
     limit: int,
     after_id: str | None,
     narrowed: bool,
+    first_by: Any = None,
 ) -> Any:
     """``statement`` scoped to ``database_name``, in id order, one page of it: a listing's tail.
+
+    ``first_by`` orders the rows before their id does (a column a person sorts
+    by); it goes with ``skip``, since ``after_id`` reads on in id order.
 
     ``after_id`` is a keyset cursor (``id > after_id``): each page starts at
     the primary key where the last ended (:func:`chaoscypher_core.ports.graph.pages_by_id`),
@@ -134,4 +138,9 @@ def page_by_id(
     statement = statement.where(in_database)
     if after_id is not None:
         statement = statement.where(model.id > after_id)
+    if first_by is not None:
+        if after_id is not None:
+            msg = "a sorted listing pages by skip, not after_id"
+            raise ValueError(msg)
+        statement = statement.order_by(first_by)
     return statement.order_by(model.id).offset(skip).limit(limit)

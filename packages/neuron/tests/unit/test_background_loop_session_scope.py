@@ -13,10 +13,8 @@ left open for the loops.
 
 These tests pin the fix: each loop pass must run inside a fresh per-task
 ``SafeSession`` (installed by ``session_scope()`` in a ``ContextVar`` that
-``adapter.session`` resolves to), never the shared fallback. For the
-``to_thread`` loops the scope is inherited through the context copy that
-``asyncio.to_thread`` performs, so the work sees the scoped session inside
-the worker thread too.
+``adapter.session`` resolves to), never the shared fallback. The loops that
+work in a thread open the scope in that thread (``run_background_pass``).
 """
 
 from __future__ import annotations
@@ -74,7 +72,9 @@ async def test_orphan_task_cleanup_loop_runs_in_session_scope(adapter: SqliteAda
     adapter.cleanup_orphaned_chunk_tasks = spy  # type: ignore[method-assign]
 
     task = asyncio.create_task(
-        _orphan_task_cleanup_loop(adapter=adapter, retention_days=7, interval_seconds=0.01)
+        _orphan_task_cleanup_loop(
+            adapter=adapter, retention_days=7, interval_seconds=0.01, pass_timeout_seconds=60
+        )
     )
     await _run_until_observed(task, observed, "is_fallback")
 
@@ -95,7 +95,13 @@ async def test_orphan_files_cleanup_loop_runs_in_session_scope(
     observed: dict[str, Any] = {}
 
     def spy(
-        *, staging_dir: Path, adapter: SqliteAdapter, database_name: str, retention_seconds: int
+        *,
+        staging_dir: Path,
+        data_dir: Path,
+        adapter: SqliteAdapter,
+        database_name: str,
+        retention_seconds: int,
+        should_stop: Any,
     ) -> int:
         observed["is_fallback"] = adapter.session is fallback
         return 0
@@ -108,6 +114,7 @@ async def test_orphan_files_cleanup_loop_runs_in_session_scope(
         _orphan_files_cleanup_loop(
             adapter=adapter,
             staging_dir=tmp_path,
+            data_dir=tmp_path,
             database_name="default",
             retention_days=1,
             interval_seconds=0.01,
@@ -132,7 +139,7 @@ async def test_search_sweep_loop_runs_in_session_scope(
     observed: dict[str, Any] = {}
 
     def spy(
-        passed_adapter: SqliteAdapter, search_repo: Any, *, max_attempts: int
+        passed_adapter: SqliteAdapter, search_repo: Any, *, max_attempts: int, should_stop: Any
     ) -> dict[str, int]:
         observed["is_fallback"] = passed_adapter.session is fallback
         return {}
@@ -145,6 +152,7 @@ async def test_search_sweep_loop_runs_in_session_scope(
             search_repo=MagicMock(),
             interval_seconds=0.01,
             max_attempts=5,
+            pass_timeout_seconds=60,
         )
     )
     await _run_until_observed(task, observed, "is_fallback")

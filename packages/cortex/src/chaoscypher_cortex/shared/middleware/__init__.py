@@ -5,7 +5,7 @@
 
 from chaoscypher_cortex.shared.middleware.adapter_cleanup import AdapterCleanupMiddleware
 from chaoscypher_cortex.shared.middleware.correlation import CorrelationIdMiddleware
-from chaoscypher_cortex.shared.middleware.host_header import HostHeaderCheckMiddleware
+from chaoscypher_cortex.shared.middleware.network_access import NetworkAccessMiddleware
 from chaoscypher_cortex.shared.middleware.rate_limit import RateLimitMiddleware
 from chaoscypher_cortex.shared.middleware.security_headers import SecurityHeadersMiddleware
 
@@ -13,7 +13,7 @@ from chaoscypher_cortex.shared.middleware.security_headers import SecurityHeader
 __all__ = [
     "AdapterCleanupMiddleware",
     "CorrelationIdMiddleware",
-    "HostHeaderCheckMiddleware",
+    "NetworkAccessMiddleware",
     "RateLimitMiddleware",
     "SecurityHeadersMiddleware",
 ]

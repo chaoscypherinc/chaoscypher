@@ -230,7 +230,7 @@ class SitesService:
             ValidationError: More pages to leave out than ``web.site_max_pages``.
         """
         site = self._require_site(site_id)
-        refuse_while_running(site, "a check for updates")
+        # Refuses while a run is live, in the write that queues this one.
         self._repo.begin_refresh(site_id, exclude=exclude)
         await self._enqueue(site, refresh=True)
         logger.info("site_refresh_queued", site_id=site_id)

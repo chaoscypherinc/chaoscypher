@@ -21,6 +21,7 @@ Endpoints:
         POST /upload              - Upload package
 """
 
+import asyncio
 from typing import Annotated
 
 import structlog
@@ -29,7 +30,7 @@ from pydantic import BaseModel, Field
 
 from chaoscypher_core.app_config import Settings, get_settings
 from chaoscypher_core.services.lexicon import (
-    DictLexiconStorage,
+    LexiconAnswerError,
     LexiconAuthResponse,
     LexiconAuthStatus,
     LexiconClientError,
@@ -37,15 +38,19 @@ from chaoscypher_core.services.lexicon import (
     LexiconDeviceCodeResponse,
     LexiconLoginRequest,
     LexiconPackageInfo,
+    LexiconPlainHttpError,
     LexiconPollRequest,
     LexiconSearchRequest,
     LexiconSearchResponse,
     LexiconService,
+    LexiconSignInError,
     LexiconTokenRequest,
     LexiconUploadRequest,
     LexiconUploadResponse,
+    SettingsLexiconStorage,
+    stored_lexicon_settings,
 )
-from chaoscypher_core.utils.url_safety import validate_url_safety
+from chaoscypher_core.settings import same_hub
 from chaoscypher_cortex.shared.api.dependencies import (
     LimitParam,
 )
@@ -66,74 +71,49 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 
-# The request models default ``lexicon_url`` to the operator-configured
-# registry (env ``LEXICON_URL``). That default is trusted server config, not
-# attacker input, so only a *client-supplied override* needs the strict SSRF
-# check — short-circuiting it also avoids a DNS lookup of the default on every
-# auth call (and keeps the check offline-safe).
-_TRUSTED_LEXICON_URL: str = LexiconDeviceCodeRequest.model_fields["lexicon_url"].default
-
 
 # =============================================================================
 # Factory Function
 # =============================================================================
 
 
-def _reject_unsafe_lexicon_url(lexicon_url: str) -> None:
-    """Block a client-overridden ``lexicon_url`` that fails SSRF safety checks.
+async def _refuse_another_hub(lexicon_url: str | None) -> None:
+    """Refuse a request that names another hub than the one in the settings.
 
-    ``request_device_code`` / ``poll_device_token`` / ``login`` build a
-    ``LexiconClient`` against this URL and make outbound HTTP calls, so an
-    attacker-supplied value (cloud-metadata IP, loopback service, non-HTTP
-    scheme) is an SSRF vector. Mirrors the import-URL guard in
-    ``features/sources/api.py``.
+    A sign-in makes its hub the one everybody here uses, and this server calls the
+    address: neither is for a request to choose. The hub in the settings is the
+    operator's own choice, also on a private network.
 
     Args:
-        lexicon_url: The request's ``lexicon_url`` value.
+        lexicon_url: The request's ``lexicon_url`` value, if it has one.
 
     Raises:
-        HTTPException: 400 when an overridden URL is not safe to fetch.
+        HTTPException: 400 when it leads to another hub.
 
     """
-    if lexicon_url == _TRUSTED_LEXICON_URL:
+    if lexicon_url is None:
         return
-    # Strict policy: block loopback/private/reserved in addition to cloud
-    # metadata, closing the DNS-rebinding window for user-submitted URLs.
-    if not validate_url_safety(lexicon_url, strict=True):
+    configured = await asyncio.to_thread(stored_lexicon_settings)
+    if not same_hub(lexicon_url, configured.url):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ErrorDetail(
                 code="VALIDATION_FAILED",
                 message=(
-                    "lexicon_url is not allowed (blocked scheme, "
-                    "private/loopback host, or cloud metadata endpoint)"
+                    "lexicon_url is not the hub in the settings. Leave it out, or change "
+                    "the hub in the Settings (lexicon.url) first."
                 ),
             ).model_dump(),
         )
 
 
-def get_lexicon_service(
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> LexiconService:
-    """Factory for LexiconService with settings-based storage.
-
-    Creates a LexiconService using DictLexiconStorage backed by
-    the lexicon settings from settings.yaml.
-
-    Args:
-        settings: Application settings.
+def get_lexicon_service() -> LexiconService:
+    """The hub service, with the sign-in kept in settings.yaml.
 
     Returns:
         Configured LexiconService instance.
     """
-    # settings.lexicon.model_dump() unwraps SecretStr via the field_serializer
-    # so token / refresh_token reach DictLexiconStorage as plaintext, matching
-    # the contract documented on DictLexiconStorage.__init__. api_url is a
-    # computed property, not a model field, so it must be patched in.
-    storage_data = settings.lexicon.model_dump()
-    storage_data["url"] = settings.lexicon.api_url  # Combined base URL + API path
-    storage = DictLexiconStorage(storage_data)
-    return LexiconService(storage)
+    return LexiconService(SettingsLexiconStorage())
 
 
 def _handle_lexicon_error(e: LexiconClientError) -> HTTPException:
@@ -149,6 +129,18 @@ def _handle_lexicon_error(e: LexiconClientError) -> HTTPException:
     Returns:
         HTTPException with appropriate status code and sanitized detail.
     """
+    if isinstance(e, LexiconSignInError):
+        # Not 401: that says the session in *this* app is over, and the page
+        # would send the person to its own login.
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=ErrorDetail(code="LEXICON_SIGN_IN_NEEDED", message=e.message).model_dump(),
+        )
+    if isinstance(e, LexiconPlainHttpError):
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ErrorDetail(code="LEXICON_PLAIN_HTTP", message=e.message).model_dump(),
+        )
     status_map = {
         401: 401,  # Unauthorized
         403: 403,  # Forbidden
@@ -159,7 +151,9 @@ def _handle_lexicon_error(e: LexiconClientError) -> HTTPException:
         # outage; collapsing it to 503 flips the UI into its
         # "registry not deployed" state.
     }
-    http_status = status_map.get(e.status_code, 503)  # Default to Service Unavailable
+    own_words = isinstance(e, LexiconAnswerError)
+    # Default to Service Unavailable
+    http_status = 503 if own_words else status_map.get(e.status_code, 503)
     logger.warning(
         "lexicon_upstream_error",
         status_code=e.status_code,
@@ -170,7 +164,7 @@ def _handle_lexicon_error(e: LexiconClientError) -> HTTPException:
         status_code=http_status,
         detail=ErrorDetail(
             code="LEXICON_UPSTREAM_ERROR",
-            message="Upstream lexicon request failed",
+            message=e.message if own_words else "Upstream lexicon request failed",
         ).model_dump(),
     )
 
@@ -209,7 +203,7 @@ async def request_device_code(
     Returns:
         Device code response with verification URL and codes.
     """
-    _reject_unsafe_lexicon_url(request.lexicon_url)
+    await _refuse_another_hub(request.lexicon_url)
     try:
         return await service.request_device_code(request)
     except LexiconClientError as e:
@@ -249,7 +243,7 @@ async def poll_device_token(
     Returns:
         Auth response with success status.
     """
-    _reject_unsafe_lexicon_url(request.lexicon_url)
+    await _refuse_another_hub(request.lexicon_url)
     try:
         return await service.poll_device_token(request)
     except LexiconClientError as e:
@@ -288,7 +282,7 @@ async def login(
     Returns:
         Auth response with success status.
     """
-    _reject_unsafe_lexicon_url(request.lexicon_url)
+    await _refuse_another_hub(request.lexicon_url)
     try:
         return await service.login(request)
     except LexiconClientError as e:
@@ -324,7 +318,11 @@ async def set_token(
     Returns:
         Auth response with success status.
     """
-    return service.set_token(request)
+    await _refuse_another_hub(request.lexicon_url)
+    try:
+        return await asyncio.to_thread(service.set_token, request)
+    except LexiconClientError as e:
+        raise _handle_lexicon_error(e) from e
 
 
 @router.post(
@@ -344,7 +342,7 @@ async def logout(
     Returns:
         Auth response confirming logout.
     """
-    return service.logout()
+    return await asyncio.to_thread(service.logout)
 
 
 @router.get(
@@ -364,7 +362,7 @@ async def get_auth_status(
     Returns:
         Current auth status including username and token presence.
     """
-    return service.get_auth_status()
+    return await asyncio.to_thread(service.get_auth_status)
 
 
 # =============================================================================
@@ -425,7 +423,7 @@ async def search_packages(
         )
         return await service.search(request)
     except LexiconClientError as e:
-        logger.exception("lexicon_search_failed", query=query)
+        logger.exception("lexicon_search_failed", query_length=len(query))
         raise _handle_lexicon_error(e) from e
 
 

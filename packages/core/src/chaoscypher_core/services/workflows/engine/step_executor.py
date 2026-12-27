@@ -20,14 +20,12 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.app_config.engine_factory import build_engine_settings
 from chaoscypher_core.exceptions import OperationError, ValidationError
 from chaoscypher_core.models import StepToolType
 from chaoscypher_core.services.workflows.engine.interpolator import ParameterInterpolator
-from chaoscypher_core.services.workflows.tools.engine import (
-    ToolExecutionContext,
-    get_tool_discovery,
-    validate_inputs,
-)
+from chaoscypher_core.services.workflows.tools.engine import execute_tool
 
 
 if TYPE_CHECKING:
@@ -70,6 +68,7 @@ class StepExecutor:
         parameter_resolver: Any = None,
         workflow_executor: Any | None = None,
         discovery_service: Any = None,
+        build_embedding_provider: Any = None,
     ):
         """Initialize the instance.
 
@@ -82,6 +81,9 @@ class StepExecutor:
                 (defaults to ``ParameterInterpolator``).
             workflow_executor: Executor for nested workflows.
             discovery_service: Service for discovery operations (optional, removed).
+            build_embedding_provider: Builds the tools' embedding provider from the
+                settings (``embedding_provider_for``); it is handed in because
+                services do not import adapters.
 
         """
         self.graph_repository = graph_repository
@@ -89,6 +91,7 @@ class StepExecutor:
         self.llm_service = llm_service
         self.tool_service = tool_service
         self.discovery_service = discovery_service
+        self.build_embedding_provider = build_embedding_provider
         self.parameter_resolver = parameter_resolver or ParameterInterpolator()
         self.workflow_executor = workflow_executor  # For nested workflows
 
@@ -166,8 +169,8 @@ class StepExecutor:
 
             # Interpolate inputs if workflow_context is provided
             if workflow_context:
-                interpolated_inputs = self.parameter_resolver.interpolate_parameters(
-                    step_inputs, workflow_context
+                interpolated_inputs = self.parameter_resolver.interpolate_step(
+                    step_inputs, workflow_context, self._system_tool_id(tool_type, tool_id)
                 )
             else:
                 interpolated_inputs = step_inputs
@@ -203,44 +206,35 @@ class StepExecutor:
             )
             return {"success": False, "output": {}, "error": "Step execution failed"}
 
+    def _system_tool_id(self, tool_type: Any, tool_id: str | None) -> str | None:
+        """The system tool a step ends up running; None for a nested workflow or an unknown tool."""
+        if tool_type in (StepToolType.SYSTEM_TOOL, "system_tool"):
+            return tool_id
+        if tool_type in (StepToolType.USER_TOOL, "user_tool") and tool_id is not None:
+            return (self.tool_service.get_user_tool(tool_id) or {}).get("system_tool_id")
+        return None
+
     async def _execute_system_tool(
         self, tool_id: str, inputs: dict[str, Any], thinking_mode: str | None
     ) -> dict[str, Any]:
         """Execute system tool using plugin registry.
 
         Raises:
-            ValidationError: If the tool is not found in the registry or if
-                the provided inputs fail the tool's schema validation.
+            NotFoundError: If the tool is not found in the registry.
+            ValidationError: If the provided inputs fail the tool's schema validation.
 
         """
-        # Get plugin from the cached singleton registry (avoids re-scanning
-        # the plugins directory on every step execution)
-        registry = get_tool_discovery()
-        plugin = registry.get(tool_id)
-
-        if not plugin:
-            msg = f"Unknown tool: {tool_id}"
-            raise ValidationError(msg)
-
-        # Validate inputs against plugin schema
-        validation_result = validate_inputs(inputs, plugin.input_schema)
-        if not validation_result.is_valid:
-            msg = f"Invalid inputs for {tool_id}: {', '.join(validation_result.errors)}"
-            raise ValidationError(msg)
-
-        # Create execution context
-        context = ToolExecutionContext(
+        return await execute_tool(
+            tool_id,
+            inputs,
             graph_manager=self.graph_repository,
             llm_service=self.llm_service,
-            thinking_mode=thinking_mode,
             discovery_service=self.discovery_service,
             search_repository=self.search_repository,
-            workflow_state={},
-            database_name=None,
+            settings=build_engine_settings(get_settings()),
+            build_embedding_provider=self.build_embedding_provider,
+            thinking_mode=thinking_mode,
         )
-
-        # Execute plugin
-        return await plugin.execute(inputs, context)
 
     async def _execute_user_tool(
         self, tool_id: str, inputs: dict[str, Any], thinking_mode: str | None
@@ -271,7 +265,8 @@ class StepExecutor:
         """Execute nested workflow.
 
         Raises:
-            OperationError: If workflow_executor is not configured.
+            OperationError: If workflow_executor is not configured, or the workflow
+                answered that it did not succeed.
 
         """
         if not self.workflow_executor:
@@ -283,4 +278,7 @@ class StepExecutor:
         result = await self.workflow_executor.execute_workflow(
             workflow_id=workflow_id, inputs=inputs, triggered_by="workflow"
         )
+        if result.get("success") is False:
+            msg = f"The nested workflow did not succeed: {result.get('error') or 'no reason given'}"
+            raise OperationError(msg, operation="nested_workflow")
         return cast("dict[str, Any]", result.get("outputs", {}))

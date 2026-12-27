@@ -22,7 +22,7 @@ These exercise the branches the loop-focused suites leave uncovered:
 - ``main()`` — configure_logging called and asyncio.run invoked.
 
 Intentionally NOT covered (defensive / cross-process arms):
-- The cross-process upgrade poll loop (``while not get_upgrade_state(...).ready``)
+- The cross-process upgrade poll loop (``while not serving_state(...).ready``)
   — it sleeps on a flag flipped by another process; it is stubbed past via
   ``_patch_upgrade_gate``.
 - The deepest ``contextlib.suppress(Exception)`` arms around
@@ -79,7 +79,7 @@ def _patch_upgrade_gate():
     """Bypass the cross-process upgrade gate inside ``run_worker``.
 
     ``run_worker`` calls ``get_db_path(current_database)`` then
-    ``get_upgrade_state(db_path)`` to decide whether to sleep-poll for an
+    ``serving_state(db_path)`` to decide whether to sleep-poll for an
     operator-driven migration confirmation. With no patches the test
     resolves the developer's real local DB and may spin until the
     surrounding ``wait_for`` raises ``TimeoutError``. We stub both helpers
@@ -96,7 +96,7 @@ def _patch_upgrade_gate():
             return_value=Path("/tmp/unused-upgrade-gate.db"),
         ),
         patch(
-            "chaoscypher_core.database.migrations.state.get_upgrade_state",
+            "chaoscypher_core.database.migrations.gate.serving_state",
             return_value=fake_state,
         ),
     ):
@@ -771,6 +771,48 @@ def _run_worker_patches(
 
 
 class TestRunWorkerTail:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("during_cleanup", [False, True])
+    @pytest.mark.parametrize(
+        ("blocked", "signalled", "run_again"),
+        [(True, False, True), (True, True, False), (False, True, False)],
+    )
+    async def test_only_a_stop_for_a_blocked_database_asks_to_be_run_again(
+        self, blocked: bool, signalled: bool, run_again: bool, during_cleanup: bool
+    ) -> None:
+        """A SIGTERM during that stop must end the process, not start the wait."""
+        qc = MagicMock()
+        storage_adapter = MagicMock()
+        storage_adapter.session = None
+        worker_instance, _settings, ctx_managers = _run_worker_patches(
+            qc=qc,
+            llm_handlers={"op_a": object()},
+            ops_handlers={"op_b": object()},
+            storage_adapter=storage_adapter,
+        )
+        worker_instance.signalled = signalled and not during_cleanup
+
+        async def _disconnect() -> None:
+            worker_instance.signalled = signalled
+
+        async def _watch(_ctx: dict, _worker: MagicMock) -> None:
+            if not blocked:
+                await asyncio.Event().wait()
+
+        async def _run() -> None:
+            await asyncio.sleep(0.05)
+
+        worker_instance.run = _run
+        with contextlib.ExitStack() as stack:
+            for cm in ctx_managers:
+                stack.enter_context(cm)
+            qc.disconnect = _disconnect
+            stack.enter_context(patch("chaoscypher_neuron.worker._stop_when_blocked", _watch))
+            from chaoscypher_neuron.worker import run_worker
+
+            assert await asyncio.wait_for(run_worker(), timeout=10.0) is run_again
+        assert worker_instance.release_signal_handlers.called is run_again
+
     @pytest.mark.asyncio
     async def test_queue_worker_drain_budget_is_the_shutdown_grace(self) -> None:
         """The SIGTERM drain reads ``shutdown.worker_shutdown_grace_seconds``.

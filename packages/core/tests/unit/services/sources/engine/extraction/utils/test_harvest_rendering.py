@@ -138,9 +138,9 @@ async def test_replay_passes_a_clean_answer_through_unchanged() -> None:
 
 @pytest.mark.asyncio
 async def test_replay_cuts_a_runaway_answer_where_the_stream_would() -> None:
-    """The loop detector's entity cap aborts the replay like a live stream."""
+    """A list of entities that starts over stops the replay like a live stream."""
     cfg = ExtractionSettings()
-    runaway = "".join(f"E|N{i}|Character||1.0|S1|d\n" for i in range(500))
+    runaway = "".join(f"E|N{i % 4}|Character||1.0|S1|d\n" for i in range(500))
     content, finish, aborted = await replay_harvest_output(runaway, cfg, 10)
     assert aborted is True and finish == "unknown"
     assert content.count("\n") == 10  # up to and including the line that tripped it

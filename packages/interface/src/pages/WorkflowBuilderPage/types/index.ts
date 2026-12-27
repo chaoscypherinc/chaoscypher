@@ -85,43 +85,9 @@ export type EventTriggerNodeData = {
   workflowInputs: Record<string, unknown> | null;
   /** Whether the trigger is enabled */
   enabled: boolean;
-  /** Priority (lower = higher priority) */
+  /** Priority (higher values run first: Core sorts triggers by priority, descending) */
   priority: number;
 }
-
-/**
- * Data for a conditional node (if/else branching)
- */
-export type ConditionalNodeData = {
-  /** Unique step identifier (maps to WorkflowStep.id) */
-  stepId?: string;
-  /** Display name */
-  name: string;
-  /** Condition expression */
-  condition: StepCondition;
-}
-
-/**
- * Condition definition for conditional nodes
- */
-export interface StepCondition {
-  /** Field path to evaluate (e.g., "{{steps.step1.output.status}}") */
-  field: string;
-  /** Comparison operator */
-  operator: ConditionOperator;
-  /** Value to compare against */
-  value: unknown;
-}
-
-export type ConditionOperator =
-  | 'equals'
-  | 'not_equals'
-  | 'contains'
-  | 'not_contains'
-  | 'greater_than'
-  | 'less_than'
-  | 'is_empty'
-  | 'is_not_empty';
 
 // ============================================================================
 // Edge Data Types
@@ -135,16 +101,6 @@ export type WorkflowEdgeData = {
   label?: string;
   /** Field-level connections on this edge */
   fieldConnections?: FieldConnection[];
-}
-
-/**
- * Data for a conditional edge (from if/else branches)
- */
-export type ConditionalEdgeData = {
-  /** Which branch this edge represents */
-  branch: 'true' | 'false';
-  /** Label is auto-set based on branch */
-  label: string;
 }
 
 // ============================================================================

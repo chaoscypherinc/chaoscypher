@@ -9,15 +9,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
+from sqlalchemy import String, cast, or_
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import or_
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import defer, load_only
 from sqlmodel import col, func, select
 
 from chaoscypher_core.adapters.sqlite.models import GraphEdge, GraphNode, GraphTemplate
 from chaoscypher_core.adapters.sqlite.repos.graph.graph_mixin_base import GraphMixinBase
+from chaoscypher_core.adapters.sqlite.repos.search import drop_node_rows, drop_template_rows
 from chaoscypher_core.adapters.sqlite.repos.source_visibility import visible
+from chaoscypher_core.exceptions import ConflictError
 from chaoscypher_core.models import PropertyDefinition, Template, TemplateCreate, TemplateUpdate
+from chaoscypher_core.utils.template_words import template_embedding_text
 
 
 logger = structlog.get_logger(__name__)
@@ -438,14 +441,47 @@ class TemplateOperationsMixin(GraphMixinBase):
 
         return [self._db_template_to_model(t) for t in db_templates]
 
+    def list_templates_without_embeddings(
+        self, *, after_id: str | None = None, limit: int = 10000
+    ) -> list[Template]:
+        """List templates that have no embedding vector (NULL, JSON null or ``[]``), by id.
+
+        A disabled source's templates are included. Keyset-paginated on ``id``
+        like ``list_nodes_without_embeddings``.
+
+        Args:
+            after_id: Keyset cursor: only ids after it; None starts at the beginning.
+            limit: Maximum number of results.
+        """
+        statement = (
+            select(GraphTemplate)
+            .options(defer(GraphTemplate.embedding))  # type: ignore[arg-type]
+            .where(
+                GraphTemplate.database_name == self.database_name,
+                col(GraphTemplate.embedding).is_(None)
+                | cast(col(GraphTemplate.embedding), String).in_(("null", "[]")),
+            )
+            .order_by(col(GraphTemplate.id))
+            .limit(limit)
+        )
+        if after_id is not None:
+            statement = statement.where(col(GraphTemplate.id) > after_id)
+        return [self._db_template_to_model(t) for t in self.session.exec(statement).all()]
+
     def update_template(
         self, template_id: str, template_update: TemplateUpdate | dict[str, Any]
     ) -> Template | None:
         """Update an existing template.
 
+        New words (``template_embedding_text``) drop the vector made from the
+        old ones, here and in the search index: the template is found by
+        keyword until it is embedded again, not by what it used to be called.
+        ``TemplateService.take_reworded`` names the ones to embed.
+
         Args:
             template_id: ID of the template to update
-            template_update: TemplateUpdate model or dict with fields to update
+            template_update: TemplateUpdate model, or a dict of fields; only a
+                dict (the embedding jobs') can carry the vector
 
         Returns:
             Updated Template model or None if not found
@@ -466,6 +502,8 @@ class TemplateOperationsMixin(GraphMixinBase):
         else:
             update_data = template_update.model_dump(exclude_unset=True)
 
+        words = template_embedding_text(db_template.name, db_template.description)
+
         if "name" in update_data and update_data["name"] is not None:
             db_template.name = update_data["name"]
 
@@ -485,6 +523,12 @@ class TemplateOperationsMixin(GraphMixinBase):
 
         if "color" in update_data:
             db_template.color = update_data["color"]
+
+        if template_embedding_text(db_template.name, db_template.description) != words:
+            db_template.embedding = None
+            db_template.embedding_model = None
+            db_template.embedding_dimensions = None
+            drop_template_rows(self.session.connection(), [template_id])
 
         # Handle embedding fields
         if "embedding" in update_data and update_data["embedding"] is not None:
@@ -512,7 +556,7 @@ class TemplateOperationsMixin(GraphMixinBase):
 
         Behavior:
             * ``force=False`` (default) — if any nodes or edges reference
-              this template, raises ``ValueError`` with a count. The
+              this template, raises ``ConflictError`` with the counts. The
               cortex handler maps this to HTTP 409 ``TEMPLATE_IN_USE``.
             * ``force=True`` — cascade-delete every dependent edge and
               node first, then the template. Used by the UI's
@@ -521,6 +565,8 @@ class TemplateOperationsMixin(GraphMixinBase):
               uses it. Without this, FK constraint added by migration
               0014 (``graph_nodes.template_id ON DELETE RESTRICT``)
               fires as IntegrityError and surfaces as a generic 500.
+
+        The search rows of what is deleted go in the same transaction.
         """
         statement = select(GraphTemplate).where(
             GraphTemplate.id == template_id,
@@ -545,12 +591,17 @@ class TemplateOperationsMixin(GraphMixinBase):
         ).one()
 
         if not force:
-            if nodes_count > 0:
-                msg = f"Unable to delete '{db_template.name}': in use by {nodes_count} nodes"
-                raise ValueError(msg)
-            if edges_count > 0:
-                msg = f"Unable to delete '{db_template.name}': in use by {edges_count} edges"
-                raise ValueError(msg)
+            if nodes_count or edges_count:
+                users = f"{nodes_count} nodes" if nodes_count else f"{edges_count} edges"
+                msg = f"Unable to delete '{db_template.name}': in use by {users}"
+                raise ConflictError(
+                    msg,
+                    details={
+                        "template_id": template_id,
+                        "nodes": nodes_count,
+                        "edges": edges_count,
+                    },
+                )
         else:
             # Cascade. Order matters because of FK constraints (migration
             # 0014 on graph_nodes.template_id, plus graph_edges
@@ -591,6 +642,7 @@ class TemplateOperationsMixin(GraphMixinBase):
                         GraphNode.template_id == template_id,
                     )
                 )
+                drop_node_rows(self.session.connection(), dep_node_ids)
             logger.info(
                 "template_force_delete_cascade",
                 template_id=template_id,
@@ -599,6 +651,7 @@ class TemplateOperationsMixin(GraphMixinBase):
             )
 
         self.session.delete(db_template)
+        drop_template_rows(self.session.connection(), [template_id])
         self.session.maybe_commit()
 
         logger.info("template_deleted", template_id=template_id, forced=force)

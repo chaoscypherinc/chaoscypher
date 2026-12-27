@@ -201,13 +201,13 @@ curl http://localhost/api/v1/llm/tasks/a1b2c3d4-e5f6-7890-abcd-ef1234567890
     "metadata": {"source": "interactive_chat"},
     "attempts": 1,
     "payload_version": 1,
-    "error": "Task failed",
+    "error": "OpenAI refused the request: the account is out of credit",
     "error_type": "LLMServiceError"
   }
 }
 ```
 
-`completed_at`, `error` and `error_type` appear only on terminal tasks; `error` is always the fixed string `"Task failed"` (the detail is in `error_type` and the logs). There is no `result_ttl` field.
+`completed_at`, `error` and `error_type` appear only on terminal tasks; `error` is the reason the task failed, with any key, password or token in it replaced by `***`. There is no `result_ttl` field.
 
 **Task statuses:** `queued`, `running`, `retried`, `completed`, `failed`, `cancelled`
 

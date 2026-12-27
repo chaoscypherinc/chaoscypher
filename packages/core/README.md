@@ -175,7 +175,7 @@ from chaoscypher_core import (
 
     # --- Advanced (adapters, protocols, factories) ---
     LLMProvider, BaseLLMProvider, ProviderFactory, SqliteAdapter,
-    create_embedding_provider, ToolExecutionContext, generate_id,
+    create_embedding_provider, ToolExecutionContext, generate_id, load_own_modules,
     # Protocols (for custom adapter authors)
     GraphRepositoryProtocol, SearchRepositoryProtocol,
     ChunkingProtocol, IndexingProtocol, EmbeddingProviderProtocol,
@@ -188,6 +188,11 @@ top-level imports. Some granular storage protocols (workflows, chats, tools,
 triggers, LLM metrics) are not re-exported and require a deep import from
 their `chaoscypher_core.ports.storage_*` module — see the Storage Protocols
 table below.
+
+**Threads.** `import chaoscypher_core` loads its modules when you first use them.
+A program that starts threads of its own and imports from submodules calls
+`load_own_modules()` once before the first thread; `Engine`, `ChunkingService`,
+`LLMProvider` and every name imported from `chaoscypher_core` itself do it for you.
 
 ## Directory Structure
 
@@ -221,6 +226,7 @@ chaoscypher_core/
 │   │   ├── engine/          # Extraction, commit, deduplication
 │   │   │   └── extraction/utils/post_extraction.py  # Shared structural-filter + type-normalize (Cortex/CLI/MCP parity)
 │   │   ├── loaders/         # File type loaders (PDF, text, HTML, RST, DOCX, XLSX, PPTX, EPUB, CSV, JSON, JSONL, audio, video, image)
+│   │   │   └── archive/     # ZIP/TAR archives and the documentation sets inside them
 │   │   ├── normalizer/      # Content cleaning (cleaners return CleanerResult; OCRCleaner overrides applies_to)
 │   │   └── management/      # Source CRUD
 │   ├── workflows/           # Workflow orchestration
@@ -234,7 +240,16 @@ chaoscypher_core/
 │   ├── compose/             # Graph merge/resolve
 │   ├── lexicon/             # Lexicon Hub client, auth, credential storage
 │   ├── presets/             # Preset configurations
+│   ├── stage_progress/      # Progress of the LLM stages (per page, batch or chunk)
+│   ├── vision/              # Reading pages and images with a vision model
 │   └── package/             # Import/export packages
+│
+├── operations/              # Background task handlers the worker runs (import, extraction, commit, export, …)
+├── queue/                   # Task queue client and worker
+├── llm_queue/               # LLM calls made through the queue
+├── mcp/                     # MCP server: tools, memory, document upload
+├── streaming/               # Streaming chat
+├── vision/                  # Page rendering and the vision job states
 │
 ├── adapters/                # ADAPTERS: External integrations
 │   ├── sqlite/              # SQLite storage adapter (default)

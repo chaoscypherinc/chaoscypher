@@ -222,9 +222,8 @@ DERIVED: dict[tuple[str, str, str], list[str]] = {
     **{
         (surface, tool, "properties.match"): schema_enum(TagMatch)
         for surface in ("mcp", "engine")
-        for tool in ("graphrag_search", "search_chunks")
+        for tool in ("graphrag_search", "search_chunks", "list_documents")
     },
-    ("mcp", "list_documents", "properties.match"): schema_enum(TagMatch),
     ("mcp", "add_document", "properties.extraction_depth"): schema_enum(AnalysisDepth),
     ("mcp", "confirm_extraction", "properties.analysis_depth"): schema_enum(AnalysisDepth),
     ("mcp", "confirm_extraction", "properties.filtering_mode"): schema_enum(FilteringMode),
@@ -345,6 +344,7 @@ INTERFACE_COPIES: list[tuple[str, str, list[str]]] = [
     ("components/upload/FilteringModeSelect.tsx", r"const FILTERING_MODES\b.*?= \[(.*?)\n\];", schema_enum(FilteringMode)),
     ("services/api/useVisionPages.ts", r"export type VisionPageStatus = (.*?);", schema_enum(VisionPageStatus)),
     ("services/api/useVisionPages.ts", r"export type VisionPageKind = (.*?);", schema_enum(VisionPageKind)),
+    ("types/graph.ts", r"export type ElementKind = (.*?);", schema_enum(ElementKind)),
 ]  # fmt: skip
 """TypeScript lists and unions written out from a backend type, with the values they must
 list (the generated OpenAPI types do not carry these yet)."""

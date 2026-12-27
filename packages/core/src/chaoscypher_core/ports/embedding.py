@@ -78,6 +78,7 @@ class EmbeddingProviderProtocol(Protocol):
     to satisfy this interface (structural typing).
 
     Implementations:
+        - LocalEmbeddingProvider: sentence-transformers in this process (the default)
         - OllamaEmbeddingProvider: Local Ollama server
         - OpenAIEmbeddingProvider: OpenAI API
         - GeminiEmbeddingProvider: Google Gemini API
@@ -97,7 +98,7 @@ class EmbeddingProviderProtocol(Protocol):
 
     @property
     def provider_type(self) -> str:
-        """Return the provider type identifier (e.g., 'ollama', 'openai', 'gemini')."""
+        """Return the provider type identifier ('local', 'ollama', 'openai' or 'gemini')."""
         ...
 
     async def embed(self, text: str) -> EmbedResult:

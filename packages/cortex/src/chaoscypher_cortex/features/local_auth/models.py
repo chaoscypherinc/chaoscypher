@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, SecretStr
 
 from chaoscypher_core import policy
+from chaoscypher_core.utils.network_access import NetworkAccess
 
 
 class AuthStatusResponse(BaseModel):
@@ -15,10 +18,16 @@ class AuthStatusResponse(BaseModel):
     setup_needed: bool
     authenticated: bool
     username: str | None = None
+    setup_code_needed: bool = False
+    """Whether this caller must give the setup code to create the account."""
 
 
 class SetupRequest(BaseModel):
-    """First-run admin setup payload."""
+    """First-run admin setup payload.
+
+    ``network_access`` has no default: whoever creates the account says who may reach the
+    installation, a script too.
+    """
 
     username: str = Field(
         min_length=policy.USERNAME_MIN_LENGTH,
@@ -27,6 +36,20 @@ class SetupRequest(BaseModel):
     password: SecretStr = Field(
         min_length=policy.PASSWORD_MIN_LENGTH,
         max_length=policy.PASSWORD_MAX_LENGTH,
+    )
+    network_access: Literal[NetworkAccess.THIS_COMPUTER, NetworkAccess.HOME_NETWORK] = Field(
+        description="Who may reach this installation: only this computer, or the home network."
+    )
+    accept_losing_access: bool = Field(
+        default=False,
+        description=(
+            "Needed with 'this_computer' when the caller itself could not come back afterwards."
+        ),
+    )
+    setup_code: SecretStr | None = Field(
+        default=None,
+        max_length=policy.PASSWORD_MAX_LENGTH,
+        description="The one-time code from the server's log, when the status asks for it.",
     )
 
 

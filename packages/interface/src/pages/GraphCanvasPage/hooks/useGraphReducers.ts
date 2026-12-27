@@ -55,8 +55,6 @@ interface UseGraphReducersProps {
   hoveredNode: string | null;
   hoveredNeighborsRef: React.RefObject<Set<string>>;
   iconVisibleBySizeRef: React.RefObject<Map<number, boolean>>;
-  /** Source IDs that are currently collapsed — hides their provenance edges. */
-  collapsedSourceIds?: Set<string>;
 }
 
 /**
@@ -75,7 +73,6 @@ export function useGraphReducers({
   hoveredNode,
   hoveredNeighborsRef,
   iconVisibleBySizeRef,
-  collapsedSourceIds,
 }: UseGraphReducersProps): void {
   const sigma = useSigma<NodeAttributes, EdgeAttributes>();
 
@@ -321,5 +318,5 @@ export function useGraphReducers({
 
       return res;
     });
-  }, [sigma, graph, selectedNodeId, selectedEdgeId, highlightedNodeIds, hiddenNodeIds, hasActiveSearch, hoveredNode, hoveredNeighborsRef, iconVisibleBySizeRef, collapsedSourceIds]);
+  }, [sigma, graph, selectedNodeId, selectedEdgeId, highlightedNodeIds, hiddenNodeIds, hasActiveSearch, hoveredNode, hoveredNeighborsRef, iconVisibleBySizeRef]);
 }

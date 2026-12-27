@@ -7,21 +7,20 @@ This module provides common functions used across quality CLI commands
 to avoid code duplication.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
+# Every batch quality command wants the whole source set; see the constant's docstring.
+from chaoscypher_core.constants import SOURCE_FETCH_LIMIT
 from chaoscypher_core.services.quality import build_entity_chunk_mentions
 
 
+if TYPE_CHECKING:
+    from chaoscypher_cli.context import CLIContext
+
 logger = structlog.get_logger(__name__)
 
-# ``SqliteAdapter.list_files`` declares ``limit: int = 100`` and applies it as
-# a SQL LIMIT, so an omitted argument silently analyses only the newest 100
-# sources. Every batch quality command wants the whole source set — pass an
-# explicit bulk ceiling. Mirrors the same-named constant in the Cortex quality
-# service (which the CLI cannot import across the package boundary).
-SOURCE_FETCH_LIMIT = 100_000
 
 __all__ = [
     "SOURCE_FETCH_LIMIT",
@@ -31,12 +30,12 @@ __all__ = [
 ]
 
 
-def get_quality_config(domain: str | None, database_name: str) -> dict[str, Any]:
+def get_quality_config(domain: str | None, ctx: CLIContext) -> dict[str, Any]:
     """Load the quality configuration of the source's stack (``quality_config_of``).
 
     Args:
         domain: The source's ``extraction_domain`` (a pack's name or the packs' label), or None.
-        database_name: Name of the database.
+        ctx: The command's context: its settings name the folder of the user's own packs.
 
     Returns:
         Quality scoring configuration dict, or empty dict if not found.
@@ -45,7 +44,7 @@ def get_quality_config(domain: str | None, database_name: str) -> dict[str, Any]
         quality_config_of,
     )
 
-    return quality_config_of(domain, database_name=database_name)
+    return quality_config_of(domain, settings=ctx.settings, database_name=ctx.database_name)
 
 
 def load_source_extraction(

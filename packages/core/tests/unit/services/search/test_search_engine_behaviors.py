@@ -14,17 +14,15 @@ All repositories are MagicMock/AsyncMock; settings use a real ``EngineSettings()
 
 from __future__ import annotations
 
-import base64
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import numpy as np
 import pytest
-import structlog
 
 from chaoscypher_core import EngineSettings
 from chaoscypher_core.models import SourceStatus
+from chaoscypher_core.ports.search import IndexCounts
 from chaoscypher_core.services.search.engine.search import SearchService
 
 
@@ -399,126 +397,23 @@ class TestStatsAndRebuild:
         svc.search_repository.get_index_stats.return_value = {"nodes_indexed": 5}
         assert svc.get_stats() == {"nodes_indexed": 5}
 
-    def test_rebuild_indexes_counts_embeddings(self) -> None:
+    def test_rebuild_indexes_reports_what_the_index_holds(self) -> None:
         svc = _make_search_service()
-        nodes = [_node("n1"), _node("n2")]
-        nodes[0].embedding = [0.1, 0.2]  # has embedding
-        nodes[1].embedding = None
-        svc.graph_repository.list_nodes.return_value = nodes
-        svc.search_repository.reindex_all_nodes.return_value = None
-        # No committed sources → chunk phase returns 0
-        svc.sources_repository.list_sources.return_value = ([], 0)
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(2, 1, 3, 0)
 
         out = svc.rebuild_indexes()
+
         assert out["success"] is True
         assert out["total_nodes"] == 2
         assert out["nodes_with_embeddings"] == 1
-        assert out["chunks_indexed"] == 0
-        svc.search_repository.reindex_all_nodes.assert_called_once_with(nodes)
+        assert out["chunks_indexed"] == 3
 
-
-# ---------------------------------------------------------------------------
-# _rebuild_chunk_vector_index
-# ---------------------------------------------------------------------------
-
-
-def _b64_embedding(vec: list[float]) -> str:
-    """Encode a float32 vector the way chunk embeddings are stored."""
-    raw = np.array(vec, dtype=np.float32).tobytes()
-    return base64.b64encode(raw).decode("ascii")
-
-
-@pytest.mark.unit
-class TestRebuildChunkVectorIndex:
-    def test_skipped_when_no_sources_repository(self) -> None:
-        svc = _make_search_service(sources_repository=None)
-        assert svc._rebuild_chunk_vector_index() == 0
-
-    def test_no_committed_sources_returns_zero(self) -> None:
+    def test_a_failed_rebuild_raises_instead_of_reporting_success(self) -> None:
         svc = _make_search_service()
-        svc.sources_repository.list_sources.return_value = ([], 0)
-        assert svc._rebuild_chunk_vector_index() == 0
+        svc.search_repository.rebuild_all_indices.side_effect = RuntimeError("disk full")
 
-    def test_decodes_and_indexes_embeddings(self) -> None:
-        svc = _make_search_service()
-        svc.sources_repository.list_sources.return_value = (
-            [{"id": "src-1", "filename": "f.pdf"}],
-            1,
-        )
-        chunks = [
-            {"id": "c1", "content": "text one", "embedding": _b64_embedding([0.1, 0.2, 0.3])},
-        ]
-        svc.indexing_repository.get_chunks_by_source.return_value = (chunks, 1)
-        svc.search_repository.index_embeddings_batch.return_value = 1
-
-        total = svc._rebuild_chunk_vector_index()
-        assert total == 1
-        args, kwargs = svc.search_repository.index_embeddings_batch.call_args
-        # first positional arg = embeddings_to_index list of (chunk_id, vector)
-        embeddings = args[0]
-        assert embeddings[0][0] == "chunk:c1"
-        assert kwargs["item_type"] == "chunk"
-        assert kwargs["text_lookup"]["chunk:c1"] == "text one"
-
-    def test_skips_chunk_with_empty_embedding(self) -> None:
-        svc = _make_search_service()
-        svc.sources_repository.list_sources.return_value = (
-            [{"id": "src-1"}],
-            1,
-        )
-        chunks = [{"id": "c1", "content": "t", "embedding": None}]
-        svc.indexing_repository.get_chunks_by_source.return_value = (chunks, 1)
-        total = svc._rebuild_chunk_vector_index()
-        assert total == 0
-        svc.search_repository.index_embeddings_batch.assert_not_called()
-
-    def test_decode_failure_is_skipped(self) -> None:
-        svc = _make_search_service()
-        svc.sources_repository.list_sources.return_value = (
-            [{"id": "src-1"}],
-            1,
-        )
-        # invalid base64 → b64decode raises → counted as skipped
-        chunks = [{"id": "c1", "content": "t", "embedding": "!!!not-base64!!!"}]
-        svc.indexing_repository.get_chunks_by_source.return_value = (chunks, 1)
-        total = svc._rebuild_chunk_vector_index()
-        assert total == 0
-        svc.search_repository.index_embeddings_batch.assert_not_called()
-
-    def test_per_source_skip_count_is_not_cumulative(self) -> None:
-        """Each source's ``rebuild_chunks_source_indexed`` log reports only
-        its own skips — not the run-wide accumulator.
-
-        Regression guard for the section-audit finding where the per-source
-        log emitted the cumulative ``total_skipped``, so a later source with
-        zero skips still reported the earlier source's skip count.
-        """
-        svc = _make_search_service()
-        svc.sources_repository.list_sources.return_value = (
-            [{"id": "src-1", "filename": "a.pdf"}, {"id": "src-2", "filename": "b.pdf"}],
-            2,
-        )
-        # src-1 has one un-embedded chunk (skipped); src-2 is fully embedded.
-        src1_chunks = [{"id": "c1", "content": "t", "embedding": None}]
-        src2_chunks = [
-            {"id": "c2", "content": "clean", "embedding": _b64_embedding([0.1, 0.2, 0.3])},
-        ]
-        svc.indexing_repository.get_chunks_by_source.side_effect = [
-            (src1_chunks, 1),
-            (src2_chunks, 1),
-        ]
-        svc.search_repository.index_embeddings_batch.return_value = 1
-
-        with structlog.testing.capture_logs() as captured:
-            total = svc._rebuild_chunk_vector_index()
-
-        assert total == 1
-        per_source = [e for e in captured if e["event"] == "rebuild_chunks_source_indexed"]
-        by_source = {e["source_id"]: e["chunks_skipped"] for e in per_source}
-        assert by_source == {"src-1": 1, "src-2": 0}
-        # The completion log keeps the run-wide accumulator.
-        completed = next(e for e in captured if e["event"] == "rebuild_chunks_completed")
-        assert completed["total_skipped"] == 1
+        with pytest.raises(RuntimeError, match="disk full"):
+            svc.rebuild_indexes()
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +426,7 @@ class TestRebuildWithRegeneration:
     def _wire_clean_rebuild(self, svc: SearchService) -> None:
         """Make rebuild_indexes() return cleanly with no nodes/chunks."""
         svc.graph_repository.list_nodes.return_value = []
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
         svc.sources_repository.list_sources.return_value = ([], 0)
 
     @pytest.mark.asyncio
@@ -561,13 +456,11 @@ class TestRebuildWithRegeneration:
 
         svc.sources_repository.list_sources.side_effect = list_sources_side_effect
         svc.graph_repository.list_nodes.return_value = []
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
 
         indexing_service = MagicMock()
         # create_index succeeds for s1, raises for s2
         indexing_service.create_index = AsyncMock(side_effect=[None, RuntimeError("boom")])
-        # no embedding_service → node re-embed loop skipped
-        indexing_service.embedding_service = None
 
         out = await svc.rebuild_with_regeneration(indexing_service=indexing_service)
         assert out["sources_regenerated"] == 1
@@ -588,14 +481,29 @@ class TestRebuildWithRegeneration:
             else ([], 0)
         )
         svc.graph_repository.list_nodes.return_value = []
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
 
         indexing_service = MagicMock()
         indexing_service.create_index = AsyncMock(side_effect=RuntimeError("provider down"))
-        indexing_service.embedding_service = None
 
         await svc.rebuild_with_regeneration(indexing_service=indexing_service)
 
+        svc.search_repository.clear_reindex_flag.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_vector_search_off_rebuilds_and_keeps_the_reindex_flag(self) -> None:
+        """No provider regenerates nothing, so the stored vectors stay marked as old."""
+        svc = _make_search_service()
+        self._wire_clean_rebuild(svc)
+        indexing_service = MagicMock()
+        indexing_service.create_index = AsyncMock()
+        indexing_service.embedding_service = None
+
+        out = await svc.rebuild_with_regeneration(indexing_service=indexing_service)
+
+        assert (out["success"], out["regenerated"]) == (True, False)
+        indexing_service.create_index.assert_not_awaited()
+        svc.search_repository.rebuild_all_indices.assert_called_once()
         svc.search_repository.clear_reindex_flag.assert_not_called()
 
     @pytest.mark.asyncio
@@ -604,7 +512,7 @@ class TestRebuildWithRegeneration:
         svc = _make_search_service()
         svc.sources_repository.list_sources.return_value = ([], 0)
         svc.graph_repository.list_nodes.return_value = [_node("n1")]
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
 
         indexing_service = MagicMock()
         indexing_service.create_index = AsyncMock()
@@ -621,7 +529,7 @@ class TestRebuildWithRegeneration:
         svc = _make_search_service()
         svc.sources_repository.list_sources.return_value = ([], 0)
         svc.graph_repository.list_nodes.return_value = [_node("n1")]
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
         svc.graph_repository.update_node_embeddings_batch.return_value = 1
 
         indexing_service = MagicMock()
@@ -648,7 +556,7 @@ class TestRebuildWithRegeneration:
             "source_document_name": "x.txt",
         }
         svc.graph_repository.list_nodes.return_value = [node]
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
         svc.graph_repository.update_node_embeddings_batch.return_value = 1
 
         indexing_service = MagicMock()
@@ -676,7 +584,7 @@ class TestRebuildWithRegeneration:
 
         nodes = [_node(f"n{i}") for i in range(4)]
         svc.graph_repository.list_nodes.return_value = nodes
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
         svc.graph_repository.update_node_embeddings_batch.return_value = 4
 
         indexing_service = MagicMock()
@@ -701,7 +609,7 @@ class TestRebuildWithRegeneration:
         svc.sources_repository.list_sources.return_value = ([], 0)
 
         svc.graph_repository.list_nodes.return_value = [_node("n1"), _node("n2")]
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
         svc.graph_repository.update_node_embeddings_batch.return_value = 1
 
         indexing_service = MagicMock()
@@ -730,7 +638,7 @@ class TestRebuildWithRegeneration:
 
         nodes = [_node(f"n{i}") for i in range(20)]
         svc.graph_repository.list_nodes.return_value = nodes
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
         svc.graph_repository.update_node_embeddings_batch.return_value = 16
 
         indexing_service = MagicMock()
@@ -761,7 +669,7 @@ class TestRebuildWithRegeneration:
         svc = _make_search_service()
         svc.sources_repository.list_sources.return_value = ([], 0)
         svc.graph_repository.list_nodes.return_value = []
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
 
         indexing_service = MagicMock()
         indexing_service.create_index = AsyncMock()
@@ -782,7 +690,7 @@ class TestRebuildWithRegeneration:
 
         node = _node("n1")
         svc.graph_repository.list_nodes.return_value = [node]
-        svc.search_repository.reindex_all_nodes.return_value = None
+        svc.search_repository.rebuild_all_indices.return_value = IndexCounts(0, 0, 0, 0)
 
         indexing_service = MagicMock()
         indexing_service.create_index = AsyncMock()

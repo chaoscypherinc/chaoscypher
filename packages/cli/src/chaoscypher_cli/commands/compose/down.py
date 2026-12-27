@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 import click
+from rich.markup import escape
 
 from chaoscypher_cli.utils.console import get_console, print_error, print_success
 from chaoscypher_core.services.compose import ComposeConfig, ComposeError, ComposeService
@@ -51,7 +52,7 @@ def down(config: str) -> None:
         print_error(f"Failed to load config: {e}")
         sys.exit(1)
 
-    console.print(f"[cyan]Stopping composition:[/cyan] {compose_config.name}")
+    console.print(f"[cyan]Stopping composition:[/cyan] {escape(compose_config.name)}")
 
     async def do_down() -> bool:
         """Run the async ComposeService.down call; True when a server was stopped."""

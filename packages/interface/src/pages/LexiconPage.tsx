@@ -46,6 +46,11 @@ function is503(err: unknown): boolean {
   return isApiError(err) && err.status === 503;
 }
 
+/** A 409 means the hub wants a sign-in (a 401 would be about this app's own session). */
+function isSignInNeeded(err: unknown): boolean {
+  return isApiError(err) && err.status === 409;
+}
+
 export default function LexiconPage() {
   // Auth state — the device-auth login/poll flow stays imperative (timer
   // chain that doesn't fit a query); only the data reads below are queries.
@@ -53,9 +58,11 @@ export default function LexiconPage() {
     authStatus,
     loading: authLoading,
     deviceCode,
+    error: authError,
     startDeviceAuth,
     logout,
     cancelAuth,
+    refreshStatus,
   } = useLexiconAuth();
 
   // Search state
@@ -106,10 +113,18 @@ export default function LexiconPage() {
   const serviceUnavailable = is503(popular.error) || is503(search.error);
 
   // Surface a non-503 search failure inline, mirroring the old `error` slot.
+  const signInError = [search.error, popular.error].find(isSignInNeeded);
   const error =
     trimmedQuery && search.isError && !is503(search.error)
       ? getApiErrorMessage(search.error) || 'Failed to search packages'
-      : null;
+      : signInError
+        ? getApiErrorMessage(signInError)
+        : authError;
+
+  // The hub refused the stored token: the button has to say "Sign in again".
+  useEffect(() => {
+    if (signInError) void refreshStatus();
+  }, [signInError, refreshStatus]);
 
   const loading = !!trimmedQuery && search.isLoading;
   const loadingPopular = popular.isLoading || popular.isFetching;

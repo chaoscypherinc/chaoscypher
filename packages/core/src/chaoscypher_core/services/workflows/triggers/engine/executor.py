@@ -19,8 +19,8 @@ hot-path check O(n) in the top-level filter size.
 
 import asyncio
 import contextlib
-import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -28,9 +28,11 @@ from typing import TYPE_CHECKING, Any
 import jsonschema
 import structlog
 
+from chaoscypher_core.exceptions import InvalidSchemaError
 from chaoscypher_core.services.events.bus import event_bus
-from chaoscypher_core.services.workflows.triggers.management import TriggerStatsTracker
+from chaoscypher_core.services.workflows.engine.validator import with_input_defaults
 from chaoscypher_core.utils.id import generate_id
+from chaoscypher_core.utils.json_schema import check_json
 
 
 if TYPE_CHECKING:
@@ -55,6 +57,16 @@ class EventPublishResult:
     published: bool
     dropped: bool
     reason: str | None = None
+
+
+def _run_succeeded(result: dict[str, Any]) -> bool:
+    """Whether a workflow run's result reports success.
+
+    The orchestrator answers a cancelled run with ``{"success": False, "error": ...}``
+    rather than raising (a failed run raises), so a returned result is not a success
+    by itself. A result with no ``success`` key (an older shape) counts as one.
+    """
+    return bool(result.get("success", True))
 
 
 def _make_json_safe(obj: Any) -> Any:
@@ -91,6 +103,7 @@ class TriggerExecutor:
         event_queue_timeout: float = 1.0,
         event_queue_maxsize: int = 10_000,
         graph_manager: Any = None,
+        session_scope: Callable[[], AbstractAsyncContextManager[Any]] = contextlib.nullcontext,
     ) -> None:
         """Initialize the trigger service.
 
@@ -111,6 +124,9 @@ class TriggerExecutor:
                 without limit. Guards against unbounded memory growth if the consumer
                 stalls or falls behind during a large import.
             graph_manager: GraphRepository instance for checking node embeddings (optional)
+            session_scope: Opens a storage session of its own for the block it wraps
+                (``SqliteAdapter.session_scope``). Runs overlap, each on its own
+                threads; on one shared session they lose each other's writes.
 
         """
         self.trigger_service = trigger_service
@@ -122,12 +138,18 @@ class TriggerExecutor:
         self.database_name = database_name
         self.execute_workflow_fn = execute_workflow_fn
         self.graph_manager = graph_manager
+        self._session_scope = session_scope
         self._event_queue_timeout = event_queue_timeout
         self.event_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=event_queue_maxsize)
         self._process_task: asyncio.Task[None] | None = None
+        # Loops of the dispatchers this one replaced that are still on an event.
+        self._ending_loops: list[asyncio.Task[None]] = []
+        # Workflows started without waiting for them.
+        self._background_tasks: set[asyncio.Task[None]] = set()
+        self._finishing = False
         self.is_running = False
         self.events_dropped_total = 0
-        self.stats_tracker = TriggerStatsTracker(history_limit=trigger_history_limit)
+        self._history_limit = trigger_history_limit
         logger.info(
             "trigger_dispatcher_initialized",
             history_limit=trigger_history_limit,
@@ -154,11 +176,45 @@ class TriggerExecutor:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._process_task
             self._process_task = None
+        for task in self._ending_loops:
+            task.cancel()
+        await asyncio.gather(*self._ending_loops, return_exceptions=True)
         logger.info("trigger_dispatcher_stopped")
+
+    def take_over(self, previous: TriggerExecutor) -> None:
+        """Replace another dispatcher of the same database and go on with its events.
+
+        Both share the queue from here on, so neither an event that waits nor
+        one a running task still publishes through ``previous`` is lost.
+        ``previous`` finishes the event it is on, then its loop ends.
+        """
+        self.event_queue = previous.event_queue
+        previous.is_running = False
+        self._ending_loops = [
+            task
+            for task in (*previous._ending_loops, previous._process_task)
+            if task is not None and not task.done()
+        ]
+        logger.info("trigger_dispatcher_replaced", event_count=self.event_queue.qsize())
+
+    async def finish(self) -> None:
+        """Handle the events that wait, then stop; for when nothing publishes any more."""
+        self._finishing = True
+        self.is_running = False
+        if self._process_task is not None:
+            await self._process_task
+        await asyncio.gather(*self._ending_loops, return_exceptions=True)
+        await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        await self.stop()
+
+    async def _in_own_session(self, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Make one storage call on a thread, in a session no other task holds."""
+        async with self._session_scope():
+            return await asyncio.to_thread(call, *args, **kwargs)
 
     async def _process_events(self) -> None:
         """Process events from the queue."""
-        while self.is_running:
+        while self.is_running or (self._finishing and not self.event_queue.empty()):
             try:
                 # Wait for an event with timeout to allow checking is_running
                 try:
@@ -192,7 +248,7 @@ class TriggerExecutor:
 
         # Get all enabled triggers for this event source (offloaded — sync
         # storage reads must not stall the event-dispatch loop under bursts)
-        triggers = await asyncio.to_thread(
+        triggers = await self._in_own_session(
             self.trigger_service.list_triggers, event_source=event_source, enabled=True
         )
 
@@ -319,7 +375,7 @@ class TriggerExecutor:
         try:
             # Offloaded: ``get_node`` is a synchronous storage read on the
             # per-entity auto-embed path, which fires once per created node.
-            node = await asyncio.to_thread(self.graph_manager.get_node, entity_id)
+            node = await self._in_own_session(self.graph_manager.get_node, entity_id)
             if node and node.embedding:
                 logger.debug("trigger_skipping_embedding_already_present", node_id=entity_id)
                 return True
@@ -339,11 +395,11 @@ class TriggerExecutor:
         event_source: Any,
         is_auto_embed: bool,
     ) -> None:
-        """Execute or fire-and-forget a triggered workflow and record stats.
+        """Execute or fire-and-forget a triggered workflow and record it.
 
         For auto-embedding triggers, dispatches asynchronously to avoid
-        blocking. For all other triggers, executes synchronously and
-        records success/failure statistics.
+        blocking. For all other triggers, executes synchronously. Either way
+        the run is recorded in the trigger's history.
 
         Args:
             trigger: Trigger dict with ``workflow_id``, ``name``, ``id``,
@@ -353,208 +409,119 @@ class TriggerExecutor:
             is_auto_embed: Whether this is an auto-embedding trigger.
 
         """
-        start_time = time.time()
-        workflow_inputs = trigger.get("workflow_inputs") or {}
-        merged_inputs = {**event_data, **workflow_inputs}
+        merged_inputs = {**event_data, **(trigger.get("workflow_inputs") or {})}
 
-        # Validate merged inputs against the target workflow's input_schema.
+        # Validate merged inputs, with the defaults the run will give them,
+        # against the target workflow's input_schema.
         # A validation failure MUST NOT raise — it would break the dispatch
-        # loop for sibling triggers. We log, record a failed stats row, and
-        # skip this one trigger.
-        workflow = await asyncio.to_thread(
+        # loop for sibling triggers. It is recorded and this trigger skipped.
+        workflow = await self._in_own_session(
             self.workflow_service.get_workflow, trigger["workflow_id"]
         )
         input_schema = workflow.get("input_schema") if workflow else None
         if input_schema:
             try:
-                jsonschema.validate(instance=merged_inputs, schema=input_schema)
-            except jsonschema.ValidationError as validation_error:
-                execution_time = time.time() - start_time
-                workflow_name = workflow["name"] if workflow else trigger["workflow_id"]
-                event_source_val = str(event_source) if event_source is not None else "unknown"
-                self.stats_tracker.record_execution(
-                    execution_id=generate_id(),
-                    trigger_id=trigger["id"],
-                    trigger_name=trigger["name"],
-                    workflow_id=trigger["workflow_id"],
-                    workflow_name=workflow_name,
-                    event_source=event_source_val,
-                    success=False,
-                    execution_time=execution_time,
-                    error=f"input_schema validation failed: {validation_error.message}",
-                )
+                check_json(with_input_defaults(input_schema, merged_inputs), input_schema)
+            except (jsonschema.ValidationError, InvalidSchemaError) as validation_error:
                 logger.warning(
                     "trigger_input_schema_validation_failed",
                     trigger_id=trigger["id"],
                     trigger_name=trigger["name"],
                     workflow_id=trigger["workflow_id"],
                     error_message=validation_error.message,
-                    error_path=list(validation_error.absolute_path),
+                    error_path=list(getattr(validation_error, "absolute_path", ())),
                 )
-                return  # skip dispatch — do NOT raise
+                await self._record(
+                    trigger,
+                    event_data,
+                    generate_id(),
+                    error=f"input_schema validation failed: {validation_error.message}",
+                )
+                return
 
-        # For auto-embedding, fire-and-forget to prevent blocking
-        if is_auto_embed:
-            event_source_val = str(event_source) if event_source is not None else "unknown"
-            task = asyncio.create_task(
-                self._execute_workflow_async(
-                    trigger=trigger,
-                    merged_inputs=merged_inputs,
-                    event_source=event_source_val,
-                    start_time=start_time,
-                )
-            )
-            if not hasattr(self, "_background_tasks"):
-                self._background_tasks = set()
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+        run = self._run_workflow(trigger, merged_inputs, event_data, event_source)
+        if not is_auto_embed:
+            await run
             return
 
-        try:
-            result = await self.execute_workflow_fn(
-                workflow_id=trigger["workflow_id"],
-                inputs=merged_inputs,
-                workflow_service=self.workflow_service,
-                tool_service=self.tool_service,
-                llm_service=self.llm_service,
-                graph_repository=self.graph_repository,
-                search_repository=self.search_repository,
-                database_name=self.database_name,
-                triggered_by="trigger",
-                trigger_id=trigger["id"],
-            )
+        # For auto-embedding, fire-and-forget to prevent blocking
+        task = asyncio.create_task(run)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
-            execution_time = time.time() - start_time
-            workflow_name = workflow["name"] if workflow else trigger["workflow_id"]
-
-            event_source_val = str(event_source) if event_source is not None else "unknown"
-            self.stats_tracker.record_execution(
-                execution_id=result.get("execution_id", generate_id()),
-                trigger_id=trigger["id"],
-                trigger_name=trigger["name"],
-                workflow_id=trigger["workflow_id"],
-                workflow_name=workflow_name,
-                event_source=event_source_val,
-                success=True,
-                execution_time=execution_time,
-            )
-
-            logger.info(
-                "trigger_workflow_executed",
-                workflow_name=workflow_name,
-                workflow_id=trigger["workflow_id"],
-                trigger_name=trigger["name"],
-                trigger_id=trigger["id"],
-                execution_time=round(execution_time, 2),
-                success=True,
-            )
-
-        except Exception as workflow_error:
-            execution_time = time.time() - start_time
-            workflow_name = workflow["name"] if workflow else trigger["workflow_id"]
-
-            event_source_val = str(event_source) if event_source is not None else "unknown"
-            self.stats_tracker.record_execution(
-                execution_id=generate_id(),
-                trigger_id=trigger["id"],
-                trigger_name=trigger["name"],
-                workflow_id=trigger["workflow_id"],
-                workflow_name=workflow_name,
-                event_source=event_source_val,
-                success=False,
-                execution_time=execution_time,
-                error=str(workflow_error),
-            )
-
-            logger.exception(
-                "trigger_workflow_execution_failed",
-                workflow_name=workflow_name,
-                workflow_id=trigger["workflow_id"],
-                trigger_name=trigger["name"],
-                trigger_id=trigger["id"],
-                error_type=type(workflow_error).__name__,
-                error_message=str(workflow_error),
-                execution_time=round(execution_time, 2),
-            )
-
-    async def _execute_workflow_async(
+    async def _run_workflow(
         self,
         trigger: TriggerDict,
-        merged_inputs: dict[str, Any],
-        event_source: str,
-        start_time: float,
+        inputs: dict[str, Any],
+        event_data: dict[str, Any],
+        event_source: Any,
     ) -> None:
-        """Execute a workflow asynchronously without blocking (for auto-embedding).
-
-        Records stats after completion.
-        """
+        """Run a trigger's workflow and record how it ended. Never raises."""
+        execution_id = generate_id()
+        error: str | None = None
         try:
-            result = await self.execute_workflow_fn(
-                workflow_id=trigger["workflow_id"],
-                inputs=merged_inputs,
-                workflow_service=self.workflow_service,
-                tool_service=self.tool_service,
-                llm_service=self.llm_service,
-                graph_repository=self.graph_repository,
-                search_repository=self.search_repository,
-                database_name=self.database_name,
-                triggered_by="trigger",
-                trigger_id=trigger["id"],
-            )
-
-            execution_time = time.time() - start_time
-
-            # Get workflow name
-            workflow = await asyncio.to_thread(
-                self.workflow_service.get_workflow, trigger["workflow_id"]
-            )
-            workflow_name = workflow["name"] if workflow else trigger["workflow_id"]
-
-            # Record successful execution
-            self.stats_tracker.record_execution(
-                execution_id=result.get("execution_id", generate_id()),
-                trigger_id=trigger["id"],
-                trigger_name=trigger["name"],
-                workflow_id=trigger["workflow_id"],
-                workflow_name=workflow_name,
-                event_source=event_source,
-                success=True,
-                execution_time=execution_time,
-            )
-
-            logger.debug(
-                "async_workflow_completed",
-                workflow_name=workflow_name,
-                execution_time=round(execution_time, 2),
-            )
-
+            async with self._session_scope():
+                result = await self.execute_workflow_fn(
+                    workflow_id=trigger["workflow_id"],
+                    inputs=inputs,
+                    workflow_service=self.workflow_service,
+                    tool_service=self.tool_service,
+                    llm_service=self.llm_service,
+                    graph_repository=self.graph_repository,
+                    search_repository=self.search_repository,
+                    database_name=self.database_name,
+                    triggered_by="trigger",
+                    trigger_id=trigger["id"],
+                    execution_id=execution_id,
+                )
+            if not _run_succeeded(result):
+                error = str(result.get("error") or "workflow did not succeed")
         except Exception as workflow_error:
-            execution_time = time.time() - start_time
-
-            # Get workflow name for error logging
-            workflow = await asyncio.to_thread(
-                self.workflow_service.get_workflow, trigger["workflow_id"]
-            )
-            workflow_name = workflow["name"] if workflow else trigger["workflow_id"]
-
-            # Record failed execution
-            self.stats_tracker.record_execution(
-                execution_id=generate_id(),
-                trigger_id=trigger["id"],
-                trigger_name=trigger["name"],
+            error = str(workflow_error) or type(workflow_error).__name__
+            logger.exception(
+                "trigger_workflow_execution_failed",
                 workflow_id=trigger["workflow_id"],
-                workflow_name=workflow_name,
-                event_source=event_source,
-                success=False,
-                execution_time=execution_time,
-                error=str(workflow_error),
+                trigger_name=trigger["name"],
+                trigger_id=trigger["id"],
+                error_type=type(workflow_error).__name__,
             )
 
-            logger.debug(
-                "async_workflow_failed",
-                workflow_name=workflow_name,
-                error_type=type(workflow_error).__name__,
-                error_message=str(workflow_error),
+        logger.info(
+            "trigger_workflow_executed",
+            workflow_id=trigger["workflow_id"],
+            trigger_name=trigger["name"],
+            trigger_id=trigger["id"],
+            event_source=event_source,
+            execution_id=execution_id,
+            success=error is None,
+        )
+        await self._record(trigger, event_data, execution_id, error=error)
+
+    async def _record(
+        self,
+        trigger: TriggerDict,
+        event_data: dict[str, Any],
+        execution_id: str,
+        *,
+        error: str | None,
+    ) -> None:
+        """Add one run to the trigger's history. A failed write is logged, never raised."""
+        try:
+            await self._in_own_session(
+                self.trigger_service.record_execution,
+                trigger,
+                event_data=event_data,
+                workflow_execution_id=execution_id,
+                error=error,
+                keep=self._history_limit,
+            )
+        except Exception as record_error:
+            logger.warning(
+                "trigger_execution_record_failed",
+                trigger_id=trigger["id"],
+                execution_id=execution_id,
+                error_type=type(record_error).__name__,
+                error_message=str(record_error),
             )
 
     def _filters_match(self, filters: dict[str, Any], event_data: dict[str, Any]) -> bool:

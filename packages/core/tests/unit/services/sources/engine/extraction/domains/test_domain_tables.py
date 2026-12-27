@@ -31,6 +31,7 @@ from chaoscypher_core.services.sources.engine.extraction.domains.fingerprint imp
     compute_domain_content_hash,
 )
 from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.testing.recipe_watch import RecipeWatch
 
 
 def _config(**tables: Any) -> dict[str, Any]:
@@ -130,10 +131,8 @@ def test_the_extraction_recipe_moves_when_a_domain_table_changes(
     """
     from chaoscypher_core.benchmark.extraction_recipe import extraction_recipe
 
-    before = (
-        extraction_recipe(EngineSettings()),
-        extraction_recipe(EngineSettings(), domain="literary"),
-    )
+    unnamed = RecipeWatch(lambda: extraction_recipe(EngineSettings()))
+    literary = RecipeWatch(lambda: extraction_recipe(EngineSettings(), domain="literary"))
     clear_domain_registry_cache()
     original = getattr(ConfigurableDomain, getter)
 
@@ -143,9 +142,5 @@ def test_the_extraction_recipe_moves_when_a_domain_table_changes(
         return edit(value) if self.name == "literary" else value
 
     monkeypatch.setattr(ConfigurableDomain, getter, edited)
-    after = (
-        extraction_recipe(EngineSettings()),
-        extraction_recipe(EngineSettings(), domain="literary"),
-    )
-    assert after[0] != before[0]
-    assert after[1] != before[1]
+    assert unnamed.moved()
+    assert literary.moved()

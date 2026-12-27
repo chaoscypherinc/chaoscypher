@@ -1,3 +1,4 @@
+import type { JSX } from "react";
 import useBaseUrl from "@docusaurus/useBaseUrl";
 
 /* The ~60s product demo (capture + assembly pipeline in

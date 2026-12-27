@@ -1,3 +1,7 @@
+{# Seconds a program gets on top of its own drain budget, to close down after it. #}
+{% set stop_margin = settings.shutdown.STOP_MARGIN_SECONDS %}
+{# Cut to fit Docker's window if settings.yaml asks for more than it allows. #}
+{% set shutdown = settings.shutdown.fitted() %}
 [supervisord]
 nodaemon=true
 user=appuser
@@ -29,18 +33,41 @@ password=%(ENV_SUPERVISOR_PASSWORD)s
 [rpcinterface:supervisor]
 supervisor.rpcinterface_factory = supervisor.rpcinterface:make_main_rpcinterface
 
+# How a stop works. supervisord stops one group at a time, highest priority number
+# first, and waits for each: cortex and neuron together (group:app), then valkey,
+# then nginx. Every service runs under run-logged, which passes SIGTERM on and waits
+# for the service. The stop windows of the three steps add up to less than
+# shutdown.docker_compose_grace_seconds.
+
+[program:logrotate]
+# Applies /etc/logrotate.d/chaoscypher once an hour: daily rotation, sooner for a
+# file that has grown past maxsize. The state file lives where appuser can write.
+command=bash -c 'while true; do logrotate --state /data/logs/.logrotate.state /etc/logrotate.d/chaoscypher; sleep 3600; done'
+user=appuser
+autostart=true
+autorestart=true
+priority=5
+startsecs=0
+stopasgroup=true
+killasgroup=true
+stdout_logfile=/run/chaoscypher/stdout.fifo
+stdout_logfile_maxbytes=0
+redirect_stderr=true
+
 [program:nginx]
-command=bash -c 'exec nginx -g "daemon off;" 2>&1 | log-prefix nginx'
+command=run-logged nginx nginx -g "daemon off;"
 user=appuser
 autostart=true
 autorestart=true
 priority=10
+stopwaitsecs={{ settings.shutdown.NGINX_STOP_SECONDS }}
+killasgroup=true
 stdout_logfile=/run/chaoscypher/stdout.fifo
 stdout_logfile_maxbytes=0
 redirect_stderr=true
 
 [program:nginx-ready]
-command=bash -c 'until (: < /dev/tcp/127.0.0.1/8080) 2>/dev/null; do sleep 0.5; done; CONF={{ settings.tls.nginx_http_conf }}; [ -f {{ settings.tls.cert_dir }}/{{ settings.tls.cert_filename }} ] && [ -f {{ settings.tls.cert_dir }}/{{ settings.tls.key_filename }} ] && CONF={{ settings.tls.nginx_https_conf }}; ln -sf "$CONF" /run/chaoscypher/nginx-active.conf; nginx -s reload; echo "nginx switched to full proxy config"'
+command=bash -c 'until (: < /dev/tcp/127.0.0.1/{{ settings.ports.web_ui_api }}) 2>/dev/null; do sleep 0.5; done; CONF={{ settings.tls.nginx_http_conf }}; [ -f {{ settings.tls.cert_dir }}/{{ settings.tls.cert_filename }} ] && [ -f {{ settings.tls.cert_dir }}/{{ settings.tls.key_filename }} ] && CONF={{ settings.tls.nginx_https_conf }}; ln -sf "$CONF" /run/chaoscypher/nginx-active.conf; nginx -s reload; echo "nginx switched to full proxy config"'
 user=appuser
 autostart=true
 autorestart=false
@@ -51,41 +78,48 @@ stdout_logfile_maxbytes=0
 redirect_stderr=true
 
 [program:valkey]
-command=bash -c 'exec /usr/local/bin/valkey-startup 2>&1 | log-prefix valkey'
+command=run-logged valkey /usr/local/bin/valkey-startup
 user=appuser
 autostart=true
 autorestart=true
 priority=20
-stopwaitsecs={{ settings.shutdown.cortex_shutdown_grace_seconds }}
+stopwaitsecs={{ settings.shutdown.valkey_shutdown_grace_seconds }}
+killasgroup=true
 environment=QUEUE_PASSWORD="%(ENV_QUEUE_PASSWORD)s",VALKEY_LOGLEVEL="%(ENV_VALKEY_LOGLEVEL)s"
 stdout_logfile=/run/chaoscypher/stdout.fifo
 stdout_logfile_maxbytes=0
 redirect_stderr=true
 
+[group:app]
+programs=cortex,neuron
+priority=30
+
 [program:cortex]
-command=bash -c 'exec cc-cortex start --host 0.0.0.0 --port 8080 2>&1 | log-prefix cortex'
+command=run-logged cortex cc-cortex start --host 0.0.0.0 --port {{ settings.ports.web_ui_api }}
 user=appuser
 autostart=true
 autorestart=true
 priority=30
 startsecs={{ settings.shutdown.supervisor_startsecs_cortex }}
 stopsignal=TERM
-stopwaitsecs={{ settings.shutdown.cortex_shutdown_grace_seconds }}
-environment=PYTHONUNBUFFERED="1",PYTHONPATH="/app",APP_NAME="web_ui",QUEUE_HOST="127.0.0.1",QUEUE_PORT="6379",QUEUE_DB="0",QUEUE_PASSWORD="%(ENV_QUEUE_PASSWORD)s",LOG_LEVEL="%(ENV_LOG_LEVEL)s",USE_JSON_LOGGING="%(ENV_USE_JSON_LOGGING)s",HF_HOME="/data/models",HF_HUB_DISABLE_XET="1",HF_HUB_DISABLE_PROGRESS_BARS="1",TQDM_DISABLE="1",TOKENIZERS_PARALLELISM="false"
+stopwaitsecs={{ shutdown.cortex_shutdown_grace_seconds + stop_margin }}
+killasgroup=true
+environment=PYTHONUNBUFFERED="1",PYTHONPATH="/app",APP_NAME="web_ui",QUEUE_HOST="127.0.0.1",QUEUE_PORT="{{ settings.ports.valkey }}",QUEUE_DB="0",QUEUE_PASSWORD="%(ENV_QUEUE_PASSWORD)s",LOG_LEVEL="%(ENV_LOG_LEVEL)s",USE_JSON_LOGGING="%(ENV_USE_JSON_LOGGING)s",HF_HOME="/data/models",HF_HUB_DISABLE_XET="1",HF_HUB_DISABLE_PROGRESS_BARS="1",TQDM_DISABLE="1",TOKENIZERS_PARALLELISM="false"
 stdout_logfile=/run/chaoscypher/stdout.fifo
 stdout_logfile_maxbytes=0
 redirect_stderr=true
 
 [program:neuron]
-command=bash -c 'exec cc-neuron 2>&1 | log-prefix neuron'
+command=run-logged neuron cc-neuron
 user=appuser
 autostart=true
 autorestart=true
 priority=40
 startsecs={{ settings.shutdown.supervisor_startsecs_neuron }}
 stopsignal=TERM
-stopwaitsecs={{ settings.shutdown.worker_shutdown_grace_seconds }}
-environment=PYTHONUNBUFFERED="1",PYTHONPATH="/app",QUEUE_HOST="127.0.0.1",QUEUE_PORT="6379",QUEUE_DB="0",QUEUE_PASSWORD="%(ENV_QUEUE_PASSWORD)s",LOG_LEVEL="%(ENV_LOG_LEVEL)s",USE_JSON_LOGGING="%(ENV_USE_JSON_LOGGING)s",HF_HOME="/data/models",HF_HUB_DISABLE_XET="1",HF_HUB_DISABLE_PROGRESS_BARS="1",TQDM_DISABLE="1",TOKENIZERS_PARALLELISM="false"
+stopwaitsecs={{ shutdown.worker_shutdown_grace_seconds + stop_margin }}
+killasgroup=true
+environment=PYTHONUNBUFFERED="1",PYTHONPATH="/app",QUEUE_HOST="127.0.0.1",QUEUE_PORT="{{ settings.ports.valkey }}",QUEUE_DB="0",QUEUE_PASSWORD="%(ENV_QUEUE_PASSWORD)s",LOG_LEVEL="%(ENV_LOG_LEVEL)s",USE_JSON_LOGGING="%(ENV_USE_JSON_LOGGING)s",HF_HOME="/data/models",HF_HUB_DISABLE_XET="1",HF_HUB_DISABLE_PROGRESS_BARS="1",TQDM_DISABLE="1",TOKENIZERS_PARALLELISM="false"
 stdout_logfile=/run/chaoscypher/stdout.fifo
 stdout_logfile_maxbytes=0
 redirect_stderr=true

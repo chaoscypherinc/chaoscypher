@@ -13,7 +13,6 @@ from typing import Any
 import pytest
 import yaml
 
-from chaoscypher_core.benchmark.pins import file_sha256
 from chaoscypher_core.benchmark.reference import (
     READY_FILE,
     ReferencePackError,
@@ -26,6 +25,7 @@ from chaoscypher_core.benchmark.reference import (
     write_manifest,
 )
 from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 _QUERIES = """

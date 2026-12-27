@@ -63,9 +63,9 @@ def _service(
     settings = EngineSettings()
     settings.graph.resolve_identities = True
     sources = MagicMock()
-    sources.get_source.return_value = (
+    sources.get_source_pack_rows.return_value = [
         {"forced_domain": "literary"} if source_row is None else source_row
-    )
+    ]
     return SourceCommitService(
         graph_repository=repo,
         source_repository=MagicMock(),
@@ -133,6 +133,88 @@ async def test_a_failing_pass_does_not_fail_the_commit(repo: GraphRepository) ->
     provider = SimpleNamespace(batch_embed=AsyncMock(side_effect=RuntimeError("embedder down")))
     await _service(repo, provider)._resolve_identities("file-1")  # logs, returns
     assert repo.get_node("mlle") is None  # the merge itself stood
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ["embed", "build"])
+async def test_a_failed_reembed_leaves_the_merged_node_for_embed_missing(
+    repo: GraphRepository, fails: str
+) -> None:
+    """The vector of the node's old text is cleared, so ``--embed-missing`` selects the node.
+
+    Nothing records the failure and the next pass finds nothing to merge, so the old
+    vector stayed for good. A node the merge did not change keeps its vector.
+    """
+    repo.update_node_embeddings_batch({"anna": [1.0, 0.0], "pierre": [0.0, 1.0]})
+    provider = SimpleNamespace(batch_embed=AsyncMock(side_effect=RuntimeError("embedder down")))
+    service = _service(repo, provider)
+    if fails == "build":
+        service._get_embedding_provider = MagicMock(side_effect=RuntimeError("no model"))  # type: ignore[method-assign]
+    assert await service._resolve_identities("file-1") is False
+    assert repo.get_node("mlle") is None
+    assert [n.id for n in repo.list_nodes_without_embeddings()] == ["anna"]
+    pierre = repo.get_node("pierre")
+    assert pierre is not None and pierre.embedding == [0.0, 1.0]
+
+
+@pytest.mark.asyncio
+async def test_a_reembed_is_tried_twice_before_a_vector_is_cleared(repo: GraphRepository) -> None:
+    """One lost request does not cost the node its vector, and nothing is told."""
+    provider = SimpleNamespace(
+        batch_embed=AsyncMock(
+            side_effect=[
+                RuntimeError("embedder busy"),
+                SimpleNamespace(embeddings=[[0.1, 0.2, 0.3]]),
+            ]
+        )
+    )
+    with capture_logs() as logs:
+        assert await _service(repo, provider)._resolve_identities("file-1") is True
+    anna = repo.get_node("anna", include_embedding=True)
+    assert anna is not None and anna.embedding == [0.1, 0.2, 0.3]
+    assert not [e for e in logs if e["event"] == "changed_nodes_not_embedded"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_index_write_keeps_the_new_vectors(repo: GraphRepository) -> None:
+    """The embedding succeeded: its vector is right, so only the search index is behind."""
+    repo.update_node_embeddings_batch({"anna": [1.0, 0.0, 0.0]})
+    provider = SimpleNamespace(
+        batch_embed=AsyncMock(return_value=SimpleNamespace(embeddings=[[0.1, 0.2, 0.3]]))
+    )
+    service = _service(repo, provider)
+    service.search_repository.index_nodes_batch.side_effect = OSError("disk")  # type: ignore[attr-defined]
+    with capture_logs() as logs:
+        assert await service._resolve_identities("file-1") is False
+    anna = repo.get_node("anna", include_embedding=True)
+    assert anna is not None and anna.embedding == [0.1, 0.2, 0.3]
+    assert provider.batch_embed.await_count == 1
+    (told,) = [e for e in logs if e["event"] == "changed_nodes_not_indexed"]
+    assert told["log_level"] == "warning"
+    assert "`chaoscypher source rebuild-search`" in told["hint"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ["embed", "build"])
+async def test_a_failed_reembed_tells_the_person_the_command(
+    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch, fails: str
+) -> None:
+    """One warning (the CLI prints it) and one event (the app shows it), each with the command."""
+    from chaoscypher_core.services.graph.management import release
+
+    bus = MagicMock()
+    monkeypatch.setattr(release, "event_bus", bus)
+    provider = SimpleNamespace(batch_embed=AsyncMock(side_effect=RuntimeError("embedder down")))
+    service = _service(repo, provider)
+    if fails == "build":
+        service._get_embedding_provider = MagicMock(side_effect=RuntimeError("no model"))  # type: ignore[method-assign]
+    with capture_logs() as logs:
+        assert await service._resolve_identities("file-1") is False
+    command = "chaoscypher source rebuild-search --embed-missing"
+    (told,) = [e for e in logs if e["event"] == "changed_nodes_not_embedded"]
+    assert told["log_level"] == "warning" and command in told["hint"]
+    bus.emit.assert_called_once()
+    assert command in bus.emit.call_args.kwargs["action"]
 
 
 @pytest.mark.asyncio
@@ -317,6 +399,19 @@ async def test_the_pass_keeps_to_the_committed_nodes_and_their_namesakes(tmp_pat
         assert repo.get_node("andrew-short") is not None
     finally:
         adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_unreadable_packs_merge_nothing_and_fail_the_pass(
+    repo: GraphRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Merging under other tables than the packs' cannot be undone: the pass fails, the next commit retries."""
+    from chaoscypher_core.services.sources.engine.extraction import domain_resolver
+
+    monkeypatch.setattr(domain_resolver, "packs_stack", lambda *_a, **_k: None)
+    provider = SimpleNamespace(batch_embed=AsyncMock())
+    assert await _service(repo, provider)._resolve_identities("file-1") is False
+    assert repo.get_node("mlle") is not None
 
 
 def _raise(*_args: Any, **_kwargs: Any) -> Any:

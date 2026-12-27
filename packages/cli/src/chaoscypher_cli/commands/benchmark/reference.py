@@ -65,15 +65,19 @@ def _export_llm_store(
     (:data:`~chaoscypher_core.benchmark.reference.LLM_STORE_FIELDS`), empty when
     the store holds nothing of the extractor (the pack ships no store).
 
+    With them goes the batch size the answers are keyed on, for an extractor that takes
+    one: the one set now, as the store does not say it. After a change of
+    ``llm.ollama_num_batch`` export with the run's; a wrong one ends a replay at a miss.
+
     Raises:
         click.ClickException: When ``--model-build`` is not in the store, or the
             store holds several builds of the extractor and none was chosen.
     """
     from chaoscypher_core.app_config import get_settings
     from chaoscypher_core.app_config.engine_factory import build_engine_settings
-    from chaoscypher_core.benchmark.reference import LLM_STORE_FILE
+    from chaoscypher_core.benchmark.reference import LLM_STORE_FILE, LLM_STORE_NUM_BATCH_FIELD
     from chaoscypher_core.cache import wiring
-    from chaoscypher_core.cache.chat import COMPLETIONS_NAMESPACE
+    from chaoscypher_core.cache.chat import COMPLETIONS_NAMESPACE, NUM_BATCH_CONFIG_KEYS
     from chaoscypher_core.cache.export import export_store
     from chaoscypher_core.cache.keys import build_names_model
     from chaoscypher_core.cache.sqlite_store import read_entries
@@ -118,7 +122,10 @@ def _export_llm_store(
         model_build=build,
     )
     console.print(f"LLM store: the completions of {build} ({LLM_STORE_FILE})")
-    return {"llm_store": LLM_STORE_FILE, "llm_store_sha256": sha, "model_build": build}
+    fields = {"llm_store": LLM_STORE_FILE, "llm_store_sha256": sha, "model_build": build}
+    if num_batch_key := NUM_BATCH_CONFIG_KEYS.get(provider):
+        fields[LLM_STORE_NUM_BATCH_FIELD] = str(getattr(settings.llm, num_batch_key))
+    return fields
 
 
 @click.group("reference")

@@ -21,6 +21,7 @@ from sqlalchemy import (
     UniqueConstraint,
     event,
     false,
+    text,
 )
 from sqlmodel import JSON, Column, Field, Relationship, SQLModel
 
@@ -270,7 +271,7 @@ class Trigger(SQLModel, table=True):
         default=None, index=True
     )  # Multi-tenancy (no FK - users table removed)
     name: str
-    event_source: str = Field(index=True)  # 'node.created', 'node.updated', etc.
+    event_source: str = Field(index=True)  # 'node.create' or 'edge.create'
     filters: dict[str, Any] = Field(sa_column=Column(JSON))
     workflow_id: str = Field(
         sa_column=Column(
@@ -288,6 +289,12 @@ class Trigger(SQLModel, table=True):
             "Dispatch order. Higher fires first; ties broken by created_at ASC. "
             "See TriggerService.list_triggers."
         ),
+    )
+    # Migration 0031 switched it off, because its workflow has steps that never ran
+    # before that release; switching it on clears this.
+    switched_off_by_update: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default=false()),
     )
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -316,7 +323,6 @@ class TriggerExecutionRow(SQLModel, table=True):
         ),
     )
     event_data: dict[str, Any] = Field(sa_column=Column(JSON))
-    # Values validated via TriggerExecutionStatus StrEnum at the service layer.
     status: str = Field(
         sa_column=Column(
             String,
@@ -1267,8 +1273,8 @@ class ChunkExtractionTask(SQLModel, table=True):
     # ``finish_reason`` is the normalized provider stop token
     # (``stop`` / ``length`` / ``content_filter`` / ``tool_calls`` /
     # ``error`` / ``unknown``). ``aborted_by_loop`` is set when the
-    # streaming loop detector cut the stream short on a degenerate
-    # pattern. Both default to NULL on legacy rows that pre-date the
+    # streaming guard stopped the answer because it repeated
+    # itself. Both default to NULL on legacy rows that pre-date the
     # 0022 migration.
     finish_reason: str | None = None
     aborted_by_loop: bool | None = None
@@ -1679,6 +1685,12 @@ class GraphNode(SQLModel, table=True):
         sa_column=Column(Boolean, nullable=False, server_default=false()),
     )
 
+    # What a person changed on a row a source made (migration 0032), laid over whatever its
+    # sources say (services/graph/resolution/person_edits.py). Goes with the row.
+    person_edits: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True), nullable=True)
+    )
+
 
 class GraphEdge(SQLModel, table=True):
     """Knowledge graph edges table.
@@ -1691,6 +1703,15 @@ class GraphEdge(SQLModel, table=True):
     __table_args__ = (
         Index("ix_graph_edges_db_source_node", "database_name", "source_node_id"),
         Index("ix_graph_edges_db_target_node", "database_name", "target_node_id"),
+        # Releasing a source reopens what it closed (``edges_closed_by`` /
+        # ``reopen_edges_closed_by``): without this every release scans the
+        # edge table (migration 0030). Partial: only the few closed edges.
+        Index(
+            "ix_graph_edges_db_closed_by",
+            "database_name",
+            "closed_by_source_id",
+            sqlite_where=text("closed_by_source_id IS NOT NULL"),
+        ),
     )
 
     id: str = Field(primary_key=True)
@@ -1736,6 +1757,11 @@ class GraphEdge(SQLModel, table=True):
     person_made: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=false()),
+    )
+
+    # What a person changed (migration 0032); see GraphNode.person_edits.
+    person_edits: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True), nullable=True)
     )
 
     # Validity window (migration 0020): ISO dates. ``valid_to`` set means a later
@@ -1869,6 +1895,38 @@ class GraphEdgeSource(SQLModel, table=True):
         ),
     )
     snapshot: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+
+
+class HeldPersonEdits(SQLModel, table=True):
+    """A person's edits on a row a release deleted, held for the source's next commit (migration 0032).
+
+    Written when a source is released to be read again (a re-commit, a re-extraction, a
+    changed page), one row per deleted node or edge a person had changed. The source's next
+    commit lays them back on what comes back and deletes them all; until then they wait,
+    whatever happens in between. They go with the source (``CASCADE``). Beside the sources
+    and never on their rows: a source row is copied into queue payloads and answers.
+
+    A person-made edge that went with one of its ends is held here too, whole, and drawn
+    again when both ends are back (``MembershipOperationsMixin._draw_again``).
+    """
+
+    __tablename__ = "held_person_edits"
+
+    source_id: str = Field(
+        sa_column=Column(String, ForeignKey("sources.id", ondelete="CASCADE"), primary_key=True)
+    )
+    row_id: str = Field(primary_key=True)
+    edits: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    """The deleted row's ``person_edits``."""
+    item: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+    """What the source called it, to know it by when its id changed: ``{"type", "names"}`` for a
+    node, ``{"type", "from", "to"}`` for an edge (the names of its ends). A person-made edge:
+    ``{"drawn", "template", "type_from", "from", "to"}``, its columns, its template's, the
+    source that wrote that one, and each end's ``{"id", "type", "called"}``, where ``called``
+    maps each source that mentioned the end to the names that source gave it. The template,
+    the types and the names can be another source's words than ``source_id``'s: they go with
+    theirs (``MembershipOperationsMixin.forget_in_held_edges``), an end's ``type`` is then
+    empty."""
 
 
 # ================================

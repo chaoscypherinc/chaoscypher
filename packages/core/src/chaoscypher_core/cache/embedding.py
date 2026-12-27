@@ -9,7 +9,9 @@ prefix); only the misses go to the inner provider, in one ``batch_embed``
 call, in first-appearance order, and the answer comes back in input order.
 Embeddings are deterministic, so no decoding policy applies. A miss records
 the model time it cost (the inner call's wall clock shared over its texts);
-a hit adds that time to the time saved.
+a hit adds that time to the time saved. Inside
+:func:`~chaoscypher_core.utils.logging.privacy.private_text` (a memory) every
+text bypasses the store.
 """
 
 from __future__ import annotations
@@ -24,8 +26,9 @@ from chaoscypher_core.cache.call_site import current_call_site
 from chaoscypher_core.cache.guard import store_call
 from chaoscypher_core.cache.keys import embedding_key, model_build_id
 from chaoscypher_core.cache.store import CacheEntry, CacheStore, encode_value, stored_value
-from chaoscypher_core.exceptions import LLMError, ValidationError
+from chaoscypher_core.exceptions import EmbeddingTextTooLongError, LLMError, ValidationError
 from chaoscypher_core.models import BatchEmbedResult, EmbedResult
+from chaoscypher_core.utils.logging.privacy import text_is_private
 
 
 if TYPE_CHECKING:
@@ -38,7 +41,7 @@ EMBEDDINGS_NAMESPACE = "embeddings"
 """The namespace the product's embedding cache stores under."""
 
 
-def _is_vector(value: Any) -> bool:
+def is_vector(value: Any) -> bool:
     """Whether a stored value is a vector: a list of numbers (never a bool)."""
     return isinstance(value, list) and all(
         isinstance(x, int | float) and not isinstance(x, bool) for x in value
@@ -149,7 +152,7 @@ class CachedEmbeddingProvider:
             entry = self._store.get(self._namespace, key)
             if entry is None:
                 continue
-            vector = stored_value(entry, namespace=self._namespace, key=key, shaped=_is_vector)
+            vector = stored_value(entry, namespace=self._namespace, key=key, shaped=is_vector)
             if vector is not None:
                 found[key] = (vector, entry.latency_ms)
         return found
@@ -205,6 +208,12 @@ class CachedEmbeddingProvider:
             self._builds[model] = lazy
         return lazy
 
+    async def _confirmed(self, model: str, build: str) -> bool:
+        """Whether vectors ``model`` just made may be stored under ``build`` (pinned: always)."""
+        if pinned_build(self.provider_type, model) is not None:
+            return True
+        return await self._lazy_build(model).confirm(build)
+
     async def _model_build(self) -> str | None:
         """The build to key on: a pinned one (a replay's) first, else the current model's."""
         model = self.model_name
@@ -216,8 +225,13 @@ class CachedEmbeddingProvider:
     ) -> list[list[float]] | None:
         """Every text's vector through the store, or None when the cache does not apply."""
         site = current_call_site()
-        build = await self._model_build() if self._enabled else None
+        model = self.model_name
+        private = text_is_private()  # a memory's vectors must not outlive its forget
+        build = await self._model_build() if self._enabled and not private else None
         if build is None:
+            if self._require_hit and private and self._enabled:
+                msg = "replay cannot serve this call: it handles private text (a memory)"
+                raise ValidationError(msg, field="embeddings")
             if self._require_hit and self._enabled:
                 msg = (
                     f"replay needs the model build of {self.provider_type}:{self.model_name} "
@@ -237,12 +251,18 @@ class CachedEmbeddingProvider:
         if missing:
             miss_texts = list(missing.values())
             started = time.perf_counter()
-            if single:
-                fresh = [(await self._inner.embed(miss_texts[0])).embedding]
-            else:
-                fresh = (
-                    await self._inner.batch_embed(miss_texts, batch_size=batch_size)
-                ).embeddings
+            try:
+                if single:
+                    fresh = [(await self._inner.embed(miss_texts[0])).embedding]
+                else:
+                    fresh = (
+                        await self._inner.batch_embed(miss_texts, batch_size=batch_size)
+                    ).embeddings
+            except EmbeddingTextTooLongError as error:  # it names a miss: name the caller's texts
+                missed = list(missing)
+                raise error.at(
+                    {m: [i for i, k in enumerate(keys) if k == missed[m]] for m in error.refused}
+                ) from error
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             if len(fresh) != len(miss_texts):  # the port is all-or-nothing; never store a mismatch
                 msg = (
@@ -251,7 +271,10 @@ class CachedEmbeddingProvider:
                 raise LLMError(msg, provider=self.provider_type, model=self.model_name)
             per_text_ms = elapsed_ms // len(miss_texts)
             items = list(zip(missing, fresh, strict=True))
-            await store_call(self._save, build, site, items, per_text_ms, default=None, op="put")
+            if await self._confirmed(model, build):
+                await store_call(
+                    self._save, build, site, items, per_text_ms, default=None, op="put"
+                )
             found.update({k: (v, per_text_ms) for k, v in items})
         hit_keys = [k for k in keys if k not in missing]
         saved_ms = sum(found[k][1] for k in hit_keys)
@@ -283,4 +306,4 @@ class CachedEmbeddingProvider:
         return BatchEmbedResult(embeddings=vectors, total=len(vectors), provider=self.provider_type)
 
 
-__all__ = ["EMBEDDINGS_NAMESPACE", "CachedEmbeddingProvider"]
+__all__ = ["EMBEDDINGS_NAMESPACE", "CachedEmbeddingProvider", "is_vector"]

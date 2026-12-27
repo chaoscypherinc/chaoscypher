@@ -1,7 +1,7 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useState, useCallback, useRef } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import {
   Box,
@@ -11,34 +11,44 @@ import {
 import AddIcon from '@mui/icons-material/Add';
 import DeleteSweepIcon from '@mui/icons-material/DeleteSweep';
 import InventoryIcon from '@mui/icons-material/Inventory';
-import { nodeApi } from '../../services/api/nodes';
-import { templateApi } from '../../services/api/templates';
-import { settingsApi } from '../../services/api/settings';
-import type { Node, Template, NodeCreateRequest } from '../../types';
+import { nodeApi, type NodeSort } from '../../services/api/nodes';
+import { editsBetween } from '../../services/api/edits';
+import { useUpdateNode } from '../../services/api/useNodes';
+import { useTemplates } from '../../services/api/useTemplates';
+import type { Node, NodeCreateRequest } from '../../types';
 import { LoadingState } from '../../components/LoadingState';
 import { EmptyState } from '../../components/EmptyState';
-import { filterKnowledgeNodes, filterNonSystemTemplates } from '../../constants/templates';
-import { useCRUDPage } from '../../hooks/useCRUDPage';
+import { LoadFailed } from '../../components/LoadFailed';
+import { filterNonSystemTemplates } from '../../constants/templates';
+import { useCRUDPage, LIST_PAGE_SIZE } from '../../hooks/useCRUDPage';
+import { useSort } from '../../hooks/useSort';
 import { useNotification } from '../../contexts/useNotification';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { usePropertyEditor } from '../../hooks/usePropertyEditor';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import { NodeTable } from './NodeTable';
 import { NodeFormDialog } from './NodeFormDialog';
+import { combineLoads } from '../../utils/loadState';
 import { logger } from '../../utils/logger';
-
-const PAGE_SIZE = 50;
 
 export default function NodesPage() {
   const navigate = useNavigate();
   const { notify } = useNotification();
+  const { sortField, sortDirection, toggleSort } = useSort<NodeSort>('label');
 
-  // Supplementary data
-  const [templates, setTemplates] = useState<Template[]>([]);
+  /** One page of the entities a person or a source put in the graph, in the table's order. */
+  const loadPage = async (page: number) => {
+    const response = await nodeApi.listPaginated(page, LIST_PAGE_SIZE, {
+      includeStats: true,
+      includeSystem: false,
+      sortBy: sortField,
+      sortOrder: sortDirection,
+    });
+    return { items: response.data ?? [], total: response.pagination?.total ?? 0 };
+  };
 
-  // Pagination state
-  const [page, setPage] = useState(1);
-  const [total, setTotal] = useState(0);
+  const templatesQuery = useTemplates('node');
+  const templates = filterNonSystemTemplates(templatesQuery.data ?? []);
 
   // Form state
   const [formData, setFormData] = useState<Partial<NodeCreateRequest>>({
@@ -47,33 +57,17 @@ export default function NodesPage() {
     properties: {},
   });
   const propEditor = usePropertyEditor(formData.properties || {});
+  const updateNode = useUpdateNode();
   const deleteDialog = useConfirmDialog<string>();
-
-  // Fetch nodes for current page + supplementary data on first load
-  const supplementaryLoaded = useRef(false);
-
-  const loadDataFn = useCallback(async () => {
-    // Supplementary data loads in parallel on first call only
-    const supplementaryPromise = !supplementaryLoaded.current
-      ? Promise.all([templateApi.list('node'), settingsApi.get()])
-      : null;
-
-    const nodesResponse = await nodeApi.listPaginated(page, PAGE_SIZE, { includeStats: true });
-
-    if (supplementaryPromise) {
-      const [templatesData] = await supplementaryPromise;
-      setTemplates(filterNonSystemTemplates(templatesData));
-      supplementaryLoaded.current = true;
-    }
-
-    setTotal(nodesResponse.pagination.total);
-    return filterKnowledgeNodes(nodesResponse.data);
-  }, [page]);
 
   // CRUD hook for shared state management
   const {
-    data: firstPageNodes,
-    loading,
+    data: allNodes,
+    query: nodesQuery,
+    total,
+    page,
+    totalPages,
+    setPage,
     selectedIds: selectedNodes,
     dialogOpen,
     editingEntity: editingNode,
@@ -86,21 +80,17 @@ export default function NodesPage() {
     handleCreate: openCreateDialog,
     handleEdit: openEditDialog,
     handleCloseDialog,
-    loadData: reloadData,
-    ProgressDialog,
+    reload: reloadData,
+    progressDialog,
   } = useCRUDPage<Node>({
     entityName: 'nodes',
-    entityDisplayName: 'Entity',
-    loadDataFn,
+    singular: 'entity',
+    plural: 'entities',
+    load: loadPage,
+    sort: { sortField, sortDirection },
   });
 
-  // Current page data
-  const allNodes = firstPageNodes;
-  const totalPages = Math.ceil(total / PAGE_SIZE);
-
-  const handlePageChange = (newPage: number) => {
-    setPage(newPage);
-  };
+  const { loading, error, ready, retry } = combineLoads([nodesQuery, templatesQuery]);
 
   // Custom create: initialize form then open dialog
   const handleCreate = () => {
@@ -132,7 +122,6 @@ export default function NodesPage() {
     await deleteDialog.confirm(async () => {
       try {
         await nodeApi.delete(deleteDialog.data!);
-        setTotal(prev => prev - 1);
         await reloadData();
       } catch (error) {
         logger.error('Failed to delete node:', error);
@@ -144,9 +133,12 @@ export default function NodesPage() {
   const handleSave = async () => {
     try {
       if (editingNode) {
-        await nodeApi.update(editingNode.id, {
-          label: formData.label,
-          properties: propEditor.properties,
+        await updateNode.mutateAsync({
+          id: editingNode.id,
+          edits: editsBetween(editingNode, {
+            label: formData.label,
+            properties: propEditor.properties,
+          }),
         });
       } else {
         await nodeApi.create({ ...formData, properties: propEditor.properties } as NodeCreateRequest);
@@ -176,9 +168,11 @@ export default function NodesPage() {
         }}>
         <Box>
           <Typography variant="h4">Entities</Typography>
-          <Typography variant="caption" color="textSecondary">
-            Showing {allNodes.length} of {total} entities
-          </Typography>
+          {ready && (
+            <Typography variant="caption" color="textSecondary">
+              Showing {allNodes.length} of {total} entities
+            </Typography>
+          )}
         </Box>
         <Box
           sx={{
@@ -206,13 +200,14 @@ export default function NodesPage() {
           </Button>
         </Box>
       </Box>
-      {templates.length === 0 ? (
+      {error != null && <LoadFailed what="entities" error={error} onRetry={retry} />}
+      {!ready ? null : templates.length === 0 ? (
         <EmptyState
           message="No templates available"
           secondaryMessage="Create an entity template first before creating entities."
           icon={<InventoryIcon />}
         />
-      ) : allNodes.length === 0 && !loading ? (
+      ) : allNodes.length === 0 && total === 0 ? (
         <EmptyState
           message="No entities yet"
           secondaryMessage="Get started by creating your first entity."
@@ -225,17 +220,20 @@ export default function NodesPage() {
           nodes={allNodes}
           templates={templates}
           selectedNodes={selectedNodes}
+          sortField={sortField}
+          sortDirection={sortDirection}
+          onToggleSort={toggleSort}
           page={page}
           totalPages={totalPages}
           total={total}
-          pageSize={PAGE_SIZE}
+          pageSize={LIST_PAGE_SIZE}
           onSelectAll={handleSelectAll}
           onSelectNode={handleSelectNode}
           onViewDetail={(id) => navigate(`/nodes/${id}`)}
           onEdit={handleEdit}
           onDelete={handleDelete}
           onNavigate={(path) => navigate(path)}
-          onPageChange={handlePageChange}
+          onPageChange={setPage}
         />
       )}
       <NodeFormDialog
@@ -262,7 +260,7 @@ export default function NodesPage() {
         onConfirm={confirmBulkDelete}
         onCancel={cancelBulkDelete}
       />
-      <ProgressDialog />
+      {progressDialog}
     </Box>
   );
 }

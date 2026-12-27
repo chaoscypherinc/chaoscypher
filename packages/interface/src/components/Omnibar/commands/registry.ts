@@ -6,6 +6,7 @@
  * Defines all available commands with fuzzy matching support.
  */
 import type { OmnibarCommand } from '../types';
+import { getApiErrorMessage } from '../../../utils/errors';
 
 interface CommandDeps {
   navigate: (path: string) => void;
@@ -176,7 +177,9 @@ export function buildCommandRegistry(deps: CommandDeps): OmnibarCommand[] {
       action: () => {
         rebuildIndexes()
           .then(() => notify('Search index rebuild started', 'success'))
-          .catch(() => notify('Failed to start index rebuild', 'error'));
+          .catch((err: unknown) =>
+            notify(getApiErrorMessage(err) || 'Failed to start index rebuild', 'error'),
+          );
       },
     },
   ];

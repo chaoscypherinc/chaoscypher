@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from chaoscypher_core.cache.build import pinned_build, pinned_builds
+from chaoscypher_core.cache.build import pinned_build, pinned_builds, pinned_num_batches
 from chaoscypher_core.cache.chat import (
     COMPLETIONS_NAMESPACE,
     CachedChatProvider,
@@ -129,7 +129,7 @@ async def test_a_replay_with_a_full_store_makes_zero_model_calls_and_asks_no_dig
     inner = _Chat()
     replay = CachedChatProvider(inner, store, build_resolver=must_not_ask, require_hit=True)
     with pinned_builds({("ollama", "qwen3:4b"): _CHAT_BUILD}):
-        assert await replay.chat(_MESSAGES) == _answer()
+        assert await replay.chat(_MESSAGES) == {**_answer(), "cached": True}
         with pytest.raises(ValidationError, match="replay miss"):
             await replay.chat([{"role": "user", "content": "A question never recorded"}])
     assert inner.calls == 0 and asked == []
@@ -333,3 +333,53 @@ def test_build_names_model_is_the_inverse_of_model_build_id(
     build: str, provider: str, model: str, names: bool
 ) -> None:
     assert build_names_model(build, provider, model) is names
+
+
+_QWEN = ("ollama", "qwen3:4b")
+
+
+def _chat_at(num_batch: int | None) -> _Chat:
+    """The provider as a version that keys the batch size sees it; None is an older version's."""
+    chat = _Chat()
+    if num_batch is not None:
+        chat.config["ollama_num_batch"] = num_batch
+    return chat
+
+
+async def _digest(_model: str) -> str:
+    return _CHAT_BUILD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded_at", [None, 1024])
+async def test_a_replay_keys_on_the_batch_size_its_pack_was_recorded_at(
+    tmp_path: Path, recorded_at: int | None
+) -> None:
+    """None: a pack from before the size was in a key. Today's setting (512) must not hide it."""
+    store = _store(tmp_path)
+    await CachedChatProvider(_chat_at(recorded_at), store, build_resolver=_digest).chat(_MESSAGES)
+
+    inner = _chat_at(512)
+    replay = CachedChatProvider(inner, store, build_resolver=_digest, require_hit=True)
+    with pinned_builds({_QWEN: _CHAT_BUILD}):
+        with pinned_num_batches({_QWEN: recorded_at}):
+            assert await replay.chat(_MESSAGES) == {**_answer(), "cached": True}
+        with pytest.raises(ValidationError, match="replay miss"):
+            await replay.chat(_MESSAGES)  # nothing pinned: the size set now
+    assert inner.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_outside_a_replay_an_answer_of_unknown_batch_size_is_never_served(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    await CachedChatProvider(_chat_at(None), store, build_resolver=_digest).chat(_MESSAGES)
+
+    inner = _chat_at(512)
+    product = CachedChatProvider(inner, store, build_resolver=_digest)
+    with pinned_num_batches({_QWEN: None}):
+        await product.chat(_MESSAGES)
+    assert inner.calls == 1
+    assert (await product.chat(_MESSAGES))["cached"] is True  # stored under 512, not under none
+    assert inner.calls == 1

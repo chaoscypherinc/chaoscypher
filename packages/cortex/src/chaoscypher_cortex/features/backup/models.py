@@ -13,14 +13,18 @@ class BackupResponse(BaseModel):
     filename: str
     size: int
     created_at: str
+    scheduled: bool
 
 
 class BackupSummaryResponse(BaseModel):
-    """Summary response for backup list items (no database field)."""
+    """Summary response for backup list items."""
 
+    database: str
     filename: str
     size: int
     created_at: str
+    # Made by the schedule, which deletes its own old backups and no others.
+    scheduled: bool
 
 
 class BackupListResponse(BaseModel):
@@ -34,3 +38,4 @@ class RestoreResponse(BaseModel):
 
     database: str
     restored_from: str
+    safety_copy: str | None = None

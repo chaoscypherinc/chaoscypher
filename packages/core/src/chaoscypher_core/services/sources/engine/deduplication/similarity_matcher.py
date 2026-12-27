@@ -167,8 +167,6 @@ def calculate_entity_similarity(
     if bonus > 0:
         logger.debug(
             "name_alias_bonus_applied",
-            entity_a_name=name_a,
-            entity_b_name=name_b,
             base_similarity=round(embedding_similarity, 3),
             bonus=round(bonus, 3),
             total=round(min(1.0, embedding_similarity + bonus), 3),

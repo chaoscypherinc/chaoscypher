@@ -21,6 +21,7 @@ MAX_TOTAL_TOOL_CALLS = _chat_defaults.max_total_tool_calls
 # Tool names prioritized for interactive chat
 ESSENTIAL_TOOL_NAMES: list[str] = [
     "graphrag_search",
+    "list_documents",
     "search_chunks",
     "search_nodes",
     "search_templates",
@@ -113,6 +114,7 @@ Response Format:
 
 Available tools:
 - graphrag_search: PREFERRED first tool — combines graph traversal + vector search for comprehensive answers. Use for most questions. Falls back to vector-only or keyword search when graph data is unavailable.
+- list_documents: List the documents there are (title, summary, tags, date added) and every tag in use
 - search_chunks: Find DOCUMENT TEXT — passages, statements, explanations, definitions from source documents
 - search_nodes: Find ENTITIES in the graph — node IDs, labels, properties, types (NOT document text)
 - search_templates: Find relevant templates by concept (e.g., "people" finds "character" template)
@@ -129,6 +131,7 @@ Available tools:
 
 Document tags:
 - graphrag_search and search_chunks take tags (and match: any or all) to search only the documents carrying those tags. Use them when the user asks about documents with a given tag.
+- When the user asks which documents or tags there are, or names a tag you have not seen, call list_documents; never guess a tag.
 - Tags only narrow: in a chat limited to some documents they search within those documents, never beyond them.
 - If a tagged search finds nothing, report that no document with those tags holds it; do not search again without the tags unless the user asks.
 

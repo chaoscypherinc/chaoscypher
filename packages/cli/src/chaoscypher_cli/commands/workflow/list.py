@@ -7,14 +7,14 @@ import json
 import sys
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command("list")
@@ -63,9 +63,7 @@ def list_workflows(
 
         elif output_format == "yaml":
             try:
-                import yaml
-
-                console.print(yaml.dump(workflows, default_flow_style=False))
+                print_yaml(workflows)
             except ImportError:
                 console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
                 print_json(json.dumps(workflows, indent=2, default=str))
@@ -91,8 +89,8 @@ def list_workflows(
 
                 row = [
                     wf.get("id", ""),
-                    wf.get("name", ""),
-                    wf.get("category", "(none)"),
+                    escape(wf.get("name", "")),
+                    escape(wf.get("category") or "(none)"),
                     status,
                 ]
 
@@ -104,7 +102,7 @@ def list_workflows(
                     desc = wf.get("description", "") or ""
                     if len(desc) > 40:
                         desc = desc[:37] + "..."
-                    row.append(desc)
+                    row.append(escape(desc))
 
                 table.add_row(*row)
 

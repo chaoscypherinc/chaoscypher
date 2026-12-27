@@ -8,6 +8,7 @@ import MetadataCard from '../../../../components/detail/MetadataCard';
 import MetadataRow from '../../../../components/detail/MetadataRow';
 import { NodeFlagChips } from '../../../../components/NodeFlagChips';
 import { hasNodeFlags } from '../../../../utils/nodeFlags';
+import { parseServerTime } from '../../../../utils/formatters';
 
 interface EntityMetadataCardProps {
   entity: Node;
@@ -126,11 +127,11 @@ export default function EntityMetadataCard({ entity, template }: EntityMetadataC
         </MetadataRow>
       )}
       <MetadataRow label="Created">
-        <Typography variant="body2">{new Date(entity.created_at).toLocaleString()}</Typography>
+        <Typography variant="body2">{parseServerTime(entity.created_at).toLocaleString()}</Typography>
       </MetadataRow>
       {entity.updated_at && (
         <MetadataRow label="Updated">
-          <Typography variant="body2">{new Date(entity.updated_at).toLocaleString()}</Typography>
+          <Typography variant="body2">{parseServerTime(entity.updated_at).toLocaleString()}</Typography>
         </MetadataRow>
       )}
       {entity.tags && entity.tags.length > 0 && (
@@ -148,6 +149,6 @@ export default function EntityMetadataCard({ entity, template }: EntityMetadataC
 
 /** Render an ISO timestamp as a localized string, falling back to the raw value. */
 function formatProvenanceDate(value: string): string {
-  const date = new Date(value);
+  const date = parseServerTime(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }

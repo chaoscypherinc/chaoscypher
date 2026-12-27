@@ -13,11 +13,12 @@ DELETE /api/v1/backup/{filename}   - Delete a specific backup
 import asyncio
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Path, status
+from fastapi import APIRouter, Depends, Path, Query, status
 from fastapi.responses import FileResponse
 
 from chaoscypher_core.app_config import Settings, get_current_database_name
 from chaoscypher_core.app_config import get_settings as get_settings_dep
+from chaoscypher_core.exceptions import ConflictError
 from chaoscypher_core.services.backup import BackupService
 from chaoscypher_cortex.features.backup.models import (
     BackupListResponse,
@@ -37,6 +38,47 @@ router = APIRouter()
 
 # Backup filenames follow the pattern: app_YYYYMMDD_HHMMSS.db
 BackupFilename = Annotated[str, Path(pattern=r"^app_\d{8}_\d{6}\.db$")]
+
+
+def get_backup_database(
+    current: Annotated[str, Depends(get_current_database_name)],
+    database: Annotated[
+        str | None,
+        Query(
+            description="The database the backup belongs to, as listed. Refused with 409 "
+            "when another one is active by now."
+        ),
+    ] = None,
+) -> str:
+    """The active database, once it is the one the caller means.
+
+    Scheduled backups of several databases can carry the same filename, so a
+    filename alone does not say which database a request is about: a switch
+    in another tab, or by the CLI, would aim it at the wrong one.
+    """
+    if database is not None and database != current:
+        msg = (
+            f"This backup belongs to the database '{database}', but the active database is "
+            f"now '{current}'. Nothing was changed; switch to '{database}' first."
+        )
+        raise ConflictError(msg)
+    return current
+
+
+def get_named_database(
+    current: Annotated[str, Depends(get_current_database_name)],
+    database: Annotated[
+        str,
+        Query(description="The database the backup belongs to. It must be the active one."),
+    ],
+) -> str:
+    """:func:`get_backup_database` where the caller must name the database.
+
+    For what cannot be undone: every scheduled backup of one run has the same
+    filename in each database's folder, so without the name a delete or a
+    restore would silently take whichever database is active.
+    """
+    return get_backup_database(current, database)
 
 
 def get_backup_service(
@@ -104,10 +146,12 @@ async def list_backups(
 async def restore_backup(
     _: CurrentUsername,
     filename: BackupFilename,
-    database_name: Annotated[str, Depends(get_current_database_name)],
+    database_name: Annotated[str, Depends(get_named_database)],
     service: Annotated[BackupFeatureService, Depends(get_backup_service)],
-) -> dict[str, str]:
-    """Restore the current database from a backup.
+) -> dict[str, str | None]:
+    """Replace the database named by ``database`` with a backup of it.
+
+    A copy of the previous state stays beside the database (``safety_copy``).
 
     The safety copy + restore copy are blocking disk I/O — run them off
     the event loop. Core BackupService raises ChaosCypherException
@@ -128,7 +172,7 @@ async def restore_backup(
 async def download_backup(
     _: CurrentUsername,
     filename: BackupFilename,
-    database_name: Annotated[str, Depends(get_current_database_name)],
+    database_name: Annotated[str, Depends(get_backup_database)],
     service: Annotated[BackupFeatureService, Depends(get_backup_service)],
 ) -> FileResponse:
     """Download a backup file.
@@ -156,12 +200,13 @@ async def download_backup(
 async def delete_backup(
     _: CurrentUsername,
     filename: BackupFilename,
-    database_name: Annotated[str, Depends(get_current_database_name)],
+    database_name: Annotated[str, Depends(get_named_database)],
     service: Annotated[BackupFeatureService, Depends(get_backup_service)],
 ) -> None:
-    """Delete a specific backup.
+    """Delete a backup of the database named by ``database``.
 
+    Off the event loop: it waits for a restore of that database to finish.
     A missing backup raises core NotFoundError → 404 via the global
     domain handler.
     """
-    service.delete_backup(database_name, filename)
+    await asyncio.to_thread(service.delete_backup, database_name, filename)

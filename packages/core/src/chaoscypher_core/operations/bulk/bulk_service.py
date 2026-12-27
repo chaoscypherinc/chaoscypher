@@ -25,6 +25,7 @@ from chaoscypher_core.operations.bulk.bulk_template_ops import (
     bulk_templates_handler,
 )
 from chaoscypher_core.queue import queue_client
+from chaoscypher_core.services.graph.memory.supersession import delete_edges, delete_nodes
 
 
 if TYPE_CHECKING:
@@ -422,8 +423,14 @@ class BulkOperationsService:
             # _process_batch_delete_results consumes. A delete is idempotent — an
             # id that isn't present is simply a no-op — so every requested id is
             # reported deleted (a raised FK/IntegrityError is handled below).
-            deleted_count = getattr(graph_repo, batch_method)(**{f"{entity_type}_ids": delete_ids})
-            batch_result = {
+            # Nodes and edges go as a person's delete: a fact one had replaced is current again.
+            settled = {"node": delete_nodes, "edge": delete_edges}.get(entity_type)
+            deleted_count = (
+                settled(graph_repo, delete_ids)
+                if settled is not None
+                else getattr(graph_repo, batch_method)(**{f"{entity_type}_ids": delete_ids})
+            )
+            batch_result: dict[str, Any] = {
                 "not_found": [],
                 "errors": [],
                 f"{entity_type}s_deleted": deleted_count,

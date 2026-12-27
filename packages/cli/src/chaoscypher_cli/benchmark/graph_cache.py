@@ -52,7 +52,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.cache.export import file_sha256
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 if TYPE_CHECKING:
@@ -157,7 +157,7 @@ def cache_key(
 
 
 def memo_file_sha256(path: Path) -> str:
-    """The hex sha256 of a file's bytes (:func:`~chaoscypher_core.cache.export.file_sha256`), memoised per (path, size, mtime)."""
+    """The hex sha256 of a file's bytes (:func:`~chaoscypher_core.utils.file_hash.file_sha256`), memoised per (path, size, mtime)."""
     stat = path.stat()
     return _memo_file_sha256(str(path.resolve()), stat.st_size, stat.st_mtime_ns)
 

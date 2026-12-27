@@ -20,10 +20,9 @@ def _customized(tmp_path) -> Settings:
         current_database="proj",
         paths={"data_dir": str(tmp_path)},
         llm={"chat_provider": "openai", "openai_chat_model": "gpt-x"},
-        timeouts={"llm_stream_chunk_timeout": 77.0, "sqlite_connection": 11},
-        backoff={"max_seconds": 99, "sqlite_base_delay": 2.5},
-        retries={"sqlite_max_attempts": 9},
-        batching={"sqlite_cache_size_kb": 1234, "discovery_batch": 55},
+        timeouts={"llm_stream_chunk_timeout": 77.0, "ffmpeg_subprocess": 11},
+        backoff={"max_seconds": 99},
+        batching={"discovery_batch": 55},
         extraction={"entity_desc_min_length": 8},
     )
 
@@ -32,10 +31,7 @@ def test_cross_group_mappings_apply(tmp_path):
     e = build_engine_settings(_customized(tmp_path))
     assert e.current_database == "proj"
     assert e.llm.stream_chunk_timeout == 77.0
-    assert e.database.connection_timeout_secs == 11
-    assert e.database.cache_size_kb == 1234
-    assert e.database.commit_max_retries == 9
-    assert e.database.commit_base_delay_secs == 2.5
+    assert e.loader.whisper_timeout_seconds == 11
     assert e.extraction.llm_backoff_max_seconds == 99
     assert e.extraction.entity_desc_min_length == 8  # union flows through
     assert Path(e.search.rerank_cache_dir) == Path(e.paths.data_dir) / "cache" / "rerankers"

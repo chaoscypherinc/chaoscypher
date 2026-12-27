@@ -105,16 +105,14 @@ The import runs once; every later launch finds the package unchanged and goes st
 When running the full Docker stack, the MCP server is available at the Cortex API endpoint. This is useful for web-based clients or remote access.
 
 ```
-POST http://localhost:8080/api/v1/mcp
+POST http://localhost/api/v1/mcp
 ```
 
 The HTTP transport supports Server-Sent Events (SSE) for streaming responses and respects all existing Cortex authentication settings.
 
-:::note[API port]
+A tool call that has begun runs to its end even when its client drops the connection, and so do the model calls it makes. Their tokens are spent, and what the call writes stays.
 
-`http://localhost:8080` is the API port for the multi-container development stack. The all-in-one container (the primary install) serves the API on port **80** instead — use `http://localhost/api/v1/mcp` there.
-
-:::
+Give the client an API key, made in **Settings → General → API Keys**, as the header `Authorization: Bearer <api key>`.
 
 ## Configuration
 
@@ -128,6 +126,7 @@ mcp:
   max_extraction_payload_bytes: 10485760  # Per-call cap on submit_chunk_extraction payloads
   extraction_rate_limit_per_minute: 100   # submit_chunk_extraction calls per source per minute
   completed_history_limit: 20             # Completed uploads kept in the in-memory status history
+  wait_timeout_seconds: 300               # How long wait_for_document waits by default
   profile: full                           # "full" (every tool of the mode) or "memory" (the memory tools)
   tools: []                               # Allowlist of tool names; empty serves the whole profile
 ```
@@ -140,6 +139,7 @@ mcp:
 | `max_extraction_payload_bytes` | `10485760` | Maximum combined UTF-8 size (10 MiB) of `entities_text` + `relationships_text` accepted per `submit_chunk_extraction` call. Larger submissions are rejected with `PAYLOAD_TOO_LARGE`. |
 | `extraction_rate_limit_per_minute` | `100` | Maximum `submit_chunk_extraction` calls per source per 60-second sliding window. |
 | `completed_history_limit` | `20` | Completed MCP uploads retained in the in-memory status history before the oldest are evicted. |
+| `wait_timeout_seconds` | `300` | Seconds `wait_for_document` waits when the call gives no `timeout`. |
 | `profile` | `full` | The served tool profile: `full` is every tool of the mode; `memory` is the memory tools alone, four in read mode and six in write mode (see [Profiles](#profiles)). |
 | `tools` | `[]` | An allowlist of tool names narrowing the profile; empty serves the whole profile. |
 | `memory.result_chars` | `6000` | The most characters a memory tool answers with; lower it for a client with a small context window. |
@@ -185,7 +185,7 @@ Set `search.enable_vector_search: false` in `settings.yaml` (or `CHAOSCYPHER_SEA
 - The memory tools all work: `remember` links a memory to the graph by the names it uses.
 - A keyword-only server never changes the vector tables, so it can share a database with a process that has vector search on.
 
-Rows written keyword-only have no vectors when vector search is turned back on. Keyword and hybrid search still find them; `chaoscypher source rebuild-search --embed-missing` gives their chunks and nodes vectors (templates created then stay without one) (see [Rebuild Search Indexes](../reference/cli/sources.md#rebuild-search-indexes)).
+Rows written keyword-only have no vectors when vector search is turned back on. Keyword and hybrid search still find them; `chaoscypher source rebuild-search --embed-missing` gives those chunks, nodes and templates their vectors (see [Rebuild Search Indexes](../reference/cli/sources.md#rebuild-search-indexes)).
 
 ## Available Tools
 
@@ -204,7 +204,7 @@ These tools are available in both modes:
 | `get_node_edges` | Get edges for a node with direction and type filters |
 | `resolve_node` | Resolve an alias or nickname to its canonical node |
 | `list_nodes` | List nodes without a query: all of them or one template's (by id or name), paged by `skip` and `limit` |
-| `recall` | What is known about something, as plain text: the memories plain search finds, each dated, then the documents' passages; `scope`, here and in `list_memories`, `digest` and `facts`, is a list of scopes read together (see [Memory](memory.md)) |
+| `recall` | What is known about something, as plain text: the memories plain search finds, each dated, then the documents' passages; `scope`, here and in `list_memories`, `digest`, `facts` and `forget`, is a list of scopes read together (see [Memory](memory.md)) |
 | `list_memories` | The memories, newest first, one line each |
 | `digest` | What changed since a date: memories and facts added, replaced and forgotten |
 | `facts` | One name's facts as history, current and replaced, each with its dates, sentence and the handles `forget` takes (see [Memory](memory.md#history)) |
@@ -230,13 +230,13 @@ These tools are only available when `mcp.mode` is set to `write`:
 | Tool | Description |
 |------|-------------|
 | `remember` | Remember one sentence or note as a dated memory linked to the people, places and things the graph knows; the answer names the new memory's handle, the one `forget` takes (see [Memory](memory.md)) |
-| `forget` | Forget one memory: a preview of the matches with handles, then the confirmed removal of the memory and the facts nothing else states; what it had replaced reopens |
+| `forget` | Forget one memory: a preview of the matches with handles, then the confirmed removal of the memory and the facts nothing else states; what it had replaced reopens; `scope`, a list, keeps the call to those scopes' memories (a filter the caller sets on itself, not a security limit) |
 | `create_node` | Create a new graph node with template, label, and properties |
-| `update_node` | Update a node's label or properties |
-| `delete_node` | Delete a node and its connected edges |
+| `update_node` | Update a node's label, and set properties: one the call does not name stays, `null` removes one. A field a person [corrected by hand](knowledge-graph.md#correcting-by-hand) stays as it is |
+| `delete_node` | Delete a node and its connected edges. Refused when a person [typed in or corrected](knowledge-graph.md#correcting-by-hand) any of them |
 | `create_edge` | Create a relationship between two nodes; with no template it uses the default link template (`system_template_link`) |
 | `create_template` | Create a node or edge template with schema |
-| `delete_template` | Delete a template from the schema |
+| `delete_template` | Delete one of your own templates that no node or edge uses; a built-in one stays |
 | `add_document` | Queue a file for background indexing and optional entity extraction; `tags`, `replace_tags` and `summary` label it |
 | `tag_document` | Add, remove or replace a document's tags, and optionally set its summary; answers its tags after |
 | `add_site` | Import every page of a documentation site from its address, in the background (see [Importing a docs site](#importing-a-docs-site)) |
@@ -252,13 +252,16 @@ These tools are only available when `mcp.mode` is set to `write`:
 
 ### When a tool call fails
 
-A graph tool that cannot do what it was asked answers with `success: false`, a fixed sentence in `error` and a `code` a client can act on. The error's own text never reaches the answer: a database error can quote what it was given. The server's log records the tool's name, the error's type and the code, never the error's message or the values the tool was given. An unexpected error in any other tool answers the same fixed sentences: the memory tools (`remember`, `recall`, `forget`, `list_memories`, `digest`, `facts`) and the site tools give the sentence alone as their line, marked as an error, and the rest answer this JSON.
+A graph tool that cannot do what it was asked answers with `success: false`, a fixed sentence in `error` and a `code` a client can act on. For `UNKNOWN_TEMPLATE`, `AMBIGUOUS_TEMPLATE` and `UNKNOWN_NODE` the sentence repeats the name or id the call gave. The error's own text never reaches the answer: a database error can quote what it was given. The server's log records the tool's name, the error's type and the code, never the error's message or the values the tool was given. An unexpected error in any other tool answers the same fixed sentences: the memory tools (`remember`, `recall`, `forget`, `list_memories`, `digest`, `facts`) and the site tools give the sentence alone as their line, marked as an error, and the rest answer this JSON.
 
 | `code` | Meaning |
 |--------|---------|
 | `UNKNOWN_TEMPLATE` | No template has the id or name the call gave |
+| `WRONG_TEMPLATE_TYPE` | The id is an edge template's where a node template is needed, or the reverse |
 | `AMBIGUOUS_TEMPLATE` | More than one of the database's own templates has the name the call gave; `template_ids` lists them, and the call should give one id |
 | `UNKNOWN_NODE` | No node has the id the call gave (`create_edge`'s two ends are checked before the edge is saved) |
+| `BUILT_IN_TEMPLATE` | The template ships with the app and cannot be deleted |
+| `TEMPLATE_IN_USE` | Nodes or edges still use the template the call would delete |
 | `MISSING_REFERENCE` | A template or node the call names does not exist |
 | `DUPLICATE` | Something with the same id already exists |
 | `INVALID_INPUT` | A value given to the tool is not valid |
@@ -312,7 +315,9 @@ refresh_site(site="Example Docs", exclude=["https://docs.example.com/blog"])
 → Checking https://docs.example.com/ (the site's title: "Example Docs") for updates. 1 page is left out: https://docs.example.com/blog. refresh_site with exclude changes that list.
 ```
 
-`refresh_site` takes the site's address or title, and optionally `exclude`: the page addresses to leave out from now on, replacing the site's list (`[]` brings every page back). Without it, the pages the site leaves out (unticked at import, passed as `exclude` before, or deleted from the site) stay out, and the answer names a few of them; a shorter list's answer names the pages it brings back. An entry that is not a full address of one of the site's pages is refused, naming it. A refused address, an address with no pages, a site already imported (any spelling of the same address), and a check while one is running each answer in one sentence. A site's title is the site's own text: answers label and quote it, cleaned to one short line, so an agent never reads it as part of the answer. The pages are indexed for search; extract a page's entities with the client-driven extraction tools below. How pages are found and the politeness rules: [Import a Docs Site](site-import.md).
+`add_site` takes `exclude` too: page addresses never to import, which the site keeps out from then on. For a site already imported it changes nothing and says so: `refresh_site` changes its list.
+
+`refresh_site` takes the site's address or title, and optionally `exclude`: the page addresses to leave out from now on, replacing the site's list (`[]` brings every page back). Without it, the pages the site leaves out (unticked at import, passed as `exclude` at import or before, or deleted from the site) stay out, and the answer names a few of them; a shorter list's answer names the pages it brings back. An entry that is not a full address of one of the site's pages is refused, naming it. A refused address, an address with no pages, a site already imported (any spelling of the same address), and a check while one is running each answer in one sentence. A site's title is the site's own text: answers label and quote it, cleaned to one short line, so an agent never reads it as part of the answer. The pages are indexed for search; extract a page's entities with the client-driven extraction tools below. How pages are found and the politeness rules: [Import a Docs Site](site-import.md).
 
 ### Client-Driven Extraction
 
@@ -430,7 +435,7 @@ Any other tool call returns a clear error explaining that the database needs a o
 
 ## Privacy
 
-All data stays local. The MCP server gives your AI assistant **tool access** to query your knowledge graph — your documents and graph data are never sent to external services beyond what your chosen LLM provider requires for chat.
+The MCP server sends your data only to the model and embedding providers you set up. What a tool answers goes to the assistant that called it, though, and an assistant that runs in the cloud sends it on to its provider. To keep everything on your own machine, connect an assistant that uses a local model.
 
 ## See also
 

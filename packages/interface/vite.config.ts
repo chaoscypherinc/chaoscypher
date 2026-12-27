@@ -35,8 +35,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
-    // SourcePage legitimately ships ~540 KB of markdown/syntax-highlighter
-    // /MUI code; further splitting is not worth the complexity. Raise the
+    // The entry chunk is ~530 KB (React, the router, MUI's core). Raise the
     // warning, don't ignore — anything above 800 KB is a smell.
     chunkSizeWarningLimit: 800,
     // `debugger` statements are stripped by default (oxc `dropDebugger`

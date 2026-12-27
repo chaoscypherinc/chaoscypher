@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
+from chaoscypher_core.app_config import Settings
 from chaoscypher_cortex.features.settings import api
 from chaoscypher_cortex.features.settings.models import (
     ApplyPresetRequest,
@@ -70,8 +71,6 @@ def _settings_mock() -> MagicMock:
 
 @pytest.mark.asyncio
 async def test_get_settings_masks_and_validates() -> None:
-    from chaoscypher_core.app_config import Settings
-
     service = MagicMock()
     service.get_settings.return_value = Settings()
 
@@ -103,7 +102,7 @@ async def test_update_settings_returns_warnings_and_notifies() -> None:
     body = SettingsUpdateRequest.model_validate({"llm": {"chat_provider": "ollama"}})
 
     result = await api.update_settings(
-        _="test-user", settings_update=body, settings_service=service
+        _="test-user", request=MagicMock(), settings_update=body, settings_service=service
     )
 
     service.update_settings.assert_awaited_once()
@@ -133,7 +132,9 @@ async def test_update_settings_invalidates_singletons_on_embedding_change() -> N
             "chaoscypher_core.repo_factories.search_factory.invalidate_search_repository"
         ) as inv_search,
     ):
-        await api.update_settings(_="test-user", settings_update=body, settings_service=service)
+        await api.update_settings(
+            _="test-user", request=MagicMock(), settings_update=body, settings_service=service
+        )
 
     inv_emb.assert_called_once()
     inv_search.assert_called_once()
@@ -148,13 +149,17 @@ async def test_update_settings_invalidates_singletons_on_embedding_change() -> N
 @pytest.mark.asyncio
 async def test_reset_settings_returns_masked_defaults() -> None:
     from chaoscypher_core.app_config import Settings
+    from chaoscypher_cortex.shared.worker_notify import WORKER_SETTINGS_SECTIONS
 
     service = MagicMock()
     service.reset_to_defaults.return_value = Settings()
+    service.notify_workers_of_sections = AsyncMock()
 
     result = await api.reset_settings(_="test-user", settings_service=service)
     assert hasattr(result, "current_database")
     service.reset_to_defaults.assert_called_once()
+    # every section was rewritten: a running worker reloads all it reads
+    service.notify_workers_of_sections.assert_awaited_once_with(WORKER_SETTINGS_SECTIONS)
 
 
 # ===========================================================================
@@ -462,11 +467,72 @@ async def test_verify_ollama_url_uses_settings_default_timeout() -> None:
     assert result.success is True
 
 
+OWN_SERVER = "http://127.0.0.1:8000/v1"
+
+
+def _llm_settings(base_url: str = OWN_SERVER) -> Settings:
+    return Settings(
+        llm={"openai_base_url": base_url, "openai_default_headers": {"X-Route": "local"}}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("typed", "asked", "headers"),
+    [
+        (None, OWN_SERVER, {"X-Route": "local"}),
+        (OWN_SERVER, OWN_SERVER, {"X-Route": "local"}),
+        # a server typed but not saved never gets the saved one's headers
+        ("http://127.0.0.1:9000/v1", "http://127.0.0.1:9000/v1", {}),
+        ("", "", {}),
+    ],
+)
+async def test_verify_openai_asks_the_server_the_person_set(
+    typed: str | None, asked: str, headers: dict[str, str]
+) -> None:
+    request = LLMVerifyRequest(provider="openai", api_key="local-key", openai_base_url=typed)
+    probe = AsyncMock(return_value=(True, "API key valid"))
+    with patch("chaoscypher_core.services.llm.connectivity.verify_cloud_key", probe):
+        await api.verify_llm_provider(_="test-user", request=request, settings=_llm_settings())
+    probe.assert_awaited_once_with(
+        "openai", "local-key", openai_base_url=asked, openai_headers=headers
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+@pytest.mark.parametrize("key", ["made-up-key\n", "made-\u0443p-key"])
+async def test_verify_answers_a_key_that_cannot_be_sent(provider: str, key: str) -> None:
+    """It was a 500, or an error message with the key in it."""
+    request = LLMVerifyRequest(provider=provider, api_key=key)
+    with patch(
+        "chaoscypher_core.services.llm.connectivity.httpx.AsyncClient",
+        side_effect=AssertionError("the key was about to be sent"),
+    ):
+        result = await api.verify_llm_provider(
+            _="test-user", request=request, settings=_llm_settings()
+        )
+    assert result.success is False
+    assert "plain English" in result.message
+    assert "made" not in result.message
+
+
+def test_verify_refuses_an_unsafe_base_url() -> None:
+    """The rule the setting itself has: no cloud-metadata address."""
+    with pytest.raises(ValueError, match="link-local or cloud metadata address") as caught:
+        LLMVerifyRequest(
+            provider="openai",
+            api_key="k",
+            openai_base_url="http://me:hunter2@169.254.169.254/v1",  # pragma: allowlist secret
+        )
+    assert "hunter2" not in str(caught.value)
+
+
 @pytest.mark.asyncio
 async def test_verify_llm_provider_unknown_raises_400() -> None:
     request = LLMVerifyRequest(provider="madeup", api_key="sk-x")
     with pytest.raises(HTTPException) as exc:
-        await api.verify_llm_provider(_="test-user", request=request)
+        await api.verify_llm_provider(_="test-user", request=request, settings=_llm_settings())
     assert exc.value.status_code == 400
 
 
@@ -477,7 +543,9 @@ async def test_verify_llm_provider_success() -> None:
         "chaoscypher_core.services.llm.connectivity.verify_cloud_key",
         AsyncMock(return_value=(True, "Verified")),
     ):
-        result = await api.verify_llm_provider(_="test-user", request=request)
+        result = await api.verify_llm_provider(
+            _="test-user", request=request, settings=_llm_settings()
+        )
     assert result.success is True
     assert result.provider == "openai"
     assert result.message == "Verified"

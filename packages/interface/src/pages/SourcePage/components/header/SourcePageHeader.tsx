@@ -87,12 +87,8 @@ export function SourcePageHeader({
             />
           </Tooltip>
         ) : isSourceCommitted(source) ? (
-          // Merged Active / Search-status chip (2026-05-11). The
-          // previously-separate SearchStatusBadge that lived in the
-          // top-right of this header is now folded into this chip, so
-          // a degraded / failed vector index turns the chip yellow /
-          // red and explains itself via the tooltip rather than
-          // sitting beside the title as its own pill.
+          // One chip for active and search status: a degraded or failed
+          // vector index turns it yellow or red, and the tooltip says why.
           (() => {
             const chip = deriveMergedChipState(
               source.enabled,

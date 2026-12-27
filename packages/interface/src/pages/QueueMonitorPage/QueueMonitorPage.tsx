@@ -21,6 +21,7 @@ import {
   useCancelTask,
   useCancelAllTasks,
   useClearTaskHistory,
+  useRetryTask,
 } from '../../services/api/useQueue';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { useNotification } from '../../contexts/useNotification';
@@ -53,6 +54,7 @@ export default function QueueMonitorPage() {
   const cancelTaskMutation = useCancelTask();
   const cancelAllTasksMutation = useCancelAllTasks();
   const clearHistoryMutation = useClearTaskHistory();
+  const retryTaskMutation = useRetryTask();
 
   // Confirmation dialogs
   const cancelTaskDialog = useConfirmDialog<string>();
@@ -114,6 +116,16 @@ export default function QueueMonitorPage() {
     });
   };
 
+  const handleRetryTask = async (taskId: string) => {
+    try {
+      await retryTaskMutation.mutateAsync(taskId);
+      notify('Task queued again', 'success');
+    } catch (error) {
+      logger.error('Failed to retry task:', error);
+      notify('Failed to retry task', 'error');
+    }
+  };
+
   const handleCancelAllClick = () => {
     if (!cancelAllEnabled) {
       notify('No active tasks to cancel', 'info');
@@ -161,8 +173,14 @@ export default function QueueMonitorPage() {
     return <LoadingState message="Loading queue status..." fullPage />;
   }
 
-  const statsError = statsQuery.error;
-  const tasksError = tasksQuery.error;
+  // Both queries fail the same way while Valkey is down: say it once.
+  const errorMessages = [
+    ...new Set(
+      [statsQuery.error, tasksQuery.error]
+        .filter((error) => error !== null)
+        .map((error) => error.message),
+    ),
+  ];
 
   return (
     <Box>
@@ -177,16 +195,11 @@ export default function QueueMonitorPage() {
         hasActiveTasks={cancelAllEnabled}
       />
 
-      {statsError && (
-        <Alert severity="error" sx={{ mb: 2, ...ghostErrorAlertSx }}>
-          {statsError instanceof Error ? statsError.message : String(statsError)}
+      {errorMessages.map((message) => (
+        <Alert key={message} severity="error" sx={{ mb: 2, ...ghostErrorAlertSx }}>
+          {message}
         </Alert>
-      )}
-      {tasksError && (
-        <Alert severity="error" sx={{ mb: 2, ...ghostErrorAlertSx }}>
-          {tasksError instanceof Error ? tasksError.message : String(tasksError)}
-        </Alert>
-      )}
+      ))}
 
       <QueueStatsCards
         stats={stats}
@@ -199,7 +212,10 @@ export default function QueueMonitorPage() {
 
       <TaskTable
         tasks={sortedTasks}
+        loadFailed={tasksQuery.data === undefined && tasksQuery.isError}
         onCancelTask={handleCancelTaskClick}
+        onRetryTask={(taskId) => void handleRetryTask(taskId)}
+        retryingTaskId={retryTaskMutation.isPending ? retryTaskMutation.variables : undefined}
         onClearHistory={handleClearHistoryClick}
         clearingHistory={clearHistoryDialog.isConfirming}
         hasFinishedTasks={finishedTasks.length > 0}

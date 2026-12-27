@@ -191,48 +191,6 @@ class TestDeleteImportFiles:
 
 
 # ---------------------------------------------------------------------------
-# _reset_search_indices
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestResetSearchIndices:
-    def test_clears_indices_and_invalidates_cache(self) -> None:
-        mock_repo = MagicMock(name="search_repo")
-
-        with (
-            patch(
-                "chaoscypher_core.repo_factories.get_search_repository",
-                return_value=mock_repo,
-            ) as mock_get,
-            patch(
-                "chaoscypher_core.repo_factories.search_factory.invalidate_search_repository"
-            ) as mock_invalidate,
-        ):
-            stats: dict[str, object] = {}
-            ops_mod._reset_search_indices("testdb", stats)
-
-        mock_get.assert_called_once_with(database_name="testdb")
-        mock_repo.clear_all_indices.assert_called_once_with()
-        mock_invalidate.assert_called_once_with()
-        assert stats["search_indices_cleared"] is True
-
-    def test_failure_propagates(self) -> None:
-        mock_repo = MagicMock(name="search_repo")
-        mock_repo.clear_all_indices.side_effect = RuntimeError("index boom")
-
-        with (
-            patch(
-                "chaoscypher_core.repo_factories.get_search_repository",
-                return_value=mock_repo,
-            ),
-            patch("chaoscypher_core.repo_factories.search_factory.invalidate_search_repository"),
-        ):
-            with pytest.raises(RuntimeError, match="index boom"):
-                ops_mod._reset_search_indices("testdb", {})
-
-
-# ---------------------------------------------------------------------------
 # reset_queue_stats
 # ---------------------------------------------------------------------------
 

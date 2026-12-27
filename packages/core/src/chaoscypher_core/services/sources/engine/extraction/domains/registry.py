@@ -52,11 +52,6 @@ from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     PACKS_SEPARATOR,
     stored_name_packs,
 )
-from chaoscypher_core.services.sources.engine.extraction.utils.template_formatter import (
-    format_domain_edge_templates,
-    format_domain_examples,
-    format_domain_node_templates,
-)
 
 
 if TYPE_CHECKING:
@@ -64,9 +59,6 @@ if TYPE_CHECKING:
 
     from chaoscypher_core.services.sources.engine.extraction.domains.base import (
         DomainAnalyzer,
-    )
-    from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
-        ExclusionRule,
     )
     from chaoscypher_core.settings import EngineSettings
 
@@ -141,6 +133,7 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
         self._configs: dict[str, dict[str, Any]] = {}  # name → config
         self._domain_info: dict[str, dict[str, Any]] = {}  # name → cached info for UI
         self._load_errors: dict[str, str] = {}  # name → why its config was refused
+        self._load_warnings: dict[str, list[str]] = {}  # name → what its config sets for nothing
         self._user_plugin_dirs: tuple[Path, ...] = tuple(Path(p) for p in user_plugin_dirs or ())
 
         # Call parent init (triggers _discover)
@@ -159,6 +152,7 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
         """
         domains_dir = Path(__file__).parent
         self._load_errors.clear()
+        self._load_warnings.clear()
 
         # Build search paths
         search_paths: list[tuple[str, Path]] = [
@@ -228,6 +222,10 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
     def load_errors(self) -> dict[str, str]:
         """Why each refused domain config was refused, by its name (the file stem when unnamed)."""
         return dict(self._load_errors)
+
+    def load_warnings(self) -> dict[str, list[str]]:
+        """What each registered domain's config sets that is ignored, by its name (only those with any)."""
+        return {name: list(lines) for name, lines in self._load_warnings.items()}
 
     def _get_user_plugins_path(self) -> Path | None:
         """Get user plugins domains path from settings.
@@ -343,7 +341,7 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
         )
 
         try:
-            DomainConfigModel.model_validate(config)
+            model = DomainConfigModel.model_validate(config)
         except ValidationError as exc:
             self._load_errors[name] = describe_validation_error(exc)
             logger.warning(
@@ -382,6 +380,11 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
             is_user=(path_type == "user"),
         )
         self._configs[instance.name] = config
+        ignored = model.ignored_settings()
+        self._load_warnings.pop(instance.name, None)  # a user pack replaces a shipped one
+        if ignored:
+            self._load_warnings[instance.name] = ignored
+            logger.warning("domain_settings_ignored", domain=instance.name, ignored=ignored)
 
         # Cache domain info for UI (calculated once at load time)
         self._domain_info[instance.name] = {
@@ -392,7 +395,6 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
             "content_hash": compute_domain_content_hash(instance),
             "builtin": config.get("builtin", False),
             "has_examples": bool(instance.get_examples()),
-            "prompt_tokens": self._estimate_prompt_tokens(instance),
             "extraction_density": instance.get_extraction_density(),
             # ``floor`` for the floor every source has, ``pack`` for one a
             # source may add (the UI offers packs; the floor is implied).
@@ -404,6 +406,8 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
                 {"key": s.key, "name": s.name, "of": s.of, "icon": s.icon, "color": s.color}
                 for s in instance.subtypes()
             ],
+            # What the config sets that nothing reads: the pack works, the setting does not.
+            "warnings": ignored,
         }
 
         logger.debug(
@@ -412,7 +416,6 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
             version=config.get("version", "unknown"),
             builtin=config.get("builtin", False),
             path_type=path_type,
-            prompt_tokens=self._domain_info[instance.name]["prompt_tokens"],
         )
 
     def _get_plugin_id(self, plugin: DomainAnalyzer) -> str:
@@ -573,40 +576,6 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
             return None
         return next((r for r in proposal.ranking if r.domain.name == proposal.packs[0]), None)
 
-    def get_best_domain(
-        self,
-        text: str,
-        filename: str,
-        metadata: dict[str, Any] | None = None,
-    ) -> tuple[Any, float]:
-        """The first proposed pack and its confidence, or the floor at 0.1.
-
-        .. deprecated::
-            A thin wrapper over :meth:`propose_packs` kept for one release:
-            a source extracts with every proposed pack, so a caller that
-            reads one domain misses the second. Call :meth:`propose_packs`.
-
-        Args:
-            text: Sample text from document.
-            filename: Original filename.
-            metadata: Optional document metadata.
-
-        Returns:
-            Tuple of (domain_instance, confidence): ``packs[0]`` at
-            :meth:`proposal_confidence`, else the floor at
-            :data:`FLOOR_ONLY_CONFIDENCE` (a minimal stand-in at 0.0 when no
-            floor is registered).
-        """
-        proposal = self.propose_packs(text, filename, metadata)
-        first = self.first_proposed(proposal)
-        if first is not None:
-            return first.domain, self.proposal_confidence(proposal)
-        floor = self._plugins.get(FLOOR_NAME)
-        if floor is None:
-            logger.error("no_domains_available", message="No domains registered")
-            return _MinimalFallbackDomain(), 0.0
-        return floor, FLOOR_ONLY_CONFIDENCE
-
     def rank_domains(
         self,
         text: str,
@@ -698,156 +667,16 @@ class DomainRegistry(BaseRegistry["DomainAnalyzer"]):
             content_hash=content_hash,
         )
 
-    def _estimate_prompt_tokens(self, domain: DomainAnalyzer) -> int:
-        """Estimate tokens used by this domain's prompt components.
-
-        Uses 4 chars ≈ 1 token approximation for quick estimation.
-
-        Args:
-            domain: Domain instance to estimate.
-
-        Returns:
-            Estimated token count for domain's prompt components.
-        """
-        guidance = domain.get_guidance() or ""
-        templates = domain.get_templates()
-        examples = domain.get_examples()
-
-        # A pack has no node templates (the floor's core types are not its own): its
-        # subtype names are what it adds to the node lines.
-        node_fmt = format_domain_node_templates(templates) if templates["node_templates"] else ""
-        subtypes = getattr(domain, "subtypes", None)
-        subtype_chars = sum(len(s.name) + 2 for s in subtypes()) if callable(subtypes) else 0
-        edge_fmt = format_domain_edge_templates(templates)
-        examples_fmt = format_domain_examples(examples)
-
-        total_chars = (
-            len(guidance) + len(node_fmt) + subtype_chars + len(edge_fmt) + len(examples_fmt)
-        )
-        return total_chars // 4  # 4 chars ≈ 1 token
-
     def list_domain_info(self) -> list[dict[str, Any]]:
         """List all domain info for UI (e.g., Add Source dialog).
 
-        Returns cached info including prompt token estimates.
+        What each domain costs in the prompt is not here: that takes the
+        floor and the pack together (``stack.prompt_token_estimates``).
 
         Returns:
             List of domain info dictionaries.
         """
         return list(self._domain_info.values())
-
-
-class _MinimalFallbackDomain:
-    """Minimal fallback domain when no domains are registered."""
-
-    @property
-    def name(self) -> str:
-        """Domain name."""
-        return "fallback"
-
-    @property
-    def description(self) -> str:
-        """Domain description."""
-        return "Minimal fallback domain"
-
-    @property
-    def metadata(self) -> PluginMetadata:
-        """Domain metadata."""
-        return PluginMetadata(
-            plugin_id="fallback",
-            name="Fallback",
-            description="Minimal fallback domain",
-            category="domain",
-        )
-
-    def can_analyze(
-        self,
-        text: str,
-        filename: str,
-        metadata: dict[str, Any],
-    ) -> tuple[bool, float]:
-        """Check if domain can analyze content."""
-        return True, 0.0
-
-    def get_guidance(self) -> str:
-        """Get extraction guidance."""
-        return ""
-
-    def get_templates(self) -> dict[str, list[dict[str, Any]]]:
-        """Get domain templates."""
-        return {"node_templates": [], "edge_templates": []}
-
-    def get_normalization_rules(self) -> dict[str, list[str]]:
-        """Get normalization rules."""
-        return {}
-
-    def get_examples(self) -> dict[str, list[dict[str, Any]]]:
-        """Get domain-specific extraction examples."""
-        return {}
-
-    def get_extraction_density(self) -> float:
-        """Get extraction density factor."""
-        return 1.0
-
-    def get_entity_exclusions(self) -> list[ExclusionRule]:
-        """Get domain-specific entity exclusion rules."""
-        return []
-
-    def get_title_words(self) -> list[str]:
-        """Get title/honorific words to filter."""
-        return []
-
-    def get_feminine_titles(self) -> list[str]:
-        """No feminine titles of its own (the name rule's universal ones apply)."""
-        return []
-
-    def get_masculine_titles(self) -> list[str]:
-        """No masculine titles of its own."""
-        return []
-
-    def get_generation_words(self) -> dict[str, str]:
-        """No generation words of its own."""
-        return {}
-
-    def get_name_forms(self) -> dict[str, list[dict[str, Any]]]:
-        """No name forms."""
-        return {}
-
-    def get_relation_vocabulary(self) -> dict[str, dict[str, list[str]]]:
-        """No relation vocabulary of its own (the universal one applies)."""
-        return {}
-
-    def get_vocabulary_exclusions(self) -> list[str]:
-        """No labels taken out of the universal vocabulary."""
-        return []
-
-    def get_role_words(self) -> list[str]:
-        """No role words of its own."""
-        return []
-
-    def get_title_equivalents(self) -> list[list[str]]:
-        """No title spellings of its own."""
-        return []
-
-    def get_strict_entity_types(self) -> bool:
-        """Get strict entity type enforcement."""
-        return False
-
-    def get_extraction_limits(self) -> dict[str, float | int]:
-        """Get relationship extraction limits."""
-        return {}
-
-    def get_filtering_mode(self) -> str | None:
-        """Get the domain's filtering-preset selector, if any."""
-        return None
-
-    def get_property_type_mapping(self) -> dict[str, dict[str, str]]:
-        """Get property-type mapping for type rescue."""
-        return {}
-
-    def get_evidence_validation_mode(self) -> str | None:
-        """Get evidence validation mode."""
-        return None
 
 
 __all__ = ["DomainRegistry"]

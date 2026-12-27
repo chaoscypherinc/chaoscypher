@@ -51,6 +51,7 @@ import structlog
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.services.sources.normalizer.cleaners.registry import (
     CleanerRegistry,
+    cleaner_applies,
 )
 from chaoscypher_core.services.sources.normalizer.models import (
     ContentType,
@@ -65,9 +66,6 @@ from chaoscypher_core.services.sources.normalizer.transformers import (
 
 
 if TYPE_CHECKING:
-    from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
-        DomainNormalizerOverrides,
-    )
     from chaoscypher_core.services.sources.normalizer.cleaners import (
         CleanerProtocol,
     )
@@ -75,53 +73,6 @@ if TYPE_CHECKING:
 
 
 logger = structlog.get_logger(__name__)
-
-
-def _resolved_settings(
-    global_settings: NormalizerSettings,
-    domain_overrides: DomainNormalizerOverrides | None,
-) -> NormalizerSettings:
-    """Merge domain-level cleaner overrides onto the global ``NormalizerSettings``.
-
-    Each field on ``DomainNormalizerOverrides`` is a nullable boolean.  A
-    ``None`` value means "no domain-level preference — use the global
-    default".  Non-``None`` values replace the corresponding flag on a copy
-    of ``global_settings`` so the caller always receives a standalone
-    ``NormalizerSettings`` that the normalizer can use directly.
-
-    Args:
-        global_settings: Operator's global ``NormalizerSettings`` (from
-            ``EngineSettings.normalizer``).
-        domain_overrides: Optional per-domain flag overrides from
-            ``DomainConfigModel.normalizer_overrides``.  When ``None``,
-            ``global_settings`` is returned unchanged (no copy needed).
-
-    Returns:
-        A ``NormalizerSettings`` instance with domain flags applied.  When
-        ``domain_overrides`` is ``None`` or every field is ``None``, the
-        original ``global_settings`` object is returned as-is — no
-        unnecessary copies.
-
-    Example::
-
-        global_s = NormalizerSettings(enable_ocr_cleaning=True)
-        overrides = DomainNormalizerOverrides(enable_ocr_cleaning=False)
-        resolved = _resolved_settings(global_s, overrides)
-        assert resolved.enable_ocr_cleaning is False
-        assert resolved.enable_encoding_fix is True   # fell through to global
-
-    """
-    if domain_overrides is None:
-        return global_settings
-
-    # model_dump(exclude_none=True) yields only the fields the domain
-    # explicitly set — unset (None) fields are absent and therefore fall
-    # through to the global default.
-    overrides_dict = domain_overrides.model_dump(exclude_none=True)
-    if not overrides_dict:
-        return global_settings
-
-    return global_settings.model_copy(update=overrides_dict)
 
 
 class ContentNormalizerService:
@@ -277,10 +228,8 @@ class ContentNormalizerService:
         if self._cleaners_override is not None:
             return self._cleaners_override
         if self._cleaners is None:
-            # Pipeline-style cleaners apply to everything by default, so we
-            # pass an empty metadata dict and let each cleaner's applies_to
-            # predicate (or lack thereof) decide.
-            self._cleaners = self.cleaner_registry.list_applicable({})
+            # All of them: ``cleaner_applies`` decides per document.
+            self._cleaners = self.cleaner_registry.by_priority()
         return self._cleaners
 
     @property
@@ -390,16 +339,14 @@ class ContentNormalizerService:
         # Apply cleaners in sequence with timing.
         #
         # Workstream 5.5 (2026-05-07): cleaners may opt out per-document via
-        # an instance-level ``applies_to(metadata)`` predicate. The OCR
+        # ``metadata.applies_to`` or an ``applies_to(metadata)`` method. The OCR
         # cleaner uses this so plain ``.txt`` / ``.md`` content keeps short
         # identifiers like ``git`` / ``npm`` / ``K8s`` instead of having
-        # them stripped as "gibberish lines". A cleaner without an
-        # ``applies_to`` method is treated as always-applicable (back-compat
-        # with user plugins that pre-date the predicate).
+        # them stripped as "gibberish lines". A cleaner with neither
+        # always applies.
         result = content
         for cleaner in self.cleaners:
-            applies = getattr(cleaner, "applies_to", None)
-            if callable(applies) and not applies(working_metadata):
+            if not cleaner_applies(cleaner, working_metadata):
                 logger.debug(
                     "cleaner_skipped_by_predicate",
                     cleaner=cleaner.__class__.__name__,
@@ -703,4 +650,4 @@ class ContentNormalizerService:
         return min(1.0, (length_score * 0.5) + (common_ratio * 0.5) + 0.3)
 
 
-__all__ = ["ContentNormalizerService", "_resolved_settings"]
+__all__ = ["ContentNormalizerService"]

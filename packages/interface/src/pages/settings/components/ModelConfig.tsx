@@ -77,6 +77,8 @@ interface OllamaAutocompleteProps {
   onInputChange: (value: string) => void;
   /** Set of installed model names from Ollama. */
   installedModels?: Set<string>;
+  /** The selected model is known not to be installed (`useOllamaModels().isMissing`). */
+  missing?: boolean;
   /** Active pull progress keyed by model name. */
   pullProgress?: Record<string, { status: string; completed: number; total: number }>;
   /** Models installed but not in the pretested list. */
@@ -99,6 +101,7 @@ export function OllamaAutocomplete({
   onChange,
   onInputChange,
   installedModels,
+  missing = false,
   pullProgress,
   otherInstalledModels,
   onPull,
@@ -261,16 +264,13 @@ export function OllamaAutocomplete({
           );
         }}
         renderInput={(params) => {
-          // Show error state if a model is selected but not installed
-          const hasValue = value && value.trim().length > 0;
-          const isModelMissing = hasValue && installedModels && installedModels.size > 0 && !installedModels.has(value);
           return (
             <TextField
               {...params}
               label={label}
               variant="outlined"
-              error={!!isModelMissing}
-              helperText={isModelMissing ? `${value} is not installed` : undefined}
+              error={missing}
+              helperText={missing ? `${value} is not installed` : undefined}
             />
           );
         }}

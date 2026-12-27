@@ -11,6 +11,7 @@ import pytest
 
 from chaoscypher_core.adapters.sqlite.engine import get_engine
 from chaoscypher_core.adapters.sqlite.repos import GraphSnapshotRepository
+from chaoscypher_core.testing.waiting import SlowSyncCall, until
 
 from ...fixtures.seed_graph import seed_two_sources_three_templates
 
@@ -120,7 +121,6 @@ async def test_handler_does_not_pin_the_event_loop(
     refresher and the reconciler on each post-commit refresh.
     """
     import asyncio
-    import time
 
     seed_two_sources_three_templates(integration_adapter)
 
@@ -129,38 +129,32 @@ async def test_handler_does_not_pin_the_event_loop(
     )
     from chaoscypher_core.services.graph.snapshot import build_service as bs_module
 
-    # Make the aggregate phase take measurable wall-clock time, so the
-    # assertion measures the offload rather than the size of the seed data.
+    # The build waits for something only a running event loop can do.
     real_build = bs_module.BuildGraphSnapshotService.build
+    hold = SlowSyncCall()
 
     def _slow_build(self: object, *args: object, **kwargs: object) -> object:
-        time.sleep(0.2)
+        hold()
         return real_build(self, *args, **kwargs)  # type: ignore[arg-type]
 
+    async def _release() -> None:
+        await until(hold.entered.is_set)
+        hold.release.set()
+
     bs_module.BuildGraphSnapshotService.build = _slow_build  # type: ignore[method-assign]
-
-    ticks = 0
-
-    async def _ticker() -> None:
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.005)
-            ticks += 1
-
-    ticker = asyncio.create_task(_ticker())
     try:
-        result = await handle_build_graph_snapshot(
-            data={"database_name": "default"},
-            adapter=integration_adapter,
+        result, _ = await asyncio.gather(
+            handle_build_graph_snapshot(
+                data={"database_name": "default"},
+                adapter=integration_adapter,
+            ),
+            _release(),
         )
     finally:
-        ticker.cancel()
         bs_module.BuildGraphSnapshotService.build = real_build  # type: ignore[method-assign]
 
     assert result["success"] is True
-    # A synchronous build yields to the loop exactly never, so the ticker
-    # would be frozen for the whole 200 ms; the offloaded one lets it run.
-    assert ticks > 0
+    assert hold.released == [True], "the event loop stood still during the build"
 
 
 @pytest.mark.asyncio

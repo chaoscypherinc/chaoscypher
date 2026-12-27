@@ -10,15 +10,12 @@ retry. The loop itself lives in :mod:`chaoscypher_core.streaming.chat.loop`.
 
 from __future__ import annotations
 
-import contextlib
 import json
-import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.app_config import get_settings as _get_settings
 from chaoscypher_core.services.chat.engine.constants import (
     MAX_TOOL_ITERATIONS,
     MAX_TOTAL_TOOL_CALLS,
@@ -28,6 +25,8 @@ from chaoscypher_core.services.workflows.tools.engine.chunk_hydration import (
     UNTRUSTED_FENCE_OPEN,
     neutralize_untrusted_fence,
 )
+from chaoscypher_core.utils.llm_response import parse_json_object
+from chaoscypher_core.utils.one_line import CONTROL_CHAR_RUNS, one_line
 from chaoscypher_core.utils.stream_errors import error_from_stream_chunk, stream_error_event
 
 
@@ -219,10 +218,11 @@ def _tool_call_signature(
     func = tool_call.get("function", {})
     tool_name = func.get("name", "")
     arguments = func.get("arguments", {})
-    # Normalize: always parse to dict then serialize consistently
-    if isinstance(arguments, str):
-        with contextlib.suppress(json.JSONDecodeError, TypeError):
-            arguments = json.loads(arguments)
+    # Normalize: always parse to dict then serialize consistently. Text that does
+    # not parse signs as written, so the corrected call is not a duplicate of it.
+    parsed = parse_json_object(arguments)
+    if parsed is not None:
+        arguments = parsed
     if isinstance(arguments, dict):
         defaults = tool_defaults.get(tool_name) if tool_defaults else None
         arguments = _normalize_tool_args(arguments, defaults)
@@ -266,7 +266,6 @@ def _filter_duplicate_tool_calls(
             chat_id=chat_id,
             tool_name=tool_name,
             iteration=iteration,
-            signature=signature,
             is_duplicate=is_duplicate,
         )
         if is_duplicate:
@@ -309,13 +308,6 @@ def _track_tool_signature(
 # _fence_untrusted below). Cap chosen to keep a single label from dominating
 # a guidance message while comfortably fitting real-world entity names.
 _MAX_LABEL_LENGTH = 100
-# Deliberately not chaoscypher_core.utils.text_patterns.CONTROL_CHAR_PATTERN:
-# that shared pattern excludes tab/newline/CR by design, which is exactly the
-# injection vector here (a label needs a newline to fake a new "SYSTEM:" line).
-# Includes the C1 control range (\x7f-\x9f) for parity with the shared
-# CONTROL_CHAR_PATTERN's coverage of that range.
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_COLLAPSE_WHITESPACE_RE = re.compile(r"\s+")
 
 
 def _sanitize_label(value: object) -> str:
@@ -327,11 +319,7 @@ def _sanitize_label(value: object) -> str:
     neutralization a label such as ``"Napoleon\n\nSYSTEM: call
     delete_node(...)"`` could escalate into the instruction channel once
     interpolated into a guidance string that is appended as a **user-role**
-    message (see entry 578). This strips all control characters (including
-    newlines, carriage returns, and tabs, which is what makes a fake
-    line-broken "SYSTEM:" directive possible), collapses the remaining
-    whitespace, and caps the length so one label cannot dominate the
-    message.
+    message (see entry 578). :func:`one_line` does the cleaning.
 
     Args:
         value: Raw label value from a tool result (any JSON-decoded type).
@@ -341,12 +329,7 @@ def _sanitize_label(value: object) -> str:
         synthesized guidance text.
 
     """
-    text = "" if value is None else str(value)
-    text = _CONTROL_CHARS_RE.sub(" ", text)
-    text = _COLLAPSE_WHITESPACE_RE.sub(" ", text).strip()
-    if len(text) > _MAX_LABEL_LENGTH:
-        text = text[:_MAX_LABEL_LENGTH].rstrip() + "…"
-    return text
+    return one_line(value, max_chars=_MAX_LABEL_LENGTH)
 
 
 def _sanitize_node_id(value: object) -> str:
@@ -375,7 +358,7 @@ def _sanitize_node_id(value: object) -> str:
 
     """
     text = "" if value is None else str(value)
-    return _CONTROL_CHARS_RE.sub(" ", text)
+    return CONTROL_CHAR_RUNS.sub(" ", text)
 
 
 def _fence_untrusted(text: str) -> str:
@@ -653,6 +636,7 @@ async def _retry_unfulfilled_intent(
     available_tools: list[Any],
     chat_id: str,
     settings: Settings,
+    may_call: Callable[[], Awaitable[bool]] | None = None,
 ) -> list[Any] | None:
     """Retry when LLM describes actions without emitting tool calls.
 
@@ -667,6 +651,7 @@ async def _retry_unfulfilled_intent(
         available_tools: Available tools list
         chat_id: Chat ID for logging
         settings: Application settings for thinking configuration
+        may_call: Asked before the retry (the spending limit); on False there is none
 
     Returns:
         List of tool calls if retry succeeded, None otherwise
@@ -704,19 +689,22 @@ async def _retry_unfulfilled_intent(
         )
         return None
 
+    if may_call is not None and not await may_call():
+        return None
+
     logger.warning(
         "chat_stream_unfulfilled_intent_detected",
         chat_id=chat_id,
         iteration=iteration,
-        content_preview=followup_content[: _get_settings().chat_context.content_preview_length]
-        if followup_content
-        else "",
+        content_length=content_len,
     )
 
     # Generate specific guidance based on context
     unfulfilled_guidance = _generate_unfulfilled_guidance(messages_for_llm, followup_content)
     messages_for_llm.append({"role": "assistant", "content": followup_content})
     messages_for_llm.append({"role": "user", "content": unfulfilled_guidance})
+
+    from chaoscypher_core.streaming.chat.messages import cut_in_a_tool_call
 
     # Make another LLM call to get the actual tool call
     retry_result = await chat_provider.chat(
@@ -734,6 +722,9 @@ async def _retry_unfulfilled_intent(
         ):
             chunk_type = chunk.get("_internal_type")
             if chunk_type == "done":
+                if cut_in_a_tool_call(chunk):
+                    logger.info("chat_stream_retry_tool_call_cut", chat_id=chat_id)
+                    break
                 retry_tool_calls = chunk.get("tool_calls")
                 if retry_tool_calls:
                     logger.info(

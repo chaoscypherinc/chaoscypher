@@ -57,6 +57,8 @@ class Decoding:
     """Whether thinking was enabled for the call."""
     repeat_penalty: float | None
     """The repeat penalty sent, when one is."""
+    num_batch: int | None = None
+    """The batch size requested (Ollama ``num_batch``), when the provider takes one."""
 
 
 def _nfc(value: Any) -> Any:
@@ -109,13 +111,20 @@ def completion_key(
     decoding: Decoding,
     tools: list[dict[str, Any]] | None,
 ) -> str:
-    """sha256 of canonical JSON ``{model_build, messages (normalised), decoding, tools}``."""
+    """sha256 of canonical JSON ``{model_build, messages (normalised), decoding, tools}``.
+
+    A decoding without ``num_batch`` is keyed as before there was one, so the answers of
+    a provider that takes none stay found.
+    """
+    sent = dataclasses.asdict(decoding)
+    if sent["num_batch"] is None:
+        del sent["num_batch"]
     return _digest(
         {
             "kind": "completion",
             "model_build": model_build,
             "messages": normalise_messages(messages),
-            "decoding": dataclasses.asdict(decoding),
+            "decoding": sent,
             "tools": _nfc(tools) if tools else None,
         }
     )

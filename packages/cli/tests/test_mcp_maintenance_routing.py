@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,7 +49,6 @@ def _patch_common(
 
     monkeypatch.setattr("chaoscypher_core.utils.logging.configure_logging", lambda **_k: None)
     monkeypatch.setattr(cmd.asyncio, "run", _close_coro)
-    monkeypatch.setitem(sys.modules, "langchain_text_splitters", SimpleNamespace())
 
     monkeypatch.setattr(cmd, "get_database_name", lambda _o: "warpeace")
     monkeypatch.setattr(

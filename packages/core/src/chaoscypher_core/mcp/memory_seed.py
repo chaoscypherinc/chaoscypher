@@ -18,13 +18,12 @@ The seed also carries what the scope offers beyond names (:class:`MemorySeed`): 
 templates its scope nodes use (D26), and the scope nodes a person made, which the commit
 attaches the memory to (``services/graph/memory/offered_nodes.py``).
 
-The memory reads every memory tool shares (``all_sources``, ``memory_rows``,
-``node_by_label``) live here, so the seed reads them without importing ``memory.py``.
+The memory reads every memory tool shares (``memory_rows``, ``node_by_label``) live here, so the seed reads them without importing ``memory.py``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -47,25 +46,9 @@ logger = structlog.get_logger(__name__)
 
 SPEAKER_ROLE = "the speaker (I, me)"
 """The role phrase the speaker's line carries, so the extractor reads "I" as that person."""
-SOURCE_PAGE = 1000
-"""The most sources a memory tool reads in one page (a scope's memories, every document)."""
 
 _LOGGED_MISSING: set[tuple[str, str, str]] = set()
 """The ``(event, scope, name)`` misses logged so far: each is logged once per process."""
-
-
-def all_sources(engine: Engine, source_type: str | None = None) -> list[dict[str, Any]]:
-    """Every source row (of ``source_type`` when given), paged through: no memory is ever out of reach."""
-    rows: list[dict[str, Any]] = []
-    page = 1
-    while True:
-        batch, total = engine.storage_adapter.list_sources(
-            page=page, page_size=SOURCE_PAGE, source_type=source_type
-        )
-        rows.extend(batch)
-        if not batch or len(rows) >= total:
-            return rows
-        page += 1
 
 
 def memory_rows(engine: Engine, scopes: frozenset[str] | None = None) -> list[dict[str, Any]]:
@@ -73,8 +56,9 @@ def memory_rows(engine: Engine, scopes: frozenset[str] | None = None) -> list[di
 
     ``scopes`` keeps the memories filed under one of them, each matched exactly; None keeps
     every memory. A set, never a bare string, so a scope name is never read as its letters.
+    The rows hold only what ``list_source_scopes`` reads, of every memory: none is out of reach.
     """
-    rows = all_sources(engine, MEMORY_SOURCE_TYPE)
+    rows = engine.storage_adapter.list_source_scopes(MEMORY_SOURCE_TYPE)
     if scopes is not None:
         rows = [r for r in rows if r.get("memory_scope") in scopes]
     return sorted(
@@ -84,19 +68,23 @@ def memory_rows(engine: Engine, scopes: frozenset[str] | None = None) -> list[di
     )
 
 
+def readable_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The memories a reading tool may show: a switched-off memory is hidden from every one of them."""
+    return [r for r in rows if r.get("enabled") is not False]
+
+
 def nodes_by_label(engine: Engine, name: str) -> list[Node]:
     """The nodes whose label is ``name`` (case and accents folded), untyped ones first.
 
     A node with no type (one a person made) comes before a typed one of the same name:
-    a memory's own twin of a person's node never hides it. Search order otherwise.
+    a memory's own twin of a person's node never hides it. The oldest first otherwise.
     """
-    hits = engine.search_repository.keyword_search(name, limit=10, item_type="node")
-    ids = [h for h, _ in hits]
+    ids = engine.graph_repository.node_ids_named(name)
     if not ids:
         return []
-    wanted = fold(name)
-    nodes = engine.graph_repository.get_nodes_batch(ids, include_embedding=False)
-    matches = [n for n in nodes if fold(n.label) == wanted]
+    found = engine.graph_repository.get_nodes_batch(ids, include_embedding=False)
+    by_id = {n.id: n for n in found}
+    matches = [by_id[i] for i in ids if i in by_id]
     return [n for n in matches if not n.entity_type] + [n for n in matches if n.entity_type]
 
 

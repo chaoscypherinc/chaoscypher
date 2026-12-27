@@ -18,11 +18,12 @@
  * `useWorkflowSerialization`, which remains local/unchanged.
  */
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router';
 import { useReactFlow, type Node, type Edge } from '@xyflow/react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { workflowsApi } from '../../../services/api/workflows';
+import { TRIGGERS_QUERY_KEY } from '../../../services/api/useTriggers';
 import { useWorkflow } from '../../../services/api/useWorkflows';
 import { useWorkflowSerialization } from './useWorkflowSerialization';
 import { useStepTemplates } from './useStepTemplates';
@@ -53,11 +54,12 @@ interface UseWorkflowPersistenceReturn {
   isDirty: boolean;
   /** Mark the canvas as having unsaved changes. */
   markDirty: () => void;
-  /** Clear the dirty flag (e.g. after a successful save). */
-  clearDirty: () => void;
 
   // Loading / saving / feedback
   isLoading: boolean;
+  /** Why the workflow to edit could not be loaded, or null. */
+  loadError: unknown;
+  retryLoad: () => void;
   isSaving: boolean;
   error: string | null;
   setError: (error: string | null) => void;
@@ -79,10 +81,14 @@ interface UseWorkflowPersistenceReturn {
 
   // Actions
   handleBack: () => void;
-  handleSave: () => void;
+  /** Save the canvas; `canvasNodes` when it has edits this render does not show yet. */
+  handleSave: (canvasNodes?: Node[]) => Promise<void>;
   handleTestExecution: () => void;
   handleAutoLayout: () => void;
-  handleSettingsSave: (settings: Partial<WorkflowMetadata>) => Promise<void>;
+  handleSettingsSave: (
+    settings: Partial<WorkflowMetadata>,
+    canvasNodes?: Node[],
+  ) => Promise<void>;
   handleApplyTemplate: (template: StepTemplate, pushUndo: () => void) => void;
   handleSaveAsTemplate: (name: string, nodeData: WorkflowStepNodeData) => void;
 
@@ -119,6 +125,14 @@ export function useWorkflowPersistence(
   // mutation for new or freshly-saved ones.
   const [workflow, setWorkflow] = useState<WorkflowMetadata | null>(null);
   const [isDirty, setIsDirty] = useState(false);
+  // Counts the edits, so that a save can tell whether one was made while it ran.
+  const editCount = useRef(0);
+
+  // The workflow whose steps are on the canvas. One created on this page is
+  // there already: reading it back would replace every node by one with another
+  // id, under the open properties panel and the edits made during the save.
+  const [canvasWorkflowId, setCanvasWorkflowId] = useState<string | null>(null);
+  const [failedWorkflowId, setFailedWorkflowId] = useState<string | null>(null);
 
   // -- Modal state ----------------------------------------------------------
   const [isTestModalOpen, setIsTestModalOpen] = useState(false);
@@ -133,34 +147,23 @@ export function useWorkflowPersistence(
   const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
 
   // -- Serialization (kept local: ReactFlow <-> API mapping) ---------------
-  // Write server-assigned step ids back onto the canvas nodes after a save,
-  // so subsequent saves update steps in place instead of delete+recreate.
-  const handleStepIdsAssigned = useCallback(
-    (assignments: Array<{ nodeId: string; stepId: string }>) => {
-      setNodes((nds) =>
-        nds.map((n) => {
-          const assignment = assignments.find((a) => a.nodeId === n.id);
-          return assignment
-            ? { ...n, data: { ...n.data, stepId: assignment.stepId } }
-            : n;
-        }),
-      );
-    },
-    [setNodes],
-  );
-
   const { saveWorkflow: serializeSaveWorkflow, loadWorkflow } = useWorkflowSerialization({
     // Surface validation/API failures from the serialization save — without
     // this, saveWorkflow returns null silently and the user sees nothing.
     onError: setError,
-    onStepIdsAssigned: handleStepIdsAssigned,
   });
 
   const { saveTemplate } = useStepTemplates();
 
   // -- Dirty helpers --------------------------------------------------------
-  const markDirty = useCallback(() => setIsDirty(true), []);
-  const clearDirty = useCallback(() => setIsDirty(false), []);
+  const markDirty = useCallback(() => {
+    editCount.current += 1;
+    setIsDirty(true);
+  }, []);
+  /** The canvas as it was at `savedCount` is saved. Edits made since are not. */
+  const markSaved = useCallback((savedCount: number) => {
+    if (editCount.current === savedCount) setIsDirty(false);
+  }, []);
 
   // =========================================================================
   // Load query (server state) — metadata for the workflow being edited.
@@ -168,33 +171,33 @@ export function useWorkflowPersistence(
   // =========================================================================
   const {
     data: loadedWorkflow,
-    isLoading: isWorkflowLoading,
     isError: isWorkflowError,
     error: workflowError,
+    refetch: refetchWorkflow,
   } = useWorkflow(workflowId ?? null);
 
   // The canvas hydration is still owned by the serialization hook (it fetches
-  // steps + triggers and deserializes them into nodes/edges). Re-running it
-  // when the workflow id changes preserves the previous wiring exactly.
+  // steps + triggers and deserializes them into nodes/edges). A failure is
+  // reported through its `onError`, and it answers null.
   useEffect(() => {
-    if (!workflowId) return;
+    if (!workflowId || workflowId === canvasWorkflowId || workflowId === failedWorkflowId) return;
 
     let cancelled = false;
-    loadWorkflow(workflowId)
-      .then((result) => {
-        if (cancelled || !result) return;
-        setNodes(result.nodes);
-        setEdges(result.edges);
-      })
-      .catch((err) => {
-        logger.error('Failed to load workflow:', err);
-        setError('Failed to load workflow');
-      });
+    void loadWorkflow(workflowId).then((result) => {
+      if (cancelled) return;
+      if (!result) {
+        setFailedWorkflowId(workflowId);
+        return;
+      }
+      setNodes(result.nodes);
+      setEdges(result.edges);
+      setCanvasWorkflowId(workflowId);
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [workflowId, loadWorkflow, setNodes, setEdges]);
+  }, [workflowId, canvasWorkflowId, failedWorkflowId, loadWorkflow, setNodes, setEdges]);
 
   // Sync the loaded metadata from the query into local workflow state.
   useEffect(() => {
@@ -203,17 +206,20 @@ export function useWorkflowPersistence(
     }
   }, [loadedWorkflow]);
 
-  // Surface a load failure from the metadata query.
-  useEffect(() => {
-    if (isWorkflowError) {
-      logger.error('Failed to load workflow:', workflowError);
-      setError('Failed to load workflow');
-    }
-  }, [isWorkflowError, workflowError]);
+  // An existing workflow can be edited once both its metadata and its canvas are
+  // here: before that, a save would write an empty canvas over it.
+  const isLoaded =
+    !workflowId || (workflow?.id === workflowId && canvasWorkflowId === workflowId);
+  const hasLoadFailed =
+    !isLoaded && (failedWorkflowId === workflowId || (isWorkflowError && !loadedWorkflow));
+  const isLoading = !isLoaded && !hasLoadFailed;
+  const loadError = hasLoadFailed ? (error ?? workflowError ?? 'Failed to load workflow') : null;
 
-  // A load is in flight while either the metadata query or the canvas
-  // deserialization is still resolving for an existing workflow.
-  const isLoading = !!workflowId && isWorkflowLoading;
+  const retryLoad = useCallback(() => {
+    setError(null);
+    setFailedWorkflowId(null);
+    if (isWorkflowError) void refetchWorkflow();
+  }, [isWorkflowError, refetchWorkflow]);
 
   // Initialise new workflow with UnifiedEntryNode
   const initEntryNode = useCallback(() => {
@@ -225,8 +231,6 @@ export function useWorkflowPersistence(
         data: {
           label: 'Start',
           workflowInputs: [],
-          eventSource: 'manual',
-          eventFields: [],
           outputPorts: [],
         },
       };
@@ -267,6 +271,29 @@ export function useWorkflowPersistence(
   const [isSerializing, setIsSerializing] = useState(false);
   const isSaving = isSerializing || settingsMutation.isPending;
 
+  /** Write a canvas to a workflow that exists; false when it was refused (`error` says why). */
+  const writeCanvas = useCallback(
+    async (target: WorkflowMetadata, canvasNodes: Node[]): Promise<boolean> => {
+      setIsSerializing(true);
+      try {
+        const written = await serializeSaveWorkflow(target.id, canvasNodes, edges, {
+          name: target.name,
+          description: target.description,
+          category: target.category,
+          tags: target.tags,
+        });
+        return written !== null;
+      } finally {
+        setIsSerializing(false);
+        // Also after a failure, which may have written a part. The triggers are
+        // on the Triggers page and in the notice about switched-off ones.
+        void queryClient.invalidateQueries({ queryKey: WORKFLOWS_QUERY_KEY });
+        void queryClient.invalidateQueries({ queryKey: TRIGGERS_QUERY_KEY });
+      }
+    },
+    [edges, serializeSaveWorkflow, queryClient],
+  );
+
   // =========================================================================
   // Persistence actions
   // =========================================================================
@@ -284,33 +311,26 @@ export function useWorkflowPersistence(
     navigate('/automations');
   }, [navigate]);
 
-  const handleSave = useCallback(async () => {
+  const handleSave = useCallback(async (canvasNodes: Node[] = nodes) => {
+    // The Save button is off then; Ctrl+S would create the same steps twice.
+    if (isSaving) return;
     if (!workflow) {
       setIsSettingsModalOpen(true);
       return;
     }
-    setIsSerializing(true);
+    const savedCount = editCount.current;
     try {
-      const result = await serializeSaveWorkflow(nodes, edges, {
-        name: workflow.name,
-        description: workflow.description,
-        category: workflow.category,
-        tags: workflow.tags,
-      });
-      if (result) {
+      if (await writeCanvas(workflow, canvasNodes)) {
         setSuccessMessage('Workflow saved successfully');
-        setIsDirty(false);
-        // Re-sync caches so the next read reflects the persisted steps/meta.
-        void queryClient.invalidateQueries({ queryKey: workflowQueryKey(workflow.id) });
-        void queryClient.invalidateQueries({ queryKey: WORKFLOWS_QUERY_KEY });
+        markSaved(savedCount);
+        // Still on the "new" page when the save right after creating it failed.
+        if (!workflowId) navigate(`/automations/builder/${workflow.id}`, { replace: true });
       }
     } catch (err) {
       logger.error('Failed to save workflow:', err);
       setError('Failed to save workflow');
-    } finally {
-      setIsSerializing(false);
     }
-  }, [workflow, nodes, edges, serializeSaveWorkflow, queryClient]);
+  }, [isSaving, workflow, workflowId, navigate, nodes, writeCanvas, markSaved]);
 
   const handleTestExecution = useCallback(() => {
     if (!workflow) {
@@ -325,7 +345,8 @@ export function useWorkflowPersistence(
   }, [fitView]);
 
   const handleSettingsSave = useCallback(
-    async (settings: Partial<WorkflowMetadata>) => {
+    async (settings: Partial<WorkflowMetadata>, canvasNodes: Node[] = nodes) => {
+      const savedCount = editCount.current;
       try {
         const saved = await settingsMutation.mutateAsync(settings);
         if (workflow) {
@@ -333,6 +354,15 @@ export function useWorkflowPersistence(
           setSuccessMessage('Workflow settings updated');
         } else {
           setWorkflow(saved);
+          setCanvasWorkflowId(saved.id);
+          // If the canvas cannot be saved, stay here with it.
+          if (
+            canvasNodes.some((n) => n.type === 'stepNode' || n.type === 'eventTriggerNode') &&
+            !(await writeCanvas(saved, canvasNodes))
+          ) {
+            return;
+          }
+          markSaved(savedCount);
           navigate(`/automations/builder/${saved.id}`, { replace: true });
           setSuccessMessage('Workflow created');
         }
@@ -341,7 +371,7 @@ export function useWorkflowPersistence(
         setError('Failed to save workflow settings');
       }
     },
-    [workflow, navigate, settingsMutation],
+    [workflow, navigate, settingsMutation, nodes, writeCanvas, markSaved],
   );
 
   // =========================================================================
@@ -367,11 +397,11 @@ export function useWorkflowPersistence(
         },
       };
       setNodes((nds) => [...nds, newNode]);
-      setIsDirty(true);
+      markDirty();
       setIsTemplatesPanelOpen(false);
       setSuccessMessage('Template applied');
     },
-    [nodes, setNodes],
+    [nodes, setNodes, markDirty],
   );
 
   const handleSaveAsTemplate = useCallback(
@@ -386,9 +416,10 @@ export function useWorkflowPersistence(
     workflow,
     isDirty,
     markDirty,
-    clearDirty,
 
     isLoading,
+    loadError,
+    retryLoad,
     isSaving,
     error,
     setError,

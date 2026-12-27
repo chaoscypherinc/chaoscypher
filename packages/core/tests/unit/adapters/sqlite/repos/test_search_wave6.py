@@ -270,14 +270,22 @@ def _brute_force(
 
 
 class _Statements:
-    """Counts the statements an engine runs while open."""
+    """Counts the statements an engine runs while open, and apart from them its PRAGMAs.
+
+    A search renews outgrown planner statistics with a fixed few PRAGMAs; the
+    limits on ``count`` are about how often it reads the index.
+    """
 
     def __init__(self, engine: Any) -> None:
         self.engine = engine
         self.count = 0
+        self.pragmas = 0
 
-    def _seen(self, *_: Any) -> None:
-        self.count += 1
+    def _seen(self, _conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if statement.startswith("PRAGMA"):
+            self.pragmas += 1
+        else:
+            self.count += 1
 
     def __enter__(self) -> _Statements:
         event.listen(self.engine, "before_cursor_execute", self._seen)
@@ -304,6 +312,7 @@ def test_a_tiny_scope_takes_at_most_three_statements(
     with _Statements(get_engine(str(db))) as seen, capture_logs() as logs:
         hits = repo.vector_search(query, k=10, item_type="chunk", source_ids=["tiny"])
     assert seen.count <= 3
+    assert seen.pragmas <= 4
     assert [i for i, _ in hits] == _brute_force(vectors, query, 10, {"tiny"})
     scanned = any(e["event"] == "vector_search_scope_scanned" for e in logs)
     assert scanned is (knn_max == 64)
@@ -336,6 +345,7 @@ def test_the_filtered_knn_is_the_brute_force_ranking(
             hits = repo.vector_search(query, k=k, item_type="chunk", source_ids=scope)
         assert [i for i, _ in hits] == _brute_force(vectors, query, k, sources)
         assert seen.count <= 4  # check, counts, KNN, and the exact scan only if the KNN came short
+        assert seen.pragmas <= 4
 
 
 @pytest.mark.asyncio

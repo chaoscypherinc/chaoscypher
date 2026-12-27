@@ -13,8 +13,11 @@ which nothing read and is gone.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from chaoscypher_core.app_config import Settings
 from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
     plan_filtering_config,
 )
@@ -27,12 +30,19 @@ from chaoscypher_core.settings import EngineSettings, SourceProcessingSettings
 _SLIDER = ("unfiltered", "minimal", "lenient", "balanced", "strict", "maximum")
 
 
-def test_the_dead_source_processing_threshold_is_gone_but_old_files_still_parse() -> None:
+def test_the_dead_source_processing_threshold_is_gone_but_old_files_still_parse(
+    tmp_path: Path,
+) -> None:
     """No field; a settings file that still carries the key loads (the key is dropped)."""
     assert "entity_deduplication_similarity_threshold" not in SourceProcessingSettings.model_fields
-    parsed = SourceProcessingSettings.model_validate(
-        {"entity_deduplication_similarity_threshold": 0.9, "entity_deduplication_mode": "exact"}
+    path = tmp_path / "settings.yaml"
+    path.write_text(
+        "source_processing:\n"
+        "  entity_deduplication_similarity_threshold: 0.9\n"
+        "  entity_deduplication_mode: exact\n",
+        encoding="utf-8",
     )
+    parsed = Settings.load_from_yaml(path).source_processing
     assert parsed.entity_deduplication_mode == "exact"
     assert not hasattr(parsed, "entity_deduplication_similarity_threshold")
 

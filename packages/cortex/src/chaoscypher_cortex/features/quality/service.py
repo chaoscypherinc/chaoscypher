@@ -11,6 +11,10 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_core.app_config import get_settings
+
+# Every read in this module wants the whole source set (a truncated list would
+# report a partial analysis as complete); see the constant's docstring.
+from chaoscypher_core.constants import SOURCE_FETCH_LIMIT
 from chaoscypher_core.services.quality import (
     SCORING_VERSION,
     QualityScorer,
@@ -21,17 +25,9 @@ from chaoscypher_core.services.quality import (
 
 if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite import SqliteAdapter
+    from chaoscypher_core.settings import EngineSettings
 
 logger = structlog.get_logger(__name__)
-
-# ``SqliteAdapter.list_files`` declares ``limit: int = 100`` and applies it as a
-# SQL LIMIT, so an omitted argument silently analyses only the newest 100
-# sources — and the reported ``total`` is derived from that same truncated
-# list, so the user gets a partial analysis presented as complete. Every read
-# in this module wants the whole source set, so pass an explicit bulk ceiling.
-# Sized like the other internal bulk-fetch ceilings in the tree (the source
-# table is orders of magnitude smaller than the chunk table they bound).
-SOURCE_FETCH_LIMIT = 100_000
 
 # Row-level equivalents of the sort fields the ``GET /quality/analyze``
 # endpoint accepts. Ordering has to run off columns ``list_files`` already
@@ -59,15 +55,19 @@ class QualityService:
         database_name: Name of the current database.
     """
 
-    def __init__(self, adapter: SqliteAdapter, database_name: str) -> None:
+    def __init__(
+        self, adapter: SqliteAdapter, database_name: str, engine_settings: EngineSettings
+    ) -> None:
         """Initialize quality service.
 
         Args:
             adapter: SQLite adapter for data access.
             database_name: Current database name.
+            engine_settings: Engine settings: they name the folder of the user's own packs.
         """
         self.adapter = adapter
         self.database_name = database_name
+        self.engine_settings = engine_settings
 
     def _get_quality_config_for_domain(self, domain: str | None) -> dict[str, Any]:
         """Load the quality_scoring config of the source's stack (``quality_config_of``).
@@ -82,7 +82,9 @@ class QualityService:
             quality_config_of,
         )
 
-        return quality_config_of(domain, database_name=self.database_name)
+        return quality_config_of(
+            domain, settings=self.engine_settings, database_name=self.database_name
+        )
 
     def _has_valid_cached_scores(self, source: dict[str, Any]) -> bool:
         """Check if source has valid cached scores.
@@ -325,8 +327,9 @@ class QualityService:
         entities = self.adapter.list_source_entities(source_id, self.database_name)
         relationships = self.adapter.list_source_relationships(source_id, self.database_name)
 
-        if not entities and not relationships:
-            # No extraction data
+        if not entities and not relationships and not source.get("extraction_complete"):
+            # Not extracted yet: nothing to cache. A finished extraction that found
+            # nothing is scored below and cached, or it would stay outdated for good.
             return {
                 "source_id": source_id,
                 "source_title": source.get("title"),
@@ -399,10 +402,11 @@ class QualityService:
             if domain and source.get("extraction_domain") != domain:
                 continue
 
-            # Skip sources without extracted entities. ``list_files``
-            # surfaces the pre-computed counter so we can check this
-            # without loading the per-source entity rows.
-            if not (source.get("extraction_entities_count") or 0):
+            # Skip sources with no extraction. ``list_files`` surfaces both
+            # columns, so this loads no per-source entity rows.
+            if not source.get("extraction_complete") and not source.get(
+                "extraction_entities_count"
+            ):
                 continue
 
             try:

@@ -55,7 +55,7 @@ services:
       # copies it into the writable data volume at boot so the app
       # can still mutate settings.yaml at runtime (database create /
       # switch, etc.).
-      - ./settings.yaml:/etc/chaoscypher/e2e-settings.yaml:ro
+      - ./settings.yaml:/etc/chaoscypher/e2e-settings.yaml:ro,z
     entrypoint:
       - /bin/sh
       - -c
@@ -75,6 +75,9 @@ services:
       # Host-header allow-list — runner reaches the app as
       # ``http://app:80`` over the compose network, not localhost.
       - CHAOSCYPHER_ALLOWED_HOSTS=app,app.test,localhost,127.0.0.1,::1
+      # The runner is another machine to the app, so it needs the setup code
+      # (E2E_SETUP_CODE in e2e/api/conftest.py and e2e/browser/conftest.py).
+      - CHAOSCYPHER_SETUP_CODE=e2e-setup-code
     mem_limit: 8g
     cpus: 2
     healthcheck:
@@ -94,13 +97,13 @@ services:
     container_name: chaoscypher-e2e-runner
     volumes:
       # Mount e2e harness (read-only)
-      - ../../../e2e:/app/e2e:ro
+      - ../../../e2e:/app/e2e:ro,z
       # Mount source code for CLI tests (overrides editable install)
-      - ../../core/src/chaoscypher_core:/app/packages/core/src/chaoscypher_core:ro
-      - ../../cortex/src/chaoscypher_cortex:/app/packages/cortex/src/chaoscypher_cortex:ro
-      - ../../cli/src/chaoscypher_cli:/app/packages/cli/src/chaoscypher_cli:ro
+      - ../../core/src/chaoscypher_core:/app/packages/core/src/chaoscypher_core:ro,z
+      - ../../cortex/src/chaoscypher_cortex:/app/packages/cortex/src/chaoscypher_cortex:ro,z
+      - ../../cli/src/chaoscypher_cli:/app/packages/cli/src/chaoscypher_cli:ro,z
       # Reports output (writable)
-      - ../../../test-reports:/app/test-reports
+      - ../../../test-reports:/app/test-reports:z
     depends_on:
       app:
         condition: service_healthy

@@ -68,8 +68,7 @@ logger = structlog.get_logger(__name__)
 # Grace period added on top of the worker's deadline before the reconciler will
 # touch a task. Covers the worker's own timeout handling (cancel the handler,
 # write the failed hash, SREM from running) plus clock skew between the Cortex
-# and Neuron containers. Matches the margin QueueClient already applies to the
-# cancel-flag TTL (llm_worker_default + 300).
+# and Neuron containers. QueueClient keeps a cancel flag for the same time.
 RECONCILER_SAFETY_MARGIN_SECONDS = 300
 
 # Queue name -> workers.yaml section. Mirrors the worker types Neuron loads.
@@ -168,6 +167,26 @@ def read_workers_yaml_key(worker_type: str, key: str) -> float | None:
 def read_workers_yaml_timeout(worker_type: str) -> float | None:
     """Read the operator's ``workers.yaml`` ``timeout`` override."""
     return read_workers_yaml_key(worker_type, "timeout")
+
+
+def ran_to_deadline(queue_name: str, elapsed_seconds: float, *, default: int) -> bool:
+    """Whether a task cancelled after ``elapsed_seconds`` was cancelled by the worker's deadline.
+
+    A deadline and a shutdown reach a handler as the same ``CancelledError``;
+    only the time tells them apart. Compares with the timeout the worker was
+    configured with, not with the longest one it could have
+    (:func:`resolve_effective_worker_timeout`): an operator may have lowered it.
+    """
+    timeout = default
+    worker_type = WORKER_TYPE_BY_QUEUE.get(queue_name)
+    if worker_type is not None:
+        try:
+            override = read_workers_yaml_timeout(worker_type)
+        except WorkersConfigUnreadableError:
+            override = None
+        if override is not None:
+            timeout = clamp_worker_timeout(override, default=default)
+    return elapsed_seconds >= 0.99 * timeout
 
 
 def resolve_effective_worker_timeout(queue_name: str, *, default: int) -> int:

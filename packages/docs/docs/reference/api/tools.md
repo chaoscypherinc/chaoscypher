@@ -20,7 +20,7 @@ GET /api/v1/tools/system
 Returns all system tools with optional filters. The response contains summary data only -- use the detail endpoint for full input/output schemas.
 
 ```bash
-curl http://localhost/api/v1/tools/system?category=extraction&is_active=true
+curl "http://localhost/api/v1/tools/system?category=data&is_active=true"
 ```
 
 | Parameter | Type | Required | Description |
@@ -33,11 +33,11 @@ curl http://localhost/api/v1/tools/system?category=extraction&is_active=true
 ```json
 [
   {
-    "id": "extract_entities",
-    "category": "extraction",
-    "icon": null,
-    "name": "Entity Extraction",
-    "description": "Extract entities and relationships from source documents",
+    "id": "data.extract",
+    "category": "data",
+    "icon": "FilterAlt",
+    "name": "Extract Data",
+    "description": "Extract data from nested object using dot notation path",
     "version": "1.0.0",
     "is_active": true,
     "created_at": "2026-03-01T12:00:00",
@@ -61,7 +61,7 @@ GET /api/v1/tools/system/{tool_id}
 Returns full details for a specific system tool, including input and output JSON schemas.
 
 ```bash
-curl http://localhost/api/v1/tools/system/extract_entities
+curl http://localhost/api/v1/tools/system/data.extract
 ```
 
 | Parameter | Type | Required | Description |
@@ -72,25 +72,27 @@ curl http://localhost/api/v1/tools/system/extract_entities
 
 ```json
 {
-  "id": "extract_entities",
-  "category": "extraction",
-  "icon": null,
-  "name": "Entity Extraction",
-  "description": "Extract entities and relationships from source documents",
+  "id": "data.extract",
+  "category": "data",
+  "icon": "FilterAlt",
+  "name": "Extract Data",
+  "description": "Extract data from nested object using dot notation path",
   "input_schema": {
     "type": "object",
     "properties": {
-      "source_id": {"type": "string", "description": "Source document ID"},
-      "depth": {"type": "string", "enum": ["shallow", "full"], "default": "full"}
+      "source": {"description": "Source object to extract from"},
+      "path": {"type": "string", "description": "Dot notation path (e.g., 'user.name', 'items.0.title')"},
+      "default": {"description": "Default value if path not found"}
     },
-    "required": ["source_id"]
+    "required": ["source", "path"]
   },
   "output_schema": {
     "type": "object",
     "properties": {
-      "entities_extracted": {"type": "integer"},
-      "relationships_extracted": {"type": "integer"}
-    }
+      "value": {"description": "Extracted value from the path"},
+      "found": {"type": "boolean", "description": "Whether the path was found in the source"}
+    },
+    "required": ["value", "found"]
   },
   "version": "1.0.0",
   "is_active": true,
@@ -116,7 +118,7 @@ Returns user-configured tool instances with optional filters.
 Returns all tool instances (single-user deployment).
 
 ```bash
-curl http://localhost/api/v1/tools?system_tool_id=extract_entities&is_active=true
+curl "http://localhost/api/v1/tools?system_tool_id=data.extract&is_active=true"
 ```
 
 | Parameter | Type | Required | Description |
@@ -135,43 +137,19 @@ This endpoint returns a `PaginatedUserToolsResponse` envelope (`data` + `paginat
   "data": [
     {
       "id": "ut_abc123",
-      "name": "Deep Extraction",
-      "description": "Full-depth entity extraction with custom domain",
-      "system_tool_id": "extract_entities",
+      "name": "Author Name",
+      "description": "Name of the first author",
+      "system_tool_id": "data.extract",
       "configuration": {
-        "depth": "full",
-        "domain": "biomedical"
+        "path": "author.name",
+        "default": "unknown"
       },
-      "tags": ["extraction", "biomedical"],
+      "tags": ["metadata"],
       "is_active": true,
       "created_by": null,
       "created_at": "2026-03-05T10:00:00",
       "updated_at": "2026-03-05T10:00:00",
-      "system_tool": {
-        "id": "extract_entities",
-        "category": "extraction",
-        "name": "Entity Extraction",
-        "description": "Extract entities and relationships from source documents",
-        "input_schema": {
-          "type": "object",
-          "properties": {
-            "source_id": {"type": "string"},
-            "depth": {"type": "string"}
-          },
-          "required": ["source_id"]
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "entities_extracted": {"type": "integer"},
-            "relationships_extracted": {"type": "integer"}
-          }
-        },
-        "version": "1.0.0",
-        "is_active": true,
-        "created_at": "2026-03-01T12:00:00",
-        "updated_at": "2026-03-01T12:00:00"
-      }
+      "system_tool": null
     }
   ],
   "pagination": {
@@ -199,14 +177,14 @@ The local operator owns all tools (single-user deployment).
 curl -X POST http://localhost/api/v1/tools \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "Deep Extraction",
-    "description": "Full-depth entity extraction with custom domain",
-    "system_tool_id": "extract_entities",
+    "name": "Author Name",
+    "description": "Name of the first author",
+    "system_tool_id": "data.extract",
     "configuration": {
-      "depth": "full",
-      "domain": "biomedical"
+      "path": "author.name",
+      "default": "unknown"
     },
-    "tags": ["extraction", "biomedical"],
+    "tags": ["metadata"],
     "is_active": true
   }'
 ```
@@ -228,9 +206,7 @@ curl -X POST http://localhost/api/v1/tools \
 GET /api/v1/tools/{tool_id}
 ```
 
-Returns a single user tool by ID, including the nested system tool details.
-
-Returns the tool by ID. Returns `404` if no tool with that ID exists.
+Returns a single user tool by ID. `system_tool` is always `null`; read the parent tool with [Get System Tool](#get-system-tool).
 
 ```bash
 curl http://localhost/api/v1/tools/ut_abc123
@@ -260,8 +236,8 @@ curl -X PATCH http://localhost/api/v1/tools/ut_abc123 \
   -d '{
     "description": "Updated description",
     "configuration": {
-      "depth": "shallow",
-      "domain": "legal"
+      "path": "authors.0.name",
+      "default": "unknown"
     },
     "is_active": false
   }'
@@ -274,6 +250,8 @@ curl -X PATCH http://localhost/api/v1/tools/ut_abc123 \
 | `configuration` | object | No | Configuration parameters (replaces existing) |
 | `tags` | string[] | No | Tags (replaces existing) |
 | `is_active` | bool | No | Active flag |
+
+An explicit `null` is a `422` for `name`, `configuration` and `is_active`; leave a field out to keep its value. Other fields can be cleared with `null`.
 
 **Response** `200 OK` -- returns the updated `UserToolResponse`.
 
@@ -311,10 +289,10 @@ curl -X DELETE http://localhost/api/v1/tools/ut_abc123
 GET /api/v1/tools/stats/{tool_type}/{tool_id}
 ```
 
-Returns execution statistics for a specific tool.
+Returns execution statistics for a specific tool. No statistics are recorded today, so the answer is always `404`; the shape below is what the endpoint is defined to return.
 
 ```bash
-curl http://localhost/api/v1/tools/stats/system/extract_entities
+curl http://localhost/api/v1/tools/stats/system/data.extract
 ```
 
 | Parameter | Type | Required | Description |
@@ -327,7 +305,7 @@ curl http://localhost/api/v1/tools/stats/system/extract_entities
 ```json
 {
   "tool_type": "system",
-  "tool_id": "extract_entities",
+  "tool_id": "data.extract",
   "total_calls": 320,
   "successful_calls": 305,
   "failed_calls": 15,

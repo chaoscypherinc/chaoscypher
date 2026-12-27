@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { installApiClientMock } from '../../../../test/mocks/apiClient';
 import { makeWrapper } from '../../../../test/renderWithProviders';
 import { FiltersMenu } from '../CanvasControlMenus';
@@ -197,5 +197,33 @@ describe('FiltersMenu', () => {
       expect(logger.error).toHaveBeenCalledWith('Error loading sources:', expect.anything()),
     );
     expect(screen.getByText('Filters')).toBeInTheDocument();
+  });
+
+  it('finds a source past the first page by searching the server', async () => {
+    mockedApiClient.get.mockImplementation((url: string, config?: { params?: { search?: string } }) => {
+      if (url === '/sources') {
+        const search = config?.params?.search;
+        return Promise.resolve({
+          data: {
+            data: [search ? { id: 'src-900', title: 'Far Away' } : { id: 'src-1', title: 'Doc One' }],
+            pagination: { total: search ? 1 : 900 },
+          },
+        });
+      }
+      if (url === '/sources/src-1') return Promise.resolve({ data: { id: 'src-1', title: 'Doc One' } });
+      return Promise.resolve({ data: { data: [], pagination: { total: 0, has_next: false } } });
+    });
+    renderMenu({ selectedSourceFilters: ['src-1'] });
+
+    expect(await screen.findByText(/first 1 of 900/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search sources' }), { target: { value: 'far' } });
+    await waitFor(() =>
+      expect(mockedApiClient.get).toHaveBeenCalledWith('/sources', { params: { page_size: 200, search: 'far' } }),
+    );
+
+    fireEvent.mouseDown(screen.getAllByRole('combobox')[0]);
+    expect(await screen.findByRole('option', { name: 'Far Away' })).toBeInTheDocument();
+    // The one already chosen keeps its place and its name.
+    expect(await screen.findByRole('option', { name: 'Doc One' })).toBeInTheDocument();
   });
 });

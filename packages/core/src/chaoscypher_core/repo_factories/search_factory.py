@@ -82,6 +82,19 @@ def get_search_repository(database_name: str = "default") -> SearchRepository:
     )
 
 
+def create_search_tables(db_path: Path) -> None:
+    """Create the search tables in the database at ``db_path``, for the current settings.
+
+    Opening a repository does it; this is for a file no database name leads to.
+    """
+    settings = get_settings()
+    SearchRepository(
+        engine=get_engine(db_path),
+        vector_dim=settings.search.vector_dimensions,
+        embedding_model=settings.embedding.model,
+    )
+
+
 def invalidate_search_repository() -> None:
     """Clear the cached SearchRepository singletons.
 

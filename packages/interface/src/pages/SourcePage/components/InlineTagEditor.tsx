@@ -259,7 +259,10 @@ export function InlineTagEditor({ sourceId }: InlineTagEditorProps) {
             label="Add tag"
             size="medium"
             variant="outlined"
-            onClick={() => setShowTagInput(true)}
+            onClick={() => {
+              setAddError(null);
+              setShowTagInput(true);
+            }}
             sx={{
               height: 28,
               fontSize: '0.8rem',

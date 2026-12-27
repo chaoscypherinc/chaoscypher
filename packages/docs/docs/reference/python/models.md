@@ -322,6 +322,7 @@ Response from LLMProvider.chat().
 
 **Attributes:**
 
+- `cached`: `bool`
 - `content`: `str`
 - `finish_reason`: `str | None`
 - `instance_id`: `str | None`
@@ -546,15 +547,31 @@ every surviving edge), under `conventions`, the naming conventions the
 rebuild ranked by. The resolution runs after the commit, so the writer
 lock is never held across its whole-graph load and plan (#795).
 
+`put_back_template_ids` are the types a source's delete put back for an edge
+someone drew (`forget_in_held_edges`): the refresh gives them their vector.
+
 **Attributes:**
 
 - `conventions`: `Any` — A `NameConventions` (`deduplication.name_identity`); typed loosely so models stay leaf.
 - `deleted_edge_ids`: `frozenset[str]`
 - `deleted_node_ids`: `frozenset[str]`
+- `put_back_template_ids`: `frozenset[str]`
 - `resolve_node_ids`: `frozenset[str]`
 - `stale_node_ids`: `frozenset[str]`
 - `touched_edge_ids`: `frozenset[str]`
 - `touched_node_ids`: `frozenset[str]`
+
+### `class RestoredEdits`
+
+What laying a source's held edits back changed (`restore_person_edits`).
+
+`node_ids` are the nodes whose text a correction changed, `template_ids` the
+types put back for an edge someone drew: both need a vector once this is committed.
+
+**Attributes:**
+
+- `node_ids`: `frozenset[str]`
+- `template_ids`: `frozenset[str]`
 
 ### `class SiteStatus`
 
@@ -760,7 +777,7 @@ Used when creating new templates via GraphRepository.create_template()
 - `name`: `str`
 - `properties`: `list[PropertyDefinition]`
 - `source_id`: `str | None`
-- `template_type`: `str`
+- `template_type`: `ElementKind`
 
 ### `class TemplateUpdate`
 
@@ -768,6 +785,8 @@ Template update data.
 
 Used when updating existing templates via GraphRepository.update_template()
 All fields are optional - only provided fields will be updated.
+The template's vector is not among them: it follows the name and
+description, and only the embedding jobs write it.
 
 **Bases:** `BaseModel`
 
@@ -775,9 +794,6 @@ All fields are optional - only provided fields will be updated.
 
 - `color`: `str | None`
 - `description`: `str | None`
-- `embedding`: `list[float] | None`
-- `embedding_dimensions`: `int | None`
-- `embedding_model`: `str | None`
 - `icon`: `str | None`
 - `model_config`
 - `name`: `str | None`

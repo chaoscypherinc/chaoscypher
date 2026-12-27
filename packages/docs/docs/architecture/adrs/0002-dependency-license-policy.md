@@ -40,7 +40,6 @@ A dependency audit revealed that **PyMuPDF/pymupdf4llm is licensed under AGPL-3.
 | jsonschema | MIT | Yes |
 | langchain | MIT | Yes |
 | langchain-core | MIT | Yes |
-| langchain-text-splitters | MIT | Yes |
 | langgraph | MIT | Yes |
 | langchain-ollama | MIT | Yes |
 | langchain-openai | MIT | Yes |

@@ -24,7 +24,7 @@ def _technical_version() -> str:
 
 def test_get_domain_fingerprint_returns_version_and_hash():
     clear_domain_registry_cache()
-    registry = get_domain_registry(database_name="default")
+    registry = get_domain_registry(None, database_name="default")
     fp = registry.get_domain_fingerprint("technical")
     assert fp is not None
     assert fp.version == _technical_version()
@@ -35,12 +35,12 @@ def test_get_domain_fingerprint_returns_version_and_hash():
 
 def test_get_domain_fingerprint_unknown_returns_none():
     clear_domain_registry_cache()
-    registry = get_domain_registry(database_name="default")
+    registry = get_domain_registry(None, database_name="default")
     assert registry.get_domain_fingerprint("does-not-exist") is None
 
 
 def test_list_domain_info_includes_content_hash():
     clear_domain_registry_cache()
-    registry = get_domain_registry(database_name="default")
+    registry = get_domain_registry(None, database_name="default")
     info = {d["name"]: d for d in registry.list_domain_info()}
     assert len(info["technical"]["content_hash"]) == 64

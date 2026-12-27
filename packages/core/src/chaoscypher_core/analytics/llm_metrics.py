@@ -25,6 +25,9 @@ from chaoscypher_core.utils.id import generate_id
 
 __all__ = ["LLMMetricsCollector", "compute_metrics_summary"]
 
+_OUTLIER_STD_DEVS = 2.0
+"""A call this many standard deviations slower than the mean counts as an outlier (a log line)."""
+
 
 def compute_metrics_summary(
     attempts: list[dict[str, Any]],
@@ -32,7 +35,6 @@ def compute_metrics_summary(
     model: str,
     custom_input_cost: float = 0.0,
     custom_output_cost: float = 0.0,
-    outlier_std_dev_threshold: float | None = None,
 ) -> dict[str, Any]:
     """Compute summary statistics from LLM call attempts.
 
@@ -46,11 +48,6 @@ def compute_metrics_summary(
         model: Model name
         custom_input_cost: Custom cost per million input tokens (for Ollama/self-hosted)
         custom_output_cost: Custom cost per million output tokens (for Ollama/self-hosted)
-        outlier_std_dev_threshold: Std-dev multiple above the mean call duration
-            beyond which a call counts as a latency outlier. ``None`` (default)
-            resolves to ``QualitySettings().llm_outlier_std_dev_threshold`` (the
-            class default); app-layer callers holding engine settings inject the
-            configured value.
 
     Returns:
         Summary dictionary with aggregated metrics including:
@@ -127,16 +124,12 @@ def compute_metrics_summary(
         if error_type:
             error_breakdown[error_type] = error_breakdown.get(error_type, 0) + 1
 
-    # Outlier detection (configurable std dev threshold)
+    # Outlier detection
     outlier_count = 0
     if len(durations) >= 3:
-        if outlier_std_dev_threshold is None:
-            from chaoscypher_core.settings import QualitySettings
-
-            outlier_std_dev_threshold = QualitySettings().llm_outlier_std_dev_threshold
         mean_duration = statistics.mean(durations)
         std_duration = statistics.stdev(durations)
-        threshold = mean_duration + (outlier_std_dev_threshold * std_duration)
+        threshold = mean_duration + (_OUTLIER_STD_DEVS * std_duration)
         outlier_count = sum(1 for d in durations if d > threshold)
 
     # Cost estimation using CostTracker
@@ -303,14 +296,8 @@ class LLMMetricsCollector:
         """
         return self.attempts.copy()
 
-    def get_summary(self, outlier_std_dev_threshold: float | None = None) -> dict[str, Any]:
+    def get_summary(self) -> dict[str, Any]:
         """Compute summary statistics from recorded attempts.
-
-        Args:
-            outlier_std_dev_threshold: Std-dev multiple for latency-outlier
-                detection. ``None`` (default) resolves to
-                ``QualitySettings().llm_outlier_std_dev_threshold``; callers
-                holding engine settings inject the configured value.
 
         Returns:
             Summary dictionary with aggregated metrics including:
@@ -330,7 +317,6 @@ class LLMMetricsCollector:
             model=self.model,
             custom_input_cost=self.custom_input_cost,
             custom_output_cost=self.custom_output_cost,
-            outlier_std_dev_threshold=outlier_std_dev_threshold,
         )
 
     def __len__(self) -> int:

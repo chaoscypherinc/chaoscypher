@@ -52,8 +52,8 @@ def relink(database: str, limit: int | None, dry_run: bool, include_empty: bool)
     """Link the memories not linked yet, oldest first.
 
     Prints one line of counts and exits 0 when nothing is left unlinked, 3 when
-    some memory still is (its model failed, none is set up, or another process
-    is linking it).
+    some memory still is (its model failed, none is set up, another process is
+    linking it, or --limit left it for a later run).
 
     \b
     Examples:

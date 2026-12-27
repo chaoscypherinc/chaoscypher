@@ -7,6 +7,7 @@ Covers bundle creation (with and without optional services) and the
 helper methods _collect_queue_stats / _collect_service_status.
 """
 
+import tempfile
 import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -61,6 +62,12 @@ def _write_stub_zip(output_path: Path, **_kwargs: object) -> None:
 # ---------------------------------------------------------------------------
 # create_bundle tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _bundles_land_in_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The API removes a bundle's folder once it is sent; here nothing does, so pytest must."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
 
 @pytest.mark.unit

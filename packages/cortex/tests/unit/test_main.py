@@ -106,8 +106,100 @@ def _make_settings(port: int = 8000, workers: int = 4) -> MagicMock:
     return settings
 
 
-def test_start_runs_uvicorn_with_default_port(main_module) -> None:
+@pytest.mark.parametrize(
+    ("access", "account", "container", "named", "host", "dev_mode"),
+    [
+        ("unanswered", False, False, None, "127.0.0.1", False),
+        ("unanswered", True, False, None, "0.0.0.0", False),  # from before the question
+        ("this_computer", True, False, None, "127.0.0.1", False),
+        ("home_network", True, False, None, "0.0.0.0", False),
+        ("this_computer", True, True, None, "0.0.0.0", False),  # the published port decides
+        ("this_computer", True, False, "0.0.0.0", "0.0.0.0", False),
+        # DEV_MODE switches the sign-in check off, so the setting alone opens nothing.
+        ("home_network", True, False, None, "127.0.0.1", True),
+        ("home_network", True, False, "0.0.0.0", "0.0.0.0", True),
+    ],
+)
+def test_start_listens_where_setup_said(
+    main_module,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    access: str,
+    account: bool,
+    container: bool,
+    named: str | None,
+    host: str,
+    dev_mode: bool,
+) -> None:
+    from chaoscypher_core.app_config import SecuritySettings
+    from chaoscypher_core.utils import network_access
+
+    settings = _make_settings()
+    settings.security = SecuritySettings(network_access=access)
+    settings.dev_mode = dev_mode
+    settings.local_auth.credentials_path = tmp_path / "credentials.json"
+    if account:
+        settings.local_auth.credentials_path.touch()
+    monkeypatch.setattr(network_access, "in_container", lambda: container)
+    with (
+        patch("chaoscypher_core.app_config.get_settings", return_value=settings),
+        patch("chaoscypher_core.database.engine.init_database"),
+        patch.object(main_module.uvicorn, "run") as run,
+    ):
+        result = CliRunner().invoke(
+            main_module.cli, ["start", *(["--host", named] if named else [])]
+        )
+    assert result.exit_code == 0, result.output
+    assert run.call_args.kwargs["host"] == host
+    assert ("only this computer is let in" in result.output) is (
+        named is not None and access == "this_computer"
+    )
+    assert ("DEV_MODE" in result.output) is (dev_mode and named is None)
+
+
+def test_setup_code_only_reads(main_module) -> None:
+    """Made here, by root in a ``docker exec``, the server could not read its own code."""
+    from chaoscypher_core.app_config import get_settings
+    from chaoscypher_core.services.local_auth import CredentialsFile, SetupCode
+
+    path = get_settings().local_auth.credentials_path
+    none = CliRunner().invoke(main_module.cli, ["setup-code"])
+    assert none.exit_code == 1
+    assert SetupCode(path).read() is None
+    made = SetupCode(path).ensure()
+    assert CliRunner().invoke(main_module.cli, ["setup-code"]).output.strip() == made
+    CredentialsFile(path).initialize("admin", "a-Password-1")
+    assert made not in CliRunner().invoke(main_module.cli, ["setup-code"]).output
+
+
+def test_network_access_is_the_way_back(main_module) -> None:
+    from chaoscypher_core.app_config import get_settings
+
+    shown = CliRunner().invoke(main_module.cli, ["network-access"])
+    assert "Not answered yet" in shown.output
+    changed = CliRunner().invoke(main_module.cli, ["network-access", "home-network"])
+    assert changed.exit_code == 0
+    assert "Restart the server" in changed.output
+    assert get_settings().security.network_access == "home_network"
+
+
+def test_network_access_as_root_leaves_no_file_the_server_cannot_read(
+    main_module, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chaoscypher_core.app_config import get_settings
+    from chaoscypher_core.app_config import network_access as command
+
+    monkeypatch.setattr(command, "_would_leave_files_of_root", lambda folder: True)
+    refused = CliRunner().invoke(main_module.cli, ["network-access", "home-network"])
+    assert refused.exit_code == 1
+    assert "docker exec -u appuser" in refused.output
+    assert get_settings().security.network_access == "unanswered"
+
+
+def test_start_runs_uvicorn_with_default_port(main_module, monkeypatch: pytest.MonkeyPatch) -> None:
     """``start`` resolves the port from settings and launches uvicorn."""
+    # The address depends on the place, and the tests may run in a container themselves.
+    monkeypatch.setattr("chaoscypher_core.utils.network_access.in_container", lambda: False)
     settings = _make_settings(port=8123, workers=3)
 
     with (
@@ -127,7 +219,7 @@ def test_start_runs_uvicorn_with_default_port(main_module) -> None:
     )
     mock_run.assert_called_once()
     kwargs = mock_run.call_args.kwargs
-    assert kwargs["host"] == "0.0.0.0"
+    assert kwargs["host"] == "127.0.0.1"
     assert kwargs["port"] == 8123
     assert kwargs["reload"] is False
     # workers come from settings when not reloading

@@ -244,6 +244,108 @@ def test_plain_triples_skips_non_ref_dicts() -> None:
     assert m.plain_triples_to_edges(obj) == []
 
 
+def test_a_mixed_list_keeps_its_literal_items_as_a_property() -> None:
+    """A list holding an edge ref and literals keeps the literals (issue 33)."""
+    obj = {
+        "@id": "urn:ccx:chaoscypher:node/n1",
+        "tags": ["a", {"@id": "urn:ccx:chaoscypher:node/n2"}, 3],
+    }
+    _, kwargs = m.jsonld_entity_to_node(obj)
+
+    assert kwargs["properties"] == {"tags": ["a", 3]}
+    assert [e["object_iri"] for e in m.plain_triples_to_edges(obj)] == [
+        "urn:ccx:chaoscypher:node/n2"
+    ]
+
+
+def test_a_reference_to_no_package_node_stays_a_property() -> None:
+    """With the package's node IRIs known, only refs to them are edges (issue 33).
+
+    A ref naming any other IRI cannot become an edge, so it is kept as the
+    value it was, and ``unresolved_object_refs`` names it for a warning.
+    """
+    n1, n2 = "urn:ccx:chaoscypher:node/n1", "urn:ccx:chaoscypher:node/n2"
+    obj = {
+        "@id": n1,
+        "@type": "Person",
+        "name": "Alice",
+        "cc:template": {"@id": "urn:ccx:chaoscypher:template/t1"},
+        "knows": {"@id": n2},
+        "seeAlso": {"@id": "urn:example:thing"},
+        "mixed": ["a", {"@id": n2}, {"@id": "urn:example:other", "note": "x"}],
+        "refs": [{"@id": n2}],
+    }
+    node_iris = frozenset({n1, n2})
+    _, kwargs = m.jsonld_entity_to_node(obj, node_iris)
+
+    assert kwargs["properties"] == {
+        "seeAlso": {"@id": "urn:example:thing"},
+        "mixed": ["a", {"@id": "urn:example:other", "note": "x"}],
+    }
+    edges = m.plain_triples_to_edges(obj, node_iris)
+    assert [(e["predicate"], e["object_iri"]) for e in edges] == [
+        ("knows", n2),
+        ("mixed", n2),
+        ("refs", n2),
+    ]
+    assert m.unresolved_object_refs(obj, node_iris) == [
+        ("seeAlso", "urn:example:thing"),
+        ("mixed", "urn:example:other"),
+    ]
+
+
+def test_a_reference_with_extra_keys_stays_a_property() -> None:
+    """An edge has no place for the other keys, so the whole value is kept."""
+    n1, n2 = "urn:ccx:chaoscypher:node/n1", "urn:ccx:chaoscypher:node/n2"
+    noted = {"@id": n2, "note": "met in Paris"}
+    obj = {"@id": n1, "knows": noted, "mixed": [{"@id": n2}, noted]}
+    node_iris = frozenset({n1, n2})
+
+    for known in (node_iris, None):
+        _, kwargs = m.jsonld_entity_to_node(obj, known)
+        assert kwargs["properties"] == {"knows": noted, "mixed": [noted]}
+        edges = m.plain_triples_to_edges(obj, known)
+        assert [(e["predicate"], e["object_iri"]) for e in edges] == [("mixed", n2)]
+    assert m.unresolved_object_refs(obj, node_iris) == [("knows", n2), ("mixed", n2)]
+
+
+def test_with_no_node_iris_every_reference_is_a_property() -> None:
+    """An empty node set (a lens node, which carries no edges) keeps every ref."""
+    obj = {
+        "@id": "urn:ccx:chaoscypher:node/lens1",
+        "focus": [{"@id": "urn:ccx:chaoscypher:node/n2"}],
+    }
+    _, kwargs = m.jsonld_entity_to_node(obj, frozenset())
+
+    assert kwargs["properties"] == {"focus": [{"@id": "urn:ccx:chaoscypher:node/n2"}]}
+    assert m.plain_triples_to_edges(obj, frozenset()) == []
+
+
+def test_id_shaped_properties_round_trip_through_the_exporter_mapping() -> None:
+    """node_to_jsonld -> jsonld_entity_to_node keeps ``@id``-shaped values (issue 33)."""
+    from chaoscypher_core.services.export import ccx_mapping
+
+    properties = {
+        "seeAlso": {"@id": "urn:example:thing"},
+        "mixed": ["first", {"@id": "urn:example:other"}, 3],
+        "age": 30,
+    }
+    graph = ccx_mapping.build_knowledge_graph(
+        [{"id": "n1", "label": "Alice", "properties": properties}], [], {}
+    )
+    (member,) = graph["@graph"]
+    node_iris = frozenset({member["@id"]})
+
+    _, kwargs = m.jsonld_entity_to_node(member, node_iris)
+
+    assert kwargs["properties"] == properties
+    assert m.plain_triples_to_edges(member, node_iris) == []
+    assert [term for term, _ in m.unresolved_object_refs(member, node_iris)] == [
+        "seeAlso",
+        "mixed",
+    ]
+
+
 # ---------------------------------------------------------------------------
 # ccx_chunk_to_chunk
 # ---------------------------------------------------------------------------
@@ -354,7 +456,7 @@ def test_an_old_type_template_is_a_node_template_named_by_no_core_type() -> None
 
 def test_the_mapping_places_old_nodes_counts_them_and_repoints_their_template() -> None:
     """Old names onto core types with the subtype; unknown ones unplaced; core ones untouched."""
-    mapping = core_types.CoreTypeMapping(packs=("literary",))
+    mapping = core_types.CoreTypeMapping(core_types.bundle_vocabulary(("literary",), None))
     character_iri = "urn:ccx:chaoscypher:template/t-character"
     assert mapping.skip_template({"@id": character_iri, "name": "Character"})
     assert not mapping.skip_template({"@id": "urn:ccx:chaoscypher:template/p", "name": "Person"})
@@ -387,6 +489,20 @@ def test_the_mapping_places_old_nodes_counts_them_and_repoints_their_template() 
         "Quux": {"core_type": "Concept", "count": 1, "unplaced": True},
     }
     assert mapping.templates == {"Character": "Person"}
+
+
+def test_a_packs_own_subtype_is_placed_as_the_extraction_places_it() -> None:
+    """``Core/subtype`` under a pack that offers the subtype is that core type, not unplaced."""
+    written = {"entity_type": "Person/character", "properties": {}}
+    placed = core_types.CoreTypeMapping(core_types.bundle_vocabulary(("literary",), None)).place(
+        written
+    )
+    assert placed["entity_type"] == "Person"
+    assert placed["properties"] == {"entity_subtype": "character"}
+    # no pack offers it: its written core type, flagged
+    floor = core_types.CoreTypeMapping(core_types.bundle_vocabulary((), None)).place(written)
+    assert floor["entity_type"] == "Person"
+    assert floor["properties"]["unplaced_type"] is True
 
 
 # ---------------------------------------------------------------------------

@@ -4,9 +4,18 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
 import pytest
+
+from chaoscypher_core.database.backup import connect_read_only, vacuum_into
+
+
+def copy_database(source: Path, target: Path) -> None:
+    """A backup as a real one is: the commits still in the WAL are in it."""
+    with contextlib.closing(connect_read_only(source)) as conn:
+        vacuum_into(conn, target)
 
 
 def _stamp(db: Path, revision: str) -> None:
@@ -69,7 +78,6 @@ def test_apply_failure_still_persists_fresh_backup_and_rollback_works(
     path held in a local variable would be lost and the operator told
     "No backup available" while the backup sits on disk (2026-08-07 audit).
     """
-    import shutil
     from types import SimpleNamespace
 
     from chaoscypher_core.database.migrations import upgrade as upgrade_mod
@@ -84,7 +92,7 @@ def test_apply_failure_still_persists_fresh_backup_and_rollback_works(
     backup_file = tmp_path / "pre-0042.db"
 
     def fake_backup(path: Path, label: str) -> SimpleNamespace:
-        shutil.copy2(path, backup_file)
+        copy_database(path, backup_file)
         return SimpleNamespace(backup_path=backup_file)
 
     def failing_upgrade(_path: Path) -> None:
@@ -113,7 +121,6 @@ def _setup_apply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, tier: object
 ) -> tuple[object, Path, Path]:
     """Wire an UpgradeService whose apply() succeeds with one pending revision."""
-    import shutil
     from types import SimpleNamespace
 
     from chaoscypher_core.database.migrations import upgrade as upgrade_mod
@@ -125,7 +132,7 @@ def _setup_apply(
     backup_file = tmp_path / "pre-0042.db"
 
     def fake_backup(path: Path, label: str) -> SimpleNamespace:
-        shutil.copy2(path, backup_file)
+        copy_database(path, backup_file)
         return SimpleNamespace(backup_path=backup_file)
 
     monkeypatch.setattr(upgrade_mod, "get_db_path", lambda _name: db)

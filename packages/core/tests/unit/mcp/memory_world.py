@@ -9,8 +9,6 @@ every call driven through the MCP server's ``CallToolRequest`` handler the way a
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -164,11 +162,3 @@ async def store_pending(
         extract=False,
     )
     return result.source_id
-
-
-async def until(check: Callable[[], bool], seconds: float = 10.0) -> None:
-    """Wait until ``check()`` holds, failing the test after ``seconds``."""
-    deadline = asyncio.get_running_loop().time() + seconds
-    while not check():
-        assert asyncio.get_running_loop().time() < deadline, "timed out waiting"
-        await asyncio.sleep(0.01)

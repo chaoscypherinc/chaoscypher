@@ -9,14 +9,14 @@
  * be configured independently.
  */
 
-import React, { memo, useCallback } from 'react';
+import React, { memo } from 'react';
 import { Handle, Position, NodeProps, Node } from '@xyflow/react';
-import { Box, Typography, Paper, Switch, Chip, Tooltip, useTheme } from '@mui/material';
+import { Box, Typography, Paper, Chip, Tooltip, useTheme } from '@mui/material';
 import { styled } from '@mui/material/styles';
 import BoltIcon from '@mui/icons-material/Bolt';
 import FilterListIcon from '@mui/icons-material/FilterList';
 import type { EventTriggerNodeData } from '../../types';
-import { EVENT_SOURCE_INFO, type EventSource } from '../../constants/eventSchemas';
+import { findEventSource } from '../../constants/eventSchemas';
 
 const NodeContainer = styled(Paper, {
   shouldForwardProp: (prop) => prop !== 'isSelected' && prop !== 'isEnabled',
@@ -127,17 +127,12 @@ const EventTriggerNodeComponent: React.FC<NodeProps<Node<EventTriggerNodeData>>>
   const { name, eventSource, filters, enabled, triggerId } = data;
 
   // Get event source display info
-  const eventInfo = EVENT_SOURCE_INFO[eventSource as EventSource];
+  const eventInfo = findEventSource(eventSource);
   const eventLabel = eventInfo?.label || eventSource;
-  const eventDescription = eventInfo?.description || 'Unknown event type';
+  const eventDescription = eventInfo?.description || 'Nothing sends this event: the trigger never fires';
 
   const filtersActive = hasFilters(filters);
   const filterCount = filters ? Object.keys(filters).length : 0;
-
-  // Handle switch click without triggering node selection
-  const handleSwitchClick = useCallback((e: React.MouseEvent) => {
-    e.stopPropagation();
-  }, []);
 
   return (
     <>
@@ -159,21 +154,8 @@ const EventTriggerNodeComponent: React.FC<NodeProps<Node<EventTriggerNodeData>>>
         </NodeHeader>
 
         <ControlsRow>
-          {/* Enabled toggle */}
+          {/* Switched on and off in the properties panel */}
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-            <Switch
-              size="small"
-              checked={enabled}
-              onClick={handleSwitchClick}
-              sx={{
-                '& .MuiSwitch-switchBase.Mui-checked': {
-                  color: theme.palette.warning.main,
-                },
-                '& .MuiSwitch-switchBase.Mui-checked + .MuiSwitch-track': {
-                  backgroundColor: theme.palette.warning.main,
-                },
-              }}
-            />
             <Typography variant="caption" sx={{
               color: "text.secondary"
             }}>

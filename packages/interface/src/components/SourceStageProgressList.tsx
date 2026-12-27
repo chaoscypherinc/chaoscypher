@@ -14,6 +14,7 @@ import { useMemo } from 'react';
 import { Box, Tooltip, Typography } from '@mui/material';
 import type { components } from '../types/generated/api';
 import { LLMStageInline, LLMStageTooltip } from './LLMStageProgress';
+import { parseServerTime } from '../utils/formatters';
 
 
 type StageProgressRecord = components['schemas']['StageProgressRecord'];
@@ -51,7 +52,7 @@ export function SourceStageProgressList({ stageProgress, onStaleClick }: Props) 
       {active.map(([stageName, r]) => {
         const display = STAGE_DISPLAY[stageName] ?? { label: stageName, itemNoun: 'items' };
         const isStale =
-          (now - new Date(r.last_activity).getTime()) > STALE_THRESHOLD_MS;
+          (now - parseServerTime(r.last_activity).getTime()) > STALE_THRESHOLD_MS;
         const extras = r.extras ?? null;
 
         return (

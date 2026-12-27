@@ -462,14 +462,15 @@ describe('chat: tool approval round-trip', () => {
     act(() => {
       controlled.push({
         type: 'tool_approval_required',
-        tool_call_id: 'tc-1',
+        approval_id: 'tc-1',
+        tool_call_id: 'repeats',
         tool_name: 'create_node',
         arguments: { label: 'X' },
         iteration: 1,
       });
     });
 
-    await waitFor(() => expect(result.current.pendingApproval?.tool_call_id).toBe('tc-1'));
+    await waitFor(() => expect(result.current.pendingApproval?.approval_id).toBe('tc-1'));
 
     // User approves → POST decision; pending clears.
     await act(async () => {
@@ -515,13 +516,14 @@ describe('chat: tool approval round-trip', () => {
     act(() => {
       controlled.push({
         type: 'tool_approval_required',
-        tool_call_id: 'tc-404',
+        approval_id: 'tc-404',
+        tool_call_id: 'repeats',
         tool_name: 'delete_node',
         arguments: {},
         iteration: 1,
       });
     });
-    await waitFor(() => expect(result.current.pendingApproval?.tool_call_id).toBe('tc-404'));
+    await waitFor(() => expect(result.current.pendingApproval?.approval_id).toBe('tc-404'));
 
     // 404 path swallows the error and clears local state (no throw).
     await act(async () => {
@@ -1041,7 +1043,8 @@ describe('chat: cross-chat stream isolation', () => {
     act(() => {
       controlled.push({
         type: 'tool_approval_required',
-        tool_call_id: 'tc-a',
+        approval_id: 'tc-a',
+        tool_call_id: 'repeats',
         tool_name: 'create_node',
         arguments: {},
         iteration: 1,
@@ -1057,7 +1060,7 @@ describe('chat: cross-chat stream isolation', () => {
     act(() => {
       result.current.handleSelectChat('c1');
     });
-    await waitFor(() => expect(result.current.pendingApproval?.tool_call_id).toBe('tc-a'));
+    await waitFor(() => expect(result.current.pendingApproval?.approval_id).toBe('tc-a'));
     await act(async () => {
       await result.current.decideToolApproval('approve');
     });
@@ -1066,12 +1069,285 @@ describe('chat: cross-chat stream isolation', () => {
     );
     expect(decisionCalls).toHaveLength(1);
     expect(String(decisionCalls[0][0])).toContain('/chats/c1/');
+    expect(decisionCalls[0][1]).toEqual({ approval_id: 'tc-a', decision: 'approve' });
 
     act(() => {
       controlled.push({ type: 'done', content: 'finished' });
       controlled.close();
     });
     await waitFor(() => expect(result.current.loading).toBe(false));
+  });
+});
+
+// ===========================================================================
+// 11b. Several chats answering at once
+// ===========================================================================
+
+/** One controlled stream per `/chats/:id/events` request, newest per chat. */
+function installStreamPerChat() {
+  const streams: Record<string, ReturnType<typeof makeControlledSseResponse>> = {};
+  const opened: string[] = [];
+  installSseFetchMock((url) => {
+    const id = url.match(/\/chats\/([^/]+)\/events/)![1];
+    opened.push(id);
+    streams[id] = makeControlledSseResponse();
+    return streams[id].response;
+  });
+  return { streams, opened };
+}
+
+describe('chat: several chats answering at once', () => {
+  const answered = [
+    { id: 'm1', role: 'user', content: 'old question' },
+    { id: 'm2', role: 'assistant', content: 'old answer' },
+  ] as Chat['messages'];
+
+  /** Chat c1 streams; the page then shows idle chat c2. */
+  async function streamC1ThenShowC2() {
+    const sse = installStreamPerChat();
+    const posted: string[] = [];
+    routeGet({
+      chats: ['c1', 'c2', 'c3', 'c4'].map((id) => makeChatMeta({ id })),
+      chat: (id) => makeChat({ id, messages: id === 'c2' ? answered : [] }),
+    });
+    mockedApiClient.post.mockImplementation((url: string) => {
+      posted.push(url);
+      return url === '/chats'
+        ? Promise.resolve({ data: makeChat({ id: 'new-1', title: 'New Chat' }) })
+        : Promise.resolve({ data: { task_id: 't', status: 'processing' } });
+    });
+    const { result } = renderHook(() => useChat(), { wrapper: makeChatWrapper(['/chat/c1']) });
+    const show = async (id: string) => {
+      act(() => result.current.handleSelectChat(id));
+      await waitFor(() => expect(result.current.currentChat?.id).toBe(id));
+    };
+    const ask = async (question: string, id: string) => {
+      act(() => void result.current.handleSend(question));
+      await waitFor(() => expect(sse.opened).toContain(id));
+    };
+    const finish = (id: string, answer: string) =>
+      act(() => {
+        sse.streams[id].push({ type: 'done', content: answer });
+        sse.streams[id].close();
+      });
+    await waitFor(() => expect(result.current.currentChat?.id).toBe('c1'));
+    await ask('question for one', 'c1');
+    await show('c2');
+    return { result, posted, show, ask, finish, ...sse };
+  }
+
+  it('sends in chat B while chat A answers, and both answers land', async () => {
+    const { result, posted, show, ask, finish } = await streamC1ThenShowC2();
+    act(() => result.current.setInput('question for two'));
+    act(() => void result.current.handleSend());
+    await waitFor(() => expect(posted).toContain('/chats/c2/send'));
+    expect(result.current.input).toBe('');
+    await ask('ignored: c2 is answering', 'c2');
+    expect(posted.filter((url) => url === '/chats/c2/send')).toHaveLength(1);
+
+    // A ends first: B keeps its spinner.
+    finish('c1', 'answer one');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(result.current.loading).toBe(true);
+    finish('c2', 'answer two');
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(lastAssistant(result.current.messages)?.content).toBe('answer two');
+
+    await show('c1');
+    expect(result.current.loading).toBe(false);
+    expect(lastAssistant(result.current.messages)?.content).toBe('answer one');
+  });
+
+  it.each(['handleRetry', 'handleRegenerate'] as const)(
+    '%s works in chat B while chat A answers',
+    async (action) => {
+      const { result, posted, finish, opened } = await streamC1ThenShowC2();
+      act(() => void result.current[action]());
+      await waitFor(() => expect(opened).toContain('c2'));
+      expect(posted).toEqual([
+        '/chats/c1/send',
+        action === 'handleRetry' ? '/chats/c2/retry' : '/chats/c2/regenerate',
+      ]);
+      finish('c2', 'new answer');
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect(lastAssistant(result.current.messages)?.content).toBe('new answer');
+    },
+  );
+
+  it("the New Chat page is idle while chat A answers, and can send", async () => {
+    const { result, show, finish, opened } = await streamC1ThenShowC2();
+    act(() => result.current.handleNewChat());
+    await waitFor(() => expect(result.current.currentChat).toBeNull());
+    expect(result.current.loading).toBe(false);
+    expect(result.current.isStreamingActive).toBe(false);
+
+    act(() => void result.current.handleSend('question for a new chat'));
+    await waitFor(() => expect(opened).toContain('new-1'));
+    expect(lastPath).toBe('/chat/new-1');
+    expect(result.current.loading).toBe(true);
+    finish('new-1', 'new chat answer');
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    await show('c1');
+    expect(result.current.loading).toBe(true);
+    finish('c1', 'answer one');
+    await waitFor(() => expect(result.current.loading).toBe(false));
+  });
+
+  it("chat A's error shows on chat A only", async () => {
+    const { result, show, streams } = await streamC1ThenShowC2();
+    act(() => {
+      streams.c1.push({ type: 'error', error: 'model crashed' });
+      streams.c1.close();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(result.current.error).toBeNull();
+    await show('c1');
+    expect(result.current.error?.message).toBe('model crashed');
+  });
+
+  it('keeps an approval prompt of chat A while chat B gets one too', async () => {
+    const { result, show, ask, streams } = await streamC1ThenShowC2();
+    const request = (id: string) => ({
+      type: 'tool_approval_required',
+      approval_id: id,
+      tool_call_id: 'repeats',
+      tool_name: 'create_node',
+      arguments: {},
+    });
+    act(() => streams.c1.push(request('tc-a')));
+    await ask('question for two', 'c2');
+    act(() => streams.c2.push(request('tc-b')));
+    await waitFor(() => expect(result.current.pendingApproval?.approval_id).toBe('tc-b'));
+    await act(async () => {
+      await result.current.decideToolApproval('approve');
+    });
+    expect(result.current.pendingApproval).toBeNull();
+    await show('c1');
+    expect(result.current.pendingApproval?.approval_id).toBe('tc-a');
+  });
+
+  it('asks two questions in the order they came, each once', async () => {
+    const { result, show, streams } = await streamC1ThenShowC2();
+    await show('c1');
+    const request = (id: string) => ({
+      type: 'tool_approval_required',
+      approval_id: id,
+      tool_name: 'create_node',
+      arguments: {},
+    });
+    await act(async () => {
+      streams.c1.push(request('first'));
+      streams.c1.push(request('second'));
+      streams.c1.push(request('first'));
+      streams.c1.push(request('third'));
+    });
+    await waitFor(() => expect(result.current.pendingApproval?.approval_id).toBe('first'));
+    await act(async () => {
+      await result.current.decideToolApproval('approve');
+    });
+    expect(result.current.pendingApproval?.approval_id).toBe('second');
+    // a question that timed out behind another one leaves the queue too
+    await act(async () => {
+      streams.c1.push({ type: 'tool_rejected', approval_id: 'third', decision: 'timeout' });
+    });
+    await act(async () => {
+      await result.current.decideToolApproval('reject');
+    });
+    expect(result.current.pendingApproval).toBeNull();
+  });
+
+  it.each(['done', 'error'])('a turn that ends with %s takes its approval prompt along', async (end) => {
+    const { result, show, streams } = await streamC1ThenShowC2();
+    await show('c1');
+    act(() =>
+      streams.c1.push({
+        type: 'tool_approval_required',
+        approval_id: 'tc-a',
+        tool_name: 'create_node',
+        arguments: {},
+      }),
+    );
+    await waitFor(() => expect(result.current.pendingApproval).not.toBeNull());
+    act(() => {
+      streams.c1.push({ type: end, content: 'x', error: 'x' });
+      streams.c1.close();
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.pendingApproval).toBeNull();
+  });
+
+  /** The New Chat page asks for a chat; the test says when it is created. */
+  async function askOnNewChatPage() {
+    const setup = await streamC1ThenShowC2();
+    let create!: (response: { data: Chat }) => void;
+    let refuse!: (err: unknown) => void;
+    mockedApiClient.post.mockImplementation((url: string) =>
+      url === '/chats'
+        ? new Promise((resolve, reject) => {
+            create = resolve;
+            refuse = reject;
+          })
+        : Promise.resolve({ data: { task_id: 't', status: 'processing' } }),
+    );
+    act(() => setup.result.current.handleNewChat());
+    await waitFor(() => expect(setup.result.current.currentChat).toBeNull());
+    act(() => void setup.result.current.handleSend('question for a new chat'));
+    await waitFor(() => expect(setup.result.current.loading).toBe(true));
+    return { ...setup, create: () => create({ data: makeChat({ id: 'new-1' }) }), refuse: () => refuse(new Error('no')) };
+  }
+
+  it('leaves the reader in the chat they opened while a new one was created', async () => {
+    const { show, create, opened } = await askOnNewChatPage();
+    await show('c2');
+    act(() => create());
+    await waitFor(() => expect(opened).toContain('new-1'));
+    expect(lastPath).toBe('/chat/c2');
+  });
+
+  it('forgets a new chat that failed after the reader left', async () => {
+    const { result, show, refuse } = await askOnNewChatPage();
+    await show('c2');
+    await act(async () => {
+      refuse();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    act(() => result.current.handleNewChat());
+    await waitFor(() => expect(result.current.currentChat).toBeNull());
+    expect(result.current.error).toBeNull();
+    expect(result.current.loading).toBe(false);
+  });
+
+  it('closes the oldest stream past three and attaches again on return', async () => {
+    // The browser allows about six connections; each stream holds one.
+    const { result, show, ask, finish, opened, streams } = await streamC1ThenShowC2();
+    const closed = streams.c1;
+    for (const id of ['c2', 'c3', 'c4']) {
+      await show(id);
+      await ask(`question for ${id}`, id);
+    }
+    expect(opened).toEqual(['c1', 'c2', 'c3', 'c4']);
+    // What the closed stream still had on its way is not shown.
+    closed.push({
+      type: 'tool_approval_required',
+      approval_id: 'tc-late',
+      tool_name: 'create_node',
+      arguments: {},
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await show('c1');
+    expect(result.current.pendingApproval).toBeNull();
+    await waitFor(() => expect(opened).toEqual(['c1', 'c2', 'c3', 'c4', 'c1']));
+    expect(result.current.loading).toBe(true);
+    finish('c1', 'answer one');
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(lastAssistant(result.current.messages)?.content).toBe('answer one');
   });
 });
 
@@ -1172,6 +1448,102 @@ describe('chat: retry after worker error', () => {
     });
     await waitFor(() => expect(result.current.error).not.toBeNull());
     expect(result.current.loading).toBe(false);
+    // The question is stored: Retry must run the turn, not refill the input.
+    expect(result.current.error?.code).not.toBe('NETWORK_ERROR');
+  });
+
+  it.each([
+    ['CHAT_NOT_QUEUED', 'TURN_FAILED'], // stored: Retry runs the turn
+    ['SOMETHING_ELSE', 'NETWORK_ERROR'], // not stored: Retry refills the input
+  ])('a send refused with %s offers the right Retry', async (serverCode, shownCode) => {
+    routeGet({ chats: [makeChatMeta({ id: 'c1' })], chat: makeChat({ id: 'c1' }) });
+    mockedApiClient.post.mockRejectedValue({
+      isApiError: true,
+      status: 503,
+      message: 'refused',
+      response: { data: { error: serverCode, message: 'refused' } },
+    });
+    const { result } = renderHook(() => useChat(), { wrapper: makeChatWrapper(['/chat/c1']) });
+    await waitFor(() => expect(result.current.currentChat?.id).toBe('c1'));
+    await act(async () => {
+      await result.current.handleSend('hello');
+    });
+    expect(result.current.error?.code).toBe(shownCode);
+    expect(result.current.loading).toBe(false);
+  });
+
+  it.each(['handleRetry', 'handleRegenerate'] as const)(
+    '%s puts the old answer back when the server refuses',
+    async (action) => {
+      routeGet({
+        chats: [makeChatMeta({ id: 'c1' })],
+        chat: makeChat({
+          id: 'c1',
+          messages: [
+            { role: 'user', content: 'the question' },
+            { role: 'assistant', content: 'the answer' },
+          ],
+        }),
+      });
+      mockedApiClient.post.mockRejectedValue({ isApiError: true, status: 409, message: 'answered' });
+      const { result } = renderHook(() => useChat(), { wrapper: makeChatWrapper(['/chat/c1']) });
+      await waitFor(() => expect(result.current.currentChat?.id).toBe('c1'));
+      await act(async () => {
+        await result.current[action]();
+      });
+      expect(lastAssistant(result.current.messages)?.content).toBe('the answer');
+      expect(result.current.error).not.toBeNull();
+    },
+  );
+
+  it.each(['handleRetry', 'handleRegenerate'] as const)(
+    '%s shows what the server has when its answer got lost',
+    async (action) => {
+      let messages: ChatMessage[] = [
+        { role: 'user', content: 'the question' },
+        { role: 'assistant', content: 'the answer' },
+      ];
+      routeGet({
+        chats: [makeChatMeta({ id: 'c1' })],
+        chat: () => makeChat({ id: 'c1', messages }),
+      });
+      mockedApiClient.post.mockRejectedValue({ isApiError: true, status: null, message: 'network' });
+      const { result } = renderHook(() => useChat(), { wrapper: makeChatWrapper(['/chat/c1']) });
+      await waitFor(() => expect(result.current.currentChat?.id).toBe('c1'));
+      messages = [messages[0], { role: 'assistant', content: 'the new answer' }];
+      await act(async () => {
+        await result.current[action]();
+      });
+      await waitFor(() =>
+        expect(lastAssistant(result.current.messages)?.content).toBe('the new answer'),
+      );
+    },
+  );
+
+  it('does not send while the chat in the address is still loading', async () => {
+    let load!: () => void;
+    routeGet({ chats: [makeChatMeta({ id: 'c1' })] });
+    const routed = mockedApiClient.get.getMockImplementation() as (url: string) => unknown;
+    mockedApiClient.get.mockImplementation((url: string) =>
+      url === '/chats/c1'
+        ? new Promise((resolve) => {
+            load = () => resolve({ data: makeChat({ id: 'c1' }) });
+          })
+        : routed(url),
+    );
+    const { result } = renderHook(() => useChat(), { wrapper: makeChatWrapper(['/chat/c1']) });
+    act(() => result.current.setInput('too early'));
+    await act(async () => {
+      await result.current.handleSend();
+    });
+    expect(mockedApiClient.post).not.toHaveBeenCalled();
+    expect(result.current.input).toBe('too early');
+    act(() => load());
+    await waitFor(() => expect(result.current.currentChat?.id).toBe('c1'));
+    act(() => void result.current.handleSend());
+    await waitFor(() =>
+      expect(mockedApiClient.post).toHaveBeenCalledWith('/chats/c1/send', expect.anything()),
+    );
   });
 });
 

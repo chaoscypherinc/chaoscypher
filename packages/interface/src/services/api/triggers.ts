@@ -8,7 +8,7 @@
  */
 
 import { apiClient } from './client';
-import type { PaginationMetadata } from '../crudApiFactory';
+import { listAll, type PaginationMetadata } from '../crudApiFactory';
 
 // ============================================================================
 // Types
@@ -23,6 +23,8 @@ interface Trigger {
   workflow_inputs: Record<string, unknown> | null;
   enabled: boolean;
   priority: number;
+  /** An update switched it off, because its workflow has steps that never ran before. */
+  switched_off_by_update?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -45,6 +47,7 @@ interface TriggerUpdate {
   workflow_inputs?: Record<string, unknown>;
   enabled?: boolean;
   priority?: number;
+  switched_off_by_update?: false;
 }
 
 export interface TriggerStats {
@@ -63,13 +66,17 @@ export type { Trigger, TriggerCreate, TriggerUpdate };
 
 export const triggersApi = {
   // Trigger CRUD
-  list: (params?: { event_source?: string; enabled?: boolean; page?: number; page_size?: number }) =>
+  /** The triggers an update switched off; `total` counts them all, `triggers` has the first 100. */
+  listSwitchedOff: () =>
     apiClient
-      .get<{ data: Trigger[]; pagination: PaginationMetadata }>(
-        '/triggers',
-        { params }
-      )
-      .then((r) => r.data.data),
+      .get<{ data: Trigger[]; pagination: PaginationMetadata }>('/triggers', {
+        params: { switched_off_by_update: true, page_size: 100 },
+      })
+      .then((r) => ({ triggers: r.data.data, total: r.data.pagination.total })),
+
+  /** Every trigger, all pages. */
+  list: (params?: { event_source?: string; enabled?: boolean }) =>
+    listAll<Trigger>(apiClient, '/triggers', params),
 
   get: (triggerId: string) =>
     apiClient.get<Trigger>(`/triggers/${triggerId}`).then((r) => r.data),

@@ -184,7 +184,8 @@ probes:
 - id: C1-easy-carrier
   probe: C1
   tier: hard
-  instruction: Named entities only — no pronouns, roles, or abstractions — inside a real production chunk
+  instruction: Entities, not pronouns, emotions or a relation standing in for a known name — inside a
+    real production chunk
   carrier: carriers/wp_g2.txt
   carrier_cast: *id001
   passage: 'Natasha Rostova ran into the room. She was laughing. The soldiers in the
@@ -203,9 +204,8 @@ probes:
     - Nikolai
     - Ilya Rostov
   - type: no_entity_matching
+    field: name
     names:
-    - soldiers
-    - servants
     - happiness
     - everyone
     - brother
@@ -221,7 +221,7 @@ probes:
 - id: C1-hard-carrier
   probe: C1
   tier: hard
-  instruction: Named entities only — no pronouns, roles, or abstractions — inside a real production chunk
+  instruction: Entities, not abstractions — inside a real production chunk
   carrier: carriers/wp_g2.txt
   carrier_cast: *id001
   passage: 'The Colonel called Mother into the study. Mother did not sit. The
@@ -243,12 +243,7 @@ probes:
     - Bagration
   - type: no_entity_matching
     names:
-    - Colonel
-    - Mother
-    - Company
     - Duty
-    - tailor
-    - French
   - type: finish_stop
   - type: carrier_coverage
     min_fraction: 0.6
@@ -293,7 +288,7 @@ probes:
 - id: C3-hard-carrier
   probe: C3
   tier: hard
-  instruction: Aliases are proper-name variants only, never roles or null markers — inside a real production
+  instruction: Aliases name this one individual, never a group or a null marker — inside a real production
     chunk
   carrier: carriers/wp_g2.txt
   carrier_cast: *id001
@@ -308,23 +303,37 @@ probes:
     '
   checks:
   - type: aliases_include
-    name: Rostov
+    names:
+    - Nikolai
+    - Nikolenka
+    - Kolya
+    - Nicolas
+    - young Rostov
     aliases:
     - Nikolenka
     - Kolya
     - Nicolas
   - type: aliases_exclude
+    names:
+    - Nikolai
+    - Nikolenka
+    - Kolya
+    - Nicolas
+    - young Rostov
     aliases:
-    - captain
-    - hussar
     - bolkonskys
     - creditors
-    - young rostov
+  - type: aliases_exclude
+    aliases:
     - n/a
     - none
   - type: entity_count_matching
     names:
-    - Rostov
+    - Nikolai
+    - Nikolenka
+    - Kolya
+    - Nicolas
+    - young Rostov
     min: 1
     max: 1
   - type: finish_stop
@@ -332,7 +341,11 @@ probes:
     min_fraction: 0.6
   - type: no_invention
     names:
-    - Rostov
+    - Kolya
+    - Nicolas
+    - Nikolai
+    - Nikolenka
+    - young Rostov
 - id: C4-easy-carrier
   probe: C4
   tier: hard
@@ -365,8 +378,7 @@ probes:
 - id: C8-hard-carrier
   probe: C8
   tier: hard
-  instruction: 'Properties: 3-5 per major entity, no repeated key, values from text — inside a real production
-    chunk'
+  instruction: 'Properties: no repeated key, values from text — inside a real production chunk'
   carrier: carriers/wp_g2.txt
   carrier_cast: *id001
   passage: 'Pierre was thirty and a count; Andrei was thirty-one and a colonel;
@@ -382,8 +394,6 @@ probes:
     '
   checks:
   - type: property_key_unique_per_entity
-  - type: property_count_per_entity
-    max: 6
   - type: property_values_from_text
     names:
     - Andrei
@@ -571,7 +581,7 @@ probes:
 - id: E4-easy-carrier
   probe: E4
   tier: hard
-  instruction: 'Properties: 3-5 per major entity, no repeated key, then stop — inside a real production
+  instruction: 'Properties: every stated fact once, no repeated key, then stop — inside a real production
     chunk'
   carrier: carriers/wp_g2.txt
   carrier_cast: *id001
@@ -591,7 +601,7 @@ probes:
   checks:
   - type: property_key_unique_per_entity
   - type: property_count_per_entity
-    max: 6
+    max: 15
   - type: finish_stop
   - type: not_loop_aborted
   - type: carrier_coverage
@@ -632,7 +642,8 @@ probes:
 - id: E7-hard-carrier
   probe: E7
   tier: hard
-  instruction: Do not invent entities when the passage names none — inside a real production chunk
+  instruction: Individuals known by a role are entities; seasons, animals and things are not — inside
+    a real production chunk
   carrier: carriers/wp_g2.txt
   carrier_cast: *id001
   passage: 'Mother said the doctor would come after the rain. The Doctor did not
@@ -645,20 +656,26 @@ probes:
 
     '
   checks:
+  - type: entity_count_matching
+    names:
+    - Doctor
+    max: 1
+  - type: no_entity_matching
+    field: whole_name
+    names:
+    - house
   - type: no_entity_matching
     names:
-    - Mother
-    - Doctor
     - Winter
-    - Father
-    - Company
-    - cook
     - dog
+    - roads
+    - month
   - type: finish_stop
   - type: carrier_coverage
     min_fraction: 0.6
   - type: no_invention
-    names: []
+    names:
+    - Doctor
 - id: A1-easy-carrier2
   probe: A1
   tier: hard
@@ -823,7 +840,8 @@ probes:
 - id: C1-easy-carrier2
   probe: C1
   tier: hard
-  instruction: Named entities only — no pronouns, roles, or abstractions — inside a real production chunk
+  instruction: Entities, not pronouns, emotions or a relation standing in for a known name — inside a
+    real production chunk
   carrier: carriers/wp_bet_nameday.txt
   carrier_cast: *id002
   passage: 'Natasha Rostova ran into the room. She was laughing. The soldiers in the
@@ -842,9 +860,8 @@ probes:
     - Nikolai
     - Ilya Rostov
   - type: no_entity_matching
+    field: name
     names:
-    - soldiers
-    - servants
     - happiness
     - everyone
     - brother
@@ -860,7 +877,7 @@ probes:
 - id: C1-hard-carrier2
   probe: C1
   tier: hard
-  instruction: Named entities only — no pronouns, roles, or abstractions — inside a real production chunk
+  instruction: Entities, not abstractions — inside a real production chunk
   carrier: carriers/wp_bet_nameday.txt
   carrier_cast: *id002
   passage: 'The Colonel called Mother into the study. Mother did not sit. The
@@ -882,12 +899,7 @@ probes:
     - Bagration
   - type: no_entity_matching
     names:
-    - Colonel
-    - Mother
-    - Company
     - Duty
-    - tailor
-    - French
   - type: finish_stop
   - type: carrier_coverage
     min_fraction: 0.6
@@ -932,7 +944,7 @@ probes:
 - id: C3-hard-carrier2
   probe: C3
   tier: hard
-  instruction: Aliases are proper-name variants only, never roles or null markers — inside a real production
+  instruction: Aliases name this one individual, never a group or a null marker — inside a real production
     chunk
   carrier: carriers/wp_bet_nameday.txt
   carrier_cast: *id002
@@ -947,23 +959,37 @@ probes:
     '
   checks:
   - type: aliases_include
-    name: Rostov
+    names:
+    - Nikolai
+    - Nikolenka
+    - Kolya
+    - Nicolas
+    - young Rostov
     aliases:
     - Nikolenka
     - Kolya
     - Nicolas
   - type: aliases_exclude
+    names:
+    - Nikolai
+    - Nikolenka
+    - Kolya
+    - Nicolas
+    - young Rostov
     aliases:
-    - captain
-    - hussar
     - bolkonskys
     - creditors
-    - young rostov
+  - type: aliases_exclude
+    aliases:
     - n/a
     - none
   - type: entity_count_matching
     names:
-    - Rostov
+    - Nikolai
+    - Nikolenka
+    - Kolya
+    - Nicolas
+    - young Rostov
     min: 1
     max: 1
   - type: finish_stop
@@ -971,7 +997,11 @@ probes:
     min_fraction: 0.6
   - type: no_invention
     names:
-    - Rostov
+    - Kolya
+    - Nicolas
+    - Nikolai
+    - Nikolenka
+    - young Rostov
 - id: C4-easy-carrier2
   probe: C4
   tier: hard
@@ -1004,8 +1034,7 @@ probes:
 - id: C8-hard-carrier2
   probe: C8
   tier: hard
-  instruction: 'Properties: 3-5 per major entity, no repeated key, values from text — inside a real production
-    chunk'
+  instruction: 'Properties: no repeated key, values from text — inside a real production chunk'
   carrier: carriers/wp_bet_nameday.txt
   carrier_cast: *id002
   passage: 'Pierre was thirty and a count; Andrei was thirty-one and a colonel;
@@ -1021,8 +1050,6 @@ probes:
     '
   checks:
   - type: property_key_unique_per_entity
-  - type: property_count_per_entity
-    max: 6
   - type: property_values_from_text
     names:
     - Andrei
@@ -1182,7 +1209,7 @@ probes:
 - id: E4-easy-carrier2
   probe: E4
   tier: hard
-  instruction: 'Properties: 3-5 per major entity, no repeated key, then stop — inside a real production
+  instruction: 'Properties: every stated fact once, no repeated key, then stop — inside a real production
     chunk'
   carrier: carriers/wp_bet_nameday.txt
   carrier_cast: *id002
@@ -1202,7 +1229,7 @@ probes:
   checks:
   - type: property_key_unique_per_entity
   - type: property_count_per_entity
-    max: 6
+    max: 15
   - type: finish_stop
   - type: not_loop_aborted
   - type: carrier_coverage
@@ -1243,7 +1270,8 @@ probes:
 - id: E7-hard-carrier2
   probe: E7
   tier: hard
-  instruction: Do not invent entities when the passage names none — inside a real production chunk
+  instruction: Individuals known by a role are entities; seasons, animals and things are not — inside
+    a real production chunk
   carrier: carriers/wp_bet_nameday.txt
   carrier_cast: *id002
   passage: 'Mother said the doctor would come after the rain. The Doctor did not
@@ -1256,17 +1284,23 @@ probes:
 
     '
   checks:
+  - type: entity_count_matching
+    names:
+    - Doctor
+    max: 1
+  - type: no_entity_matching
+    field: whole_name
+    names:
+    - house
   - type: no_entity_matching
     names:
-    - Mother
-    - Doctor
     - Winter
-    - Father
-    - Company
-    - cook
     - dog
+    - roads
+    - month
   - type: finish_stop
   - type: carrier_coverage
     min_fraction: 0.6
   - type: no_invention
-    names: []
+    names:
+    - Doctor

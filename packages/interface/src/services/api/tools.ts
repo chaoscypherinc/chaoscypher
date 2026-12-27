@@ -8,7 +8,7 @@
  */
 
 import { apiClient } from './client';
-import type { PaginationMetadata } from '../crudApiFactory';
+import { listAll } from '../crudApiFactory';
 
 interface SystemTool {
   id: string;
@@ -47,6 +47,7 @@ interface UserToolCreate {
   description?: string;
   configuration: Record<string, unknown>;
   tags?: string[];
+  is_active?: boolean;
 }
 
 interface UserToolUpdate {
@@ -66,13 +67,9 @@ export const toolsApi = {
     apiClient.get<SystemTool>(`/tools/system/${toolId}`).then((r) => r.data),
 
   // User tools
-  list: (params?: { system_tool_id?: string; is_active?: boolean; page?: number; page_size?: number }) =>
-    apiClient
-      .get<{ data: UserTool[]; pagination: PaginationMetadata }>(
-        '/tools',
-        { params }
-      )
-      .then((r) => r.data.data),
+  /** Every user tool, all pages. */
+  list: (params?: { system_tool_id?: string; is_active?: boolean }) =>
+    listAll<UserTool>(apiClient, '/tools', params),
 
   get: (toolId: string) =>
     apiClient.get<UserTool>(`/tools/${toolId}`).then((r) => r.data),
@@ -87,12 +84,20 @@ export const toolsApi = {
     apiClient.delete(`/tools/${toolId}`),
 
   /**
-   * Duplicate a user tool. Note: as of 2026-05-17 the backend route
-   * does not exist — this call returns 404 in production. Preserved
-   * here as-is until the backend gains the endpoint.
+   * Create a copy of a user tool as it is saved now. The API has no duplicate
+   * route for tools, so this reads the tool and creates another one from it.
    */
-  duplicate: (toolId: string) =>
-    apiClient.post<UserTool>(`/tools/${toolId}/duplicate`).then((r) => r.data),
+  duplicate: async (toolId: string): Promise<UserTool> => {
+    const tool = await toolsApi.get(toolId);
+    return toolsApi.create({
+      name: `${tool.name} (Copy)`,
+      description: tool.description,
+      system_tool_id: tool.system_tool_id,
+      configuration: tool.configuration,
+      tags: tool.tags,
+      is_active: tool.is_active,
+    });
+  },
 };
 
 export type { SystemTool, SystemToolSummary, UserTool, UserToolCreate, UserToolUpdate };

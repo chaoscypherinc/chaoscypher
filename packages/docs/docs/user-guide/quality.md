@@ -6,10 +6,13 @@ description: Score and improve extraction quality in Chaos Cypher — identify w
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 
 # Quality Analysis
 
 Quality analysis scores the richness and completeness of your extracted knowledge graph. Use it to identify sources with weak extraction results and find opportunities for improvement.
+
+<CallingTheApi />
 
 ## Quality Grades
 
@@ -121,7 +124,7 @@ chaoscypher source quality score SOURCE_ID --json
 
 
 ```bash
-curl http://localhost:8080/api/v1/quality/sources/{source_id}
+curl http://localhost/api/v1/quality/sources/{source_id}
 ```
 
 </TabItem>
@@ -153,7 +156,7 @@ chaoscypher source quality score SOURCE_ID --details
 
 
 ```bash
-curl http://localhost:8080/api/v1/quality/sources/{source_id}/details
+curl http://localhost/api/v1/quality/sources/{source_id}/details
 ```
 
 </TabItem>
@@ -192,7 +195,7 @@ chaoscypher source quality analyze --domain technical
 
 
 ```bash
-curl http://localhost:8080/api/v1/quality/summary
+curl http://localhost/api/v1/quality/summary
 ```
 
 </TabItem>
@@ -223,7 +226,7 @@ chaoscypher source quality report --include-domains
 
 
 ```bash
-curl "http://localhost:8080/api/v1/quality/analyze?sort_by=total_score&sort_order=asc"
+curl "http://localhost/api/v1/quality/analyze?sort_by=total_score&sort_order=asc"
 ```
 
 </TabItem>
@@ -247,7 +250,7 @@ chaoscypher source quality report --include-domains
 
 
 ```bash
-curl http://localhost:8080/api/v1/quality/domains
+curl http://localhost/api/v1/quality/domains
 ```
 
 </TabItem>
@@ -285,7 +288,7 @@ chaoscypher source quality recalculate --domain technical
 
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/quality/recalculate
+curl -X POST http://localhost/api/v1/quality/recalculate
 ```
 
 </TabItem>
@@ -301,7 +304,7 @@ Check which sources have missing or outdated cached scores:
 
 
 ```bash
-curl http://localhost:8080/api/v1/quality/outdated
+curl http://localhost/api/v1/quality/outdated
 ```
 
 </TabItem>
@@ -339,6 +342,6 @@ Based on quality analysis, consider these strategies:
 - **Low entity quality** — Try re-extracting with `full` depth or a different domain
 - **Low connectivity** — Check if entities are too fragmented; consider different chunking settings
 - **Low coverage** — Documents may need larger chunk groups for better context
-- **High pollution** — Many low-quality entities; consider higher confidence thresholds in source processing settings
+- **High pollution** — Many low-quality entities; try a stricter [filtering mode](../reference/filtering-modes.md)
 - **High hub skew** — One entity dominates the graph. Usually means the LLM anchored hallucinated edges on a memorable entity; try a different model or extraction depth
 - **High reciprocal rate** — LLM emits the same relationship in both directions (often one is inverted). Try a model with stronger directional reasoning

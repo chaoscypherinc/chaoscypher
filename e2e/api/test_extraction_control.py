@@ -6,6 +6,11 @@
 import time
 
 import httpx
+import pytest
+
+
+# Every test here uploads a source first.
+pytestmark = pytest.mark.requires_llm
 
 
 def _poll_indexed(client: httpx.Client, source_id: str, timeout: int = 60) -> dict:

@@ -52,7 +52,8 @@ class EmbeddingProbe:
         Args:
             health_check_fn: Async callable returning an embedding health
                 result object with ``healthy``, ``provider``, ``model``,
-                ``dimensions``, ``response_time_ms``, and ``message`` attrs.
+                ``dimensions``, ``response_time_ms``, and ``message`` attrs,
+                or None with vector search off (nothing to check: ok).
         """
         self._health_check_fn = health_check_fn
 
@@ -79,6 +80,14 @@ class EmbeddingProbe:
         """
         try:
             health = await self._health_check_fn()
+            if health is None:
+                return ProbeResult(
+                    name=self.name,
+                    status="ok",
+                    message="Vector search is off",
+                    category=self.category,
+                    auto_recoverable=self.auto_recoverable,
+                )
 
             details: dict[str, Any] = {
                 "provider": health.provider,

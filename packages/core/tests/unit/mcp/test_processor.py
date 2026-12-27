@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from chaoscypher_core.mcp.processor import DocumentProcessor
+from chaoscypher_core.testing.waiting import until
 
 
 @pytest.fixture
@@ -54,12 +55,20 @@ class TestDocumentProcessorQueue:
         file_b.write_text("content b")
 
         await processor.add_document(str(file_a))
-        # Give worker a moment to pick up first job
-        await asyncio.sleep(0.05)
+        await until(lambda: processor.pipeline_callback.called)  # the worker is on the first one
         r2 = await processor.add_document(str(file_b))
         assert r2["status"] == "queued"
         assert r2["position"] >= 1
         processor.cancel()
+
+    @pytest.mark.asyncio
+    async def test_wait_idle_waits_for_every_queued_document(self, processor, tmp_path):
+        await asyncio.wait_for(processor.wait_idle(), 5)  # nothing queued: at once
+        for name in ("a.pdf", "b.pdf"):
+            (tmp_path / name).write_text("content")
+            await processor.add_document(str(tmp_path / name))
+        await asyncio.wait_for(processor.wait_idle(), 5)
+        assert len(processor.get_status()["completed"]) == 2
 
     @pytest.mark.asyncio
     async def test_status_empty_when_idle(self, processor):
@@ -228,8 +237,7 @@ class TestWorkerTaskSupervision:
         monkeypatch.setattr(processor, "_worker_loop", _boom)
 
         processor._start_worker()
-        # Let the task run to completion and its done-callback fire.
-        await asyncio.sleep(0.01)
+        await until(lambda: bool(seen))
 
         assert len(seen) == 1
         assert isinstance(seen[0], RuntimeError)

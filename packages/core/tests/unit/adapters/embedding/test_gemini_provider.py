@@ -98,10 +98,10 @@ class TestGeminiEmbeddingProvider:
     @pytest.mark.asyncio
     async def test_check_health_healthy(self, provider: GeminiEmbeddingProvider) -> None:
         """check_health() returns healthy status when Gemini responds."""
-        # check_health() probes GET /v1beta/models and verifies the model is listed.
+        # check_health() asks for the model itself: GET /v1beta/models/<name>.
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = {"models": [{"name": "models/gemini-embedding-001"}]}
+        mock_response.json.return_value = {"name": "models/gemini-embedding-001"}
 
         mock_client = AsyncMock()
         mock_client.get.return_value = mock_response

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.utils.console import print_caught_error
@@ -54,12 +55,15 @@ def export(output: str, scope: str | None, title: str | None, database: str) -> 
         from chaoscypher_core.mcp.memory_pack import export_memory_pack, memory_source_ids
 
         count = len(memory_source_ids(engine, scope))
-        data = export_memory_pack(engine, scope=scope, title=title)
+        warnings: list[str] = []
+        data = export_memory_pack(engine, scope=scope, title=title, on_warning=warnings.append)
 
         output_path = Path(output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(data)
-        console.print(f"[green]✓ Exported {count} memories to {output_path}[/green]")
+        console.print(f"[green]✓ Exported {count} memories to {escape(str(output_path))}[/green]")
+        for warning in warnings:
+            console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
 
     except Exception as e:
         print_caught_error(e, console=console)

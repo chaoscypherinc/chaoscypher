@@ -44,8 +44,9 @@ Embedding generation uses batch processing for performance:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `embedding_batch_size` | 512 | Chunks per embedding API call |
-| `embedding_concurrency` | 4 | Concurrent embedding batch requests per wave |
+| `embedding_batch_size` | 512 | Chunks per batch |
+| `embedding_api_batch_size` | 64 | Chunks per embedding API call; a batch is sent as that many calls, one after the other |
+| `embedding_concurrency` | 4 | Batches embedded at the same time per wave |
 | `chunk_fetch_limit` | 100,000 | Max chunks fetched in internal bulk operations (indexing, source delete cleanup) |
 
 Batches are processed in concurrent waves — up to `embedding_concurrency` API calls run in parallel per wave, with cancellation checks between waves. All encoding runs on background threads via `asyncio.to_thread()` to keep the event loop responsive.
@@ -172,7 +173,7 @@ The `SearchRepository` provides maintenance operations:
 
 | Operation | Method | Description |
 |-----------|--------|-------------|
-| Reindex all | `reindex_all_nodes()` | Clears both indices and rebuilds from node list |
+| Rebuild | `rebuild_all_indices()` | Rebuilds the node full-text index and all vectors from the database in one transaction; on failure the old index stays |
 | Clear all | `clear_all_indices()` | Wipes both indices (requires rebuild) |
 | Stats | `get_index_stats()` | Returns document count (FTS5) and vector count (sqlite-vec) |
 | Close | `close()` | Disposes database connections and releases resources |

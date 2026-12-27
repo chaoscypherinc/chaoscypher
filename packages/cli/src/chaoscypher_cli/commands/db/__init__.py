@@ -10,6 +10,7 @@ Commands for managing databases:
 - switch: Set the current database
 - current: Show the current database
 - info: Show database details
+- compact: Rewrite the file without its free space
 
 Example:
     chaoscypher db list
@@ -31,6 +32,10 @@ LAZY_SUBCOMMANDS = {
     "current": ("chaoscypher_cli.commands.db.current:current", "Show current database (-v)"),
     "delete": ("chaoscypher_cli.commands.db.delete:delete", "Delete a database"),
     "info": ("chaoscypher_cli.commands.db.info:info", "Show database details (--json)"),
+    "compact": (
+        "chaoscypher_cli.commands.db.compact:compact",
+        "Erase deleted data left in the file's free space",
+    ),
     "switch": ("chaoscypher_cli.commands.db.switch:switch", "Switch active database"),
     "migrate": (
         "chaoscypher_cli.commands.db.migrate:migrate",

@@ -7,6 +7,7 @@ import sys
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm
 
 from chaoscypher_cli.context import get_context
@@ -49,7 +50,7 @@ def delete(template_id: str, force: bool, database: str) -> None:
 
         console.print("[cyan]Template to delete:[/cyan]")
         console.print(f"  [dim]ID:[/dim] {template_dict.get('id', template_id)}")
-        console.print(f"  [dim]Name:[/dim] {template_dict.get('name', 'Unknown')}")
+        console.print(f"  [dim]Name:[/dim] {escape(template_dict.get('name', 'Unknown'))}")
         console.print(f"  [dim]Type:[/dim] {template_dict.get('template_type', 'node')}")
 
         properties = template_dict.get("properties", [])
@@ -70,7 +71,7 @@ def delete(template_id: str, force: bool, database: str) -> None:
         console.print("[green]✓ Template deleted successfully[/green]")
 
     except NotFoundError:
-        console.print(f"[red]Template not found:[/red] {template_id}")
+        console.print(f"[red]Template not found:[/red] {escape(template_id)}")
         sys.exit(1)
     except Exception as e:
         print_caught_error(e, console=console)

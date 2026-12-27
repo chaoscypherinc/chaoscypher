@@ -16,7 +16,11 @@ function withSecrets(): Settings {
       anthropic_api_key: 'sk-anthropic-SECRET',
       gemini_api_key: 'gm-SECRET',
     },
-    embedding: { ...fakeSettings.embedding, api_key: 'emb-SECRET' },
+    embedding: {
+      ...fakeSettings.embedding,
+      openai_api_key: 'emb-SECRET',
+      gemini_api_key: 'emb-gm-SECRET', // pragma: allowlist secret
+    },
     queue: { ...fakeSettings.queue, queue_password: 'pw-SECRET' },
   };
 }
@@ -27,7 +31,8 @@ describe('stripWizardSecrets', () => {
     expect(stripped.llm.openai_api_key).toBeUndefined();
     expect(stripped.llm.anthropic_api_key).toBeUndefined();
     expect(stripped.llm.gemini_api_key).toBeUndefined();
-    expect(stripped.embedding.api_key).toBeUndefined();
+    expect(stripped.embedding.openai_api_key).toBeUndefined();
+    expect(stripped.embedding.gemini_api_key).toBeUndefined();
     expect(stripped.queue.queue_password).toBeUndefined();
   });
 
@@ -44,7 +49,7 @@ describe('stripWizardSecrets', () => {
     const original = withSecrets();
     stripWizardSecrets(original);
     expect(original.llm.openai_api_key).toBe('sk-openai-SECRET');
-    expect(original.embedding.api_key).toBe('emb-SECRET');
+    expect(original.embedding.openai_api_key).toBe('emb-SECRET');
     expect(original.queue.queue_password).toBe('pw-SECRET');
   });
 
@@ -68,7 +73,7 @@ describe('mergeWizardSecretsFromContext', () => {
     // Secrets come back from context.
     expect(merged.llm.openai_api_key).toBe('sk-openai-SECRET');
     expect(merged.llm.anthropic_api_key).toBe('sk-anthropic-SECRET');
-    expect(merged.embedding.api_key).toBe('emb-SECRET');
+    expect(merged.embedding.openai_api_key).toBe('emb-SECRET');
     expect(merged.queue.queue_password).toBe('pw-SECRET');
     // The user's non-secret edit is preserved.
     expect(merged.llm.openai_chat_model).toBe('gpt-edited');

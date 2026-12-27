@@ -559,6 +559,21 @@ class TestReindexQueue:
         assert len(results) == 1
         assert results[0][0] == "node-1"
 
+    async def test_flush_reindex_embeds_as_private_text(self, search_repo):
+        """The queue does not say which text is a memory's, so no vector of it is cached."""
+        from chaoscypher_core.utils.logging.privacy import text_is_private
+
+        search_repo.schedule_reindex("chunk:c1", "Alice lives in Porto.", "chunk")
+        private: list[bool] = []
+
+        async def mock_embed(texts):
+            private.append(text_is_private())
+            return [[1.0, 0.0, 0.0, 0.0]] * len(texts)
+
+        assert await search_repo.flush_reindex(mock_embed) == 1
+        assert private == [True]
+        assert not text_is_private()
+
     @pytest.mark.asyncio
     async def test_flush_reindex_empty_queue_returns_zero(self, search_repo):
         """Flushing an empty queue is a no-op."""

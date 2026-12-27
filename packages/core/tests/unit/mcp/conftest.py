@@ -7,12 +7,25 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import pytest
+
+from chaoscypher_core.services.llm.configured import SETUP_ENV_VAR
+from chaoscypher_core.testing.database_copy import (  # noqa: F401 — autouse: a new database is copied
+    migrated_database,
+    new_databases_copied,
+)
 from chaoscypher_core.testing.fake_web import fake_site  # noqa: F401 — the site tools' fake web
 from tests.unit.mcp.memory_processes import servers  # noqa: F401 — the memory server processes
 
 
 if TYPE_CHECKING:
     from chaoscypher_core.mcp.extraction import ExtractionOrchestrator
+
+
+@pytest.fixture(autouse=True)
+def model_set_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Setup has been done: with it not done, no memory is ever linked."""
+    monkeypatch.setenv(SETUP_ENV_VAR, "ollama")
 
 
 def install_chunk_indices_shortcut(orchestrator: ExtractionOrchestrator) -> None:

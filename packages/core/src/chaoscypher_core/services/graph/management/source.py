@@ -6,7 +6,9 @@
 Business logic for source/citation tracking operations.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
@@ -317,6 +319,10 @@ class SourceService:
         transaction on the adapter's session: if any step fails, both are
         rolled back and the source is preserved for retry.
 
+        A memory's words are cleared from disk too, on every delete path: the
+        cascade drops the stored graph snapshot and records the erase as owed,
+        and the refresh after the commit pays it (``release.refresh_after_release``).
+
         Chunk index cleanup and file deletion happen after the transaction
         commits. The graph's search rows and embeddings are the caller's:
         it passes the returned deletion's ``released`` to
@@ -324,7 +330,8 @@ class SourceService:
         guard in ``test_ci_config_guards.py`` holds every caller to it).
         Failures there are logged but do not affect the outcome —
         search orphans are harmless for query correctness (dead IDs don't
-        match anything) and file orphans can be swept by a future cleanup job.
+        match anything) and the worker's sweep deletes files left behind
+        (``source_folders.delete_source_folders``).
 
         The actual delete logic lives in ``_delete_source_impl``; this wrapper
         retries the whole idempotent operation if ``SQLITE_BUSY`` fires inside
@@ -382,7 +389,6 @@ class SourceService:
         if not source_info:
             # before the release: never release another database's source
             return SourceDeletion(deleted=False)
-        filepath = source_info.get("filepath")
 
         chunk_ids = (
             source_chunk_ids(self.repository, source_id, self._settings) if search_repo else []
@@ -412,6 +418,8 @@ class SourceService:
                     database_name=self.database_name,
                     settings=self._settings,
                 )
+                # The cascade does this for every caller; here first, for the types it puts back.
+                put_back = graph.forget_in_held_edges(source_id)
 
                 # SQL cascade (no file deletion)
                 deleted = self.repository.delete_source_db(
@@ -440,44 +448,30 @@ class SourceService:
         if search_repo:
             remove_chunk_vectors(search_repo, source_id, chunk_ids)
 
-        if filepath:
-            try:
-                self.repository.delete_source_files(filepath)
-            except Exception:
-                logger.warning(
-                    "source_files_cleanup_failed",
-                    source_id=source_id,
-                    filepath=filepath,
-                )
-
-        # Best-effort cleanup of any rendered vision PNGs. The directory
-        # lives outside the source's staged-file parent (it sits under
-        # ``{data_dir}/databases/<db>/images/<source_id>/``), so
-        # ``delete_source_files`` does not touch it. Audit fix F32.
+        # The upload, its page images and the text as it was read. The row is gone:
+        # a failure here must not report the delete as failed.
         try:
-            from chaoscypher_core.operations.importing.indexing_handler import (
-                cleanup_vision_images,
-            )
+            from chaoscypher_core.services.sources.source_folders import delete_source_folders
             from chaoscypher_core.settings import PathSettings
 
-            data_dir = (
-                self._settings.paths.data_dir
-                if self._settings is not None
-                else PathSettings().data_dir
-            )
-            cleanup_vision_images(
-                data_dir=data_dir,
+            paths = self._settings.paths if self._settings is not None else PathSettings()
+            delete_source_folders(
+                source_id,
+                staging_dir=Path(adapter.db_path).parent / "sources",
+                data_dir=Path(paths.data_dir),
                 database_name=self.database_name,
-                source_id=source_id,
             )
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "vision_images_cleanup_failed",
+                "source_files_cleanup_failed",
                 source_id=source_id,
+                error_type=type(exc).__name__,
             )
 
         logger.info("delete_source_completed", source_id=source_id)
-        return SourceDeletion(deleted=True, released=released)
+        return SourceDeletion(
+            deleted=True, released=replace(released, put_back_template_ids=put_back)
+        )
 
     # ================================
     # Tag Operations
@@ -623,6 +617,8 @@ class SourceService:
         match: TagMatch = TagMatch.ANY,
         limit: int,
         offset: int,
+        source_ids: Sequence[str] | None = None,
+        enabled_only: bool = False,
     ) -> tuple[list[DocumentListing], int]:
         """List the documents (memories excluded), newest first, optionally by tag.
 
@@ -631,6 +627,8 @@ class SourceService:
             match: ``ANY`` or ``ALL`` of ``tags``.
             limit: Page size.
             offset: Documents to skip.
+            source_ids: Only these documents; None means every one.
+            enabled_only: Leave out the documents switched off.
 
         Returns:
             The page and the total number of matching documents.
@@ -645,6 +643,8 @@ class SourceService:
             match=match,
             limit=limit,
             offset=offset,
+            source_ids=source_ids,
+            enabled_only=enabled_only,
         )
 
     # ================================
@@ -737,14 +737,18 @@ class SourceService:
     # Statistics
     # ================================
 
-    def get_source_stats(self, source_id: str) -> dict[str, Any]:
+    def get_source_stats(self, source_id: str, *, top_cited_entities_limit: int) -> dict[str, Any]:
         """Get statistics for a source.
 
         Args:
             source_id: Source UUID
+            top_cited_entities_limit: Most entities listed in ``top_entities``
+                (``quality.top_cited_entities_limit``).
 
         Returns:
             Dict with chunk_count, citation_count, entity_count
 
         """
-        return self.repository.get_source_stats(source_id)
+        return self.repository.get_source_stats(
+            source_id, top_cited_entities_limit=top_cited_entities_limit
+        )

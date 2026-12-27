@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import click
+from rich.markup import escape
 
 from chaoscypher_cli.utils.console import get_console, print_error, print_success
 
@@ -75,7 +76,7 @@ def init(packages: tuple[str, ...], name: str | None, config: str, force: bool) 
     print_success(f"Wrote {path}")
     console.print("\n[dim]Next steps:[/dim]")
     if not packages:
-        console.print(f"  edit {path} and list your packages")
+        console.print(f"  edit {escape(str(path))} and list your packages")
     console.print("  chaoscypher compose build      # merge them into one database")
     console.print("  chaoscypher compose mcp        # serve it to an AI assistant")
     console.print("  chaoscypher compose up         # or serve the HTTP API")

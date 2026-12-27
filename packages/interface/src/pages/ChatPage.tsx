@@ -99,7 +99,6 @@ export default function ChatPage() {
     setPendingScope,
     pendingApproval,
     decideToolApproval,
-    clearPendingApproval,
   } = useChat();
   const { data: llmHealth } = useLLMHealth();
   const missingModels = llmHealth?.missing_models ?? [];
@@ -201,11 +200,10 @@ export default function ChatPage() {
       {pendingApproval && (
         <ToolApprovalDialog
           open={true}
-          toolCallId={pendingApproval.tool_call_id}
+          approvalId={pendingApproval.approval_id}
           toolName={pendingApproval.tool_name}
           arguments={pendingApproval.arguments}
           onDecide={decideToolApproval}
-          onClose={clearPendingApproval}
         />
       )}
     </Box>

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlmodel import select
@@ -22,6 +23,7 @@ from chaoscypher_core.adapters.sqlite.models import (
     SourceRow,
 )
 from chaoscypher_core.exceptions import ConflictError, NotFoundError
+from chaoscypher_core.services.sources.recovery import SourceRecovery
 
 
 if TYPE_CHECKING:
@@ -332,6 +334,51 @@ def test_reset_reopens_the_job_as_running_so_active_job_reads_see_it(
     assert active["status"] == "running"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["committed", "extracted", "extracting"])
+async def test_recovery_sends_a_rerun_whose_enqueue_failed(
+    sqlite_adapter: SqliteAdapter, tmp_path: Path, status: str
+) -> None:
+    """The reset source no longer says its extraction is complete, so recovery looks at the job.
+
+    Regression: ``extraction_complete`` stayed true while the source went back
+    to ``extracting``; recovery takes that flag for a finished source, so a
+    rerun the queue never got waited for a worker restart.
+    """
+    from unittest.mock import AsyncMock
+
+    from chaoscypher_core.services.sources.recovery import SourceRecovery
+
+    seed = _seed_committed_source(sqlite_adapter, tmp_path)
+    sqlite_adapter.update_extraction_job_total(
+        job_id=seed["job_id"], total_chunks=1, database_name="default"
+    )
+    sqlite_adapter.update_extraction_job(seed["job_id"], {"status": "completed"})
+    sqlite_adapter.update_source_columns(
+        source_id=seed["source_id"],
+        database_name="default",
+        updates={"status": status, "extraction_complete": True},
+    )
+
+    sqlite_adapter.reset_chunk_task_for_rerun(task_id=seed["task_id"], source_id=seed["source_id"])
+
+    # The rerun was asked for longer ago than the stall threshold, and no queue task came of it.
+    sqlite_adapter.update_source_columns(
+        source_id=seed["source_id"],
+        database_name="default",
+        updates={"last_activity_at": datetime(2026, 1, 1, tzinfo=UTC)},
+    )
+    queue = AsyncMock()
+    queue.task_exists_for_source = AsyncMock(return_value=False)
+    queue.in_flight_chunk_task_ids = AsyncMock(return_value=set())
+    await SourceRecovery(adapter=sqlite_adapter, queue_client=queue).reconcile_database(
+        database_name="default"
+    )
+
+    queue.enqueue.assert_awaited_once()
+    assert seed["task_id"] in str(queue.enqueue.await_args)
+
+
 # --- The snapshot keeps every column of the try; the wipe resets every one (audit wave 6) ---
 
 # Task columns a rerun deliberately does not copy into the history: the
@@ -445,3 +492,59 @@ def test_reset_resets_every_snapshotted_column_to_its_default(
         assert getattr(task, name) == expected, name
     assert task.raw_entity_embeddings is None
     assert task.queued_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rerun", [True, False])
+async def test_recovery_of_a_rerun_leaves_the_other_failed_chunks_alone(
+    sqlite_adapter: SqliteAdapter, tmp_path: Path, rerun: bool
+) -> None:
+    """The person asked for one chunk again, not for those that had failed before.
+
+    In a first extraction (``rerun`` False) a failed chunk is still sent again.
+    """
+    seed = _seed_committed_source(sqlite_adapter, tmp_path)
+    sqlite_adapter.create_chunk_task(
+        task_id="tsk-old", job_id=seed["job_id"], database_name="default", chunk_index=1
+    )
+    sqlite_adapter.update_chunk_task("tsk-old", {"status": "failed"})
+    sqlite_adapter.update_extraction_job(seed["job_id"], {"status": "running", "total_chunks": 2})
+    if rerun:
+        sqlite_adapter.complete_extraction_job(seed["job_id"])
+        sqlite_adapter.reset_chunk_task_for_rerun(
+            task_id=seed["task_id"], source_id=seed["source_id"]
+        )
+    else:
+        sqlite_adapter.update_chunk_task(seed["task_id"], {"status": "pending"})
+    queue = AsyncMock()
+    queue.in_flight_chunk_task_ids = AsyncMock(return_value=set())
+    source = sqlite_adapter.get_source(seed["source_id"], "default")
+    assert source is not None
+
+    sent = await SourceRecovery(adapter=sqlite_adapter, queue_client=queue)._classify_extracting(
+        source=source,
+        source_id=seed["source_id"],
+        database_name="default",
+        respect_stall_threshold=True,
+    )
+
+    assert seed["task_id"] in repr(sent)
+    assert ("tsk-old" in repr(sent)) is not rerun
+
+
+def test_a_chunk_of_a_cancelled_extraction_is_not_reset(
+    sqlite_adapter: SqliteAdapter, tmp_path: Path
+) -> None:
+    """The worker skips every chunk of a cancelled job: the reset would only wipe its result."""
+    seed = _seed_committed_source(sqlite_adapter, tmp_path)
+    sqlite_adapter.update_extraction_job(seed["job_id"], {"status": "cancelled"})
+
+    with pytest.raises(ConflictError, match="cancelled"):
+        sqlite_adapter.reset_chunk_task_for_rerun(
+            task_id=seed["task_id"], source_id=seed["source_id"]
+        )
+
+    task = sqlite_adapter.get_chunk_task(seed["task_id"])
+    assert task is not None
+    assert task["status"] == "completed"
+    assert task["input_text"] == "hello"

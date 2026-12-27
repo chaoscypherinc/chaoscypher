@@ -124,7 +124,7 @@ From the CLI, `source site refresh` runs the new and changed pages with the choi
 
 A site remembers the pages you left out, and every check keeps them out:
 
-- the pages you unticked when you imported it;
+- the pages you unticked when you imported it, or named then with the CLI's `--exclude URL` (repeatable) or the MCP server's `exclude`;
 - the pages you delete from the site afterwards (deleting one of its pages from **Sources**, the CLI's `source delete` or the MCP server): otherwise the next check would import it again.
 
 A page the site gains later is still added; only the pages you left out are kept out, matched however the site spells them (`/faq`, `/faq/` and `/faq.md` are one page, and an `http://` spelling of an `https://` site's page names that page). A left-out page that the site already has (for example one you left out after importing it) keeps what it has and is not checked for changes; its row says **Left out** (the CLI's `source site show`: "left out, not checked for updates"). A left-out page the site no longer lists does no harm.

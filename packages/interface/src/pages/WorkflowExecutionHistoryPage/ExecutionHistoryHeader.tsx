@@ -24,7 +24,10 @@ const CYAN = ChaosCypherPalette.primary;
 
 interface ExecutionHistoryHeaderProps {
   workflow: Workflow | null;
+  /** Counted over the newest runs only (`pagination.stats_max_executions`). */
   stats: WorkflowStats | null;
+  /** How many runs are recorded, 0 until known. */
+  totalRuns: number;
   onBack: () => void;
   onEdit: () => void;
   onRefresh: () => void;
@@ -33,11 +36,13 @@ interface ExecutionHistoryHeaderProps {
 export const ExecutionHistoryHeader: React.FC<ExecutionHistoryHeaderProps> = ({
   workflow,
   stats,
+  totalRuns,
   onBack,
   onEdit,
   onRefresh,
 }) => {
   const formatDuration = (ms?: number): string => formatDurationMs(ms ?? null);
+  const countsNewestOnly = stats !== null && totalRuns > stats.total_executions;
 
   return (
     <>
@@ -96,9 +101,9 @@ export const ExecutionHistoryHeader: React.FC<ExecutionHistoryHeaderProps> = ({
       </Box>
       {/* Stats Cards */}
       {stats && (
-        <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 2, mb: 3 }}>
+        <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 2, mb: countsNewestOnly ? 1 : 3 }}>
           <Box sx={{ ...glassPanelSx, p: 2, textAlign: 'center' }}>
-            <Typography variant="h4">{stats.total_executions}</Typography>
+            <Typography variant="h4">{Math.max(totalRuns, stats.total_executions)}</Typography>
             <Typography variant="body2" sx={{
               color: "text.secondary"
             }}>Total Runs</Typography>
@@ -124,6 +129,11 @@ export const ExecutionHistoryHeader: React.FC<ExecutionHistoryHeaderProps> = ({
             }}>Avg Duration</Typography>
           </Box>
         </Box>
+      )}
+      {stats && countsNewestOnly && (
+        <Typography variant="body2" sx={{ color: 'text.secondary', mb: 3 }}>
+          Successful, Failed and Avg Duration cover the newest {stats.total_executions} runs.
+        </Typography>
       )}
     </>
   );

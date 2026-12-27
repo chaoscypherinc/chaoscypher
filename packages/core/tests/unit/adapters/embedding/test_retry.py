@@ -67,9 +67,12 @@ class TestRetryAfterBounds:
         async def _record_sleep(seconds: float) -> None:
             slept.append(seconds)
 
-        with patch(
-            "chaoscypher_core.adapters.embedding._retry.asyncio.sleep",
-            side_effect=_record_sleep,
+        with (
+            patch(
+                "chaoscypher_core.adapters.embedding._retry.asyncio.sleep",
+                side_effect=_record_sleep,
+            ),
+            patch("chaoscypher_core.adapters.embedding._retry.random.random", return_value=0.5),
         ):
             result = await request_with_retry(request_fn=request_fn, provider="openai")
 

@@ -27,6 +27,7 @@ import structlog
 
 from chaoscypher_core.cache.store import CacheEntry, CacheStats
 from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.utils.sqlite_erase import truncate_wal
 
 
 logger = structlog.get_logger(__name__)
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS entries (
     created_at REAL NOT NULL,
     last_hit_at REAL NOT NULL,
     hits INTEGER NOT NULL DEFAULT 0,
+    private_kept_out INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (namespace, key)
 );
 CREATE INDEX IF NOT EXISTS entries_last_hit ON entries (last_hit_at);
@@ -75,6 +77,25 @@ CREATE TABLE IF NOT EXISTS stats (
     PRIMARY KEY (namespace, call_site)
 );
 """
+
+_PRIVATE_SINCE = "private_text_kept_out_since"
+"""The ``meta`` key naming when this file was first opened by a build whose wrappers keep
+private text out of it: a later entry is never from a memory's link (:meth:`SqliteCacheStore.erase_between`)."""
+
+_GUARD = """
+CREATE TRIGGER IF NOT EXISTS entries_private_kept_out BEFORE INSERT ON entries
+WHEN new.private_kept_out = 0 BEGIN
+    SELECT RAISE(IGNORE);
+END
+"""
+"""Holds that promise against an older build still running on the same file: it does not name
+``private_kept_out``, so what it stores is dropped (a miss for it, never an error)."""
+
+_FREE_SPACE_ERASED = "free_space_erased"
+"""The ``meta`` key saying no free space of this file predates ``secure_delete``."""
+
+COMPACT_MAX_BYTES = 512 * 1024 * 1024
+"""The largest store compacted during a forget (seconds); a larger one is left, and said."""
 
 _ENTRY_COLUMNS = "value, model_build, call_site, seeded, latency_ms, bytes"
 """The entry columns, in the order :func:`_entry_of` reads them."""
@@ -141,6 +162,7 @@ class SqliteCacheStore:
         )
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("PRAGMA secure_delete=ON")  # a deleted answer is zeroed, not just unlinked
         return con
 
     @staticmethod
@@ -187,7 +209,52 @@ class SqliteCacheStore:
             "INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', ?)",
             (str(self.SCHEMA_VERSION),),
         )
+        self._guard(con, new=version is None or version != self.SCHEMA_VERSION)
         return con
+
+    @staticmethod
+    def _guard(con: sqlite3.Connection, *, new: bool) -> None:
+        """Once per file: refuse an older build's entries from now on, and note since when."""
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {row[1] for row in con.execute("PRAGMA table_info(entries)")}
+            if "private_kept_out" not in columns:
+                con.execute(
+                    "ALTER TABLE entries ADD COLUMN private_kept_out INTEGER NOT NULL DEFAULT 0"
+                )
+            con.execute(_GUARD)
+            con.execute(
+                "INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)",
+                (_PRIVATE_SINCE, repr(time.time())),
+            )
+            if new:
+                con.execute(
+                    "INSERT OR IGNORE INTO meta (k, v) VALUES (?, '1')", (_FREE_SPACE_ERASED,)
+                )
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        con.execute("COMMIT")
+
+    def _erase_free_space(self) -> bool:
+        """Rewrite the file once without what an older build deleted from it; False when left."""
+
+        def compact(con: sqlite3.Connection) -> bool:
+            if con.execute("SELECT 1 FROM meta WHERE k = ?", (_FREE_SPACE_ERASED,)).fetchone():
+                return truncate_wal(con)
+            pages, free, size = (
+                con.execute(f"PRAGMA {name}").fetchone()[0]
+                for name in ("page_count", "freelist_count", "page_size")
+            )
+            if (pages - free) * size > COMPACT_MAX_BYTES:
+                return False
+            con.execute("VACUUM")
+            if not truncate_wal(con):
+                return False
+            con.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, '1')", (_FREE_SPACE_ERASED,))
+            return True
+
+        return self._read(compact)
 
     # ----------------------------------------------------------- transactions
 
@@ -259,8 +326,8 @@ class SqliteCacheStore:
                 )
                 cursor = con.execute(
                     "INSERT INTO entries (namespace, key, value, model_build, call_site, "
-                    "seeded, bytes, latency_ms, created_at, last_hit_at, hits) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) "
+                    "seeded, bytes, latency_ms, created_at, last_hit_at, hits, private_kept_out) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1) "
                     f"ON CONFLICT (namespace, key) {conflict}",
                     (
                         namespace,
@@ -336,7 +403,72 @@ class SqliteCacheStore:
                 cursor = con.execute("DELETE FROM entries")
             else:
                 cursor = con.execute("DELETE FROM entries WHERE namespace = ?", (namespace,))
-            return int(cursor.rowcount)
+            removed = int(cursor.rowcount)
+        self._erase_free_space()
+        return removed
+
+    def erase_between(self, namespace: str, start: float, end: float) -> bool:
+        """Remove what ``namespace`` stored or served from ``start`` to ``end`` (epoch seconds).
+
+        The entries a memory's link left in a store written by a build that still cached
+        them (a key is a hash and names no memory, so the time is what is left to find them
+        by). An answer of anything else that ran in that time goes too: it costs a model
+        call, never data. Nothing after this file was first opened by a build that keeps
+        private text out (:data:`_PRIVATE_SINCE`) is touched. The first call with
+        something to remove also rewrites the file, whose free space can hold answers
+        an older build evicted.
+
+        Args:
+            namespace: The cache the entries are in.
+            start: One end of the time.
+            end: The other end (a clock set back can put it first).
+
+        Returns:
+            Whether nothing of that time is left on disk.
+        """
+        start, end = sorted((start, end))
+        with self._write() as con:
+            row = con.execute("SELECT v FROM meta WHERE k = ?", (_PRIVATE_SINCE,)).fetchone()
+            until = min(end, float(row[0])) if row else end
+            if until < start:
+                return True
+            con.execute(
+                "DELETE FROM entries WHERE namespace = ? "
+                "AND (created_at BETWEEN ? AND ? OR last_hit_at BETWEEN ? AND ?)",
+                (namespace, start, until, start, until),
+            )
+        return self._erase_free_space()
+
+    def one_per_build(self, namespace: str) -> dict[str, CacheEntry]:
+        """One entry of each model build ``namespace`` holds answers of, by build.
+
+        The first call indexes the builds, which reads the whole file once.
+        """
+        with self._write() as con:
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS entries_namespace_build ON entries "
+                "(namespace, model_build)"
+            )
+            rows = con.execute(
+                f"SELECT {_ENTRY_COLUMNS} FROM entries WHERE rowid IN "
+                "(SELECT MIN(rowid) FROM entries WHERE namespace = ? GROUP BY model_build)",
+                (namespace,),
+            ).fetchall()
+        entries = map(_entry_of, rows)
+        return {entry.model_build: entry for entry in entries}
+
+    def remove(self, namespace: str, keys: Iterable[str]) -> bool:
+        """Remove the entries under ``keys``; whether nothing of them is left on disk.
+
+        Removing one also rewrites the file once, as :meth:`erase_between` does.
+        """
+        removed = 0
+        with self._write() as con:
+            for key in keys:
+                removed += con.execute(
+                    "DELETE FROM entries WHERE namespace = ? AND key = ?", (namespace, key)
+                ).rowcount
+        return not removed or self._erase_free_space()
 
     def stats(self, namespace: str, max_bytes: int) -> CacheStats:
         """The size of ``namespace`` now and its history per call site."""

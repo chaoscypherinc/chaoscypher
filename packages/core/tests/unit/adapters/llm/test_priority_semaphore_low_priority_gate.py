@@ -24,19 +24,11 @@ waiters (packages/core/src/chaoscypher_core/adapters/llm/limit.py):
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 
 import pytest
 
 from chaoscypher_core.adapters.llm.limit import PrioritySemaphore
-
-
-async def _wait_until(predicate: Callable[[], bool], timeout: float = 1.0) -> None:
-    """Spin the event loop until ``predicate()`` is true (bounded)."""
-    async with asyncio.timeout(timeout):
-        # Polling semaphore-internal waiter counts; there is no Event to await.
-        while not predicate():  # noqa: ASYNC110
-            await asyncio.sleep(0)
+from chaoscypher_core.testing.waiting import WAIT_SECONDS, until
 
 
 @pytest.mark.asyncio
@@ -60,7 +52,7 @@ async def test_low_priority_admitted_while_high_priority_occupies_non_reserved_s
             await holder_release.wait()
 
     holders = [asyncio.create_task(high_holder()) for _ in range(3)]
-    await _wait_until(lambda: sem.active_high_priority == 3)
+    await until(lambda: sem.active_high_priority == 3)
     assert sem.active_count == 3
 
     async def low_waiter() -> bool:
@@ -70,7 +62,7 @@ async def test_low_priority_admitted_while_high_priority_occupies_non_reserved_s
 
     # Bounded wait: with the bug this waiter is never granted a slot, so an
     # unbounded await would hang the test suite instead of failing it.
-    granted = await asyncio.wait_for(low_waiter(), timeout=1.0)
+    granted = await asyncio.wait_for(low_waiter(), timeout=WAIT_SECONDS)
     assert granted is True
 
     holder_release.set()
@@ -97,7 +89,7 @@ async def test_reserved_slots_cannot_consume_the_entire_pool() -> None:
         async with sem.acquire(high_priority=False):
             return True
 
-    granted = await asyncio.wait_for(low_waiter(), timeout=1.0)
+    granted = await asyncio.wait_for(low_waiter(), timeout=WAIT_SECONDS)
     assert granted is True
 
 

@@ -12,8 +12,8 @@ newest first, optionally by tag; it answers ``{"success": true, "documents":
 stored fields alone, never a model call.
 
 The tag rule, the edit and the listing are Core's
-(``services.sources.tags``, ``services.sources.labels``, ``SourceService``);
-this module only reads the arguments and shapes the answers. A refusal is
+(``services.sources.tags``, ``services.sources.labels``,
+``services.sources.listing``); this module only reads the arguments and shapes the answers. A refusal is
 ``{"success": false, "error": <the rule's words>}`` with ``isError``.
 """
 
@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING, Any
 from chaoscypher_core.exceptions import ConflictError, NotFoundError, ValidationError
 from chaoscypher_core.services.graph.management.source import SourceService
 from chaoscypher_core.services.sources.labels import apply_source_labels, clean_summary
-from chaoscypher_core.services.sources.tags import edit_source_tags, filter_tag_scope
+from chaoscypher_core.services.sources.listing import document_page
+from chaoscypher_core.services.sources.tags import edit_source_tags
 from chaoscypher_core.utils.tool_failure import discard_failed_work
 
 
@@ -34,16 +35,6 @@ if TYPE_CHECKING:
 
 DOCUMENT_TOOLS = frozenset({"tag_document", "list_documents"})
 """The document-tag tools the server dispatches to :func:`handle_document_tool`."""
-
-
-def _whole_number(args: dict[str, Any], key: str, *, default: int, least: int) -> int:
-    """``args[key]`` as an int of at least ``least`` (``default`` when absent), else refused."""
-    # Over MCP the schema (type, minimum) refuses these first; this guards direct callers.
-    value = args.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int) or value < least:
-        msg = f"{key} is a whole number of at least {least}, not {value!r}"
-        raise ValidationError(msg, field=key)
-    return int(value)
 
 
 def _tag_document(engine: Engine, args: dict[str, Any]) -> dict[str, Any]:
@@ -77,20 +68,12 @@ def _tag_document(engine: Engine, args: dict[str, Any]) -> dict[str, Any]:
 def _list_documents(engine: Engine, args: dict[str, Any]) -> dict[str, Any]:
     """One page of the documents, newest first, by tag when ``tags`` is given."""
     settings = engine.settings
-    limit = _whole_number(args, "limit", default=50, least=1)
-    most = settings.pagination.max_page_size
-    if limit > most:
-        msg = f"limit is at most {most}, not {limit}"
-        raise ValidationError(msg, field="limit")
-    offset = _whole_number(args, "offset", default=0, least=0)
-    tags, match = filter_tag_scope(args.get("tags", []), str(args.get("match", "any")))
     service = SourceService(
         repository=engine.storage_adapter,
         database_name=settings.current_database,
         settings=settings,
     )
-    documents, total = service.list_documents(tags=tags, match=match, limit=limit, offset=offset)
-    return {"success": True, "documents": documents, "total": total}
+    return document_page(service, args, most=settings.pagination.max_page_size)
 
 
 async def handle_document_tool(

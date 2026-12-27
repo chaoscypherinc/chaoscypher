@@ -32,6 +32,10 @@ from chaoscypher_core.services.sources.engine.extraction.utils import ai_entitie
 from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
     render_plan_prompts,
 )
+from chaoscypher_core.services.sources.engine.extraction.utils.known_entities import (
+    KnownEntities,
+    full_size_block,
+)
 from chaoscypher_core.services.sources.engine.extraction.utils.line_parser import (
     parse_entity_line,
 )
@@ -61,6 +65,10 @@ PACK_BUDGET = (9000, 12_500)
 """Pass-1 and pass-2 characters the floor plus any one pack may render on an empty chunk
 (controller's ruling, 2026-10-07)."""
 
+LATER_GROUP_BUDGET = 22_100
+"""Pass-1 characters from a source's second group on: the pack budget's 9,000 and the full KNOWN
+ENTITIES block (80 lines of 160 characters and its header, 12,961)."""
+
 _SHIPPED_PACKS = sorted(
     path.stem for path in DomainRegistry.builtin_plugin_dir().glob("*.jsonld")
     if path.stem != FLOOR_NAME
@@ -83,6 +91,30 @@ def registry() -> DomainRegistry:
 
 def _packs(registry: DomainRegistry) -> list[str]:
     return [n for n in registry.names() if getattr(registry.get_domain(n), "role", None) == "pack"]
+
+
+def test_the_filtering_mode_is_the_packs_when_they_agree_else_the_floors(
+    registry: DomainRegistry,
+) -> None:
+    by_mode: dict[str | None, list[str]] = {}
+    for name in _packs(registry):
+        domain = registry.get_domain(name)
+        assert domain is not None
+        by_mode.setdefault(domain.get_filtering_mode(), []).append(name)
+    floor = DomainStack.resolve(registry, []).filtering_mode()
+    for mode in ("strict", "lenient"):
+        assert mode != floor
+        assert DomainStack.resolve(registry, by_mode[mode][:2]).filtering_mode() == mode
+    mixed = [by_mode["strict"][0], by_mode["lenient"][0]]
+    assert DomainStack.resolve(registry, mixed).filtering_mode() == floor
+    assert DomainStack.resolve(registry, mixed[::-1]).filtering_mode() == floor
+
+
+def test_a_stored_pack_that_is_gone_is_left_out(registry: DomainRegistry) -> None:
+    assert DomainStack.from_stored(registry, ["legal", "removed-plugin"]).names == ("legal",)
+    assert DomainStack.from_stored(registry, ["removed-plugin", FLOOR_NAME]).names == (FLOOR_NAME,)
+    with pytest.raises(InvalidPacksError):
+        DomainStack.resolve(registry, ["removed-plugin"])
 
 
 def test_floor_only_offers_the_core_types_and_labels(registry: DomainRegistry) -> None:
@@ -269,10 +301,14 @@ def test_the_strict_line_names_the_subtype_form_only_when_one_is_offered(
 
 def test_the_examples_cap_applies_to_each_member(registry: DomainRegistry) -> None:
     lit = DomainStack.resolve(registry, ["literary"])
-    floor_entity, floor_rel = DomainStack.resolve(registry, []).examples(max_chars=200)
-    entity, relationship = lit.examples(max_chars=200)
-    assert entity.startswith(floor_entity) and relationship.startswith(floor_rel)
-    assert len(entity) <= 2 * 200 + 2 and len(relationship) <= 2 * 200 + 2
+    floor = DomainStack.resolve(registry, []).examples(max_chars=200)
+    both = lit.examples(max_chars=200)
+    for floor_part, text in zip(floor, both, strict=True):
+        assert text.startswith(floor_part)
+        pack_part = text.removeprefix(floor_part).removeprefix("\n\n")
+        # the pack has its own cap: the floor's examples never use it up
+        assert 0 < len(floor_part) <= 200
+        assert 0 < len(pack_part) <= 200
 
 
 def test_limits_take_the_floor_and_raise_with_the_packs(registry: DomainRegistry) -> None:
@@ -315,6 +351,37 @@ def test_the_floor_plus_any_one_pack_is_within_the_budget(
 ) -> None:
     p1, p2 = DomainStack.resolve(registry, [pack]).rendered_sizes()
     assert p1 <= PACK_BUDGET[0] and p2 <= PACK_BUDGET[1], (pack, p1, p2)
+
+
+@pytest.mark.parametrize("pack", _SHIPPED_PACKS)
+def test_a_later_groups_pass_1_is_measured_with_its_known_entities(
+    registry: DomainRegistry, pack: str
+) -> None:
+    """The budget read group 1's prompt alone, which carries no KNOWN ENTITIES block."""
+    stack = DomainStack.resolve(registry, [pack])
+    first, later = stack.rendered_sizes(), stack.rendered_sizes(later_group=True)
+    assert later[0] <= LATER_GROUP_BUDGET, (pack, later)
+    assert later[0] - first[0] > 80 * 160 and later[1] == first[1]
+
+    settings = EngineSettings()
+    settings.extraction.known_entities_limit = 0  # no block is sent
+    assert stack.rendered_sizes(settings, later_group=True)[0] == first[0]
+
+
+def test_a_real_block_is_never_longer_than_the_one_the_budget_measures() -> None:
+    known = KnownEntities(limit=3)
+    known.add_group(
+        [
+            {
+                "name": f"Name{i} " + "Longsurname " * 20,
+                "type": "Person",
+                "aliases": [f"Name{i} " + "Other " * 20],
+            }
+            for i in range(9)
+        ],
+        [],
+    )
+    assert 0 < len(known.block()) <= len(full_size_block(3))
 
 
 def test_a_plan_input_the_prompts_do_not_render_fails_loudly(

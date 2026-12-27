@@ -22,8 +22,8 @@ from sqlmodel import SQLModel
 
 from chaoscypher_core.adapters.sqlite import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import get_engine
+from chaoscypher_core.app_config import Settings
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
-    detected_packs_of,
     job_packs,
     pack_columns,
     packs_label,
@@ -88,21 +88,33 @@ def test_the_planner_the_chunk_handler_and_resume_read_the_same_stack(
     from chaoscypher_core.operations.extraction.chunk_extraction_service import (
         _job_content_matchers,
     )
-    from chaoscypher_core.operations.importing.import_service import _resume_extraction_job
-    from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
-    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
-
-    registry = get_domain_registry()
-    detection: dict[str, Any] = {"packs": tuple(_SCORE_ORDER), "detected_domain": "literary"}
-    # The planner strips with the fresh job's stack.
-    planner = DomainStack.from_stored(registry, detected_packs_of(detection))
-
-    job = adapter.create_extraction_job(
-        job_id="job2",
-        source_id="src1",
-        database_name="default",
-        detected_packs=list(detected_packs_of(detection)),
+    from chaoscypher_core.operations.importing.import_service import (
+        _create_fresh_extraction_job,
+        _resume_extraction_job,
     )
+    from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
+
+    registry = get_domain_registry(None)
+    detection: dict[str, Any] = {"packs": tuple(_SCORE_ORDER), "detected_domain": "literary"}
+    # The planner strips with the stack the fresh job returns; the job itself is what it stored.
+    with patch.object(
+        adapter, "get_chunks_for_extraction", return_value=[{"id": "c", "content": "x"}]
+    ):
+        job_id, planner, _planned = _create_fresh_extraction_job(
+            adapter=adapter,
+            file_id="src1",
+            file_info={"filename": "x.txt"},
+            forced_packs=None,
+            registry=registry,
+            settings=Settings(current_database="default"),
+            analysis_depth="full",
+            generate_embeddings=False,
+            task_id=None,
+            domain_result=detection,
+        )
+    job = adapter.get_extraction_job(job_id)
+    assert job is not None
+    assert job_packs(job) == tuple(_SCORE_ORDER)
 
     seen: list[Any] = []
     with (

@@ -7,6 +7,7 @@ import sys
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm
 
 from chaoscypher_cli.commands.node._edges import list_connected_edges
@@ -45,17 +46,14 @@ def delete(node_id: str, force: bool, cascade: bool, database: str) -> None:
     try:
         ctx = get_context(database_name=database)
 
-        # First, verify the node exists
+        # First, verify the node exists (raises NotFoundError if missing)
         existing = ctx.node_service.get_node(node_id)
-        if not existing:
-            console.print(f"[red]Node not found:[/red] {node_id}")
-            sys.exit(1)
 
         # Show node info
         console.print("[cyan]Node to delete:[/cyan]")
-        console.print(f"  [dim]ID:[/dim] {existing.get('id')}")
-        console.print(f"  [dim]Label:[/dim] {existing.get('label')}")
-        console.print(f"  [dim]Template:[/dim] {existing.get('template_id')}")
+        console.print(f"  [dim]ID:[/dim] {escape(str(existing.get('id')))}")
+        console.print(f"  [dim]Label:[/dim] {escape(str(existing.get('label')))}")
+        console.print(f"  [dim]Template:[/dim] {escape(str(existing.get('template_id')))}")
 
         # Check for connected edges
         edge_batch = get_settings().cli.edge_batch_size

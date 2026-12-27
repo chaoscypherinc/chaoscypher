@@ -20,6 +20,7 @@ import {
   truncateUrl,
   truncateText,
   cleanTypeName,
+  parseServerTime,
 } from '../formatters';
 
 // ---------------------------------------------------------------------------
@@ -449,6 +450,38 @@ describe('formatAbsoluteDate', () => {
   it('returns the same as date.toLocaleString()', () => {
     const d = new Date('2026-05-25T12:00:00Z');
     expect(formatAbsoluteDate(d)).toBe(d.toLocaleString());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parseServerTime
+// ---------------------------------------------------------------------------
+describe('parseServerTime', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ['2026-12-23T21:50:23.587864', '2026-12-23T21:50:23.587Z'],
+    ['2026-12-23 21:50:23', '2026-12-23T21:50:23.000Z'],
+    ['2026-12-23T21:50:23Z', '2026-12-23T21:50:23.000Z'],
+    ['2026-12-23T21:50:23+02:00', '2026-12-23T19:50:23.000Z'],
+    ['2026-12-23T21:50:23-0500', '2026-12-24T02:50:23.000Z'],
+    [Date.UTC(2026, 11, 23, 21, 50, 23), '2026-12-23T21:50:23.000Z'],
+  ])('reads %s as the instant the server meant, west of UTC', (sent, instant) => {
+    vi.stubEnv('TZ', 'America/New_York');
+    expect(parseServerTime(sent).toISOString()).toBe(instant);
+  });
+
+  it('counts "ago" from UTC in the shared helpers', () => {
+    vi.stubEnv('TZ', 'America/New_York');
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T22:00:00Z'));
+    expect(formatRelativeTime('2026-12-23T21:50:00.000001')).toBe('10m ago');
+    expect(formatTaskDuration('2026-12-23T21:59:00', null)).toBe(
+      formatTaskDuration('2026-12-23T21:59:00Z', null),
+    );
   });
 });
 

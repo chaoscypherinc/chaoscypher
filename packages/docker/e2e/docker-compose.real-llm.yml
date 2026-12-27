@@ -21,6 +21,6 @@ services:
   app:
     volumes:
       - e2e-data:/data
-      - ./settings.real-llm.yaml:/etc/chaoscypher/e2e-settings.yaml:ro
+      - ./settings.real-llm.yaml:/etc/chaoscypher/e2e-settings.yaml:ro,z
     extra_hosts:
       - "host.docker.internal:host-gateway"

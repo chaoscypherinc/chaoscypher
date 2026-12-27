@@ -205,7 +205,7 @@ class PdfLoader:
                 extraction_speed_per_page=round(avg_speed, 3),
             )
 
-            logger.debug("extracted_content_preview", content_preview=full_text[:500])
+            logger.debug("extracted_content_preview", content_length=len(full_text))
 
             # Extract metadata from PDF if available
             pdf_metadata: dict[str, Any] = {}

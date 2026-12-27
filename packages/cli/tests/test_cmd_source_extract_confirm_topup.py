@@ -342,9 +342,8 @@ class TestConfirmAllNoAwaiting:
     def test_all_no_awaiting_exits_0_with_message(self) -> None:
         runner = CliRunner()
         svc = _make_confirm_service()
-        svc.ctx.storage_adapter.list_files.return_value = [
-            {"id": "if_src1", "status": "committed"},
-        ]
+        # The status filter runs in the adapter's query, so nothing awaiting → [].
+        svc.ctx.storage_adapter.list_files.return_value = []
 
         with patch("chaoscypher_cli.context.get_context", return_value=MagicMock()):
             with patch("chaoscypher_cli.sources.CLISourceProcessingService", return_value=svc):
@@ -352,6 +351,8 @@ class TestConfirmAllNoAwaiting:
 
         assert result.exit_code == 0, result.output
         assert "No sources awaiting" in result.output
+        kwargs = svc.ctx.storage_adapter.list_files.call_args.kwargs
+        assert kwargs["status"] == "awaiting_confirmation"
 
 
 class TestConfirmAllWithFailures:

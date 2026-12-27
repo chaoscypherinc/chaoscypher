@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -134,3 +135,34 @@ def test_every_acknowledgement_has_a_package_and_a_reason() -> None:
     for key, ack in GATE.ACKNOWLEDGED.items():
         assert ack.package.strip(), key
         assert ack.reason.strip(), key
+
+
+@pytest.mark.skipif(
+    "CVE-2026-137940" not in GATE.ACKNOWLEDGED, reason="the pillow acknowledgement is gone"
+)
+def test_pillow_acknowledgement_holds_nothing_uses_imagemath() -> None:
+    """The reach review behind CVE-2026-137940: only Pillow's own code names ImageMath.
+
+    The flaw is in ``PIL.ImageMath``'s integer divide and modulo, whose C half is
+    ``PIL._imagingmath``; code could reach either by name. If this fails, a
+    dependency or our own code started using the module: review the reach again
+    before keeping the acknowledgement.
+    """
+    import PIL
+
+    pil_dir = Path(PIL.__file__).resolve().parent
+    repo = Path(__file__).resolve().parents[5]
+    sources = [
+        path
+        for package in ("core", "cortex", "neuron", "cli")
+        for path in (repo / "packages" / package / "src").rglob("*.py")
+    ]
+    installed = [p for p in pil_dir.parent.rglob("*.py") if pil_dir not in p.parents]
+    assert sources
+    assert len(installed) > 1000, "scanned the wrong directory"
+
+    named = re.compile(rb"ImageMath|_imagingmath")
+    users = [str(p) for p in [*sources, *installed] if named.search(p.read_bytes())]
+
+    assert users == []
+    assert b"_imagingmath" in (pil_dir / "ImageMath.py").read_bytes(), "Pillow moved the module"

@@ -21,7 +21,8 @@ from rich.console import Console
 
 from chaoscypher_cli.commands.source.add import add
 from chaoscypher_cli.commands.source.site import site as site_group
-from chaoscypher_core.models import SiteStatus, SourceStatus
+from chaoscypher_core.models import ReleasedRows, SiteStatus, SourceStatus
+from chaoscypher_core.operations.sources import page_reimport
 
 
 if TYPE_CHECKING:
@@ -163,6 +164,41 @@ def test_add_site_takes_one_address(ctx: CLIContext) -> None:
     assert "--site takes one site address" in result.output
 
 
+def test_add_site_leaves_out_the_excluded_pages(ctx: CLIContext, fake_site: FakeSite) -> None:
+    """``--exclude`` at import: the page is never imported, and the site keeps it out."""
+    _serve(fake_site, {"intro": _page("Intro"), "faq": _page("FAQ"), "api": _page("API")})
+    out = ["--exclude", f"{ROOT}/faq/", "--exclude", f"{ROOT}/api.md"]
+
+    result = _invoke(ctx, ["add", ROOT, "--site", *out, *_OFFLINE], user_input="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert f"2 pages left out: {ROOT}/api, {ROOT}/faq" in result.output
+    assert "Import every other page as one site?" in result.output
+    site = _site(ctx)
+    assert site["excluded_pages"] == [f"{ROOT}/api", f"{ROOT}/faq"]
+    assert sorted(_pages(ctx, site["id"])) == [f"{ROOT}/intro.md"]
+    assert f"{ROOT}/faq.md" not in fake_site.requested
+
+    again = _invoke(ctx, ["add", ROOT, "--site", "--yes", "--tag", "alpha", *out, *_OFFLINE])
+    assert again.exit_code == 1 and "already imported, so nothing was changed" in again.output
+    assert f"chaoscypher source site refresh {site['id']} --exclude" in again.output
+    assert "To tag its pages, run this again without --exclude." in again.output
+    assert not _site(ctx)["options"].get("tags")
+
+
+def test_add_site_refuses_an_exclusion_that_names_no_page(
+    ctx: CLIContext, fake_site: FakeSite
+) -> None:
+    _serve(fake_site, {"intro": _page("Intro")})
+
+    typo = _invoke(ctx, ["add", ROOT, "--site", "--yes", "--exclude", "/faq", *_OFFLINE])
+    alone = _invoke(ctx, ["add", ROOT, "--exclude", f"{ROOT}/faq", *_OFFLINE])
+
+    assert typo.exit_code == 1 and f"Not pages of {ROOT}" in typo.output
+    assert alone.exit_code == 2 and "--exclude needs --site" in alone.output
+    assert fake_site.requested == []
+
+
 @pytest.mark.parametrize("flag", ["--json", "--verbose", "--resume"])
 def test_add_site_refuses_an_option_its_path_would_drop(
     ctx: CLIContext, fake_site: FakeSite, flag: str
@@ -253,6 +289,33 @@ def test_site_refresh_reimports_only_what_changed_and_marks_the_gone(
     assert after[f"{ROOT}/removed.md"]["site_gone_at"] is not None
     shown = _invoke(ctx, ["site", "show", site["id"]])
     assert "(gone from site)" in shown.output
+
+
+def test_site_refresh_says_when_search_needs_a_rebuild(
+    ctx: CLIContext, fake_site: FakeSite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No queue runs here, so what a failed search refresh left is the person's to finish."""
+    _serve(fake_site, {"edited": _page("Edited")})
+    _invoke(ctx, ["add", ROOT, "--site", "--yes", *_OFFLINE])
+    released = ReleasedRows(deleted_node_ids=frozenset(), stale_node_ids=frozenset({"stale"}))
+    real_release = page_reimport.force_re_extract
+
+    def releases(**kwargs: Any) -> ReleasedRows:
+        real_release(**kwargs)
+        return released
+
+    async def fails(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("no embedder")
+
+    monkeypatch.setattr(page_reimport, "force_re_extract", releases)
+    monkeypatch.setattr(page_reimport, "refresh_after_release", fails)
+    _serve(fake_site, {"edited": _page("Edited, with more words")})
+
+    result = _invoke(ctx, ["site", "refresh", ROOT, *_OFFLINE])
+
+    assert result.exit_code == 0, result.output
+    assert "The search index is not up to date for 1 changed page" in result.output
+    assert "chaoscypher source rebuild-search" in result.output
 
 
 def test_site_refresh_waits_while_a_run_is_under_way(ctx: CLIContext, fake_site: FakeSite) -> None:
@@ -452,6 +515,26 @@ def test_site_delete_with_its_pages_leaves_the_list_alone(
 
     assert done.exit_code == 0, done.output
     assert calls == [{"leave_out_of_site": False}]
+
+
+def test_site_delete_leaves_no_file_of_its_pages(ctx: CLIContext, fake_site: FakeSite) -> None:
+    """The one delete of the CLI (``source delete`` too) takes an old text copy along."""
+    from pathlib import Path
+
+    _serve(fake_site, {"intro": _page("Intro")})
+    _invoke(ctx, ["add", ROOT, "--site", "--yes", *_OFFLINE])
+    page = _pages(ctx, _site(ctx)["id"])[f"{ROOT}/intro.md"]
+    upload = ctx.database_dir / "sources" / page["id"]
+    assert upload.is_dir()
+    text = Path(ctx.settings.paths.data_dir) / "sources" / page["id"] / "original.txt"
+    text.parent.mkdir(parents=True, exist_ok=True)
+    text.write_text("private")
+
+    done = _invoke(ctx, ["site", "delete", ROOT, "--delete-pages", "--yes"])
+
+    assert done.exit_code == 0, done.output
+    assert not upload.exists()
+    assert not text.parent.exists()
 
 
 def test_site_delete_waits_while_a_run_is_under_way(ctx: CLIContext, fake_site: FakeSite) -> None:

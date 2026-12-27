@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 import structlog
 from sqlmodel import Session, select
 
+from chaoscypher_core.adapters.sqlite.engine import begin_write
+from chaoscypher_core.adapters.sqlite.erasure import last_delete
 from chaoscypher_core.adapters.sqlite.models import GraphSnapshot
 from chaoscypher_core.ports.storage_graph_snapshot import SnapshotStalenessInfo
 from chaoscypher_core.services.graph.snapshot.models import GraphBreakdown
@@ -55,7 +57,12 @@ class GraphSnapshotRepository:
     # Write
     # ------------------------------------------------------------------
 
-    def upsert(self, breakdown: GraphBreakdown) -> None:
+    def last_delete(self) -> str | None:
+        """The token of the newest memory delete: read it before the graph, for :meth:`upsert`."""
+        with self._engine.connect() as conn:
+            return last_delete(conn)
+
+    def upsert(self, breakdown: GraphBreakdown, *, seen_delete: str | None = None) -> bool:
         """Insert or replace the snapshot for ``breakdown.database_name``.
 
         Serialises the full ``GraphBreakdown`` to JSON and stores it in
@@ -63,11 +70,24 @@ class GraphSnapshotRepository:
         ``edge_count``, ``generated_at``) are derived from the breakdown
         so that ``get_staleness_info`` can read them without deserialising.
 
+        A breakdown whose graph was read before a memory was deleted still names
+        what the memory named, so it is not stored: the next read builds a new one.
+
         Args:
             breakdown: The graph breakdown to persist.
+            seen_delete: :meth:`last_delete` as it was before the graph was read.
+
+        Returns:
+            Whether it was stored.
 
         """
         with Session(self._engine) as session:
+            # the write lock first: no delete commits between the check and the write
+            conn = session.connection()
+            begin_write(conn)
+            if last_delete(conn) != seen_delete:
+                logger.info("graph_snapshot_outdated", database_name=breakdown.database_name)
+                return False
             row = session.get(GraphSnapshot, breakdown.database_name)
             if row is None:
                 row = GraphSnapshot(
@@ -90,6 +110,17 @@ class GraphSnapshotRepository:
             node_count=breakdown.stats.total_nodes,
             edge_count=breakdown.stats.total_edges,
         )
+        return True
+
+    @staticmethod
+    def drop(session: Session, database_name: str) -> None:
+        """Delete the snapshot in the caller's transaction (its names may be a forgotten memory's).
+
+        The next read finds none and has it built again.
+        """
+        row = session.get(GraphSnapshot, database_name)
+        if row is not None:
+            session.delete(row)
 
     # ------------------------------------------------------------------
     # Read

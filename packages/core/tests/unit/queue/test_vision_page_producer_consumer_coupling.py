@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from chaoscypher_core.queue.client import QueueClient
+from chaoscypher_core.testing.queue_fakes import serve_pipeline_hgetall
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +96,7 @@ def _make_store_backed_client() -> tuple[QueueClient, dict[str, dict[str, Any]]]
 
     valkey.hgetall = AsyncMock(side_effect=_hgetall)
 
+    serve_pipeline_hgetall(valkey)
     client.client = valkey
     return client, store
 

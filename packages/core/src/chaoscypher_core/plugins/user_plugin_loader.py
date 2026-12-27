@@ -17,12 +17,13 @@ See ``TRUST_BOUNDARY.md`` in this package for the threat model.
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import os
 from typing import TYPE_CHECKING
 
 import structlog
+
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 if TYPE_CHECKING:
@@ -77,7 +78,7 @@ def audit_log_user_plugin_file(path: Path, *, registry: str) -> bool:
 
     resolved = path.resolve()
     try:
-        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        digest = file_sha256(resolved)
     except OSError as exc:
         logger.warning(
             "user_plugin_audit_hash_failed",

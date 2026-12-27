@@ -58,6 +58,22 @@ def test_fit_dimensions_cuts_renormalises_and_refuses_to_pad() -> None:
         fit_dimensions([1.0, 2.0], 3)
 
 
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf, 1e200])
+@pytest.mark.asyncio
+async def test_a_vector_without_a_finite_norm_is_refused(bad: float) -> None:
+    """It was stored as all NaN (or all zeros) and then matched nothing, silently."""
+    assert fit_dimensions([3.0, 4.0, bad], 2) == pytest.approx([0.6, 0.8])  # cut off: no harm
+    provider, client = _provider(2, [[1.0, bad]])
+    with (
+        patch(
+            "chaoscypher_core.adapters.embedding.ollama_provider.httpx.AsyncClient",
+            return_value=client,
+        ),
+        pytest.raises(LLMError, match="NaN, infinite"),
+    ):
+        await provider.embed("text")
+
+
 @pytest.mark.asyncio
 async def test_a_2560_d_model_is_stored_consistently_and_unit_length(tmp_path: Path) -> None:
     """At native size and when cut to 1024, the stored vectors are unit length and a text finds itself."""

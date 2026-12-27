@@ -6,12 +6,20 @@
 Business logic for queue operations (thin wrapper around queue_client).
 """
 
-from typing import Any, cast
+import asyncio
+from typing import Any
 
 import structlog
+from valkey.exceptions import ValkeyError
 
-from chaoscypher_core.constants import QUEUE_LLM, QUEUE_OPERATIONS
+from chaoscypher_core.constants import (
+    CALLER_OPERATIONS,
+    OPERATION_QUEUE_ROUTING,
+    QUEUE_LLM,
+    QUEUE_OPERATIONS,
+)
 from chaoscypher_core.exceptions import (
+    ConflictError,
     ExternalServiceError,
     NotFoundError,
     ValidationError,
@@ -35,9 +43,11 @@ from chaoscypher_cortex.features.queue.models import (
     CancelTaskResponse,
     ClearHistoryResponse,
     QueueHealthResponse,
+    QueueStatsByName,
     QueueStatsResponse,
     QueueTaskResponse,
     RetryTaskResponse,
+    TaskDetailResponse,
     TaskListResponse,
     TaskResultResponse,
 )
@@ -45,6 +55,9 @@ from chaoscypher_cortex.shared.api.models import PaginationMetadata
 
 
 logger = structlog.get_logger(__name__)
+
+# How long the health answer waits for Valkey.
+_HEALTH_PING_SECONDS = 2.0
 
 
 class QueueService:
@@ -55,10 +68,19 @@ class QueueService:
         self.queue_client = queue_client
 
     def _check_available(self) -> None:
-        """Check if queue is available."""
+        """Refuse with a 503 when Cortex has no queue client.
+
+        A client whose Valkey went away later fails in the call itself, which
+        ``queue_connection_exception_handler`` answers the same way.
+        """
         if not self.queue_client.is_available:
-            msg = "Queue"
-            raise ExternalServiceError(msg, "Service unavailable")
+            self.queue_client.reconnect_soon()
+            reason = (
+                "Valkey cannot be reached"
+                if self.queue_client.is_enabled
+                else "it is switched off in the settings"
+            )
+            raise ExternalServiceError("Queue", reason)
 
     async def enqueue_task(
         self,
@@ -68,20 +90,41 @@ class QueueService:
         priority: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> QueueTaskResponse:
-        """Queue a new task."""
+        """Queue a task for a caller: one of ``CALLER_OPERATIONS``, in the current database.
+
+        Raises:
+            ValidationError: The operation is not one a caller may queue, the queue is not
+                the one that runs it, or the payload names another database.
+        """
         self._check_available()
+
+        if operation not in CALLER_OPERATIONS:
+            msg = (
+                f"Operation '{operation}' cannot be queued here. "
+                f"Allowed: {', '.join(sorted(CALLER_OPERATIONS))}"
+            )
+            raise ValidationError(msg, field="operation")
+        if queue != OPERATION_QUEUE_ROUTING[operation]:
+            msg = f"Operation '{operation}' runs on queue '{OPERATION_QUEUE_ROUTING[operation]}'"
+            raise ValidationError(msg, field="queue")
 
         from chaoscypher_core.app_config import get_settings
 
-        effective_priority = (
-            priority if priority is not None else get_settings().priorities.background
-        )
+        settings = get_settings()
+        database = settings.current_database
+        metadata = metadata or {}
+        for part in (data, metadata):
+            if part.get("database_name", database) != database:
+                msg = "A task runs in the current database; database_name cannot name another"
+                raise ValidationError(msg, field="database_name")
+
+        effective_priority = priority if priority is not None else settings.priorities.background
         task_id = await self.queue_client.enqueue_task(
             queue=queue,
             operation=operation,
-            data=data,
+            data={**data, "database_name": database},
             priority=effective_priority,
-            metadata=metadata or {},
+            metadata={**metadata, "database_name": database, "operation_type": operation},
         )
         return QueueTaskResponse(task_id=task_id)
 
@@ -124,16 +167,14 @@ class QueueService:
             settings.pagination.max_page_size,
         )
 
-        if not self.queue_client.is_available:
+        # Switched off, there are no tasks. Unreachable, nobody knows: 503, not "none".
+        if self.queue_client.is_enabled:
+            self._check_available()
+        else:
             return TaskListResponse(
                 data=[],
-                pagination=PaginationMetadata(
-                    total=0,
-                    page=page,
-                    page_size=effective_page_size,
-                    total_pages=1,
-                    has_next=False,
-                    has_prev=False,
+                pagination=PaginationMetadata.for_page(
+                    total=0, page=page, page_size=effective_page_size
                 ),
                 total_in_queue=0,
                 queues=queues,
@@ -141,6 +182,8 @@ class QueueService:
 
         offset = (page - 1) * effective_page_size
 
+        # The count first: it takes expired ids off the list the page is cut from.
+        total = await self.queue_client.get_recent_tasks_count(queues=queues)
         tasks = await self.queue_client.get_recent_tasks(
             limit=effective_page_size, offset=offset, queues=queues
         )
@@ -152,7 +195,6 @@ class QueueService:
         # the operations count. The single-task detail endpoint keeps the
         # full payload.
         tasks = [{**task, "data": self._slim_task_data(task.get("data"))} for task in tasks]
-        total = await self.queue_client.get_recent_tasks_count(queues=queues)
 
         # Active-tasks counter (queued + running across matched queues),
         # not a pagination metric — surfaced as a sibling for the UI's
@@ -176,21 +218,10 @@ class QueueService:
             )
             total_in_queue = None
 
-        total_pages = (
-            (total + effective_page_size - 1) // effective_page_size
-            if total > 0 and effective_page_size > 0
-            else 1
-        )
-
         return TaskListResponse(
-            data=tasks,
-            pagination=PaginationMetadata(
-                total=total,
-                page=page,
-                page_size=effective_page_size,
-                total_pages=total_pages,
-                has_next=page < total_pages,
-                has_prev=page > 1,
+            data=[TaskDetailResponse.model_validate(task) for task in tasks],
+            pagination=PaginationMetadata.for_page(
+                total=total, page=page, page_size=effective_page_size
             ),
             total_in_queue=total_in_queue,
             queues=queues,
@@ -217,7 +248,12 @@ class QueueService:
         return TaskResultResponse(result=result)
 
     async def cancel_task(self, task_id: str) -> CancelTaskResponse:
-        """Cancel a task."""
+        """Cancel a queued or running task.
+
+        Raises:
+            NotFoundError: No such task, or its record vanished meanwhile.
+            ValidationError: The task already ended.
+        """
         self._check_available()
 
         # Check if task exists first
@@ -226,22 +262,32 @@ class QueueService:
             msg = "Task"
             raise NotFoundError(msg, task_id)
 
-        cancelled = await self.queue_client.cancel_task(task_id)
-        if not cancelled:
-            # Task exists but couldn't be cancelled (running)
-            msg = (
-                "Task is currently running and cannot be cancelled. Please wait for it to complete."
-            )
+        if (status := task.get("status")) not in {"queued", "running"}:
+            msg = f"Task cannot be cancelled: it is already {status}"
             raise ValidationError(msg)
+
+        # The client answers False only when the record vanished under it.
+        if not await self.queue_client.cancel_task(task_id):
+            msg = "Task"
+            raise NotFoundError(msg, task_id)
         return CancelTaskResponse(status="cancelled")
 
     async def retry_task(self, task_id: str) -> RetryTaskResponse:
-        """Retry a failed task."""
+        """Retry a failed task.
+
+        Raises:
+            NotFoundError: No such task.
+            ValidationError: The task has not failed.
+            ConflictError: Another retry of the same task came first.
+        """
         self._check_available()
 
         try:
             new_task_id = await self.queue_client.retry_task(task_id)
             if not new_task_id:
+                if await self.queue_client.get_task(task_id):
+                    msg = "Task was already retried"
+                    raise ConflictError(msg, details={"task_id": task_id})
                 raise NotFoundError("Task", task_id)
             return RetryTaskResponse(new_task_id=new_task_id, original_task_id=task_id)
         except ValueError as e:
@@ -291,27 +337,48 @@ class QueueService:
         return ClearHistoryResponse(cleared=cleared, queue=queue)
 
     async def get_all_stats(self) -> QueueStatsResponse:
-        """Get statistics for all queues."""
-        if not self.queue_client.is_available:
-            return QueueStatsResponse(queues=[], note="Queue service unavailable")
+        """Get statistics for all queues; none when queueing is switched off."""
+        if not self.queue_client.is_enabled:
+            return QueueStatsResponse(queues=[], note="Queueing is switched off in the settings")
+        self._check_available()
 
         stats = await self.queue_client.get_all_stats()
         return QueueStatsResponse(
-            queues=stats, note="Queue configuration managed in worker/config.py"
+            queues=[QueueStatsByName.model_validate(stat) for stat in stats],
+            note="Queue configuration managed in worker/config.py",
         )
 
     async def get_queue_stats(self, queue_name: str) -> dict[str, Any]:
-        """Get queue statistics."""
+        """Get queue statistics; an unknown queue is a NotFoundError, not zeros."""
         self._check_available()
+
+        if queue_name not in {QUEUE_LLM, QUEUE_OPERATIONS}:
+            msg = "Queue"
+            raise NotFoundError(msg, queue_name)
 
         return await self.queue_client.get_queue_stats(queue_name)
 
-    def get_health(self) -> QueueHealthResponse:
+    async def _valkey_answers(self) -> bool:
+        """Ask Valkey itself: a client that connected once does not notice it leave."""
+        client = self.queue_client.client
+        if not self.queue_client.is_available or client is None:
+            self.queue_client.reconnect_soon()
+            return False
+        try:
+            async with asyncio.timeout(_HEALTH_PING_SECONDS):
+                await client.ping()
+        except (ValkeyError, OSError, TimeoutError) as exc:
+            logger.warning("queue_health_ping_failed", error_type=type(exc).__name__)
+            return False
+        return True
+
+    async def get_health(self) -> QueueHealthResponse:
         """Get queue system health."""
+        connected = await self._valkey_answers()
         return QueueHealthResponse(
-            status="healthy" if self.queue_client.is_available else "unavailable",
+            status="healthy" if connected else "unavailable",
             enabled=self.queue_client.is_enabled,
-            connected=self.queue_client.is_available,
+            connected=connected,
             system="valkey",
             note="Workers run in separate container. See worker/config.py for concurrency settings.",
         )
@@ -335,6 +402,7 @@ class QueueService:
             not available, returns zero counters without raising.
         """
         if not self.queue_client.is_available:
+            self.queue_client.reconnect_soon()
             logger.info("force_reconcile_skipped", reason="queue_unavailable")
             return ReconcileStats().to_dict()
 
@@ -391,30 +459,3 @@ class QueueService:
             merged.merge(stats)
 
         return merged.to_dict()
-
-    async def get_recovery_counters(self, queue_name: str) -> dict[str, int]:
-        """Read persisted recovery counters for a queue.
-
-        Reads from ``queue:{queue}:recovery_counters`` — a dedicated
-        hash separate from the queue monitor's ``queue:{queue}:stats``
-        (which is used for LLM token/cost tracking).
-        """
-        if self.queue_client.client is None:
-            return {
-                "recovered_orphans": 0,
-                "recovered_crashed": 0,
-                "failed_unrecoverable": 0,
-            }
-        stats_key = f"queue:{queue_name}:recovery_counters"
-        # redis-py stubs widen hgetall() to Awaitable | dict — narrow with cast.
-        raw_awaitable = cast("Any", self.queue_client.client.hgetall(stats_key))
-        raw = await raw_awaitable
-        decoded = {
-            (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
-            for k, v in (raw or {}).items()
-        }
-        return {
-            "recovered_orphans": int(decoded.get("recovered_orphans", 0)),
-            "recovered_crashed": int(decoded.get("recovered_crashed", 0)),
-            "failed_unrecoverable": int(decoded.get("failed_unrecoverable", 0)),
-        }

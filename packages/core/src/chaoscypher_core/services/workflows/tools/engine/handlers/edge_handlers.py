@@ -13,8 +13,11 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_core.models import EdgeCreate, EdgeDirection
-from chaoscypher_core.ports.search import item_in_source_scope
 from chaoscypher_core.services.workflows.tools.engine.handlers.decorators import tool_handler
+from chaoscypher_core.services.workflows.tools.engine.handlers.source_scope import (
+    named_node_scope_error,
+    scope_error,
+)
 from chaoscypher_core.services.workflows.tools.engine.handlers.template_lookup import (
     resolve_template,
 )
@@ -22,7 +25,6 @@ from chaoscypher_core.settings import GraphSettings
 
 
 if TYPE_CHECKING:
-    from chaoscypher_core.models import Edge, EdgeWithNodes
     from chaoscypher_core.ports.graph import GraphRepositoryProtocol
 
 logger = structlog.get_logger(__name__)
@@ -58,7 +60,7 @@ class EdgeToolHandlers:
         """Create an edge between nodes; ``template_id`` may be the template's name.
 
         The template is checked, and a shipped one the database lost restored, and both
-        nodes are checked, before the insert: an answer the client can act on, never a
+        nodes are checked (that they exist, and are in the source scope), before the insert: an answer the client can act on, never a
         foreign-key failure.
         """
         if properties is None:
@@ -67,7 +69,10 @@ class EdgeToolHandlers:
         if isinstance(resolved, dict):
             return resolved
         for node_id in (source_node_id, target_node_id):
-            if self.graph.get_node(node_id, include_embedding=False) is None:
+            node = self.graph.get_node(node_id, include_embedding=False)
+            if node is not None and (denied := scope_error(node, source_ids)):
+                return {"success": False, "error": denied}
+            if node is None:
                 return {
                     "success": False,
                     "error": f"Unknown node: {node_id}",
@@ -106,26 +111,9 @@ class EdgeToolHandlers:
         source_ids: list[str] | None = None,
     ) -> dict:
         """List edges, optionally filtered by node and source scope."""
-        edges = self.graph.list_edges(limit=limit)
-
-        # Filter by node if requested
-        if node_id:
-            edges = [e for e in edges if node_id in (e.source_node_id, e.target_node_id)]
-
-        # Filter by source scope — only include edges between in-scope nodes
-        if source_ids:
-            all_node_ids = set()
-            for edge in edges:
-                all_node_ids.add(edge.source_node_id)
-                all_node_ids.add(edge.target_node_id)
-            nodes = self.graph.get_nodes_batch(list(all_node_ids), include_embedding=False)
-            scope = frozenset(source_ids)
-            allowed_ids = {n.id for n in nodes if item_in_source_scope(n, scope)}
-            edges = [
-                e
-                for e in edges
-                if e.source_node_id in allowed_ids and e.target_node_id in allowed_ids
-            ]
+        edges = self.graph.list_edges(
+            node_id=node_id, scope_source_ids=source_ids or None, limit=limit
+        )
 
         return {
             "success": True,
@@ -165,63 +153,36 @@ class EdgeToolHandlers:
             Dict with edges and connected node details
 
         """
-        # Query edges directly by node_id using repository filters
-        outgoing_edges: list[Edge] | list[EdgeWithNodes] = []
-        incoming_edges: list[Edge] | list[EdgeWithNodes] = []
+        denied = named_node_scope_error(self.graph, node_id, source_ids)
+        if denied:
+            return {"success": False, "error": denied}
 
-        if direction in ("outgoing", "both"):
-            outgoing_edges = self.graph.list_edges(source_node_id=node_id, limit=limit)
+        # The type and the scope filter before the limit: a hub's first edges
+        # may be of another type, or lead out of the scope.
+        edges = self.graph.list_edges(
+            source_node_id=node_id if direction == "outgoing" else None,
+            target_node_id=node_id if direction == "incoming" else None,
+            node_id=node_id if direction == "both" else None,
+            edge_types=[edge_type] if edge_type else None,
+            scope_source_ids=source_ids or None,
+            limit=limit,
+        )
 
-        if direction in ("incoming", "both"):
-            incoming_edges = self.graph.list_edges(target_node_id=node_id, limit=limit)
-
-        # Combine and deduplicate (in case of self-loops)
-        all_edges = outgoing_edges + incoming_edges
-        seen_ids = set()
-        unique_edges = []
-        for edge in all_edges:
-            if edge.id not in seen_ids:
-                seen_ids.add(edge.id)
-                unique_edges.append(edge)
-
-        # Apply edge type filter if specified
-        filtered_edges = []
-        related_node_ids: set[str] = set()
-
-        for edge in unique_edges:
-            # Edge type filtering (match label or template_id)
-            if edge_type and edge_type not in (edge.label, edge.template_id):
-                continue
-
-            filtered_edges.append(edge)
-
-            # Track related node IDs
-            is_source = edge.source_node_id == node_id
-            if is_source:
-                related_node_ids.add(edge.target_node_id)
-            else:
-                related_node_ids.add(edge.source_node_id)
-
-            if len(filtered_edges) >= limit:
-                break
-
-        # Batch fetch related nodes
-        related_nodes = self.graph.get_nodes_batch(list(related_node_ids), include_embedding=False)
-        # Filter related nodes by source scope
-        if source_ids:
-            scope = frozenset(source_ids)
-            related_nodes = [n for n in related_nodes if item_in_source_scope(n, scope)]
-        nodes_dict = {node.id: node for node in related_nodes}
+        related = {
+            edge.target_node_id if edge.source_node_id == node_id else edge.source_node_id
+            for edge in edges
+        }
+        nodes_dict = {
+            node.id: node
+            for node in self.graph.get_nodes_batch(list(related), include_embedding=False)
+        }
 
         # Build result with node details
         edges_with_nodes = []
-        for edge in filtered_edges:
+        for edge in edges:
             is_outgoing = edge.source_node_id == node_id
             related_node_id = edge.target_node_id if is_outgoing else edge.source_node_id
             related_node = nodes_dict.get(related_node_id)
-            # Skip edges to out-of-scope nodes
-            if source_ids and related_node_id not in nodes_dict:
-                continue
 
             edges_with_nodes.append(
                 {

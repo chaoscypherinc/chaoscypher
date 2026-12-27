@@ -95,11 +95,14 @@ def test_embed_missing_fills_only_the_rows_without_vectors(
     assert "Embedding what has no vector yet..." in result.output
     assert "Chunks embedded: 2" in result.output
     assert "Nodes embedded: 1" in result.output
+    made = len(on.graph_repository.list_templates(include_disabled_sources=True))
+    assert made and f"Templates embedded: {made}" in result.output
     assert _chunk_embedding(on, mixed.pierre) == before
 
     again = CliRunner().invoke(rebuild_search, ["--embed-missing"])
     assert again.exit_code == 0, again.output
     assert "Chunks embedded: 0" in again.output and "Nodes embedded: 0" in again.output
+    assert "Templates embedded: 0" in again.output
 
 
 def test_embed_missing_with_vector_search_off_is_refused(
@@ -116,3 +119,19 @@ def test_embed_missing_with_vector_search_off_is_refused(
         )
     finally:
         off.close()
+
+
+def test_embed_missing_names_what_is_too_long_and_says_why(
+    mixed: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on = mixed.on
+    on.add_node("Person", "Anna [b]", properties={"definition": "long " * 1000})
+    context = _as_context(on)
+    context.embedding_service = FakeEmbeddingProvider(dimensions=DIMS, max_chars=2048)
+    monkeypatch.setattr(cmd, "get_context", lambda **_kw: context)
+    result = CliRunner().invoke(rebuild_search, ["--embed-missing"])
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert "Nodes embedded: 1" in output
+    assert "1 text was skipped (1 node): longer than" in output
+    assert "node Anna [b] (" in output and "characters" in output

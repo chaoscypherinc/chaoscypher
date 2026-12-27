@@ -5,7 +5,7 @@
  * FilterBuilder: Visual builder for event trigger filters
  *
  * Allows users to define filters for event-triggered workflows using
- * a simple key-value interface with operators, instead of raw JSON.
+ * a simple field-equals-value interface, instead of raw JSON.
  */
 
 import React, { useCallback } from 'react';
@@ -13,10 +13,6 @@ import {
   Box,
   Typography,
   TextField,
-  Select,
-  MenuItem,
-  FormControl,
-  InputLabel,
   IconButton,
   Button,
   Paper,
@@ -26,39 +22,17 @@ import {
 import AddIcon from '@mui/icons-material/Add';
 import DeleteIcon from '@mui/icons-material/Delete';
 import FilterListIcon from '@mui/icons-material/FilterList';
-import type { FieldSchema } from '../../types/dataflow';
-import { EVENT_SCHEMAS, type EventSource } from '../../constants/eventSchemas';
+import { EVENT_PAYLOAD_FIELDS } from '../../constants/eventSchemas';
 
-import type { FilterRule, FilterOperator } from './filterTypes';
-
-/**
- * Operator definitions
- */
-const OPERATORS: { value: FilterOperator; label: string }[] = [
-  { value: 'equals', label: 'equals' },
-  { value: 'not_equals', label: 'does not equal' },
-  { value: 'contains', label: 'contains' },
-  { value: 'starts_with', label: 'starts with' },
-  { value: 'ends_with', label: 'ends with' },
-  { value: 'regex', label: 'matches pattern' },
-];
+import { emptyFilter, neverMatches, type FilterRule } from './filterTypes';
 
 interface FilterBuilderProps {
   /** Current filter rules */
   filters: FilterRule[];
   /** Callback when filters change */
   onChange: (filters: FilterRule[]) => void;
-  /** Event source to get available fields */
-  eventSource?: EventSource;
   /** Label for the builder */
   label?: string;
-}
-
-/**
- * Generate unique ID
- */
-function generateId(): string {
-  return `filter-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 }
 
 /**
@@ -66,18 +40,16 @@ function generateId(): string {
  */
 interface FilterRowProps {
   filter: FilterRule;
-  availableFields: FieldSchema[];
   onUpdate: (filter: FilterRule) => void;
   onDelete: () => void;
 }
 
 const FilterRow: React.FC<FilterRowProps> = ({
   filter,
-  availableFields,
   onUpdate,
   onDelete,
 }) => {
-  const handleChange = (key: keyof FilterRule, value: string) => {
+  const handleChange = (key: 'field' | 'text', value: string) => {
     onUpdate({ ...filter, [key]: value });
   };
 
@@ -94,15 +66,15 @@ const FilterRow: React.FC<FilterRowProps> = ({
         <Autocomplete
           size="small"
           freeSolo
-          options={availableFields.map((f) => f.name)}
+          options={EVENT_PAYLOAD_FIELDS.map((f) => f.name)}
           value={filter.field}
           onChange={(_, v) => handleChange('field', v || '')}
           onInputChange={(_, v) => handleChange('field', v)}
           renderInput={(params) => (
-            <TextField {...params} label="Field" placeholder="e.g. node_type" />
+            <TextField {...params} label="Field" placeholder="e.g. entity_id" />
           )}
           renderOption={({ key, ...props }, option) => {
-            const field = availableFields.find((f) => f.name === option);
+            const field = EVENT_PAYLOAD_FIELDS.find((f) => f.name === option);
             return (
               <Box component="li" key={key} {...props}>
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -127,29 +99,22 @@ const FilterRow: React.FC<FilterRowProps> = ({
         </IconButton>
       </Box>
 
-      {/* Bottom row: Operator and Value */}
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-        <FormControl size="small" sx={{ minWidth: 120 }}>
-          <InputLabel>Operator</InputLabel>
-          <Select
-            value={filter.operator}
-            label="Operator"
-            onChange={(e) => handleChange('operator', e.target.value)}
-          >
-            {OPERATORS.map((op) => (
-              <MenuItem key={op.value} value={op.value}>
-                {op.label}
-              </MenuItem>
-            ))}
-          </Select>
-        </FormControl>
-
+      {/* Bottom row: the engine compares for equality only */}
+      <Box sx={{ display: 'flex', alignItems: 'baseline', gap: 1 }}>
+        <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+          equals
+        </Typography>
         <TextField
           size="small"
           label="Value"
           placeholder="Value"
-          value={filter.value}
-          onChange={(e) => handleChange('value', e.target.value)}
+          value={filter.text}
+          onChange={(e) => handleChange('text', e.target.value)}
+          error={neverMatches(filter)}
+          helperText={
+            neverMatches(filter) &&
+            'This trigger never fires: a filter can only compare with one plain value.'
+          }
           sx={{ flex: 1 }}
         />
       </Box>
@@ -163,21 +128,11 @@ const FilterRow: React.FC<FilterRowProps> = ({
 export const FilterBuilder: React.FC<FilterBuilderProps> = ({
   filters,
   onChange,
-  eventSource,
   label = 'Filters',
 }) => {
-  // Get available fields from event schema
-  const availableFields = eventSource ? EVENT_SCHEMAS[eventSource] || [] : [];
-
   // Add new filter
   const addFilter = useCallback(() => {
-    const newFilter: FilterRule = {
-      id: generateId(),
-      field: '',
-      operator: 'equals',
-      value: '',
-    };
-    onChange([...filters, newFilter]);
+    onChange([...filters, emptyFilter()]);
   }, [filters, onChange]);
 
   // Update filter
@@ -255,7 +210,6 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
             <FilterRow
               key={filter.id}
               filter={filter}
-              availableFields={availableFields}
               onUpdate={(updated) => updateFilter(index, updated)}
               onDelete={() => deleteFilter(index)}
             />
@@ -263,13 +217,13 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
         </Box>
       )}
       {/* Available fields hint */}
-      {eventSource && availableFields.length > 0 && filters.length > 0 && (
+      {filters.length > 0 && (
         <Box sx={{ mt: 1 }}>
           <Typography variant="caption" sx={{
             color: "text.secondary"
           }}>
             Available fields:{' '}
-            {availableFields.map((f) => (
+            {EVENT_PAYLOAD_FIELDS.map((f) => (
               <Chip
                 key={f.name}
                 label={f.name}

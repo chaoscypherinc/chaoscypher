@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useMemo, useState } from "react";
+import { Fragment, useCallback, useMemo, useState, type JSX } from "react";
 import { FeatureGallery, type Shot } from "./FeatureGallery";
 import DemoVideo from "./DemoVideo";
 

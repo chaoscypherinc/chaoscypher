@@ -35,6 +35,8 @@ interface SourcesTableProps {
   sites?: Site[];
   /** Poll interval (ms) for an expanded site's pages while it is busy. */
   pollInterval?: number;
+  /** Any filter is on, so an empty list is not an empty library. */
+  filtered?: boolean;
   selectedIds: Set<string>;
   onSelectionChange: (sourceId: string) => void;
   onSelectAll: () => void;
@@ -46,7 +48,7 @@ interface SourcesTableProps {
   onViewInGraph?: (source: UnifiedSource) => void;
   onPauseSource?: (source: UnifiedSource) => void;
   onResumeSource?: (source: UnifiedSource) => void;
-  onRetrySource?: (source: UnifiedSource) => void;
+  onRequeued: (source: UnifiedSource) => void;
   onConfirmExtraction?: (source: UnifiedSource) => void;
   qualityScores?: Map<string, SourceQualityScore>;
 }
@@ -55,6 +57,7 @@ export function SourcesTable({
   sources,
   sites = [],
   pollInterval = SOURCES_POLL_INTERVAL_MS,
+  filtered = false,
   selectedIds,
   onSelectionChange,
   onSelectAll,
@@ -66,7 +69,7 @@ export function SourcesTable({
   onViewInGraph,
   onPauseSource,
   onResumeSource,
-  onRetrySource,
+  onRequeued,
   onConfirmExtraction,
   qualityScores,
 }: SourcesTableProps) {
@@ -85,8 +88,16 @@ export function SourcesTable({
     onViewInGraph,
     onPauseSource,
     onResumeSource,
-    onRetrySource,
+    onRequeued,
   });
+
+  if (sources.length === 0 && sites.length === 0 && filtered) {
+    return (
+      <Box sx={{ py: 4, textAlign: 'center' }}>
+        <Typography color="textSecondary">No sources match the search and filters.</Typography>
+      </Box>
+    );
+  }
 
   if (sources.length === 0 && sites.length === 0) {
     return (

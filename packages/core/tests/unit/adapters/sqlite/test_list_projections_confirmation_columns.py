@@ -95,3 +95,30 @@ def test_list_files_projection_includes_gate_columns(in_memory_adapter: SqliteAd
     assert "detection_proposal" in row
     assert row["confirmation_required"] is True
     assert row["detection_proposal"]["detected_domain"] == "technical"
+
+
+def test_list_sources_says_whether_analysis_follows_indexing(
+    in_memory_adapter: SqliteAdapter,
+) -> None:
+    """An indexed source rests only when ``auto_analyze`` is off: the list must carry it."""
+    for source_id, auto_analyze in (("src-auto", True), ("src-manual", False)):
+        in_memory_adapter.create_source(
+            {
+                "id": source_id,
+                "database_name": in_memory_adapter.database_name,
+                "filename": f"{source_id}.pdf",
+                "filepath": f"/tmp/{source_id}.pdf",
+                "file_type": "pdf",
+                "file_size": 100,
+                "content_hash": f"hash-{source_id}",
+                "status": "indexed",
+                "auto_analyze": auto_analyze,
+            }
+        )
+
+    rows, _ = in_memory_adapter.list_sources()
+
+    assert {row["id"]: row["auto_analyze"] for row in rows} == {
+        "src-auto": True,
+        "src-manual": False,
+    }

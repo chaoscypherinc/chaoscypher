@@ -107,11 +107,7 @@ async def execute_system_tool(
         settings=settings,
     )
 
-    logger.debug(
-        "execute_system_tool_completed",
-        tool_name=tool_name,
-        success="error" not in result,
-    )
+    logger.debug("execute_system_tool_completed", tool_name=tool_name)
 
     return result
 

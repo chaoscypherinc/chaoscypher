@@ -32,6 +32,7 @@ from fastapi.responses import FileResponse
 
 from chaoscypher_core.app_config import Settings, get_config_manager, get_settings
 from chaoscypher_core.llm_queue import get_provider_factory
+from chaoscypher_core.media_types import uploadable_extensions
 from chaoscypher_core.models import AnalysisDepth, TagMatch
 from chaoscypher_core.operations import queue_utils
 from chaoscypher_core.operations.sources.processing import SourceFileValidators
@@ -59,6 +60,7 @@ from chaoscypher_cortex.features.sources.models import (
     RecoveryEventListResponse,
     RecoveryEventResponse,
     ReExtractRequest,
+    SourceFormatsResponse,
     SourceImageInfo,
     SourceResponse,
     SourceSummaryResponse,
@@ -227,7 +229,7 @@ async def list_sources(
       indexing, vision_pending, indexed, awaiting_confirmation, extracting,
       mcp_extracting, extracted, committing, committed, error)
     - enabled: Filter by enabled status ('enabled' or 'disabled')
-    - search: Search in title and origin_url
+    - search: Search in title, filename and origin_url
     - tag_id: Filter by tag ID
     - tags / match: Filter by tag names, any or all of them (400 on a tag the
       tag rule refuses)
@@ -247,18 +249,10 @@ async def list_sources(
         tags=tags,
         match=match,
     )
-    sources = result["sources"]
-    total = result["total"]
-    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
     return PaginatedSourcesResponse(
-        data=[SourceSummaryResponse(**s) for s in sources],
-        pagination=PaginationMetadata(
-            total=total,
-            page=page,
-            page_size=page_size,
-            total_pages=total_pages,
-            has_next=page < total_pages,
-            has_prev=page > 1,
+        data=[SourceSummaryResponse(**s) for s in result["sources"]],
+        pagination=PaginationMetadata.for_page(
+            total=result["total"], page=page, page_size=page_size
         ),
     )
 
@@ -289,12 +283,52 @@ async def list_domains(
     from chaoscypher_core.services.sources.engine.extraction.domains import (
         get_domain_registry,
     )
-
-    registry = get_domain_registry(
-        build_engine_settings(settings), database_name=settings.current_database
+    from chaoscypher_core.services.sources.engine.extraction.domains.stack import (
+        prompt_token_estimates,
     )
+
+    engine_settings = build_engine_settings(settings)
+    registry = get_domain_registry(engine_settings, database_name=settings.current_database)
+    # Renders the prompts of the floor and of every pack.
+    tokens = await asyncio.to_thread(prompt_token_estimates, registry, engine_settings)
     return DomainListResponse(
-        domains=[DomainInfo(**d) for d in registry.list_domain_info()],
+        domains=[
+            DomainInfo(**d, prompt_tokens=tokens[d["name"]]) for d in registry.list_domain_info()
+        ],
+    )
+
+
+@router.get(
+    "/formats",
+    response_model=SourceFormatsResponse,
+    responses={
+        **COMMON_ERROR_RESPONSES,
+    },
+)
+async def list_formats(
+    _: CurrentUsername,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> SourceFormatsResponse:
+    """List the file extensions an upload gets through with.
+
+    An extension is listed when a loader reads it (a plugin's included) and
+    ``batching.upload_content_type_allowlist`` holds a media type it travels
+    as. A file with a listed extension can still be refused: for its size, or
+    because the client labels it with a media type the allowlist does not hold.
+
+    **Returns:**
+    - extensions: Lower-case extensions with their dot, sorted
+    """
+    from chaoscypher_core.app_config.engine_factory import build_engine_settings
+    from chaoscypher_core.services.sources.loaders import get_loader_registry
+
+    # Loader discovery reads the plugin folder on its first call.
+    registry = await asyncio.to_thread(get_loader_registry, build_engine_settings(settings))
+    return SourceFormatsResponse(
+        extensions=uploadable_extensions(
+            registry.list_supported_extensions(),
+            settings.batching.upload_content_type_allowlist,
+        )
     )
 
 
@@ -518,10 +552,12 @@ async def get_source(
     add_duration_fields(source)
 
     # Enrich with domain icon
-    domain_icons = build_domain_icon_map(settings.current_database)
+    domain_icons = build_domain_icon_map(settings, settings.current_database)
     enrich_domain_icons([source], domain_icons)
 
-    enrich_domain_changed([source], build_domain_fingerprint_map(settings.current_database))
+    enrich_domain_changed(
+        [source], build_domain_fingerprint_map(settings, settings.current_database)
+    )
 
     return source
 
@@ -981,17 +1017,10 @@ async def list_source_recovery_events(
 
     page, page_size = pagination
     result = service.list_recovery_events(source_id, page=page, page_size=page_size)
-    total: int = result["total"]
-    total_pages = max(1, (total + page_size - 1) // page_size)
     return RecoveryEventListResponse(
         data=[RecoveryEventResponse(**r) for r in result["events"]],
-        pagination=PaginationMetadata(
-            total=total,
-            page=page,
-            page_size=page_size,
-            total_pages=total_pages,
-            has_next=page < total_pages,
-            has_prev=page > 1,
+        pagination=PaginationMetadata.for_page(
+            total=result["total"], page=page, page_size=page_size
         ),
     )
 

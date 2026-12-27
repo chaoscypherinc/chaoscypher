@@ -11,6 +11,7 @@
 
 import { useState, useCallback, useMemo } from 'react';
 import {
+  Alert,
   Box,
   Typography,
   Dialog,
@@ -32,6 +33,7 @@ import {
 } from './ModelConfig';
 import { accentPaperSx, ACCENT_COLORS } from '../../../theme/accentStyles';
 import { logger } from '../../../utils/logger';
+import { partialRank } from './modelScoreOrder';
 import { LEADERBOARD_URL } from '../../../constants/config';
 import modelScores from '../../../data/modelScores.json';
 import type { OllamaModelOption } from './ModelConfig';
@@ -103,12 +105,14 @@ function extractionDescription(m: ModelScore): string {
 const fitsVram = (m: ModelScore, vramGb: number | undefined) =>
   vramGb === undefined || m.vram_gb === null || m.vram_gb <= vramGb - VRAM_HEADROOM_GB;
 
-/** Every measured model, best first; `fits` says whether it belongs in Recommended. */
+/** Every measured model, best first and partial runs last; `fits` says whether it belongs in Recommended. */
 function measuredExtractionModels(vramGb: number | undefined): OllamaModelOption[] {
-  return (modelScores.models as ModelScore[])
-    .filter((m) => m.chunks && m.harness == null)
+  const rows = (modelScores.models as ModelScore[]).filter((m) => m.chunks && m.harness == null);
+  const partial = partialRank(rows, (m) => [m.chunks, m.isolated]);
+  return rows
     .sort(
       (a, b) =>
+        partial(a) - partial(b) ||
         blended(b.scores.extraction) - blended(a.scores.extraction) ||
         rate(b.chunks) - rate(a.chunks) ||
         rate(b.isolated) - rate(a.isolated),
@@ -138,12 +142,18 @@ function chatDescription(m: ModelScore): string {
   return `Chat ${score}%: ${chat.passed}/${chat.total} grounded questions answered right.${overallSuffix(m)} ${weights}${notesSuffix(m)}`;
 }
 
-/** Every model on the grounded-chat board, best first; `usable: false` marks one the app cannot run. */
+/** Every model on the grounded-chat board, best first and partial runs last; `usable: false` marks one the app cannot run. */
 function measuredChatModels(vramGb: number | undefined): OllamaModelOption[] {
-  return (modelScores.models as ModelScore[])
-    .filter((m) => m.chat && m.harness == null)
+  const rows = (modelScores.models as ModelScore[]).filter((m) => m.chat && m.harness == null);
+  const partial = partialRank(rows, (m) => [m.chat]);
+  return rows
     // A run that did not finish scores 0 for chat, so it sorts below every finished one.
-    .sort((a, b) => blended(b.scores.chat) - blended(a.scores.chat) || rate(b.chunks) - rate(a.chunks))
+    .sort(
+      (a, b) =>
+        partial(a) - partial(b) ||
+        blended(b.scores.chat) - blended(a.scores.chat) ||
+        rate(b.chunks) - rate(a.chunks),
+    )
     .map((m) => ({
       id: m.id,
       name: m.label,
@@ -177,7 +187,7 @@ interface OllamaModelSelectorProps {
 /** Ollama configuration summary with model autocompletes and context window slider. */
 export function OllamaModelSelector({ settings, setSettings, showAdvanced, currentPreset }: OllamaModelSelectorProps) {
   const isOllama = settings.llm.chat_provider === 'ollama';
-  const { installedModels, pullProgress, pullModel, removeModel, showModel } = useOllamaModels(isOllama);
+  const { installedModels, isMissing, error, pullProgress, pullModel, removeModel, showModel } = useOllamaModels(isOllama);
 
   // Model info dialog state
   const [modelInfo, setModelInfo] = useState<{ name: string; data: OllamaModelShowResponse } | null>(null);
@@ -257,6 +267,8 @@ export function OllamaModelSelector({ settings, setSettings, showAdvanced, curre
           , filtered by the VRAM you have.
         </Typography>
 
+        {error && <Alert severity="warning" sx={{ mt: 2 }}>{error}</Alert>}
+
         {/* Model Selection - Chat, Extraction, and Vision side by side */}
         <Box sx={{ display: 'flex', flexDirection: { xs: 'column', lg: 'row' }, gap: 2, my: 2 }}>
           <OllamaAutocomplete
@@ -267,6 +279,7 @@ export function OllamaModelSelector({ settings, setSettings, showAdvanced, curre
             onChange={(modelId) => setSettings({ ...settings, llm: { ...settings.llm, ollama_chat_model: modelId } })}
             onInputChange={(value) => setSettings({ ...settings, llm: { ...settings.llm, ollama_chat_model: value } })}
             installedModels={installedModels}
+            missing={isMissing(settings.llm.ollama_chat_model)}
             pullProgress={pullProgress}
             otherInstalledModels={otherInstalledModels}
             onPull={pullModel}
@@ -281,6 +294,7 @@ export function OllamaModelSelector({ settings, setSettings, showAdvanced, curre
             onChange={(modelId) => setSettings({ ...settings, llm: { ...settings.llm, ollama_extraction_model: modelId || null } })}
             onInputChange={(value) => setSettings({ ...settings, llm: { ...settings.llm, ollama_extraction_model: value || null } })}
             installedModels={installedModels}
+            missing={isMissing(settings.llm.ollama_extraction_model || '')}
             pullProgress={pullProgress}
             otherInstalledModels={otherInstalledModels}
             onPull={pullModel}
@@ -297,6 +311,7 @@ export function OllamaModelSelector({ settings, setSettings, showAdvanced, curre
             onChange={(modelId) => setSettings({ ...settings, llm: { ...settings.llm, ollama_vision_model: modelId || null } })}
             onInputChange={(value) => setSettings({ ...settings, llm: { ...settings.llm, ollama_vision_model: value || null } })}
             installedModels={installedModels}
+            missing={isMissing(settings.llm.ollama_vision_model || '')}
             pullProgress={pullProgress}
             otherInstalledModels={otherInstalledModels}
             onPull={pullModel}

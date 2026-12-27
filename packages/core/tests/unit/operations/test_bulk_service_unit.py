@@ -13,6 +13,7 @@ storage is touched.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -211,8 +212,11 @@ class TestProcessDeletesBranchSelection:
 
     def test_batch_branch_when_batch_method_present(self) -> None:
         service = _make_service()
-        # spec restricts attributes so only the batch method exists.
-        repo = MagicMock(spec=["delete_nodes_batch"])
+        # spec without ``delete_node``: only the batch method can delete. The rest is what
+        # settling the facts the nodes had replaced reads.
+        repo = MagicMock(spec=["delete_nodes_batch", "list_edges", "write_locked"])
+        repo.list_edges.return_value = []
+        repo.write_locked.return_value = nullcontext()
         repo.delete_nodes_batch.return_value = {
             "nodes_deleted": 2,
             "not_found": [],

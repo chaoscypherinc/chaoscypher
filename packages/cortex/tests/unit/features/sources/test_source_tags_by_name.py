@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
@@ -41,7 +42,6 @@ from chaoscypher_cortex.features.sources.service import SourceService
 from chaoscypher_cortex.features.sources.tag_service import TagService
 from chaoscypher_cortex.features.sources.tags_api import get_tag_service
 from chaoscypher_cortex.features.sources.upload_service import UploadService
-from chaoscypher_cortex.shared.auth.dependencies import get_current_username
 
 
 DB = "default"
@@ -127,14 +127,10 @@ def harness(tmp_path: Path) -> Iterator[_Harness]:
 
 
 @pytest.fixture
-def client(harness: _Harness) -> Iterator[TestClient]:
-    from chaoscypher_cortex.app_factory import create_app
-
-    app = create_app()
-    app.dependency_overrides[get_current_username] = lambda: "test-user"
-    app.dependency_overrides[get_source_service] = harness.source_service
-    app.dependency_overrides[get_tag_service] = harness.tag_service
-    app.dependency_overrides[get_upload_service] = harness.upload_service
+def client(harness: _Harness, real_app: FastAPI) -> Iterator[TestClient]:
+    real_app.dependency_overrides[get_source_service] = harness.source_service
+    real_app.dependency_overrides[get_tag_service] = harness.tag_service
+    real_app.dependency_overrides[get_upload_service] = harness.upload_service
 
     async def _record_url(**kwargs: Any) -> str:
         harness.url_jobs.append(kwargs)
@@ -151,7 +147,7 @@ def client(harness: _Harness) -> Iterator[TestClient]:
         patch(f"{mappers}.build_domain_icon_map", return_value={}),
         patch(f"{mappers}.build_domain_fingerprint_map", return_value={}),
     ):
-        yield TestClient(app, base_url="http://localhost")
+        yield TestClient(real_app, base_url="http://localhost")
 
 
 # --------------------------------------------------------------------------- tags

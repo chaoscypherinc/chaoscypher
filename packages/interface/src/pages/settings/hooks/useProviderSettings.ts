@@ -143,7 +143,8 @@ export function useProviderSettings(
         // immediately instead of waiting for the 30s refetch tick.
         queryClient.invalidateQueries({ queryKey: LLM_HEALTH_KEY });
 
-        // Refresh settings and set the preset selection
+        // Refresh settings. The server says which preset is selected: it leaves the
+        // name out when a preset of one's own carries another batch size.
         const updatedSettings = await settingsApi.get();
         setSettings({
           ...updatedSettings,
@@ -155,7 +156,6 @@ export function useProviderSettings(
             // stale default and would otherwise clobber what the user just
             // typed. The preset endpoint only writes model/context fields.
             ollama_instances: settings.llm.ollama_instances,
-            ollama_quick_preset: presetId,
           },
         });
       }

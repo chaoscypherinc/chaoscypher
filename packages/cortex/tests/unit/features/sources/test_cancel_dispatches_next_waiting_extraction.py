@@ -37,6 +37,9 @@ def _adapter(status: str) -> MagicMock:
         "status": status,
         "current_extraction_job_id": "job_holder",
     }
+    adapter.get_source.return_value = {"is_paused": False}
+    adapter.get_system_state.return_value = {"processing_paused": False}
+    adapter.take_waiting_extraction.return_value = True
     adapter.get_oldest_waiting_extraction.return_value = {
         "id": "src_waiter",
         "extraction_queued_at": "2026-10-20T00:00:00Z",

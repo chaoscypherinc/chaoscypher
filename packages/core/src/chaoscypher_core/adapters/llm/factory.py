@@ -37,33 +37,63 @@ from chaoscypher_core.adapters.llm.load_balancer import (
     get_ollama_load_balancer,
 )
 from chaoscypher_core.adapters.llm.providers import BaseLLMProvider, get_provider, ollama_provider
-from chaoscypher_core.adapters.llm.providers.ollama_provider import ollama_runtime_config
-from chaoscypher_core.cache.wiring import digest_build_resolver, unwrap_chat, wrap_chat
+from chaoscypher_core.adapters.llm.providers.ollama_provider import (
+    MODEL_BUILD_TIMEOUT_SECONDS,
+    ollama_runtime_config,
+)
+from chaoscypher_core.cache.wiring import (
+    digest_build_resolver,
+    endpoint_build_resolver,
+    unwrap_chat,
+    wrap_chat,
+)
+from chaoscypher_core.settings import LLMSettings
 
 
 logger = structlog.get_logger(__name__)
 
 
-async def _ollama_build_report(base_url: str, model: str) -> Mapping[str, Any]:
-    """What the Ollama server at ``base_url`` says about ``model`` (read at call time, so fakeable)."""
-    return await ollama_provider.ollama_model_build(base_url, model)
+OPENAI_BASE_URL: str = LLMSettings.model_fields["openai_base_url"].default
+"""OpenAI's own endpoint: its model ids are dated, so the id alone names the build."""
 
 
-def chat_build_resolver(provider: Any) -> ChatBuildResolver | None:
+def chat_build_resolver(
+    provider: Any, *, timeout: float = MODEL_BUILD_TIMEOUT_SECONDS
+) -> ChatBuildResolver | None:
     """The model-build resolver the completion cache keys ``provider`` on.
 
     An Ollama provider's build is its model's digest and the server version,
     read from its own server on the first call (the cache bypasses when the
-    server cannot say); a hosted provider has no digest, so None (the cache
-    keys on ``provider:model``, a dated model id).
+    server cannot say), waiting ``timeout`` seconds in all
+    (``settings.cache.model_build_timeout``). An OpenAI-compatible server at
+    another URL than OpenAI's is named by that URL. A hosted provider has no
+    digest, so None (the cache keys on ``provider:model``, a dated model id).
     """
     config = getattr(provider, "config", None)
-    if not isinstance(config, Mapping) or config.get("chat_provider") != "ollama":
+    if not isinstance(config, Mapping):
+        return None
+    if config.get("chat_provider") == "openai":
+        endpoint = str(config.get("openai_base_url") or OPENAI_BASE_URL)
+        if endpoint.rstrip("/") == OPENAI_BASE_URL.rstrip("/"):
+            return None
+        return endpoint_build_resolver("openai", endpoint)
+    if config.get("chat_provider") != "ollama":
         return None
     base_url = config.get("base_url")
     if not isinstance(base_url, str) or not base_url:
         return None
-    return digest_build_resolver("ollama", base_url, _ollama_build_report)
+
+    async def report(base_url: str, model: str) -> Mapping[str, Any]:
+        """What the Ollama server says about ``model`` (looked up at call time, so fakeable)."""
+        return await ollama_provider.ollama_model_build(
+            base_url,
+            model,
+            timeout=timeout,
+            parameters=False,
+            auth=getattr(provider, "auth", None),
+        )
+
+    return digest_build_resolver("ollama", base_url, report)
 
 
 class ProviderFactory:
@@ -98,7 +128,8 @@ class ProviderFactory:
 
     def _cached(self, provider: BaseLLMProvider) -> BaseLLMProvider:
         """``provider`` behind the completion cache this factory's settings ask for."""
-        return wrap_chat(provider, self.settings, build_resolver=chat_build_resolver(provider))
+        resolver = chat_build_resolver(provider, timeout=self.settings.cache.model_build_timeout)
+        return wrap_chat(provider, self.settings, build_resolver=resolver)
 
     def _cached_instance(self, provider: BaseLLMProvider) -> BaseLLMProvider:
         """A balancer provider behind this factory's completion cache (one wrapper per provider).

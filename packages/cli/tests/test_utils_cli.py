@@ -212,6 +212,10 @@ class TestCheckLlmOrSkip:
 class TestGetConfigDir:
     """get_config_dir returns a Path and creates it."""
 
+    @pytest.fixture(autouse=True)
+    def _no_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("CHAOSCYPHER_CONFIG_DIR", raising=False)
+
     def test_returns_path_instance(self, tmp_path: Path) -> None:
         from chaoscypher_cli.utils.paths import get_config_dir
 
@@ -541,46 +545,19 @@ class TestPrintFailure:
 
 
 class TestPrintJson:
-    """print_json emits machine-safe output: verbatim, unwrapped, markup-proof."""
+    """print_json writes its text on stdout as it is: not wrapped, never read as markup."""
 
-    def test_markup_like_substrings_survive_verbatim(self) -> None:
-        """User data resembling Rich markup must not be swallowed as tags."""
+    @pytest.mark.parametrize(
+        "value", ["[bold]not-markup[/bold]", "[/red] dangling close", "x" * 300]
+    )
+    def test_the_text_is_printed_as_it_is(
+        self, value: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         from chaoscypher_cli.utils.console import print_json
 
-        payload = json.dumps({"name": "[bold]not-markup[/bold]"})
-        buf = StringIO()
-        test_console = Console(file=buf, width=80)
+        print_json(json.dumps({"name": value}))
 
-        with patch("chaoscypher_cli.utils.console.get_console", return_value=test_console):
-            print_json(payload)
-
-        assert json.loads(buf.getvalue()) == {"name": "[bold]not-markup[/bold]"}
-
-    def test_unbalanced_closing_tag_does_not_raise(self) -> None:
-        """A dangling [/red]-style substring must not crash with MarkupError."""
-        from chaoscypher_cli.utils.console import print_json
-
-        payload = json.dumps({"name": "[/red] dangling close"})
-        buf = StringIO()
-        test_console = Console(file=buf, width=80)
-
-        with patch("chaoscypher_cli.utils.console.get_console", return_value=test_console):
-            print_json(payload)  # must not raise
-
-        assert json.loads(buf.getvalue()) == {"name": "[/red] dangling close"}
-
-    def test_long_payload_not_wrapped(self) -> None:
-        """Payloads wider than the console must stay on one parseable line."""
-        from chaoscypher_cli.utils.console import print_json
-
-        payload = json.dumps({"key": "x" * 300})
-        buf = StringIO()
-        test_console = Console(file=buf, width=40)
-
-        with patch("chaoscypher_cli.utils.console.get_console", return_value=test_console):
-            print_json(payload)
-
-        assert json.loads(buf.getvalue()) == {"key": "x" * 300}
+        assert capsys.readouterr().out == json.dumps({"name": value}) + "\n"
 
 
 # ============================================================================

@@ -14,7 +14,7 @@ name: Tag release on version bump
 # Two triggers, one idempotent job: the routine dispatches it after its own
 # gate is green (or a human runs it from the Actions tab), and a push to main
 # that bumps the version is the backstop. The job re-checks everything itself:
-# version matches all four packages, a changelog section exists, and CI,
+# version matches all four packages and server.json, a changelog section exists, and CI,
 # E2E Tests and gitleaks are green on this exact commit (it dispatches E2E
 # when no run exists for the commit — E2E is dispatch/schedule only).
 #
@@ -44,7 +44,7 @@ jobs:
     # Publishing runs on the public mirror only: the dev repo receives the same tags (2026-10-15).
     if: github.repository == 'chaoscypherinc/chaoscypher'
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 110  # up to 50 for the gates, then 2 + 40 for the publishes it starts itself
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -55,6 +55,9 @@ jobs:
         id: version
         run: |
           v=$(python3 -c "import tomllib; print(tomllib.load(open('packages/core/pyproject.toml','rb'))['project']['version'])")
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::packages/core/pyproject.toml has no X.Y.Z version — not tagging"; exit 1
+          fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           if git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null 2>&1; then
             echo "new=false" >> "$GITHUB_OUTPUT"
@@ -64,13 +67,17 @@ jobs:
             echo "Version $v has no tag yet — gating before tagging $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Verify the tag would match all four package versions
+      - name: Verify the tag would match every version in the tree
         if: steps.version.outputs.new == 'true'
-        run: python3 scripts/check_release_version.py "v${{ steps.version.outputs.version }}"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 scripts/check_release_version.py "v$VERSION"
 
       - name: Require a changelog section for the version
         if: steps.version.outputs.new == 'true'
-        run: python3 scripts/changelog_section.py "v${{ steps.version.outputs.version }}" > /dev/null
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 scripts/changelog_section.py "v$VERSION" > /dev/null
 
       - name: Wait for CI, E2E Tests and gitleaks to be green on this commit
         if: steps.version.outputs.new == 'true'
@@ -129,8 +136,10 @@ jobs:
       # A tag pushed from inside a workflow does not always start the tag-triggered
       # workflows (v0.5.0, 2026-09-26: the tag landed and nothing fired for an hour).
       # So this job finishes the release itself when the tag push started nothing:
-      # the Release from the changelog section, then the image and PyPI publishes,
-      # which the MCP Registry publish follows on its own.
+      # the Release from the changelog section, the image and PyPI publishes, and,
+      # once PyPI is green, the MCP Registry publish. That one follows PyPI by
+      # workflow_run, which GitHub does not start from a run this job's token
+      # dispatched (0.6.0, 2026-10-27).
       - name: Start the publishes if the tag push started nothing
         if: steps.version.outputs.new == 'true' && env.RELEASE_TAG_TOKEN != ''
         env:
@@ -152,4 +161,20 @@ jobs:
           fi
           gh workflow run publish-ghcr.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f publish=true
           gh workflow run publish-pypi.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f target=pypi
-          echo "The tag push started nothing after two minutes, so this job created the Release and dispatched publish-ghcr.yml and publish-pypi.yml on $TAG; publish-mcp-registry.yml follows the PyPI run." >> "$GITHUB_STEP_SUMMARY"
+          echo "The tag push started nothing after two minutes, so this job created the Release and dispatched publish-ghcr.yml and publish-pypi.yml on $TAG." >> "$GITHUB_STEP_SUMMARY"
+          by_hand="gh workflow run publish-mcp-registry.yml -R $GITHUB_REPOSITORY --ref $TAG -f ref=$TAG"
+          for i in $(seq 1 80); do
+            sleep 30
+            pypi=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "Publish to PyPI" --branch "$TAG" --limit 1 \
+              --json status,conclusion --jq 'if length == 0 then "none" else "\(.[0].status)/\(.[0].conclusion)" end') || pypi=unknown
+            echo "[$i] PyPI=$pypi"
+            case "$pypi" in
+              completed/success)
+                gh workflow run publish-mcp-registry.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f ref="$TAG"
+                echo "PyPI is green, so publish-mcp-registry.yml was dispatched on $TAG." >> "$GITHUB_STEP_SUMMARY"
+                exit 0;;
+              completed/*)
+                echo "::error::the PyPI publish of $TAG ended as $pypi, so the MCP Registry was not updated. Once PyPI is green, run: $by_hand"; exit 1;;
+            esac
+          done
+          echo "::error::the PyPI publish of $TAG did not finish within 40 minutes, so the MCP Registry was not updated. Once PyPI is green, run: $by_hand"; exit 1

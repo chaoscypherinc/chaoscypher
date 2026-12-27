@@ -24,6 +24,10 @@ class PauseRepository:
         """Initialize with an SqliteAdapter (or compatible)."""
         self.adapter = adapter
 
+    def source_exists(self, *, source_id: str, database_name: str) -> bool:
+        """Whether the database holds this source."""
+        return self.adapter.get_source(source_id, database_name) is not None
+
     def pause_source(
         self,
         *,
@@ -33,12 +37,9 @@ class PauseRepository:
     ) -> int:
         """Flip is_paused=True on a single source.
 
-        Returns the number of rows updated (0 when the source does not
-        exist) so the service can 404 instead of reporting success for a
-        deleted or mistyped source_id. Delegates to the bulk adapter
-        method because it is the one that reports rowcount;
-        ``set_source_paused`` writes the identical values but returns
-        nothing.
+        Returns the number of rows updated: 0 when the source does not
+        exist, or when an MCP client is extracting it. The service tells
+        the two apart with ``source_exists``.
         """
         return self.adapter.bulk_set_sources_paused(
             source_ids=[source_id],
@@ -56,7 +57,7 @@ class PauseRepository:
         """Flip is_paused=False and clear metadata on a single source.
 
         Returns the number of rows updated (0 when the source does not
-        exist) — see ``pause_source`` for the rationale.
+        exist).
         """
         return self.adapter.bulk_set_sources_paused(
             source_ids=[source_id],

@@ -45,6 +45,7 @@ from pydantic import BaseModel, ConfigDict
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.services.sources.web.fetch import build_web_fetcher
 from chaoscypher_core.services.sources.web.site_parsers import (
+    HTML_TYPES,
     parse_html_links,
     parse_llms_txt,
     parse_sitemap,
@@ -176,7 +177,6 @@ _NON_PAGE_SUFFIXES = (
     ".mp3", ".mp4", ".webm", ".mov", ".avi", ".wav", ".ogg",
     ".woff", ".woff2", ".ttf", ".otf", ".eot",
 )  # fmt: skip
-_HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 # An llms.txt is Markdown; an HTML answer is a single-page app's shell, not the file.
 _LLMS_TYPES = frozenset({"", "text/plain", "text/markdown", "text/x-markdown"})
 #: A sitemap answered with one of these is not there: it lists nothing, and
@@ -377,7 +377,7 @@ class _Discovery:
             self.scope = SiteScope.from_url(final)
             if self.scope.origin != origin_before:
                 await self.load_robots()
-        return start if start.content_type in _HTML_TYPES else None
+        return start if start.content_type in HTML_TYPES else None
 
     # ------------------------------------------------------------------ filtering
 
@@ -473,7 +473,7 @@ class _Discovery:
         self, response: RawResponse | None, listed: set[str]
     ) -> tuple[SitePage, list[str]] | None:
         """A fetched crawl candidate as a page plus its links, or ``None`` if it is not one."""
-        if not self._ok(response, _HTML_TYPES) or response is None:
+        if not self._ok(response, HTML_TYPES) or response is None:
             return None
         url = _safe_clean(response.final_url)
         if (

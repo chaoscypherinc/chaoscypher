@@ -938,6 +938,8 @@ class SourceSummaryResponse(BaseModel):
 
     # Lifecycle status
     status: SourceStatus
+    # False: an indexed source is finished (its upload asked for no extraction).
+    auto_analyze: bool = True
     enabled: bool = True
     error_message: str | None = None
     error_stage: str | None = None
@@ -1009,11 +1011,15 @@ class SourceSummaryResponse(BaseModel):
     )
 
     # Quality
-    cached_quality_grade: str | None = None
-    cached_quality_label: str | None = None
+    cached_quality_grade: float | None = Field(
+        default=None, description="Quality score, 0-100. None until it has been worked out."
+    )
+    cached_quality_label: str | None = Field(
+        default=None, description="The score in a word: Outstanding, Excellent, Good, Fair or Low."
+    )
 
     # Vector-search visibility (Workstream 10).  Surfaced flat on the
-    # summary so the source list can render the SearchStatusBadge
+    # summary so the source list can show the search state
     # without loading the full QualityMetrics object.
     vector_indexed_at: datetime | None = None
     vector_indexing_status: str = "pending"
@@ -1157,9 +1163,30 @@ class ChunkListResponse(BaseModel):
     pagination: PaginationMetadata
 
 
+class ChunkTextResponse(BaseModel):
+    """The text of one chunk."""
+
+    id: str
+    chunk_index: int
+    content: str
+
+
+class ChunkBatchResponse(BaseModel):
+    """The chunks asked for by ID, in ``chunk_index`` order; one that is not there is left out."""
+
+    chunks: list[ChunkTextResponse]
+
+
 # ================================
 # Extraction Task DTOs
 # ================================
+
+
+class ExtractionQueuedResponse(BaseModel):
+    """What triggering, confirming or reclassifying a source answers."""
+
+    source_id: str
+    status: SourceStatus = Field(description="The source's status after the request.")
 
 
 class ExtractionTaskResponse(BaseModel):
@@ -1443,8 +1470,8 @@ class DomainSubtypeInfo(BaseModel):
 class DomainInfo(BaseModel):
     """A single extraction domain's UI-facing info.
 
-    Shape mirrors ``DomainRegistry._domain_info[name]`` in
-    ``chaoscypher_core.services.sources.engine.extraction.domains.registry``.
+    ``DomainRegistry.list_domain_info`` plus ``prompt_tokens``
+    (``stack.prompt_token_estimates``).
     """
 
     name: str = Field(description="Domain plugin name (e.g. 'technical', 'generic').")
@@ -1454,7 +1481,11 @@ class DomainInfo(BaseModel):
     builtin: bool = Field(description="True for shipped domains, False for user plugins.")
     has_examples: bool = Field(description="True if the domain provides few-shot examples.")
     prompt_tokens: int = Field(
-        description="Estimated prompt token count for capacity calculations."
+        description=(
+            "About how many prompt tokens it costs, before any text. For the floor: the "
+            "whole prompt of a source without packs, system prompt included. For a pack: "
+            "what it adds to that, so a source costs the floor plus its packs."
+        )
     )
     extraction_density: float = Field(
         description=(
@@ -1475,6 +1506,10 @@ class DomainInfo(BaseModel):
         default_factory=list,
         description="A pack's subtypes (none for the floor): what a node's entity_subtype shows.",
     )
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="What the pack's file sets that is ignored, a line each (usually none).",
+    )
 
 
 class DomainListResponse(BaseModel):
@@ -1482,6 +1517,17 @@ class DomainListResponse(BaseModel):
 
     domains: list[DomainInfo] = Field(
         description="Available extraction domains for the current database."
+    )
+
+
+class SourceFormatsResponse(BaseModel):
+    """Response for ``GET /api/v1/sources/formats``."""
+
+    extensions: list[str] = Field(
+        description=(
+            "File extensions an upload gets through with ('.pdf'): a loader reads them "
+            "and batching.upload_content_type_allowlist lets them in. Lower case, sorted."
+        )
     )
 
 
@@ -1555,41 +1601,16 @@ class BatchUploadResponse(BaseModel):
 # ================================
 
 
-class ExtractionTimingStats(BaseModel):
-    """Timing statistics for an extraction job (derived from chunk tasks)."""
-
-    model_config = ConfigDict(extra="allow")
-
-    avg_chunk_duration_ms: float | None = Field(
-        default=None, description="Average per-chunk LLM duration in milliseconds."
-    )
-    min_chunk_duration_ms: int | None = Field(
-        default=None, description="Fastest chunk duration in milliseconds."
-    )
-    max_chunk_duration_ms: int | None = Field(
-        default=None, description="Slowest chunk duration in milliseconds."
-    )
-    total_duration_ms: int | None = Field(
-        default=None, description="Sum of chunk LLM durations in milliseconds."
-    )
-    eta_seconds: float | None = Field(
-        default=None,
-        description=(
-            "Estimated seconds until the job finishes, computed from average duration "
-            "and remaining chunks."
-        ),
-    )
-
-
 class RunningChunkTask(BaseModel):
-    """Currently-running chunk task summary (subset of ExtractionTaskResponse)."""
+    """The chunk being read now, as ``get_running_chunk_task`` returns it."""
 
-    model_config = ConfigDict(extra="allow")
-
-    id: str | None = None
-    chunk_index: int | None = None
-    status: str | None = None
-    started_at: datetime | None = None
+    chunk_index: int = Field(description="Position of the chunk, from 0.")
+    retry_count: int = Field(description="How often this chunk was tried again.")
+    max_retries: int = Field(description="How often it may be tried again.")
+    started_at: datetime | None = Field(default=None, description="When this try started.")
+    elapsed_seconds: float | None = Field(
+        default=None, description="Seconds since this try started."
+    )
 
 
 class ExtractionStatusResponse(BaseModel):
@@ -1645,9 +1666,6 @@ class ExtractionStatusResponse(BaseModel):
     started_at: datetime | None = Field(default=None, description="When the job started.")
     completed_at: datetime | None = Field(
         default=None, description="When the job finished (success or failure)."
-    )
-    timing: ExtractionTimingStats | None = Field(
-        default=None, description="Per-chunk timing aggregates."
     )
     current_chunk: RunningChunkTask | None = Field(
         default=None, description="The chunk task currently being processed, if any."

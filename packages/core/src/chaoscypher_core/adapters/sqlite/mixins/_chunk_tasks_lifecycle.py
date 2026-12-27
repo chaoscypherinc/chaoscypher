@@ -160,33 +160,95 @@ class ChunkTasksLifecycleMixin(ExtractionJobQueryBase):
         )
 
     def fail_chunk_task(
-        self, task_id: str, error_message: str, error_type: str = "unknown"
-    ) -> None:
-        """Mark chunk task as failed.
+        self,
+        task_id: str,
+        error_message: str,
+        error_type: str = "unknown",
+        *,
+        attempt: int,
+    ) -> int:
+        """Guarded failure: mark the chunk task failed, once for each attempt.
+
+        A completed row holds the chunk's entities, and the finalizer reads
+        completed rows only, so a late error of a second delivery must not
+        take them away. Nor may it fail a chunk another delivery already
+        failed or requeued for its next attempt.
 
         Args:
             task_id: Task identifier
             error_message: Error description
             error_type: Error category
+            attempt: The row's ``retry_count`` as the caller read it.
+
+        Returns:
+            Number of rows updated. 0: the row does not exist, or another
+            delivery completed, failed or requeued it, and the caller MUST NOT
+            count a failed chunk.
         """
         self._ensure_connected()
-        statement = select(ChunkExtractionTask).where(ChunkExtractionTask.id == task_id)
-        result = self.session.exec(statement)
-        task = result.first()
-
-        if not task:
-            logger.warning("chunk_task_not_found", task_id=task_id)
-            return
-
-        task.status = "failed"
-        task.completed_at = datetime.now(UTC)
-        task.error_message = error_message
-        task.error_type = error_type
-        task.retry_count += 1
-
-        self.session.add(task)
+        result = self.session.execute(
+            sqla_update(ChunkExtractionTask)
+            .where(ChunkExtractionTask.id == task_id)
+            .where(ChunkExtractionTask.status.not_in(("completed", "failed")))
+            .where(ChunkExtractionTask.retry_count == attempt)
+            .values(
+                status="failed",
+                completed_at=datetime.now(UTC),
+                error_message=error_message,
+                error_type=error_type,
+                retry_count=attempt + 1,
+            )
+        )
         self._maybe_commit()
-        self.session.refresh(task)
+
+        rows = int(result.rowcount or 0)
+        if rows == 0:
+            logger.warning("chunk_task_fail_refused", task_id=task_id, attempt=attempt)
+        return rows
+
+    def requeue_chunk_task(
+        self,
+        task_id: str,
+        *,
+        attempt: int,
+        error_message: str,
+        updates: dict[str, Any] | None = None,
+    ) -> int:
+        """Guarded requeue: put the chunk task back to ``queued`` for its next attempt.
+
+        One conditional UPDATE, so of two deliveries of one attempt only one
+        requeues it, and a completed row is never asked again.
+
+        Args:
+            task_id: Task identifier.
+            attempt: The row's ``retry_count`` as the caller read it.
+            error_message: Why the attempt ended.
+            updates: Further columns to write with it.
+
+        Returns:
+            Number of rows updated. 0: another delivery completed or requeued
+            the chunk, and the caller MUST NOT queue it.
+        """
+        self._ensure_connected()
+        result = self.session.execute(
+            sqla_update(ChunkExtractionTask)
+            .where(ChunkExtractionTask.id == task_id)
+            .where(ChunkExtractionTask.status != "completed")
+            .where(ChunkExtractionTask.retry_count == attempt)
+            .values(
+                status="queued",
+                queue_task_id=None,
+                retry_count=attempt + 1,
+                error_message=error_message,
+                **(updates or {}),
+            )
+        )
+        self._maybe_commit()
+
+        rows = int(result.rowcount or 0)
+        if rows == 0:
+            logger.warning("chunk_task_requeue_refused", task_id=task_id, attempt=attempt)
+        return rows
 
     # -- Progress and summary methods --
 
@@ -549,8 +611,8 @@ class ChunkTasksLifecycleMixin(ExtractionJobQueryBase):
                 One of ``stop`` / ``length`` / ``content_filter`` /
                 ``tool_calls`` / ``error`` / ``unknown``. Persisted on
                 the chunk task for per-chunk truncation visibility.
-            aborted_by_loop: True when the streaming loop detector cut
-                the LLM stream short on a degenerate pattern.
+            aborted_by_loop: True when the streaming guard stopped the
+                answer because it repeated itself.
                 Persisted for per-chunk degenerate-stream visibility.
             decode_fallback: The decoding a retry asked with instead of the
                 pinned one (``chunk_failures.DecodeFallback.record``); None
@@ -754,8 +816,8 @@ class ChunkTasksLifecycleMixin(ExtractionJobQueryBase):
 
         Raises:
             NotFoundError: chunk task does not exist.
-            ConflictError: chunk task is in pending/queued/running, or
-                the atomic UPDATE lost a race.
+            ConflictError: chunk task is in pending/queued/running, its job
+                was cancelled, or the atomic UPDATE lost a race.
 
         Args:
             task_id: Chunk extraction task identifier.
@@ -771,6 +833,14 @@ class ChunkTasksLifecycleMixin(ExtractionJobQueryBase):
             raise NotFoundError("chunk_task", task_id)
         if task.status in ("pending", "queued", "running"):
             msg = f"chunk {task.chunk_index} is already being processed"
+            raise ConflictError(msg)
+        # The worker skips every chunk of a cancelled job, and nothing reopens one:
+        # the reset would wipe this chunk's result for nothing.
+        job_status = self.session.exec(
+            select(ChunkExtractionJob.status).where(ChunkExtractionJob.id == task.job_id)
+        ).first()
+        if job_status == "cancelled":
+            msg = "The extraction of this source was cancelled. Extract the source again first."
             raise ConflictError(msg)
         # Captured before the wipe below rewrites the identity-mapped row.
         prior_status = task.status
@@ -827,13 +897,17 @@ class ChunkTasksLifecycleMixin(ExtractionJobQueryBase):
                 last_activity_at=now,
             )
         )
-        # If source is already 'extracting' (mid-rerun-batch), still bump
-        # last_activity_at so the reconciler stays happy.
+        # The source is 'extracting' now (walked back above, or already so in a
+        # batch of reruns): its extraction is not complete until the finalizer
+        # says so again. ``SourceRecovery`` takes ``extraction_complete`` for a
+        # finished source, so with the flag left true a rerun whose enqueue
+        # failed was never sent. last_activity_at keeps it from being judged
+        # stalled before the queue had its chance.
         self.session.execute(
             sqla_update(SourceRow)
             .where(SourceRow.id == source_id)
             .where(SourceRow.status == "extracting")
-            .values(last_activity_at=now)
+            .values(extraction_complete=False, last_activity_at=now)
         )
 
         # 6. Walk the extraction_job status back. The chunk extraction

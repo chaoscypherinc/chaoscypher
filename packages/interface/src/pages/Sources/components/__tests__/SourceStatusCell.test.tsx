@@ -11,10 +11,6 @@
  * retrying indexing, and error "Search failed" when retries are
  * exhausted. The tooltip explains both the visibility and the
  * indexing state.
- *
- * These tests pin the new label/colour/tooltip matrix; together with
- * the existing SearchStatusBadge tests (still used on the source-detail
- * header) they cover the full set of vector-status presentations.
  */
 
 import { describe, it, expect, vi } from 'vitest';
@@ -186,5 +182,18 @@ describe('SourceStatusCell — awaiting_confirmation', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: /confirm domain/i }));
     expect(onRowClick).not.toHaveBeenCalled();
+  });
+});
+
+describe('<SourceStatusCell /> — an indexed source', () => {
+  it('at rest says so, with no progress and no time left', () => {
+    render(<SourceStatusCell source={makeActiveSource({ stage: 'queued', status: 'indexed', auto_analyze: false })} />);
+    expect(screen.getByText('Indexed')).toBeInTheDocument();
+    expect(screen.queryByText(/Extract/)).not.toBeInTheDocument();
+  });
+
+  it('whose extraction is still to come shows the progress', () => {
+    render(<SourceStatusCell source={makeActiveSource({ stage: 'queued', status: 'indexed', auto_analyze: true })} />);
+    expect(screen.getAllByText(/Extract/).length).toBeGreaterThan(0);
   });
 });

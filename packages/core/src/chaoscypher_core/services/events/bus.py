@@ -15,20 +15,33 @@ Usage:
 
     # Anywhere:
     event_bus.emit("file_uploaded", action="File uploaded: paper.pdf", details={...})
+
+The worker runs tasks of several databases side by side. Each runs inside
+``event_bus.writing_to(its adapter)``, so its events land in its own database.
+A thread started without the task's context (a bare ``threading.Thread``, an
+executor's ``submit``) writes to the worker's database; ``asyncio.to_thread``
+hands the context over.
 """
 
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from chaoscypher_core.adapters.sqlite import SqliteAdapter
 
 logger = structlog.get_logger(__name__)
+
+# The adapter of the task that is running; the threads and tasks it starts inherit it.
+_task_adapter: ContextVar[SqliteAdapter | None] = ContextVar("_task_adapter", default=None)
 
 
 class EventBus:
@@ -46,6 +59,15 @@ class EventBus:
         """
         self._adapter = adapter
         logger.debug("event_bus_configured")
+
+    @contextmanager
+    def writing_to(self, adapter: SqliteAdapter) -> Iterator[None]:
+        """Write the events emitted inside through ``adapter``, not the configured one."""
+        token = _task_adapter.set(adapter)
+        try:
+            yield
+        finally:
+            _task_adapter.reset(token)
 
     def emit(
         self,
@@ -67,10 +89,11 @@ class EventBus:
             details: Optional dict serialised to JSON for extra context.
             database_name: Scoped database name, if applicable.
         """
-        if self._adapter is None:
+        adapter = _task_adapter.get() or self._adapter
+        if adapter is None:
             return
         try:
-            self._adapter.record_system_event(
+            adapter.record_system_event(
                 event_type=event_type,
                 action=action,
                 source=source,

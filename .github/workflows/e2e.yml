@@ -25,13 +25,11 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
+          version: "0.12.21"
           cache-dependency-glob: uv.lock
 
       - name: Sync workspace (frozen, with dev extras)
         run: uv sync --all-packages --extra dev --frozen
-
-      - name: Install E2E-only test dependencies
-        run: uv pip install pytest-html pytest-json-report
 
       - name: Run CLI E2E tests
         run: |
@@ -97,18 +95,17 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
+          version: "0.12.21"
           cache-dependency-glob: uv.lock
 
       - name: Sync workspace (frozen, with dev extras)
         run: uv sync --all-packages --extra dev --frozen
 
-      - name: Install E2E-only test dependencies
-        run: uv pip install pytest-html pytest-json-report
-
       - name: Run API E2E tests (fresh phase)
         env:
           E2E_BASE_URL: http://localhost:8888
           E2E_PHASE: fresh
+          E2E_REQUIRE_LLM: "1" # the stack's fake Ollama did not answer: fail, do not skip
         run: |
           mkdir -p test-reports
           uv run python -m pytest e2e/api/ --import-mode=importlib -v --tb=short \
@@ -127,6 +124,7 @@ jobs:
         env:
           E2E_BASE_URL: http://localhost:8888
           E2E_PHASE: resume
+          E2E_REQUIRE_LLM: "1"
         run: |
           uv run python -m pytest e2e/api/test_resume.py --import-mode=importlib -v --tb=short \
             -m "resume" \

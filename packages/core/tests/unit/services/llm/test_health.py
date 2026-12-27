@@ -24,6 +24,8 @@ from chaoscypher_core.services.llm.health import (
     get_llm_health,
     require_llm_verified,
 )
+from chaoscypher_core.testing.checked_answers import CHECKED_TRANSPORT, answering
+from chaoscypher_core.testing.waiting import WAIT_SECONDS
 
 
 def _make_settings(**overrides) -> Settings:
@@ -221,19 +223,14 @@ async def test_ollama_instances_are_probed_concurrently(monkeypatch) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "gpu-a":
             try:
-                await asyncio.wait_for(second_arrived.wait(), timeout=1.0)
+                await asyncio.wait_for(second_arrived.wait(), timeout=WAIT_SECONDS)
             except TimeoutError as exc:
                 raise httpx.ReadTimeout("slow instance", request=request) from exc
             return httpx.Response(200, json={"models": [{"name": "model-a:latest"}]})
         second_arrived.set()
         return httpx.Response(200, json={"models": [{"name": "model-b:latest"}]})
 
-    real_client = httpx.AsyncClient
-
-    def client_factory(**kwargs: object) -> httpx.AsyncClient:
-        return real_client(transport=httpx.MockTransport(handler), **kwargs)
-
-    monkeypatch.setattr(health_mod.httpx, "AsyncClient", client_factory)
+    monkeypatch.setattr(CHECKED_TRANSPORT, answering(handler))
     settings = _make_settings(
         llm={
             "ollama_instances": [
@@ -246,3 +243,23 @@ async def test_ollama_instances_are_probed_concurrently(monkeypatch) -> None:
     pulled = await health_mod._ollama_pulled_models(settings)
 
     assert pulled == {"model-a:latest", "model-b:latest"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "key", "verified"),
+    [
+        ("http://127.0.0.1:8000/v1", "local", True),
+        ("http://127.0.0.1:8000/v1", "", False),
+        ("http://127.0.0.1:8000/v1", "  ", False),
+        ("https://api.openai.com/v1", "local", False),
+        ("https://api.openai.com/v1/", "local", False),
+        ("https://API.OpenAI.com:443", "local", False),
+    ],
+)
+async def test_only_openai_itself_has_a_key_format(base_url: str, key: str, verified: bool) -> None:
+    """A person's own OpenAI-compatible server takes any key it likes."""
+    settings = _make_settings(
+        llm={"chat_provider": "openai", "openai_api_key": key, "openai_base_url": base_url}
+    )
+    assert (await get_llm_health(settings)).verified is verified

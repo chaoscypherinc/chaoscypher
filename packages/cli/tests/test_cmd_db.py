@@ -27,6 +27,8 @@ loads.
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -36,6 +38,7 @@ import yaml
 from click.testing import CliRunner
 from rich.console import Console as RichConsole
 
+from chaoscypher_cli.commands.db.compact import compact
 from chaoscypher_cli.commands.db.create import create, validate_database_name
 from chaoscypher_cli.commands.db.current import current
 from chaoscypher_cli.commands.db.delete import delete
@@ -46,6 +49,7 @@ from chaoscypher_cli.commands.db.list import (
     list_databases,
 )
 from chaoscypher_cli.commands.db.switch import switch
+from chaoscypher_core.adapters.sqlite.erasure import Compaction
 
 
 # ---------------------------------------------------------------------------
@@ -788,6 +792,55 @@ class TestInfo:
 # ===========================================================================
 # path resolution
 # ===========================================================================
+
+
+class TestCompact:
+    """``db compact`` rewrites one database file and says plainly why it could not."""
+
+    @pytest.fixture
+    def databases_dir(self, tmp_path: Path) -> Any:
+        databases_dir = tmp_path / "databases"
+        module = "chaoscypher_cli.commands.db.compact"
+        with patch(f"{module}.get_databases_dir", return_value=databases_dir):
+            yield databases_dir
+
+    def test_it_shrinks_the_file(self, databases_dir: Path) -> None:
+        db = databases_dir / "alpha" / "app.db"
+        db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("CREATE TABLE t (x)")
+            con.execute("INSERT INTO t VALUES (zeroblob(500000))")
+            con.execute("DELETE FROM t")
+            con.commit()
+        before = db.stat().st_size
+        result = CliRunner().invoke(compact, ["alpha"])
+        assert result.exit_code == 0, result.output
+        assert "Done." in result.output
+        assert db.stat().st_size < before
+
+    def test_a_busy_database_and_a_missing_one(self, databases_dir: Path) -> None:
+        _make_db(databases_dir, "alpha")
+        busy = "chaoscypher_cli.commands.db.compact.erase_free_space"
+        with patch(busy, return_value=Compaction.BUSY):
+            result = CliRunner().invoke(compact, ["alpha"])
+        assert result.exit_code == 1
+        assert "Another process is using the database" in result.output
+
+        with patch(busy, return_value=Compaction.READ_ELSEWHERE):
+            result = CliRunner().invoke(compact, ["alpha"])
+        assert result.exit_code == 1
+        output = " ".join(result.output.split())
+        assert "Close the other program that is using the database" in output
+        assert "run this again" not in output
+
+        with patch(busy, side_effect=sqlite3.OperationalError("database or disk is full")):
+            result = CliRunner().invoke(compact, ["alpha"])
+        assert result.exit_code == 1
+        assert "left as it was: database or disk is full" in result.output
+
+        result = CliRunner().invoke(compact, ["nope"])
+        assert result.exit_code == 1
+        assert "Database not found: nope" in result.output
 
 
 def test_get_databases_dir_resolves_from_env_not_cli_yaml(isolated_settings, monkeypatch, tmp_path):

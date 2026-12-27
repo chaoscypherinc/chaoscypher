@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * Tests for DistributionChart's pager. The recharts body doesn't paint in
- * jsdom (no layout), so we assert the pagination footer: the page indicator,
- * prev/next enablement at the ends, and the single-page type count.
+ * Tests for DistributionChart: its bars, and its pager (the page indicator,
+ * prev/next at the ends, and the single-page type count).
  */
 
 import { render, screen, fireEvent } from '@testing-library/react';
@@ -16,6 +15,35 @@ function dist(n: number): Record<string, number> {
   for (let i = 0; i < n; i++) d[`Type ${i + 1}`] = n - i;
   return d;
 }
+
+describe('DistributionChart bars', () => {
+  it('draws the largest first at full width and the rest in proportion', () => {
+    render(
+      <DistributionChart
+        title="Entity Distribution"
+        distribution={{ Place: 10, Person: 40, Event: 20 }}
+        typeToTemplate={new Map()}
+        defaultIcon="Hub"
+      />,
+    );
+    const bars = screen.getAllByTestId('distribution-bar');
+    expect(bars.map((bar) => bar.parentElement?.parentElement?.textContent)).toEqual(['Person40', 'Event20', 'Place10']);
+    expect(bars.map((bar) => getComputedStyle(bar).width)).toEqual(['100%', '50%', '25%']);
+  });
+
+  it('keeps a tiny count in sight, and nothing for none', () => {
+    render(
+      <DistributionChart
+        title="Entity Distribution"
+        distribution={{ Person: 100000, Place: 1, Event: 0 }}
+        typeToTemplate={new Map()}
+        defaultIcon="Hub"
+      />,
+    );
+    const bars = screen.getAllByTestId('distribution-bar');
+    expect(bars.map((bar) => getComputedStyle(bar).minWidth)).toEqual(['2px', '2px', '0px']);
+  });
+});
 
 describe('DistributionChart pagination', () => {
   it('shows a type count and no pager when items fit on one page', () => {

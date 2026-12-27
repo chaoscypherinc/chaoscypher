@@ -158,3 +158,39 @@ async def test_chat_does_not_record_when_usage_missing(fake_adapter: _FakeAdapte
     assert result == {"content": "ok"}
     tracker = get_llm_spend_tracker()
     assert tracker.tokens_today(adapter=fake_adapter, database_name="default") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_cached_answer_spends_nothing(fake_adapter: _FakeAdapter) -> None:
+    """A completion-cache hit keeps its original usage, but no token was spent on it."""
+    from chaoscypher_core.models import LLMChatResponse, TokenUsage
+
+    settings = _make_settings(per_day=None)
+    provider = MagicMock()
+    usage = TokenUsage(input_tokens=100, output_tokens=200, total_tokens=300)
+    provider.chat = AsyncMock(
+        return_value=LLMChatResponse(content="ok", provider="openai", usage=usage, cached=True)
+    )
+    result = await _make_service(settings, provider)._chat_handler_wrapper(
+        data={"messages": [{"role": "user", "content": "hi"}]}, metadata=None, task_id="t1"
+    )
+    assert result["cached"] is True and result["usage"]["total_tokens"] == 300
+    assert get_llm_spend_tracker().tokens_today(adapter=fake_adapter, database_name="default") == 0
+
+
+def test_a_cached_answer_costs_nothing() -> None:
+    from chaoscypher_core.adapters.llm.provider import LLMProvider
+
+    provider = LLMProvider.__new__(LLMProvider)
+    provider.settings = SimpleNamespace(
+        llm=SimpleNamespace(
+            chat_provider="openai", openai_chat_model="gpt-4o", enable_token_cost_tracking=True
+        )
+    )
+    provider.cost_tracker = MagicMock()
+    provider.cost_tracker.calculate_cost.return_value = 1.5
+    answer = {"content": "ok", "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+    live = provider._build_chat_response(answer)
+    hit = provider._build_chat_response({**answer, "cached": True})
+    assert (live.cached, live.usage.cost_usd) == (False, 1.5)
+    assert (hit.cached, hit.usage.cost_usd, hit.usage.total_tokens) == (True, 0.0, 15)

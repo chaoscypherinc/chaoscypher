@@ -7,11 +7,15 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import defer, load_only
 from sqlmodel import delete, select
 
 from chaoscypher_core.adapters.sqlite.mixin_base import SqliteMixinBase
-from chaoscypher_core.adapters.sqlite.models import Trigger, TriggerExecutionRow
+from chaoscypher_core.adapters.sqlite.models import (
+    Trigger,
+    TriggerExecutionRow,
+    WorkflowExecution,
+)
 from chaoscypher_core.exceptions import NotFoundError
 from chaoscypher_core.ports.storage_triggers import TriggerStorageProtocol
 
@@ -89,6 +93,7 @@ class TriggersMixin(SqliteMixinBase, TriggerStorageProtocol):
                     Trigger.workflow_id,
                     Trigger.enabled,
                     Trigger.priority,
+                    Trigger.switched_off_by_update,
                     Trigger.created_at,
                     Trigger.updated_at,
                     # filters/workflow_inputs are small config dicts and MUST be
@@ -115,26 +120,77 @@ class TriggersMixin(SqliteMixinBase, TriggerStorageProtocol):
         return self._entities_to_dicts(results.all())
 
     def get_executions(self, trigger_id: str, limit: int = 10) -> list[dict[str, Any]]:
-        """Get recent executions for a trigger."""
+        """Get recent executions for a trigger, each with its run's ``duration_ms``."""
         self._ensure_connected()
         stmt = (
-            select(TriggerExecutionRow)
-            .options(
-                load_only(
-                    TriggerExecutionRow.id,
-                    TriggerExecutionRow.trigger_id,
-                    TriggerExecutionRow.workflow_execution_id,
-                    TriggerExecutionRow.status,
-                    TriggerExecutionRow.error_message,
-                    TriggerExecutionRow.executed_at,
-                )
+            select(TriggerExecutionRow, WorkflowExecution.duration_ms)
+            .join(
+                WorkflowExecution,
+                WorkflowExecution.id == TriggerExecutionRow.workflow_execution_id,
             )
+            .options(defer(TriggerExecutionRow.event_data))
             .where(TriggerExecutionRow.trigger_id == trigger_id)
             .order_by(TriggerExecutionRow.executed_at.desc())
             .limit(limit)
         )
-        results = self.session.exec(stmt)
-        return self._entities_to_dicts(results.all())
+        rows = self.session.exec(stmt).all()
+        executions = self._entities_to_dicts([row for row, _ in rows])
+        return [
+            {**execution, "duration_ms": duration_ms}
+            for execution, (_, duration_ms) in zip(executions, rows, strict=True)
+        ]
+
+    def record_trigger_execution(
+        self, execution: dict[str, Any], *, workflow_id: str, keep: int
+    ) -> None:
+        """Add a run to a trigger's history and drop all but its newest ``keep``.
+
+        A run that never started has its only record here, so it leaves the
+        workflow's history together with the trigger's.
+        """
+        self._ensure_connected()
+        run_id = execution["workflow_execution_id"]
+        trigger_id = execution["trigger_id"]
+        with self.transaction():
+            if self.session.get(WorkflowExecution, run_id) is None:
+                self.session.add(
+                    WorkflowExecution(
+                        id=run_id,
+                        workflow_id=workflow_id,
+                        triggered_by="trigger",
+                        trigger_id=trigger_id,
+                        inputs=execution["event_data"],
+                        status="completed" if execution["status"] == "success" else "failed",
+                        error_message=execution["error_message"],
+                        created_at=execution["executed_at"],
+                        completed_at=execution["executed_at"],
+                        duration_ms=0,
+                    )
+                )
+                self.session.flush()
+            self.session.add(TriggerExecutionRow(**execution))
+            self.session.flush()
+            newest = (
+                select(TriggerExecutionRow.id)
+                .where(TriggerExecutionRow.trigger_id == trigger_id)
+                .order_by(TriggerExecutionRow.executed_at.desc())
+                .limit(keep)
+            )
+            self.session.exec(
+                delete(TriggerExecutionRow)
+                .where(TriggerExecutionRow.trigger_id == trigger_id)
+                .where(TriggerExecutionRow.id.not_in(newest))
+            )
+            self.session.exec(
+                delete(WorkflowExecution)
+                .where(WorkflowExecution.trigger_id == trigger_id)
+                .where(WorkflowExecution.triggered_by == "trigger")
+                .where(WorkflowExecution.status == "failed")
+                .where(WorkflowExecution.started_at.is_(None))
+                .where(
+                    WorkflowExecution.id.not_in(select(TriggerExecutionRow.workflow_execution_id))
+                )
+            )
 
     # ------------------------------------------------------------------
     # Bulk / reset operations (PR2a Task 10).

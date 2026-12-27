@@ -3,13 +3,13 @@
 
 """Tests for pause/resume adapter methods.
 
-Covers set_source_paused, bulk_set_sources_paused, get_system_state,
-and set_system_paused. Uses the shared `in_memory_adapter` fixture
-defined in this directory's conftest.
+Covers bulk_set_sources_paused, get_system_state and set_system_paused.
+Uses the shared `in_memory_adapter` fixture defined in this directory's
+conftest.
 """
 
 
-def _seed_source(adapter, source_id: str) -> None:
+def _seed_source(adapter, source_id: str, status: str = "pending") -> None:
     """Create a minimal non-terminal source for pause tests."""
     adapter.create_source(
         {
@@ -20,16 +20,34 @@ def _seed_source(adapter, source_id: str) -> None:
             "file_type": "pdf",
             "file_size": 100,
             "content_hash": f"hash-{source_id}",
-            "status": "pending",
+            "status": status,
         }
     )
 
 
-def test_set_source_paused_updates_fields(in_memory_adapter) -> None:
+def test_a_source_an_mcp_client_extracts_is_not_paused(in_memory_adapter) -> None:
+    """The client owns its status and nothing clears the pause when it finishes."""
+    _seed_source(in_memory_adapter, "ours")
+    _seed_source(in_memory_adapter, "clients", status="mcp_extracting")
+
+    def set_paused(is_paused: bool) -> int:
+        return in_memory_adapter.bulk_set_sources_paused(
+            source_ids=["ours", "clients"], database_name="default", is_paused=is_paused
+        )
+
+    assert set_paused(True) == 1
+    source = in_memory_adapter.get_source(source_id="clients", database_name="default")
+    assert source is not None
+    assert source["is_paused"] is False
+    # One paused before it was claimed can still be resumed.
+    assert set_paused(False) == 2
+
+
+def test_pausing_updates_fields(in_memory_adapter) -> None:
     _seed_source(in_memory_adapter, "s-1")
 
-    in_memory_adapter.set_source_paused(
-        source_id="s-1",
+    in_memory_adapter.bulk_set_sources_paused(
+        source_ids=["s-1"],
         database_name="default",
         is_paused=True,
         reason="manual test",
@@ -42,17 +60,17 @@ def test_set_source_paused_updates_fields(in_memory_adapter) -> None:
     assert source["paused_at"] is not None
 
 
-def test_set_source_paused_false_clears_metadata(in_memory_adapter) -> None:
+def test_resuming_clears_metadata(in_memory_adapter) -> None:
     _seed_source(in_memory_adapter, "s-1")
 
-    in_memory_adapter.set_source_paused(
-        source_id="s-1",
+    in_memory_adapter.bulk_set_sources_paused(
+        source_ids=["s-1"],
         database_name="default",
         is_paused=True,
         reason="x",
     )
-    in_memory_adapter.set_source_paused(
-        source_id="s-1",
+    in_memory_adapter.bulk_set_sources_paused(
+        source_ids=["s-1"],
         database_name="default",
         is_paused=False,
     )

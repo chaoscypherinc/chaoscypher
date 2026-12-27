@@ -8,9 +8,10 @@
  * `['chat', id]` query cache (read via `useChat`, written via the
  * `cacheWriter`); this hook no longer owns `currentChat`/`messages` `useState`
  * and no longer exposes `setMessages`/`setCurrentChat`. It still owns the
- * genuine stream-control / editor state — input, loading, error,
- * isStreamingActive, contextInfo, pendingScope, pendingApproval — and the
- * send/scope orchestration that drives `useChatStream`.
+ * editor state (input, pendingScope) and the send/scope orchestration that
+ * drives `useChatStream`. The state of a running turn (loading, error,
+ * isStreamingActive, contextInfo, pendingApproval) is kept per chat in
+ * `useChatRuns`; this hook shows the one of the chat on screen.
  */
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
@@ -34,7 +35,46 @@ import { logger } from '../../../utils/logger';
 import type { ExtendedChatMessage } from '../types';
 import { getApiErrorMessage, isAbortError } from '../../../utils/errors';
 import { normalizeMessages } from './normalizeMessages';
+import { NEW_CHAT_RUN, useChatRuns } from './useChatRuns';
 import { useChatStream } from './useChatStream';
+
+/** The bubble that waits for an answer. */
+const ANSWER_PLACEHOLDER = { role: 'assistant' as const, content: '', thinking: '...' };
+
+/** Error codes of a turn that is stored but was not queued (see POST /send). */
+const NOT_QUEUED_CODES = new Set(['CHAT_NOT_QUEUED', 'QUEUE_FULL']);
+
+/** Whether the server kept the question but could not start its answer. */
+function wasStoredButNotQueued(err: unknown): boolean {
+  const body = (err as { response?: { data?: { error?: string } } } | null)?.response?.data;
+  return NOT_QUEUED_CODES.has(body?.error ?? '');
+}
+
+/** The HTTP status of a failed request, if it got an answer. */
+function statusOf(err: unknown): unknown {
+  return err && typeof err === 'object' && 'status' in err ? err.status : null;
+}
+
+/** The server holds the question: Retry runs the turn again. */
+function turnFailed(err: unknown, fallback: string): ChatError {
+  return {
+    message: getApiErrorMessage(err) || fallback,
+    code: 'TURN_FAILED',
+    details: { is_retryable: true, suggested_action: 'Click Retry to run this turn again.' },
+  };
+}
+
+/** The request never took effect, so there is no turn to run again. */
+function requestFailed(err: unknown, fallback: string, isRetryable: boolean): ChatError {
+  return {
+    message: getApiErrorMessage(err) || fallback,
+    code: 'NETWORK_ERROR',
+    details: {
+      is_retryable: isRetryable,
+      suggested_action: 'Check your network connection and try again.',
+    },
+  };
+}
 
 /**
  * Return type for the useChatMessages hook.
@@ -91,16 +131,14 @@ interface UseChatMessagesReturn {
   pendingScope: string[];
   /** Set pending scope for the next new chat */
   setPendingScope: (sourceIds: string[]) => void;
-  /** Pending tool-approval request from the backend, if any. */
+  /** The oldest unanswered tool-approval question of the chat, if any. */
   pendingApproval: PendingToolApproval | null;
   /**
    * Send the user's approve/reject decision to the backend. Resolves once
-   * the backend acknowledges (or throws on HTTP failure). Clears the
-   * pending-approval state on success.
+   * the backend acknowledges (or throws on HTTP failure). On success the
+   * question goes and the next one, if any, takes its place.
    */
   decideToolApproval: (decision: 'approve' | 'reject') => Promise<void>;
-  /** Dismiss the pending approval locally without sending a decision. */
-  clearPendingApproval: () => void;
 }
 
 /**
@@ -137,18 +175,32 @@ export function useChatMessages(): UseChatMessagesReturn {
   // Stream-control / editor state (genuine UI state — stays useState)
   // ---------------------------------------------------------------------------
 
-  const [input, setInput] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const [error, setError] = useState<ChatError | null>(null);
-  const [isStreamingActive, setIsStreamingActive] = useState(false);
-  const [contextInfo, setContextInfo] = useState<ContextInfo | null>(null);
+  const { runOf, patchRun, moveRun, settersFor } = useChatRuns();
+  /** The run on screen: the open chat's, or the New Chat page's own. */
+  const shownRunKey = currentChat?.id ?? urlChatId ?? NEW_CHAT_RUN;
+  const {
+    loading,
+    streaming: isStreamingActive,
+    stopping,
+    contextInfo,
+    error,
+    approvals,
+  } = runOf(shownRunKey);
+  const pendingApproval = approvals[0] ?? null;
 
+  const [input, setInput] = useState('');
   const [pendingScope, setPendingScope] = useState<string[]>([]);
-  const [pendingApproval, setPendingApproval] = useState<PendingToolApproval | null>(null);
   /** When set, the next send REPLACES this user message (edit-and-resend). */
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const initialMessageHandledRef = useRef(false);
+  /** Whether the New Chat page is on screen now, for a chat that is being created. */
+  const onNewChatPageRef = useRef(!urlChatId);
+  useEffect(() => {
+    onNewChatPageRef.current = !urlChatId;
+    return () => {
+      onNewChatPageRef.current = false;
+    };
+  }, [urlChatId]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -157,17 +209,32 @@ export function useChatMessages(): UseChatMessagesReturn {
   // Stream Hook
   // ---------------------------------------------------------------------------
 
-  const { streamEvents, lastStreamEventTimeRef } = useChatStream(
-    {
-      cacheWriter,
-      setLoading,
-      setIsStreamingActive,
-      setContextInfo,
-      setError,
-      setPendingApproval,
-    },
+  const { streamEvents, markStreamActivity } = useChatStream(
+    { cacheWriter, settersFor },
     currentChat,
     isStreamingActive,
+  );
+
+  /** Mark a chat's turn as asked for: spinner on, last error gone. */
+  const beginRun = useCallback(
+    (key: string) => {
+      patchRun(key, { loading: true, streaming: true, stopping: false, error: null });
+      markStreamActivity(key);
+    },
+    [patchRun, markStreamActivity],
+  );
+
+  /** End a chat's turn on the page, with an error when there is one. */
+  const endRun = useCallback(
+    (key: string, error?: ChatError) => {
+      patchRun(key, {
+        loading: false,
+        streaming: false,
+        stopping: false,
+        ...(error ? { error } : {}),
+      });
+    },
+    [patchRun],
   );
 
   // ---------------------------------------------------------------------------
@@ -181,12 +248,11 @@ export function useChatMessages(): UseChatMessagesReturn {
     return () => clearTimeout(timer);
   }, [urlChatId]);
 
-  // Stale chat-A context stats must not dim chat-B messages, and chat-A
-  // errors must not show on chat B (2026-06-10 audit).
+  // An error of the New Chat page (its chat could not be created) is about a
+  // message that is gone once the reader moves on.
   useEffect(() => {
-    setContextInfo(null);
-    setError(null);
-  }, [urlChatId]);
+    if (urlChatId) patchRun(NEW_CHAT_RUN, { error: null });
+  }, [urlChatId, patchRun]);
 
   // Restore focus when loading completes (after streaming finishes)
   useEffect(() => {
@@ -196,17 +262,10 @@ export function useChatMessages(): UseChatMessagesReturn {
     }
   }, [loading, isStreamingActive]);
 
-  // The turn is over (done/error event flipped loading) — Stop is re-armed.
-  useEffect(() => {
-    if (!loading) setStopping(false);
-  }, [loading]);
-
   // ---------------------------------------------------------------------------
-  // Refresh-resilience + cross-chat isolation
+  // Refresh-resilience
   // ---------------------------------------------------------------------------
 
-  /** Chat that owns the in-flight stream; null during new-chat creation. */
-  const [streamingChatId, setStreamingChatId] = useState<string | null>(null);
   /** Guards the reattach effect against re-subscribing the same chat. */
   const resubscribedForRef = useRef<string | null>(null);
 
@@ -219,17 +278,13 @@ export function useChatMessages(): UseChatMessagesReturn {
     if (!id || currentChat?.status !== 'processing') return;
     if (resubscribedForRef.current === id || isStreamingActive) return;
     resubscribedForRef.current = id;
-    setStreamingChatId(id);
-    setLoading(true);
-    setIsStreamingActive(true);
-    lastStreamEventTimeRef.current = Date.now();
+    beginRun(id);
     void streamEvents(id, false).catch((err) => {
       if (isAbortError(err)) return;
       logger.error('Failed to reattach chat stream:', err);
-      setLoading(false);
-      setIsStreamingActive(false);
+      endRun(id);
     });
-  }, [currentChat?.id, currentChat?.status, isStreamingActive, streamEvents, lastStreamEventTimeRef]);
+  }, [currentChat?.id, currentChat?.status, isStreamingActive, streamEvents, beginRun, endRun]);
 
   // Re-arm the reattach guard when leaving the chat so revisiting works.
   useEffect(() => {
@@ -237,18 +292,6 @@ export function useChatMessages(): UseChatMessagesReturn {
       resubscribedForRef.current = null;
     }
   }, [urlChatId]);
-
-  // Stream flags shown to the UI are scoped to the OWNING chat — chat A's
-  // spinner must never render on chat B. (The null sentinel covers the
-  // new-chat window before an id exists.)
-  const ownsStream =
-    streamingChatId === null || streamingChatId === (currentChat?.id ?? streamingChatId);
-  const loadingForThisChat = loading && ownsStream;
-  const isStreamingForThisChat = isStreamingActive && ownsStream;
-  // A background chat's approval prompt stays pending (it reappears on
-  // return) but must never open over — or be decided from — another chat.
-  const pendingApprovalForThisChat =
-    pendingApproval && pendingApproval.chat_id === currentChat?.id ? pendingApproval : null;
 
   // ---------------------------------------------------------------------------
   // Send Message (SSE Streaming)
@@ -258,19 +301,19 @@ export function useChatMessages(): UseChatMessagesReturn {
     const messageToSend = quickActionMessage || input;
 
     if (!messageToSend.trim()) return;
-    if (loading) return;
+    // The chat in the address is still loading (or cannot be loaded): keep the
+    // text, and do not put it into a new chat.
+    if (urlChatId && !currentChat) return;
+    // The run belongs to the New Chat page until the new chat has an id. Only
+    // this chat's own turn blocks a send; other chats may be answering.
+    let runKey = currentChat?.id ?? NEW_CHAT_RUN;
+    if (runOf(runKey).loading) return;
 
     // Clear input only if it's not a quick action
     if (!quickActionMessage) {
       setInput('');
     }
-    setError(null);
-    setLoading(true);
-    setIsStreamingActive(true);
-    // Until the chat id is resolved (new-chat creation), no chat owns the
-    // stream — the null sentinel keeps the spinner on the page being viewed.
-    setStreamingChatId(currentChat?.id ?? null);
-    lastStreamEventTimeRef.current = Date.now();
+    beginRun(runKey);
 
     // Edit-and-resend: the armed message (and everything after it) is
     // replaced server-side; mirror that in the optimistic cache write.
@@ -289,11 +332,13 @@ export function useChatMessages(): UseChatMessagesReturn {
         return [
           ...kept,
           { role: 'user', content: messageToSend },
-          { role: 'assistant', content: '', thinking: '...' },
+          ANSWER_PLACEHOLDER,
         ];
       });
     };
 
+    let created = false;
+    let accepted = false;
     try {
       // Create a new chat if one doesn't exist. `useCreateChat` seeds the
       // `['chat', newId]` cache + invalidates the list; we then navigate and
@@ -306,18 +351,21 @@ export function useChatMessages(): UseChatMessagesReturn {
         const newChat = await createChat.mutateAsync(createOptions);
         chatId = newChat.id;
         wasNewChat = true;
+        created = true;
+        moveRun(NEW_CHAT_RUN, chatId);
+        markStreamActivity(chatId);
+        runKey = chatId;
         setPendingScope([]);
-        navigate(`/chat/${chatId}`);
+        // The reader may have opened another chat meanwhile: leave them there.
+        if (onNewChatPageRef.current) navigate(`/chat/${chatId}`);
         appendOptimistic(chatId);
       } else {
         appendOptimistic(chatId);
       }
 
-      // The id is resolved (created or existing): it owns the stream now.
-      setStreamingChatId(chatId);
-
       // Submit message for background processing
       await chatApi.send(chatId, messageToSend, replaceFromId ?? undefined);
+      accepted = true;
 
       // Subscribe to live events via SSE
       await streamEvents(chatId, wasNewChat);
@@ -325,18 +373,22 @@ export function useChatMessages(): UseChatMessagesReturn {
       // Ignore abort errors (caused by component unmount or new stream replacing old one)
       if (isAbortError(err)) return;
       logger.error('Chat error:', err);
-      setError({
-        message: getApiErrorMessage(err) || 'Failed to send message',
-        code: 'NETWORK_ERROR',
-        details: {
-          is_retryable: true,
-          suggested_action: 'Check your network connection and try again.',
-        },
-      });
-      setLoading(false);
-      setIsStreamingActive(false);
+      if (!currentChat && !created && !onNewChatPageRef.current) {
+        // The reader left before the new chat failed; the message is gone, so
+        // the error would stand on the New Chat page about nothing.
+        endRun(runKey);
+        return;
+      }
+      // Once the server holds the message, sending it again would store it
+      // twice; the turn is run again instead.
+      endRun(
+        runKey,
+        accepted || wasStoredButNotQueued(err)
+          ? turnFailed(err, 'Failed to send message')
+          : requestFailed(err, 'Failed to send message', true),
+      );
     }
-  }, [input, loading, currentChat, pendingScope, editingMessageId, navigate, createChat, cacheWriter, streamEvents, lastStreamEventTimeRef]);
+  }, [input, runOf, beginRun, endRun, moveRun, markStreamActivity, currentChat, urlChatId, pendingScope, editingMessageId, navigate, createChat, cacheWriter, streamEvents]);
 
   // ---------------------------------------------------------------------------
   // Stop / cancel the in-flight turn
@@ -351,97 +403,76 @@ export function useChatMessages(): UseChatMessagesReturn {
   const handleStop = useCallback(async () => {
     const chatId = currentChat?.id;
     if (!chatId || !loading || stopping) return;
-    setStopping(true);
+    patchRun(chatId, { stopping: true });
     try {
       await chatApi.cancel(chatId);
     } catch (err) {
-      const status =
-        err && typeof err === 'object' && 'status' in err ? (err as { status: unknown }).status : null;
+      const status = statusOf(err);
       if (status === 404 || status === 409) {
         return; // turn already over — the done/error event will land shortly
       }
       logger.error('Failed to cancel chat turn:', err);
-      setStopping(false); // genuine failure: let the user try again
+      patchRun(chatId, { stopping: false }); // genuine failure: let the user try again
     }
-  }, [currentChat, loading, stopping]);
+  }, [currentChat, loading, stopping, patchRun]);
 
   // ---------------------------------------------------------------------------
-  // Retry a failed turn
+  // Retry a failed turn / regenerate the last answer
   // ---------------------------------------------------------------------------
 
   /**
-   * POST /chats/{id}/retry then reattach the stream. Used by the error
-   * panel's Retry button for worker/stream failures (where the user message
-   * is already persisted). A failed retry surfaces as a fresh error.
+   * Run the shown chat's last question again: POST /retry (the turn failed,
+   * its question is stored) or POST /regenerate (drop the answer it has),
+   * then attach to the stream. Everything after the question gives way to the
+   * placeholder, as it does in the backend, and comes back when the request
+   * is refused.
    */
-  const handleRetry = useCallback(async () => {
+  const rerunLastTurn = useCallback(async (request: 'retry' | 'regenerate') => {
     const chatId = currentChat?.id;
     if (!chatId || loading) return;
-    setError(null);
-    setLoading(true);
-    setIsStreamingActive(true);
-    setStreamingChatId(chatId);
-    lastStreamEventTimeRef.current = Date.now();
-    try {
-      await chatApi.retry(chatId);
-      await streamEvents(chatId, false);
-    } catch (err) {
-      if (isAbortError(err)) return;
-      logger.error('Chat retry error:', err);
-      setError({
-        message: getApiErrorMessage(err) || 'Failed to retry',
-        code: 'NETWORK_ERROR',
-        details: {
-          is_retryable: true,
-          suggested_action: 'Check your network connection and try again.',
-        },
-      });
-      setLoading(false);
-      setIsStreamingActive(false);
-    }
-  }, [currentChat, loading, streamEvents, lastStreamEventTimeRef]);
-
-  // ---------------------------------------------------------------------------
-  // Regenerate the last answer
-  // ---------------------------------------------------------------------------
-
-  /**
-   * POST /chats/{id}/regenerate then reattach the stream. The backend drops
-   * everything after the last user message; the cache mirrors that
-   * optimistically (trailing assistant rows replaced by the placeholder).
-   */
-  const handleRegenerate = useCallback(async () => {
-    const chatId = currentChat?.id;
-    if (!chatId || loading) return;
-    setError(null);
-    setLoading(true);
-    setIsStreamingActive(true);
-    setStreamingChatId(chatId);
-    lastStreamEventTimeRef.current = Date.now();
+    beginRun(chatId);
+    let before: Chat['messages'] = [];
     cacheWriter.updateMessages(chatId, (prev) => {
-      const roles = prev.map((m) => m.role);
-      const lastUserIdx = roles.lastIndexOf('user');
+      before = prev;
+      const lastUserIdx = prev.map((m) => m.role).lastIndexOf('user');
       const kept = lastUserIdx >= 0 ? prev.slice(0, lastUserIdx + 1) : prev;
-      return [...kept, { role: 'assistant', content: '', thinking: '...' }];
+      return [...kept, ANSWER_PLACEHOLDER];
     });
+    let accepted = false;
     try {
-      await chatApi.regenerate(chatId);
+      await chatApi[request](chatId);
+      accepted = true;
       await streamEvents(chatId, false);
     } catch (err) {
       if (isAbortError(err)) return;
-      logger.error('Chat regenerate error:', err);
-      setError({
-        message: getApiErrorMessage(err) || 'Failed to regenerate',
-        code: 'NETWORK_ERROR',
-        details: {
-          is_retryable: true,
-          suggested_action: 'Check your network connection and try again.',
-        },
-      });
-      setLoading(false);
-      setIsStreamingActive(false);
+      logger.error(`Chat ${request} error:`, err);
+      const turnStored = accepted || wasStoredButNotQueued(err);
+      if (!turnStored) {
+        cacheWriter.updateMessages(chatId, () => before);
+        // Nobody here knows what the server did (a lost answer may hide a
+        // turn it started; a 409 says the page is behind): show what it has.
+        cacheWriter.invalidateChat(chatId);
+      }
+      const fallback = `Failed to ${request}`;
+      endRun(
+        chatId,
+        // A refused Regenerate left the old answer in place: the way to ask
+        // again is Regenerate, not Retry.
+        turnStored || request === 'retry'
+          ? turnFailed(err, fallback)
+          : requestFailed(err, fallback, false),
+      );
     }
-  }, [currentChat, loading, cacheWriter, streamEvents, lastStreamEventTimeRef]);
+  }, [currentChat, loading, beginRun, endRun, cacheWriter, streamEvents]);
+
+  /**
+   * Used by the error panel's Retry button for worker/stream failures. A
+   * failed retry surfaces as a fresh error.
+   */
+  const handleRetry = useCallback(() => rerunLastTurn('retry'), [rerunLastTurn]);
+
+  /** Drop the last answer and ask for a new one. */
+  const handleRegenerate = useCallback(() => rerunLastTurn('regenerate'), [rerunLastTurn]);
 
   // ---------------------------------------------------------------------------
   // Edit-and-resend
@@ -503,9 +534,12 @@ export function useChatMessages(): UseChatMessagesReturn {
     }
   }, [currentChat, clearScope]);
 
-  const clearError = useCallback(() => {
-    setError(null);
-  }, []);
+  const setError = useCallback(
+    (next: ChatError | null) => patchRun(shownRunKey, { error: next }),
+    [patchRun, shownRunKey],
+  );
+
+  const clearError = useCallback(() => setError(null), [setError]);
 
   // ---------------------------------------------------------------------------
   // Tool Approval
@@ -524,46 +558,42 @@ export function useChatMessages(): UseChatMessagesReturn {
     async (decision: 'approve' | 'reject') => {
       // Only the on-screen chat's prompt is ever shown, so only it is decided;
       // post for the chat whose stream raised it (the backend keys by chat).
-      const approval = pendingApprovalForThisChat;
+      const approval = pendingApproval;
       if (!approval) return;
-      try {
-        await chatApi.decideTool(approval.chat_id, approval.tool_call_id, decision);
-        // Clear only if the pending approval hasn't changed (race guard:
-        // a subsequent approval_required event could land before we finish).
-        setPendingApproval((prev) =>
-          prev && prev.tool_call_id === approval.tool_call_id ? null : prev,
+      // Only the answered question goes: the next one may have arrived
+      // while the request was on its way.
+      const clearAnswered = () =>
+        settersFor(approval.chat_id).setPendingApprovals((prev) =>
+          prev.filter((one) => one.approval_id !== approval.approval_id),
         );
+      try {
+        await chatApi.decideTool(approval.chat_id, approval.approval_id, decision);
+        clearAnswered();
       } catch (err) {
         // 404 → tool call is no longer pending (race with timeout or
         // stream ending). Clear local state so the user isn't stuck.
-        if (err && typeof err === 'object' && 'status' in err && err.status === 404) {
+        if (statusOf(err) === 404) {
           logger.warn('tool_decision 404 — tool call no longer pending, clearing');
-          setPendingApproval((prev) =>
-            prev && prev.tool_call_id === approval.tool_call_id ? null : prev,
-          );
+          clearAnswered();
           return;
         }
         logger.error('Failed to submit tool decision:', err);
         throw err;
       }
     },
-    [pendingApprovalForThisChat],
+    [pendingApproval, settersFor],
   );
-
-  const clearPendingApproval = useCallback(() => {
-    setPendingApproval(null);
-  }, []);
 
   return {
     currentChat,
     messages,
     input,
     setInput: setInputAndMaybeDisarm,
-    loading: loadingForThisChat,
+    loading,
     error,
     setError,
     clearError,
-    isStreamingActive: isStreamingForThisChat,
+    isStreamingActive,
     contextInfo,
     messagesEndRef,
     inputRef,
@@ -577,8 +607,7 @@ export function useChatMessages(): UseChatMessagesReturn {
     handleClearScope,
     pendingScope,
     setPendingScope,
-    pendingApproval: pendingApprovalForThisChat,
+    pendingApproval,
     decideToolApproval,
-    clearPendingApproval,
   };
 }

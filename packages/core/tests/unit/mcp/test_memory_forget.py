@@ -134,7 +134,7 @@ async def test_forgetting_removes_what_only_the_memory_attested_and_keeps_the_re
 ) -> None:
     handle = _handle_of(world, MOSCOW["text"])
     text = await call(world.server, "forget", {"handle": handle, "confirm": True})
-    assert text == f"Forgotten {handle}: 0 facts removed, 1 kept."
+    assert text.splitlines()[0] == f"Forgotten {handle}: 0 facts removed, 1 kept."
     assert len(memory_sources(world.storage)) == 2
     edges = [e.label for e in world.graph.list_edges()]
     assert "born_in" in edges  # the document still states it
@@ -146,7 +146,7 @@ async def test_the_previews_counts_equal_what_the_confirm_removes(world: SimpleN
     assert f"{handle} [alice 2026-10-20]" in preview and "- 1 facts go, 0 stays" in preview
     before = len(world.graph.list_edges())
     text = await call(world.server, "forget", {"handle": handle, "confirm": True})
-    assert text == f"Forgotten {handle}: 1 facts removed, 0 kept."
+    assert text.splitlines()[0] == f"Forgotten {handle}: 1 facts removed, 0 kept."
     assert len(world.graph.list_edges()) == before - 1
 
 
@@ -237,16 +237,26 @@ async def test_a_handle_without_confirm_previews_that_memory(world: SimpleNamesp
     assert text.splitlines()[0].startswith(f"1. {handle} [alice 2026-10-20]")
 
 
-async def test_every_memory_is_reachable_past_the_source_page(
+async def test_no_memory_tool_reads_the_whole_source_rows(
     world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review: the tools paged the newest 1000 sources; older memories and documents vanished."""
-    from chaoscypher_core.mcp import memory_seed
+    """The tools chose from every wide row, a page at a time: two such reads took 12 s at 40,000."""
 
-    monkeypatch.setattr(memory_seed, "SOURCE_PAGE", 2)
-    listed = await call(world.server, "list_memories", {"limit": 50})
-    assert len(listed.splitlines()) == 3
-    recalled = await call(world.server, "recall", {"query": "Where was Pierre born?"})
-    assert "was born in Moscow." in recalled  # the document's passage, past the first page
+    def refuse(*_: object, **__: object) -> None:
+        raise AssertionError("a memory tool read the whole source rows")
+
+    monkeypatch.setattr(world.storage, "list_sources", refuse)
+    listed = (await call(world.server, "list_memories", {"limit": 50})).splitlines()
+    dates = [line.partition("]")[0].split()[-1] for line in listed]
+    assert len(dates) == 3
+    assert dates == sorted(dates, reverse=True)
+    assert "Pierre Bezukhov:" in await call(world.server, "digest", {})
+    assert "located_in" in await call(world.server, "facts", {"about": "Pierre Bezukhov"})
+    stored = await call(world.server, "remember", {"text": "The weather was grey.", "by": "bob"})
+    assert stored.startswith("Remembered [bob ")
     preview = await call(world.server, "forget", {"query": "Paris"})
     assert "moved to Paris" in preview
+    handle = preview.split()[1]
+    gone = await call(world.server, "forget", {"handle": handle, "confirm": True})
+    assert gone.startswith(f"Forgotten {handle}:")
+    assert "Paris" not in await call(world.server, "list_memories", {})

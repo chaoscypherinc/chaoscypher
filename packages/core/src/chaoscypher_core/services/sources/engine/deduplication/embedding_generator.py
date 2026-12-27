@@ -16,6 +16,7 @@ import numpy as np
 import structlog
 
 from chaoscypher_core.cache.call_site import call_site
+from chaoscypher_core.services.embedding_skips import embed_readable
 from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
     ATTESTED_NAMES_KEY,
     GIVEN_ALIASES_KEY,
@@ -187,9 +188,13 @@ def l2_normalize_embeddings(
 
     Shared between the live ``generate_entity_embeddings`` path and the
     cache-hit path in ``deduplicate_entities_semantic`` so both produce
-    identical normalized matrices from the same raw vectors.
+    identical normalized matrices from the same raw vectors. An entity without a
+    vector (``[]``: its text is too long for the model) is a row of zeros, like nothing.
     """
-    embeddings_array = np.array(embeddings, dtype=np.float64)
+    size = max(map(len, embeddings), default=0)
+    embeddings_array = np.array(
+        [v if len(v) else [0.0] * size for v in embeddings], dtype=np.float64
+    )
     norms = np.linalg.norm(embeddings_array, axis=1, keepdims=True)
     normalized: np.ndarray[Any, np.dtype[np.floating[Any]]] = embeddings_array / (norms + 1e-8)
     return normalized
@@ -210,7 +215,8 @@ async def generate_entity_embeddings(
 
     Returns:
         Tuple of (raw_embeddings, normalized_embeddings_array):
-            - raw_embeddings: List of embedding vectors as float lists.
+            - raw_embeddings: List of embedding vectors as float lists; ``[]`` for a
+              text longer than the model may read.
             - normalized_embeddings_array: Numpy array of L2-normalized
               embeddings ready for cosine similarity via dot product.
 
@@ -218,8 +224,7 @@ async def generate_entity_embeddings(
     logger.info("generating_embeddings_for_deduplication", entity_count=len(entity_texts))
 
     with call_site("dedup"):
-        result = await embedding_service.batch_embed(entity_texts)
-    embeddings = result.embeddings
+        embeddings, _too_long = await embed_readable(embedding_service, entity_texts)
 
     embeddings_normalized = l2_normalize_embeddings(embeddings)
 

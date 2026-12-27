@@ -21,16 +21,18 @@ SQLite snapshot copy.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chaoscypher_cli.benchmark.embedder_build import build_extras, no_builds, same_build
 from chaoscypher_core.benchmark.retrieval import embedder_slug
 from chaoscypher_core.benchmark.snapshot import snapshot_database_name
 from chaoscypher_core.utils.id import generate_id
@@ -44,6 +46,9 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+BUILD_FILE = "EMBEDDER_BUILD"
+"""Beside a kept index's database: the digest of the embedder that built it."""
+
 
 @dataclass
 class IndexedGraph:
@@ -53,11 +58,14 @@ class IndexedGraph:
         ctx: Connected CLIContext (caller can read graph + run searches).
         snapshot_copy: Path to the temp copy backing this context.
         embedder: The embedder used for re-indexing.
+        builds: What a row records about the embedder's build and the index's
+            (:func:`~chaoscypher_cli.benchmark.embedder_build.build_extras`).
     """
 
     ctx: Any
     snapshot_copy: Path
     embedder: ModelConfig | None
+    builds: dict[str, Any] = field(default_factory=no_builds)
 
 
 @dataclass
@@ -76,6 +84,8 @@ class GraphProvider:
         select_embedder: Called on every run's ctx with the embedder, so the
             queries of a run on a kept index are embedded by the embedder
             that built it (the reindex sets this on the staging ctx only).
+        embedder_build: The embedder's build now, or None when it cannot be
+            told; a kept index records it and serves no other build.
     """
 
     snapshot_path: Path
@@ -83,9 +93,10 @@ class GraphProvider:
     reindex: Callable[[Any, ModelConfig], Awaitable[None]]
     workspace: Path | None = None
     select_embedder: Callable[[Any, ModelConfig], None] | None = None
+    embedder_build: Callable[[ModelConfig], Awaitable[str | None]] | None = None
 
-    async def _indexed_copy(self, ws: Path, embedder: ModelConfig) -> Path:
-        """The snapshot indexed with ``embedder``, built on first use and kept.
+    async def _indexed_copy(self, ws: Path, embedder: ModelConfig, build: str | None) -> Path:
+        """The snapshot indexed with ``embedder`` (its build now: ``build``), built once and kept.
 
         Keyed by the snapshot's sha256, the embedder, its vector size and the reindex recipe,
         so a changed graph, embedder or embedding text builds a new one. The
@@ -98,7 +109,7 @@ class GraphProvider:
         """
         from chaoscypher_core.benchmark.reference import embedder_dimensions
         from chaoscypher_core.benchmark.reindex import reindex_recipe
-        from chaoscypher_core.cache.export import file_sha256
+        from chaoscypher_core.utils.file_hash import file_sha256
 
         dbname = snapshot_database_name(self.snapshot_path) or "app"
         # The vector size is part of the key (2026-10-06): an index kept at the
@@ -113,6 +124,11 @@ class GraphProvider:
             f"{size}-{reindex_recipe()}"
         )
         kept = ws / "indexed" / key
+        if kept.exists() and not same_build(_recorded_build(kept), build, index=key):
+            # the embedder was pulled again: its index sits beside the old build's
+            # (hashed, because the digest is the host's own text and this names a directory)
+            key = f"{key}-{hashlib.sha256(str(build).encode()).hexdigest()[:12]}"
+            kept = ws / "indexed" / key
         if (kept / dbname / "app.db").exists():
             return kept / dbname / "app.db"
         staging = ws / "indexed" / f".{key}.{generate_id()[:8]}"
@@ -129,6 +145,8 @@ class GraphProvider:
             raise
         _disconnect(ctx)
         _checkpoint(db)
+        if build is not None:
+            (staging / BUILD_FILE).write_text(build + "\n", encoding="utf-8")
         try:
             staging.rename(kept)
         except OSError:  # another run kept the same index first
@@ -152,7 +170,12 @@ class GraphProvider:
         # the snapshot is scoped by the name of the run that built it - so the
         # copy must live in a directory of that exact name (2026-09-25: a
         # random folder name meant every repository query matched nothing).
-        source = await self._indexed_copy(ws, embedder) if embedder is not None else None
+        source: Path | None = None
+        builds = no_builds()
+        if embedder is not None:
+            build = await self.embedder_build(embedder) if self.embedder_build else None
+            source = await self._indexed_copy(ws, embedder, build)
+            builds = build_extras(build, _recorded_build(source.parent.parent))
         run_dir = ws / f"graph_{generate_id()[:8]}"
         copy_dir = run_dir / (snapshot_database_name(self.snapshot_path) or "app")
         copy_dir.mkdir(parents=True)
@@ -164,13 +187,19 @@ class GraphProvider:
         try:
             if embedder is not None and self.select_embedder is not None:
                 self.select_embedder(ctx, embedder)
-            yield IndexedGraph(ctx=ctx, snapshot_copy=copy_path, embedder=embedder)
+            yield IndexedGraph(ctx=ctx, snapshot_copy=copy_path, embedder=embedder, builds=builds)
         finally:
             _disconnect(ctx)
             try:
                 shutil.rmtree(run_dir)
             except Exception:
                 logger.warning("graph_provider_workspace_cleanup_failed", exc_info=True)
+
+
+def _recorded_build(kept: Path) -> str | None:
+    """The embedder build a kept index was made with, or None (it was not known, or not recorded yet)."""
+    record = kept / BUILD_FILE
+    return record.read_text(encoding="utf-8").strip() if record.is_file() else None
 
 
 def _disconnect(ctx: Any) -> None:

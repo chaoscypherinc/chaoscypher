@@ -143,11 +143,8 @@ async def test_a_completion_and_an_embedding_round_trip_through_a_store_on_disk(
     chat = cache.CachedChatProvider(chat_inner, chat_store)
     first = await chat.chat(messages)
     second = await chat.chat(messages)
-    assert (
-        first
-        == second
-        == {"content": "Pierre.", "finish_reason": "stop", "model": chat_inner.chat_model}
-    )
+    assert {**first, "cached": True} == second
+    assert first == {"content": "Pierre.", "finish_reason": "stop", "model": chat_inner.chat_model}
     assert chat_inner.calls == 1
     chat_stats = chat_store.stats(cache.COMPLETIONS_NAMESPACE, _CAP)
     assert (chat_stats.entries, chat_stats.hits, chat_stats.misses) == (1, 1, 1)

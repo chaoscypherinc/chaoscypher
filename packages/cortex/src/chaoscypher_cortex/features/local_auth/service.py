@@ -64,6 +64,10 @@ class LocalAuthService:
             return AuthStatusResponse(setup_needed=False, authenticated=False)
         return AuthStatusResponse(setup_needed=False, authenticated=True, username=username)
 
+    def has_account(self) -> bool:
+        """Whether the account exists."""
+        return self._creds.is_initialized()
+
     def setup(self, username: str, password: str) -> str:
         """Initialize credentials file (first run) and return a session cookie.
 

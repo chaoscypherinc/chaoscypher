@@ -20,27 +20,40 @@ Example:
 
 from __future__ import annotations
 
+import asyncio
 import sys
-import urllib.error
-import urllib.request
 from typing import Any
 
 import click
+import httpx
 from pydantic import BaseModel, Field, SecretStr
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
 
 from chaoscypher_cli.utils.console import print_caught_error
-from chaoscypher_core.app_config import Settings, get_config_manager, get_settings
+from chaoscypher_core.app_config import (
+    Settings,
+    get_config_manager,
+    get_settings,
+    mask_secret_value,
+)
+from chaoscypher_core.constants import ANTHROPIC_API_BASE, GEMINI_API_BASE, OPENAI_BASE_URL
 from chaoscypher_core.embedding_registry import (
     CURATED_EMBEDDING_MODELS,
     get_curated_dimensions,
     get_default_model,
 )
+from chaoscypher_core.services.local_auth import CredentialsFile
 from chaoscypher_core.settings import EmbeddingSettings
 from chaoscypher_core.settings import LLMSettings as _CoreLLMSettings
+from chaoscypher_core.utils.checked_http import checked_sync_client
+from chaoscypher_core.utils.network_access import NetworkAccess
+from chaoscypher_core.utils.ollama_auth import ollama_auth
+from chaoscypher_core.utils.openai_server import same_server, server_name
+from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING
 
 
 console = Console()
@@ -99,6 +112,8 @@ class WizardState(BaseModel):
     # The operator's own Ollama instance list (empty on a factory default):
     # the wizard edits one URL in it and writes the rest back untouched.
     ollama_instances: list[dict[str, Any]] = Field(default_factory=list)
+    # Who may reach the server; None leaves the setting as it is.
+    network_access: NetworkAccess | None = None
 
 
 def _seed_wizard_state(settings: Settings) -> WizardState:
@@ -163,11 +178,6 @@ def _ollama_instances_update(state: WizardState) -> list[dict[str, Any]]:
     return instances
 
 
-def _mask_api_key(key: str) -> str | None:
-    """A key's first 8 and last 4 characters, or None when that would show most of it."""
-    return f"{key[:8]}...{key[-4:]}" if len(key) > 12 else None
-
-
 def _wizard_updates(state: WizardState) -> dict[str, Any]:
     """Translate wizard state into a core-schema settings.yaml update dict."""
     llm_updates: dict[str, Any] = {"chat_provider": state.llm.provider}
@@ -191,9 +201,9 @@ def _wizard_updates(state: WizardState) -> dict[str, Any]:
         "is_configured": state.embedding.is_configured,
     }
     if state.embedding.api_key is not None:
-        embedding_updates["api_key"] = state.embedding.api_key
+        embedding_updates[f"{state.embedding.provider}_api_key"] = state.embedding.api_key
     if state.embedding.api_base:
-        embedding_updates["api_base"] = state.embedding.api_base
+        embedding_updates[f"{state.embedding.provider}_api_base"] = state.embedding.api_base
 
     updates: dict[str, Any] = {
         "llm": llm_updates,
@@ -206,6 +216,8 @@ def _wizard_updates(state: WizardState) -> dict[str, Any]:
     # one silently). A custom model keeps whatever the setting holds, and so
     # does a re-run that keeps the model: a new size drops every vector table
     # on the next start (_dimensions_note says how to move on purpose).
+    if state.network_access is not None:
+        updates["security"] = {"network_access": state.network_access}
     dimensions = get_curated_dimensions(state.embedding.model)
     if dimensions is not None and _embedding_model_changed(state):
         updates["search"] = {"vector_dimensions": dimensions}
@@ -236,6 +248,54 @@ def _dimensions_note(state: WizardState) -> str | None:
 def _default_curated_choice() -> str:
     """The 1-based menu number of the registry's default model (``default=True``)."""
     return str(CURATED_EMBEDDING_MODELS.index(get_default_model()) + 1)
+
+
+def _is_from_before_the_question(settings: Settings) -> bool:
+    """Whether this installation was in use before setup asked who may reach it."""
+    if settings.security.network_access is not NetworkAccess.UNANSWERED:
+        return False
+    account = CredentialsFile(settings.local_auth.credentials_path)
+    return settings.setup_completed or account.is_initialized()
+
+
+def _ask_network_access(settings: Settings) -> NetworkAccess | None:
+    """Ask who may reach the server; None leaves it as it is.
+
+    Enter keeps what there is: an earlier answer, or the behavior of an installation from
+    before the question. On a new installation it is No.
+    """
+    question = "Let other computers on your home network reach this installation?"
+    console.print(
+        "\n[bold]Network access[/bold]\n"
+        "  Yes: other computers on your home network can open it, with your password.\n"
+        "       If this computer has a public internet address, so can the internet.\n"
+        "  No:  only this computer can. You can change this later with\n"
+        "       chaoscypher network-access home-network"
+    )
+    if not _is_from_before_the_question(settings):
+        current = settings.security.network_access
+        others = Confirm.ask(question, default=current is NetworkAccess.HOME_NETWORK)
+        return NetworkAccess.HOME_NETWORK if others else NetworkAccess.THIS_COMPUTER
+    security = settings.security
+    names = "any name" if security.allow_external_access else ", ".join(security.allowed_hosts)
+    console.print(
+        "\n  Today neither is chosen, because this installation is from before the question.\n"
+        f"  It answers to {escape(names)}, and does not check which computer asks.\n"
+        "  `chaoscypher serve` listens on this computer only, unless you name another address\n"
+        "  with --host. Enter keeps it like that."
+    )
+    answer = Prompt.ask(question, choices=["yes", "no", "keep"], default="keep")
+    return {"yes": NetworkAccess.HOME_NETWORK, "no": NetworkAccess.THIS_COMPUTER}.get(answer)
+
+
+def _network_access_without_questions(settings: Settings) -> NetworkAccess | None:
+    """The answer of a run without questions: only this computer, on a new installation.
+
+    An earlier answer stays, and so does an installation from before the question.
+    """
+    if settings.security.network_access is not NetworkAccess.UNANSWERED:
+        return None
+    return None if _is_from_before_the_question(settings) else NetworkAccess.THIS_COMPUTER
 
 
 def _persist_wizard_state(state: WizardState) -> None:
@@ -302,49 +362,46 @@ def _test_ollama_connection(url: str) -> tuple[bool, str]:
         Tuple of (success, message)
     """
     try:
-        api_url = f"{url.rstrip('/')}/api/tags"
-        req = urllib.request.Request(api_url, method="GET")  # noqa: S310
-        timeout_seconds = get_settings().cli.setup_ollama_test_timeout_seconds
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as response:  # noqa: S310
-            if response.status == 200:
-                return True, "Connected successfully"
-            return False, f"Unexpected status: {response.status}"
-    except urllib.error.URLError as e:
-        return False, f"Connection failed: {e.reason}"
-    except TimeoutError:
+        settings = get_settings()
+        with checked_sync_client(
+            OLLAMA_URL_SETTING,
+            timeout=settings.cli.setup_ollama_test_timeout_seconds,
+            auth=ollama_auth(settings.llm),
+            follow_redirects=True,
+        ) as client:
+            response = client.get(f"{url.rstrip('/')}/api/tags")
+        if response.status_code == 200:
+            return True, "Connected successfully"
+        return False, f"Unexpected status: {response.status_code}"
+    except httpx.TimeoutException:
         return False, "Connection timed out"
+    except httpx.HTTPError as e:
+        return False, f"Connection failed: {e}"
     except Exception as e:
         return False, f"Error: {e}"
 
 
 def _test_openai_connection(api_key: str) -> tuple[bool, str]:
-    """Test OpenAI API key validity.
+    """Test an OpenAI API key against the server ``llm.openai_base_url`` names.
 
     Args:
-        api_key: OpenAI API key
+        api_key: The key to test.
 
     Returns:
         Tuple of (success, message)
     """
-    try:
-        req = urllib.request.Request(
-            "https://api.openai.com/v1/models",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-            },
-            method="GET",
+    from chaoscypher_core.services.llm.connectivity import verify_openai_key
+
+    settings = get_settings()
+    headers = settings.llm.openai_default_headers
+    return asyncio.run(
+        verify_openai_key(
+            api_key,
+            base_url=settings.llm.openai_base_url,
+            headers={name: value.get_secret_value() for name, value in headers.items()},
+            timeout=settings.cli.api_test_timeout_seconds,
         )
-        timeout_seconds = get_settings().cli.api_test_timeout_seconds
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as response:  # noqa: S310
-            if response.status == 200:
-                return True, "API key valid"
-            return False, f"Unexpected status: {response.status}"
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            return False, "Invalid API key"
-        return False, f"HTTP error: {e.code}"
-    except Exception as e:
-        return False, f"Error: {e}"
+    )
 
 
 def _test_anthropic_connection(api_key: str) -> tuple[bool, str]:
@@ -356,38 +413,10 @@ def _test_anthropic_connection(api_key: str) -> tuple[bool, str]:
     Returns:
         Tuple of (success, message)
     """
-    try:
-        import json
+    from chaoscypher_core.services.llm.connectivity import verify_anthropic_key
 
-        data = json.dumps(
-            {
-                "model": "claude-3-haiku-20240307",
-                "max_tokens": 1,
-                "messages": [{"role": "user", "content": "Hi"}],
-            }
-        ).encode("utf-8")
-
-        req = urllib.request.Request(
-            "https://api.anthropic.com/v1/messages",
-            data=data,
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            method="POST",
-        )
-        timeout_seconds = get_settings().cli.api_test_timeout_seconds
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as response:  # noqa: S310
-            if response.status == 200:
-                return True, "API key valid"
-            return False, f"Unexpected status: {response.status}"
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            return False, "Invalid API key"
-        return False, f"HTTP error: {e.code}"
-    except Exception as e:
-        return False, f"Error: {e}"
+    timeout = get_settings().cli.api_test_timeout_seconds
+    return asyncio.run(verify_anthropic_key(api_key, timeout=timeout))
 
 
 def _test_gemini_connection(api_key: str) -> tuple[bool, str]:
@@ -399,20 +428,10 @@ def _test_gemini_connection(api_key: str) -> tuple[bool, str]:
     Returns:
         Tuple of (success, message)
     """
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-        req = urllib.request.Request(url, method="GET")  # noqa: S310
-        timeout_seconds = get_settings().cli.api_test_timeout_seconds
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as response:  # noqa: S310
-            if response.status == 200:
-                return True, "API key valid"
-            return False, f"Unexpected status: {response.status}"
-    except urllib.error.HTTPError as e:
-        if e.code in (400, 401, 403):
-            return False, "Invalid API key"
-        return False, f"HTTP error: {e.code}"
-    except Exception as e:
-        return False, f"Error: {e}"
+    from chaoscypher_core.services.llm.connectivity import verify_gemini_key
+
+    timeout = get_settings().cli.api_test_timeout_seconds
+    return asyncio.run(verify_gemini_key(api_key, timeout=timeout))
 
 
 def _get_vram_preset_settings(preset_name: str) -> dict:
@@ -689,8 +708,7 @@ def _configure_cloud_provider_interactive(
     console.print(f"\n[bold cyan]{provider_info['name']} Configuration[/bold cyan]\n")
 
     if existing_key:
-        masked = _mask_api_key(existing_key) or "(set)"
-        console.print(f"[dim]Found existing API key: {masked}[/dim]")
+        console.print("[dim]An API key is already configured.[/dim]")
         if not Confirm.ask("Use existing key?", default=True):
             existing_key = None
 
@@ -720,7 +738,13 @@ def _configure_cloud_provider_interactive(
 
     # Test connection
     if test:
-        console.print("\n[dim]Validating API key...[/dim]", end=" ")
+        # The key leaves this computer here: say where it goes first.
+        host = {
+            "openai": server_name(get_settings().llm.openai_base_url),
+            "anthropic": server_name(ANTHROPIC_API_BASE),
+            "gemini": server_name(GEMINI_API_BASE),
+        }.get(provider, provider)
+        console.print(f"\n[dim]Validating API key with {escape(host)}...[/dim]", end=" ")
         if provider == "openai":
             success, message = _test_openai_connection(existing_key)
         elif provider == "anthropic":
@@ -933,21 +957,27 @@ def _configure_embedding_interactive(state: WizardState) -> None:
 
         # API key for cloud providers
         if not state.embedding.api_key:
-            # Check if the LLM provider matches and has a key we can reuse
-            llm_key: SecretStr | None = None
+            # The LLM key is offered only when embeddings go to the server it is for.
             if emb_provider == "openai":
                 llm_key = state.llm.openai_api_key
-            elif emb_provider == "gemini":
+                llm_base = get_settings().llm.openai_base_url or OPENAI_BASE_URL
+                own_base = OPENAI_BASE_URL
+            else:
                 llm_key = state.llm.gemini_api_key
+                llm_base = own_base = GEMINI_API_BASE
 
-            if llm_key:
+            if llm_key and same_server(state.embedding.api_base or own_base, llm_base):
                 reuse = Confirm.ask(f"Reuse {emb_provider} API key from LLM config?", default=True)
                 if reuse:
-                    state.embedding.api_key = llm_key
+                    setattr(state.embedding, f"{emb_provider}_api_key", llm_key)
 
             if not state.embedding.api_key:
                 entered = Prompt.ask("Embedding API key", password=True)
-                state.embedding.api_key = SecretStr(entered) if entered else None
+                setattr(
+                    state.embedding,
+                    f"{emb_provider}_api_key",
+                    SecretStr(entered) if entered else None,
+                )
 
     state.embedding.is_configured = True
     console.print(f"\n  Embedding provider: [cyan]{state.embedding.provider}[/cyan]")
@@ -974,22 +1004,25 @@ def _show_summary(state: WizardState) -> None:
         table.add_row(
             "Extraction Model", state.llm.openai_extraction_model or "[dim]same as chat[/dim]"
         )
-        key = state.llm.openai_api_key.get_secret_value() if state.llm.openai_api_key else ""
-        table.add_row("API Key", _mask_api_key(key) or "[dim]set[/dim]")
+        table.add_row(
+            "API Key", mask_secret_value(state.llm.openai_api_key) or "[dim]not set[/dim]"
+        )
     elif state.llm.provider == "anthropic":
         table.add_row("Chat Model", state.llm.anthropic_chat_model)
         table.add_row(
             "Extraction Model", state.llm.anthropic_extraction_model or "[dim]same as chat[/dim]"
         )
-        key = state.llm.anthropic_api_key.get_secret_value() if state.llm.anthropic_api_key else ""
-        table.add_row("API Key", _mask_api_key(key) or "[dim]set[/dim]")
+        table.add_row(
+            "API Key", mask_secret_value(state.llm.anthropic_api_key) or "[dim]not set[/dim]"
+        )
     elif state.llm.provider == "gemini":
         table.add_row("Chat Model", state.llm.gemini_chat_model)
         table.add_row(
             "Extraction Model", state.llm.gemini_extraction_model or "[dim]same as chat[/dim]"
         )
-        key = state.llm.gemini_api_key.get_secret_value() if state.llm.gemini_api_key else ""
-        table.add_row("API Key", _mask_api_key(key) or "[dim]set[/dim]")
+        table.add_row(
+            "API Key", mask_secret_value(state.llm.gemini_api_key) or "[dim]not set[/dim]"
+        )
 
     # Embedding provider info
     table.add_row("", "")  # Separator
@@ -1147,12 +1180,26 @@ def setup(
 
                 state.llm.provider = provider
                 # Seed the cloud key from env so it persists to settings.yaml.
-                env_key = os.getenv(f"{provider.upper()}_API_KEY")
+                env_name = f"{provider.upper()}_API_KEY"
+                env_key = os.getenv(env_name)
                 if env_key:
                     setattr(state.llm, f"{provider}_api_key", SecretStr(env_key))
+                elif not getattr(state.llm, f"{provider}_api_key"):
+                    # Saving would mark setup as done with a provider that cannot answer.
+                    console.print(
+                        f"[red]{provider} needs an API key: set {env_name} and run setup "
+                        "again. Nothing was saved.[/red]"
+                    )
+                    sys.exit(1)
 
+            state.network_access = _network_access_without_questions(backend)
             _persist_wizard_state(state)
             console.print(f"[green]Configured {provider}[/green]")
+            if state.network_access is not None:
+                console.print(
+                    "Only this computer can reach this installation. To let other computers "
+                    "on the home network in: chaoscypher network-access home-network"
+                )
             return
 
         # Interactive mode - provider selection
@@ -1185,6 +1232,8 @@ def setup(
                 f"\n  Embedding auto-configured: "
                 f"[cyan]ollama[/cyan] / [cyan]{default_model.ollama}[/cyan]"
             )
+
+        state.network_access = _ask_network_access(backend)
 
         # Save configuration
         _persist_wizard_state(state)

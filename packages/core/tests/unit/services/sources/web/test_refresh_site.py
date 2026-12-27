@@ -357,10 +357,10 @@ async def test_a_page_deleted_during_a_refresh_fails_only_itself(
     gone_id = harness.pages()[_url("a")]["id"]
     real_reimport = site_import_handler.reimport_page_in_place
 
-    async def _deleted_meanwhile(source_id: str, *args: Any, **kwargs: Any) -> None:
-        if source_id == gone_id:
-            raise NotFoundError("Source", source_id)
-        await real_reimport(source_id, *args, **kwargs)
+    async def _deleted_meanwhile(seen: Any, *args: Any, **kwargs: Any) -> None:
+        if seen["id"] == gone_id:
+            raise NotFoundError("Source", gone_id)
+        await real_reimport(seen, *args, **kwargs)
 
     monkeypatch.setattr(site_import_handler, "reimport_page_in_place", _deleted_meanwhile)
     _serve(fake_site, {"a": markdown_page("A, edited"), "b": markdown_page("B, edited")})
@@ -429,3 +429,112 @@ async def test_a_keyword_only_refresh_builds_no_embedder(
     assert "source_graph_released" in events  # the release ran and left a node stale
     assert "nodes_reindexed_for_keywords_only" in events
     assert "released_graph_embedder_unavailable_non_fatal" not in events
+
+
+async def _committed_page_with_a_fact(harness: SiteHarness, site: FakeSite) -> tuple[str, Any, str]:
+    """A site of one committed page ``a`` with one node: the site's id, the graph, the node's id."""
+    _serve(site, {"a": markdown_page("A")})
+    site_id = harness.create_site()
+    await harness.run(site_id)
+    _settle(harness)
+    graph = GraphRepository(harness.adapter.session, database_name=DB)
+    graph.create_template(TemplateCreate(name="Topic", template_type="node"), custom_id="t")
+    page_id = harness.pages()[_url("a")]["id"]
+    node = graph.create_node(NodeCreate(template_id="t", label="Old fact", source_id=page_id))
+    graph.session.commit()
+    harness.queue.calls.clear()
+    return site_id, graph, node.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails_at", ["the write", "the row"])
+async def test_a_refresh_that_fails_half_way_keeps_the_page_whole(
+    harness: SiteHarness, fake_site: FakeSite, monkeypatch: pytest.MonkeyPatch, fails_at: str
+) -> None:
+    """The page keeps its text, its facts and its status, and says why; the next check tries again."""
+    site_id, graph, node_id = await _committed_page_with_a_fact(harness, fake_site)
+    before = harness.pages()[_url("a")]
+
+    real = type(harness.adapter).restage_site_page
+
+    def fails(self: Any, *args: Any, **kwargs: Any) -> None:
+        if fails_at == "the row":
+            real(self, *args, **kwargs)
+        else:
+            Path(before["filepath"]).write_text("half a pa", encoding="utf-8")
+        raise OSError("No space left on device")
+
+    _serve(fake_site, {"a": markdown_page("A, edited")})
+    with monkeypatch.context() as patched:
+        patched.setattr(type(harness.adapter), "restage_site_page", fails)
+        result = await harness.run(site_id, refresh=True)
+
+    assert (result["failed"], result["updated"]) == (1, 0)
+    after = harness.pages()[_url("a")]
+    assert after["status"] == "committed"
+    assert after["content_hash"] == before["content_hash"]
+    assert _staged_text(after["filepath"]) == markdown_page("A")
+    assert [p.name for p in Path(after["filepath"]).parent.iterdir()] == [
+        Path(after["filepath"]).name
+    ]
+    assert graph.get_node(node_id) is not None
+    assert after["error_message"] == (
+        "Not updated, so this page keeps its earlier text and facts: No space left on device"
+    )
+    assert harness.queue.calls == []
+
+    result = await harness.run(site_id, refresh=True)
+
+    assert result["updated"] == 1
+    after = harness.pages()[_url("a")]
+    assert (after["status"], after["error_message"]) == ("pending", None)
+    assert graph.get_node(node_id) is None
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_check_clears_the_last_failed_update(
+    harness: SiteHarness, fake_site: FakeSite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site_id, _graph, _node_id = await _committed_page_with_a_fact(harness, fake_site)
+
+    def fails(self: Any, *args: Any, **kwargs: Any) -> None:
+        raise OSError("No space left on device")
+
+    _serve(fake_site, {"a": markdown_page("A, edited")})
+    with monkeypatch.context() as patched:
+        patched.setattr(type(harness.adapter), "restage_site_page", fails)
+        await harness.run(site_id, refresh=True)
+    assert harness.pages()[_url("a")]["error_message"]
+
+    _serve(fake_site, {"a": markdown_page("A")})  # the site took its edit back
+    result = await harness.run(site_id, refresh=True)
+
+    assert result["unchanged"] == 1
+    assert harness.pages()[_url("a")]["error_message"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_could_not_be_queued_says_so_and_is_tried_again(
+    harness: SiteHarness, fake_site: FakeSite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its new text is in, but nothing would index it: an error, never pending for good."""
+    site_id, _graph, _node_id = await _committed_page_with_a_fact(harness, fake_site)
+
+    async def refuses(**kwargs: Any) -> None:
+        raise ConnectionError("queue down")
+
+    _serve(fake_site, {"a": markdown_page("A, edited")})
+    with monkeypatch.context() as patched:
+        patched.setattr(harness.queue, "queue_import_indexing", refuses)
+        result = await harness.run(site_id, refresh=True)
+
+    assert (result["failed"], result["updated"]) == (1, 0)
+    page = harness.pages()[_url("a")]
+    assert (page["status"], page["error_stage"]) == ("error", "indexing")
+    assert page["error_message"] == "Failed to queue indexing: queue down"
+
+    result = await harness.run(site_id, refresh=True)
+
+    assert result["updated"] == 1
+    assert [call["file_id"] for call in harness.queue.calls] == [page["id"]]
+    assert harness.pages()[_url("a")]["status"] == "pending"

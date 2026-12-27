@@ -86,8 +86,8 @@ def _own_names(p: dict[str, Any]) -> list[str]:
     for c in p["checks"]:
         if c["type"] in ("entities_present", "entity_count_matching", "description_min_length"):
             names += [str(n) for n in c.get("names", [])]
-        if c["type"] in ("confidence_in_band", "aliases_include") and c.get("name"):
-            names.append(str(c["name"]))
+        if c["type"] in ("confidence_in_band", "aliases_include"):
+            names += [str(n) for n in c.get("names") or [c.get("name")] if n]
     return names
 
 

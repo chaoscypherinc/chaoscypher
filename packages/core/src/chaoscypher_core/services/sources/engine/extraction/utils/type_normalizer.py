@@ -36,14 +36,12 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_core.services.sources.engine.extraction.domains.core_types import CORE_TYPES
-from chaoscypher_core.services.sources.engine.extraction.utils.constants import (
-    UNKNOWN_ENTITY_TYPE,
-)
 from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import (
-    SUBTYPE_PROPERTY,
     TypeVocabulary,
     flag_unplaced_type,
     has_phrase,
+    is_untyped,
+    set_subtype,
 )
 
 
@@ -98,12 +96,7 @@ _DEFAULT_STRUCTURAL_ENTITY_TYPES: set[str] = {
 }
 
 
-def canonicalize_entity_types(
-    entities: list[dict[str, Any]],
-    vocabulary: TypeVocabulary,
-    *,
-    subtype_property: str = SUBTYPE_PROPERTY,
-) -> int:
+def canonicalize_entity_types(entities: list[dict[str, Any]], vocabulary: TypeVocabulary) -> int:
     """Rewrite every entity type a vocabulary resolves to its core type, the subtype as a property.
 
     The finalize paths' one type rewrite (``post_extraction.apply_domain_type_aliases``,
@@ -111,7 +104,8 @@ def canonicalize_entity_types(
     (a listed type in any case, ``Core/subtype``, a pack alias, exact key
     first, a mapping-table row, a pack subtype) gives ``(core, subtype)``; the
     entity takes the core type and keeps the subtype under
-    ``properties[subtype_property]`` unless it already carries one. A
+    ``properties.entity_subtype`` unless it already carries one
+    (``type_rescue.set_subtype``). A
     ``Core/subtype`` whose subtype no pack offers is kept on its core type
     flagged ``unplaced_type`` (``type_rescue.flag_unplaced_type``): what the
     MCP path's entities, which no per-chunk rescue read, are placed by. A
@@ -136,16 +130,12 @@ def canonicalize_entity_types(
             entity.update(flag_unplaced_type(entity, core=found.core))
             rewritten += 1
             continue
-        core, subtype = found.core, found.subtype
-        if subtype:
-            properties = entity.setdefault("properties", {})
-            if isinstance(properties, dict) and not properties.get(subtype_property):
-                properties[subtype_property] = subtype
-        entity["type"] = core
+        set_subtype(entity, found.subtype)
+        entity["type"] = found.core
         rewritten += 1
 
     if rewritten:
-        logger.info("type_aliases_applied", count=rewritten, subtype_property=subtype_property)
+        logger.info("type_aliases_applied", count=rewritten)
     return rewritten
 
 
@@ -153,7 +143,6 @@ def apply_type_aliases(
     entities: list[dict[str, Any]],
     aliases: Mapping[str, str] | None,
     *,
-    subtype_property: str = SUBTYPE_PROPERTY,
     packs: Sequence[str] = (),
 ) -> int:
     """Rewrite entity types to core types via a pack's alias map and the mapping table.
@@ -172,14 +161,13 @@ def apply_type_aliases(
     Args:
         entities: Entity dicts (modified in-place).
         aliases: Alias type name -> canonical type or subtype name.
-        subtype_property: Property key the subtype is kept under.
         packs: The source's pack names (the table's pack-qualified rows).
 
     Returns:
         Count of entities whose type was rewritten.
     """
     vocabulary = TypeVocabulary(packs=tuple(packs), aliases=dict(aliases or {}))
-    return canonicalize_entity_types(entities, vocabulary, subtype_property=subtype_property)
+    return canonicalize_entity_types(entities, vocabulary)
 
 
 def is_structural_entity(
@@ -270,7 +258,7 @@ def filter_structural_entities(
             filtered_count += 1
             logger.debug(
                 "structural_entity_filtered",
-                name=entity.get("name"),
+                entity_index=old_idx,
                 type=entity.get("type"),
             )
             if filtering_log is not None:
@@ -334,10 +322,11 @@ def filter_structural_entities(
     return filtered_entities, filtered_relationships, index_mapping
 
 
-# Default generic types that should be normalized when possible. No core type is
-# one (Object and Concept are core types since spec 2026-10-07): the normalizer
-# never retypes a core type, whatever a template's ``is_generic`` flag says.
-_DEFAULT_GENERIC_TYPES: set[str] = {UNKNOWN_ENTITY_TYPE, "Unknown", "Thing", "Entity"}
+# Default generic types that should be normalized when possible, beside no type at all
+# (``type_rescue.is_untyped``). No core type is one (Object and Concept are core types
+# since spec 2026-10-07): the normalizer never retypes a core type, whatever a
+# template's ``is_generic`` flag says.
+_DEFAULT_GENERIC_TYPES: set[str] = {"Thing", "Entity"}
 
 
 def normalize_entity_types(
@@ -380,8 +369,9 @@ def normalize_entity_types(
         original_type = entity.get("type", "")
         description = entity.get("description", "").lower()
 
-        # Only normalize generic/fallback types
-        if original_type not in types_to_check:
+        # Only normalize generic/fallback types (a domain's own list names every one it means)
+        untyped = not generic_types and is_untyped(original_type)
+        if original_type not in types_to_check and not untyped:
             continue
 
         # Check each rule for a match
@@ -393,10 +383,8 @@ def normalize_entity_types(
 
                 logger.debug(
                     "entity_type_normalized",
-                    entity_name=entity.get("name"),
                     from_type=original_type,
                     to_type=target_type,
-                    matched_description=description[:100],
                 )
                 break  # Only apply first matching rule
 

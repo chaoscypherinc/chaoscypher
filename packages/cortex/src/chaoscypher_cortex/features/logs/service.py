@@ -254,7 +254,8 @@ class LogService:
             raw = raw.partition(b"\n")[2]
 
         # Mirror the text-mode read this replaced: the locale encoding with
-        # undecodable bytes replaced, and universal newlines.
+        # undecodable bytes replaced, and universal newlines. The locale's on purpose: the
+        # programs of this PC wrote the file in it.
         text = raw.decode(locale.getpreferredencoding(False), errors="replace")
         lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
         return lines[-max_lines:] if len(lines) > max_lines else lines

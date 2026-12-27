@@ -354,5 +354,12 @@ class LLMMetricsMixin(SqliteMixinBase, LLMMetricsStorageProtocol):
                 set_={"total_tokens": LLMDailySpend.total_tokens + tokens},
             )
         )
-        self.session.execute(statement)
-        self._maybe_commit()
+        try:
+            self.session.execute(statement)
+            self._maybe_commit()
+        except Exception:
+            # The caller keeps the amount and adds it again: a pending insert that the
+            # session's next commit carried along would count it twice.
+            if not getattr(self.session, "_transaction_depth", 0):
+                self.session.rollback()
+            raise

@@ -18,19 +18,11 @@ negative.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 
 import pytest
 
 from chaoscypher_core.adapters.llm.limit import PrioritySemaphore
-
-
-async def _wait_until(predicate: Callable[[], bool], timeout: float = 1.0) -> None:
-    """Spin the event loop until ``predicate()`` is true (bounded)."""
-    async with asyncio.timeout(timeout):
-        # Polling semaphore-internal waiter counts; there is no Event to await.
-        while not predicate():  # noqa: ASYNC110
-            await asyncio.sleep(0)
+from chaoscypher_core.testing.waiting import WAIT_SECONDS, until
 
 
 @pytest.mark.asyncio
@@ -38,7 +30,7 @@ async def test_clear_with_empty_queues_returns_and_releases_lock() -> None:
     """The no-op clear must return promptly and leave the lock free."""
     sem = PrioritySemaphore(max_concurrent=1, reserved_high_priority=0)
 
-    result = await asyncio.wait_for(sem.clear_waiting_queues(), timeout=1.0)
+    result = await asyncio.wait_for(sem.clear_waiting_queues(), timeout=WAIT_SECONDS)
 
     assert result == {
         "high_priority_cleared": 0,
@@ -53,13 +45,13 @@ async def test_semaphore_still_usable_after_clear() -> None:
     """acquire() must not hang on a lock left held by clear_waiting_queues()."""
     sem = PrioritySemaphore(max_concurrent=1, reserved_high_priority=0)
 
-    await asyncio.wait_for(sem.clear_waiting_queues(), timeout=1.0)
+    await asyncio.wait_for(sem.clear_waiting_queues(), timeout=WAIT_SECONDS)
 
     async def fresh() -> bool:
         async with sem.acquire():
             return True
 
-    assert await asyncio.wait_for(fresh(), timeout=1.0) is True
+    assert await asyncio.wait_for(fresh(), timeout=WAIT_SECONDS) is True
     assert sem.active_count == 0
 
 
@@ -88,14 +80,14 @@ async def test_cleared_live_waiter_is_cancelled_not_run_slotless() -> None:
             waiter_entered_llm_call = True
 
     waiter_task = asyncio.create_task(waiter())
-    await _wait_until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
+    await until(lambda: sem.get_stats()["waiting_low_priority"] == 1)
 
-    result = await asyncio.wait_for(sem.clear_waiting_queues(), timeout=1.0)
+    result = await asyncio.wait_for(sem.clear_waiting_queues(), timeout=WAIT_SECONDS)
     assert result["total_cleared"] == 1
 
     # The woken waiter must abort, not run without a slot.
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(waiter_task, timeout=1.0)
+        await asyncio.wait_for(waiter_task, timeout=WAIT_SECONDS)
     assert waiter_entered_llm_call is False
 
     holder_release.set()
@@ -111,5 +103,5 @@ async def test_cleared_live_waiter_is_cancelled_not_run_slotless() -> None:
         async with sem.acquire():
             return True
 
-    assert await asyncio.wait_for(fresh(), timeout=1.0) is True
+    assert await asyncio.wait_for(fresh(), timeout=WAIT_SECONDS) is True
     assert sem.active_count == 0

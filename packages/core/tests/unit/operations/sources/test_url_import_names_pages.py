@@ -69,7 +69,10 @@ async def test_mcp_url_import_names_the_page_with_page_names() -> None:
     from chaoscypher_core.mcp.server import _fetch_url_source
 
     engine = SimpleNamespace(
-        settings=SimpleNamespace(paths=SimpleNamespace(max_filename_length=80))
+        settings=SimpleNamespace(
+            paths=SimpleNamespace(max_filename_length=80),
+            batching=SimpleNamespace(max_upload_bytes=1024 * 1024),
+        )
     )
     with patch("chaoscypher_core.mcp.server.fetch_page", AsyncMock(return_value=_page())):
         result = await _fetch_url_source(engine, "https://example.com/doc")  # type: ignore[arg-type]

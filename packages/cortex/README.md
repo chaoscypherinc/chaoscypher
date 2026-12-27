@@ -101,7 +101,7 @@ export QUEUE_PASSWORD="$(openssl rand -base64 32)"
 docker compose -f packages/docker/multi-container/docker-compose.dev.yml up cortex
 
 # Production
-docker run -p 8080:8080 -e QUEUE_HOST=valkey -e QUEUE_PORT=6379 chaoscypher-cortex
+docker run -p 8080:8080 -e QUEUE_HOST=valkey.chaoscypher.internal. -e QUEUE_PORT=6379 chaoscypher-cortex
 ```
 
 ### Programmatic

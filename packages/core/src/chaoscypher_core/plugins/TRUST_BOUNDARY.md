@@ -15,10 +15,12 @@ At startup, each registry scans its corresponding subdirectory under
 | Registry                 | Scanned subdirectory             | File pattern      |
 |--------------------------|----------------------------------|-------------------|
 | `LoaderRegistry`         | `plugins/loaders/`               | `*_loader.py`     |
-| `ToolRegistry`           | `plugins/tools/`                 | `*_plugin.py`     |
 | `CleanerRegistry`        | `plugins/cleaners/`              | `*.py`            |
 | `ArchiveHandlerRegistry` | `plugins/archive_handlers/`      | `*.py`            |
 | `DomainRegistry`         | `plugins/domains/`               | `*.jsonld` (data) |
+
+`ToolRegistry` can scan `plugins/tools/` too, but is never given the data
+directory, so files there are not loaded.
 
 For Python file patterns, the registry calls
 `importlib.util.spec_from_file_location(...)` followed by

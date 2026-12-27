@@ -4,7 +4,9 @@
 import {
   Alert,
   Box,
+  Button,
   Chip,
+  CircularProgress,
   Link,
   List,
   ListItem,
@@ -13,7 +15,9 @@ import {
 import SourceIcon from '@mui/icons-material/Description';
 import { useNavigate } from 'react-router';
 import type { Citation } from '../../../../types';
-import { ghostInfoAlertSx } from '../../../../theme/ghostStyles';
+import { ghostButtonSx, ghostInfoAlertSx } from '../../../../theme/ghostStyles';
+import { ChaosCypherPalette } from '../../../../theme/palette';
+import { LoadFailed } from '../../../../components/LoadFailed';
 import { LoadingState } from '../../../../components/LoadingState';
 import { renderChunkWithHighlights } from '../../../../utils/chunkHighlight';
 import { formatMediaRange } from '../../../../utils/formatters';
@@ -22,20 +26,34 @@ interface SourcesTabProps {
   citations: Citation[];
   citationsTotal: number;
   loading: boolean;
+  error: unknown;
+  hasMore: boolean;
+  onLoadMore: () => void;
+  onRetry: () => void;
 }
 
 /**
  * "Sources" tab for NodeDetailPage: list of source citations with
  * sentence-level highlighting via `renderChunkWithHighlights`.
  */
-export default function SourcesTab({ citations, citationsTotal, loading }: SourcesTabProps) {
+export default function SourcesTab({
+  citations,
+  citationsTotal,
+  loading,
+  error,
+  hasMore,
+  onLoadMore,
+  onRetry,
+}: SourcesTabProps) {
   const navigate = useNavigate();
 
-  if (loading) {
+  if (loading && citations.length === 0) {
     return <LoadingState message="Loading sources..." minHeight="200px" />;
   }
 
+  const failed = error != null && <LoadFailed what="sources" error={error} onRetry={onRetry} />;
   if (citations.length === 0) {
+    if (failed) return failed;
     return (
       <Alert severity="info" sx={{ ...ghostInfoAlertSx }}>
         No source citations found for this entity. This may mean it was created manually
@@ -46,9 +64,11 @@ export default function SourcesTab({ citations, citationsTotal, loading }: Sourc
 
   return (
     <Box>
+      {failed}
       <Typography variant="subtitle2" gutterBottom sx={{ mb: 2 }}>
         This entity was extracted from {citationsTotal} location
-        {citationsTotal !== 1 ? 's' : ''} in source documents:
+        {citationsTotal !== 1 ? 's' : ''} in source documents
+        {citations.length < citationsTotal && ` (first ${citations.length} shown)`}:
       </Typography>
 
       <List>
@@ -128,6 +148,18 @@ export default function SourcesTab({ citations, citationsTotal, loading }: Sourc
           </ListItem>
         ))}
       </List>
+      {hasMore && (
+        <Box sx={{ display: 'flex', justifyContent: 'center', mt: 2 }}>
+          <Button
+            variant="outlined"
+            onClick={onLoadMore}
+            disabled={loading}
+            sx={ghostButtonSx(ChaosCypherPalette.primary)}
+          >
+            {loading ? <CircularProgress size={20} /> : 'Show More'}
+          </Button>
+        </Box>
+      )}
     </Box>
   );
 }

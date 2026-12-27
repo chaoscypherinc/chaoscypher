@@ -26,10 +26,9 @@ Example:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
-from dataclasses import dataclass
-from pathlib import Path
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -37,10 +36,14 @@ import httpx
 import structlog
 
 from chaoscypher_core.exceptions import ExternalServiceError
+from chaoscypher_core.services.lexicon.models import expiry_of
+from chaoscypher_core.settings import hub_address, same_hub
+from chaoscypher_core.utils.checked_http import checked_client
+from chaoscypher_core.utils.url_safety import LEXICON_URL_SETTING, leads_to_the_internet
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
 logger = structlog.get_logger(__name__)
 
@@ -79,97 +82,184 @@ class LexiconClientError(ExternalServiceError):
         self.status_code = status_code
 
 
+class LexiconSignInError(LexiconClientError):
+    """The hub wants a sign-in: there is none, or it expired or was refused.
+
+    Its message is ours, not the hub's, so it can be shown to a person as it is.
+    """
+
+    def __init__(self, *, had_token: bool) -> None:
+        """Initialize the error.
+
+        Args:
+            had_token: Whether there was a token, so that the person has to sign in again.
+        """
+        self.had_token = had_token
+        message = (
+            "Your sign-in to the hub expired or was refused. Sign in again."
+            if had_token
+            else "Sign in to the hub first."
+        )
+        super().__init__(status_code=401, message=message)
+
+
+class LexiconPlainHttpError(LexiconClientError):
+    """A sign-in, password or token would cross the internet unencrypted.
+
+    Its message is ours, so it can be shown to a person as it is.
+    """
+
+    def __init__(self) -> None:
+        """Initialize the error."""
+        super().__init__(
+            status_code=400,
+            message=(
+                "The hub's address starts with http:// and leads over the internet, so "
+                "a sign-in would travel unencrypted. Use its https:// address."
+            ),
+        )
+
+
+class LexiconAnswerError(LexiconClientError):
+    """The hub answered with something that is no answer: a redirect, or unreadable content.
+
+    Its message is ours and holds nothing of the answer.
+    """
+
+    def __init__(
+        self,
+        message: str = "The hub's answer cannot be read.",
+        *,
+        status_code: int = 502,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Initialize the error."""
+        super().__init__(status_code=status_code, message=message, details=details)
+
+
+def refuse_plain_http(hub_url: str) -> None:
+    """Refuse a hub to which a secret would travel over the internet unencrypted.
+
+    May ask the name server: not for an event loop.
+
+    Raises:
+        LexiconPlainHttpError: The address is ``http://``, and its host is neither this
+            computer nor in a private network.
+    """
+    if not hub_url.lower().startswith("https://") and leads_to_the_internet(hub_url):
+        raise LexiconPlainHttpError
+
+
+@contextmanager
+def readable_answer(message: str = "The hub's answer cannot be read.") -> Iterator[None]:
+    """Turn a failure to read the hub's answer into one plain error.
+
+    For the lines that take values out of an answer, and for nothing else. The failure
+    may quote a token, so only its type is logged.
+
+    Args:
+        message: What to tell the person then.
+
+    Raises:
+        LexiconAnswerError: The answer has not the expected form.
+    """
+    problem = ""
+    try:
+        yield
+    except LexiconClientError:
+        raise
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+        problem = type(exc).__name__
+    if problem:
+        logger.warning("lexicon_answer_not_read", error_type=problem)
+        raise LexiconAnswerError(message)
+
+
+def _text(value: Any) -> str | None:
+    """A text or nothing, as a hub's answer has it."""
+    if value is not None and not isinstance(value, str):
+        raise TypeError
+    return value
+
+
+def _refuse_redirect(response: httpx.Response) -> None:
+    """Refuse an answer that is neither a success nor an error.
+
+    A redirect is not followed: it could lead a token, or this server, anywhere.
+    """
+    if not 200 <= response.status_code < 300:
+        msg = f"The hub answered with a redirect ({response.status_code}), which is not followed."
+        raise LexiconAnswerError(msg)
+
+
+def _hub_error(response: httpx.Response, fallback: str) -> LexiconClientError:
+    """The error in a hub's answer, as far as it can be read."""
+    message: Any = None
+    details: Any = None
+    try:
+        data = response.json()
+        message, details = data.get("message"), data.get("details")
+    except AttributeError, ValueError:
+        pass
+    return LexiconClientError(
+        status_code=response.status_code,
+        message=message if message and isinstance(message, str) else fallback,
+        details=details if isinstance(details, dict) else None,
+    )
+
+
+def _unreachable(error: Exception) -> ExternalServiceError:
+    """The hub gave no answer. The API makes a 503 of it."""
+    return ExternalServiceError(service_name="Lexicon", reason=f"Lexicon unreachable: {error}")
+
+
 @dataclass
 class AuthConfig:
-    """Authentication configuration for lexicon API.
-
-    Supports optional persistence to a JSON file for CLI usage.
-    The default auth file path uses platformdirs (XDG-compliant):
-    ``~/.config/chaoscypher/auth.json`` on Linux.
+    """Authentication configuration for lexicon API, held in memory only.
 
     Attributes:
         token: JWT access token.
         refresh_token: Token for refreshing access.
         expires_at: Token expiration timestamp (ISO format).
         username: Authenticated username.
+        hub: Address of the hub the token came from, if known. A client for another
+            hub does not use the token.
     """
 
-    token: str | None = None
-    refresh_token: str | None = None
+    token: str | None = field(default=None, repr=False)
+    refresh_token: str | None = field(default=None, repr=False)
     expires_at: str | None = None
     username: str | None = None
+    hub: str | None = None
+
+    @classmethod
+    def from_answer(cls, answer: dict[str, Any], *, username: str | None = None) -> AuthConfig:
+        """The sign-in in a hub's answer.
+
+        Args:
+            answer: The answer, with the token as ``access_token`` or ``token``.
+            username: Who signed in, when that is known already.
+
+        Raises:
+            LexiconAnswerError: The answer holds no token, or cannot be read.
+        """
+        with readable_answer():
+            token = _text(answer.get("access_token") or answer.get("token"))
+            auth = cls(
+                token=token,
+                refresh_token=_text(answer.get("refresh_token")),
+                expires_at=expiry_of(answer),
+                username=username or _text(answer.get("username")),
+            )
+        if not token:
+            msg = "The hub's answer holds no token."
+            raise LexiconAnswerError(msg)
+        return auth
 
     @property
     def is_authenticated(self) -> bool:
         """Check if user has valid auth token."""
         return self.token is not None
-
-    @staticmethod
-    def _default_auth_file() -> Path:
-        """Get the default auth file path (XDG-compliant).
-
-        Returns:
-            Path to ``auth.json`` in the user config directory.
-        """
-        import platformdirs
-
-        config_dir = Path(platformdirs.user_config_dir("chaoscypher", appauthor=False))
-        return config_dir / "auth.json"
-
-    @classmethod
-    def load(cls, auth_file: Path | None = None) -> AuthConfig:
-        """Load auth config from disk.
-
-        Args:
-            auth_file: Path to the auth JSON file. Uses XDG default if None.
-
-        Returns:
-            AuthConfig instance (empty if no config file exists).
-        """
-        path = auth_file or cls._default_auth_file()
-        if not path.exists():
-            return cls()
-
-        try:
-            data = json.loads(path.read_text())
-            return cls(
-                token=data.get("token"),
-                refresh_token=data.get("refresh_token"),
-                expires_at=data.get("expires_at"),
-                username=data.get("username"),
-            )
-        except json.JSONDecodeError, OSError:
-            return cls()
-
-    def save(self, auth_file: Path | None = None) -> None:
-        """Save auth config to disk.
-
-        Args:
-            auth_file: Path to the auth JSON file. Uses XDG default if None.
-        """
-        path = auth_file or self._default_auth_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data = {
-            "token": self.token,
-            "refresh_token": self.refresh_token,
-            "expires_at": self.expires_at,
-            "username": self.username,
-        }
-        path.write_text(json.dumps(data, indent=2))
-
-    def clear(self, auth_file: Path | None = None) -> None:
-        """Clear auth config from disk and reset fields.
-
-        Args:
-            auth_file: Path to the auth JSON file. Uses XDG default if None.
-        """
-        path = auth_file or self._default_auth_file()
-        if path.exists():
-            path.unlink()
-        self.token = None
-        self.refresh_token = None
-        self.expires_at = None
-        self.username = None
 
 
 @dataclass
@@ -196,15 +286,27 @@ class DeviceCodeResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeviceCodeResponse:
-        """Create from API response dictionary."""
-        return cls(
-            device_code=data.get("device_code", ""),
-            user_code=data.get("user_code", ""),
-            verification_uri=data.get("verification_uri", ""),
-            verification_uri_complete=data.get("verification_uri_complete"),
-            expires_in=data.get("expires_in", 900),
-            interval=data.get("interval", 5),
-        )
+        """Create from API response dictionary.
+
+        The addresses are opened in a browser, so only ``http(s)`` ones are taken.
+
+        Raises:
+            LexiconAnswerError: A code or the address is missing, or cannot be read.
+        """
+        with readable_answer():
+            device_code, user_code = _text(data["device_code"]), _text(data["user_code"])
+            address = _text(data["verification_uri"])
+            complete = _text(data.get("verification_uri_complete"))
+            if not device_code or not user_code or not address or not hub_address(address):
+                raise ValueError
+            return cls(
+                device_code=device_code,
+                user_code=user_code,
+                verification_uri=address,
+                verification_uri_complete=complete if complete and hub_address(complete) else None,
+                expires_in=max(1, int(data.get("expires_in") or 900)),
+                interval=max(1, int(data.get("interval") or 5)),
+            )
 
 
 @dataclass
@@ -377,6 +479,10 @@ class LexiconClient:
         self.max_retries = max_retries
         self.retry_backoff = retry_backoff
         self.auth = auth or AuthConfig()
+        if self.auth.hub and not same_hub(self.auth.hub, url):
+            # The address changed between reading it and reading the token.
+            self.auth = AuthConfig()
+        self._secret_may_travel: bool | None = None
         self._client: httpx.AsyncClient | None = None
         # Separate cached clients for download (follow_redirects=False) and
         # upload (multipart) operations. Each has its own timeout budget.
@@ -385,7 +491,7 @@ class LexiconClient:
 
     async def __aenter__(self) -> LexiconClient:
         """Async context manager entry."""
-        self._client = httpx.AsyncClient(timeout=self.timeout)
+        self._client = checked_client(LEXICON_URL_SETTING, timeout=self.timeout)
         return self
 
     async def __aexit__(self, *args: object) -> None:
@@ -405,7 +511,7 @@ class LexiconClient:
         the constructor.
         """
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self.timeout)
+            self._client = checked_client(LEXICON_URL_SETTING, timeout=self.timeout)
         return self._client
 
     def _get_download_client(self) -> httpx.AsyncClient:
@@ -417,7 +523,8 @@ class LexiconClient:
         no settings key exists for it; httpx default (100) is used.
         """
         if self._download_client is None:
-            self._download_client = httpx.AsyncClient(
+            self._download_client = checked_client(
+                LEXICON_URL_SETTING,
                 timeout=self.upload_timeout,
                 follow_redirects=False,
             )
@@ -430,19 +537,45 @@ class LexiconClient:
         explicit ``max_connections`` limit — no settings key exists for it.
         """
         if self._upload_client is None:
-            self._upload_client = httpx.AsyncClient(timeout=self.upload_timeout)
+            self._upload_client = checked_client(LEXICON_URL_SETTING, timeout=self.upload_timeout)
         return self._upload_client
 
+    async def _check_transport(self) -> None:
+        """Before a sign-in, password or token is sent: not unencrypted over the internet.
+
+        Raises:
+            LexiconPlainHttpError: It would be.
+            ExternalServiceError: The hub's name is not known, so nobody can tell.
+        """
+        if self.base_url.lower().startswith("https://") or self._secret_may_travel:
+            return
+        outside = await asyncio.to_thread(leads_to_the_internet, self.base_url)
+        if outside is None:
+            raise ExternalServiceError(
+                service_name="Lexicon", reason="Lexicon unreachable: its host name was not found"
+            )
+        if outside:
+            raise LexiconPlainHttpError
+        self._secret_may_travel = True
+
+    async def _bearer(self) -> tuple[dict[str, str], LexiconPlainHttpError | None]:
+        """The header with the token, or why a token that is there stays here."""
+        if not self.auth.is_authenticated:
+            return {}, None
+        try:
+            await self._check_transport()
+        except LexiconPlainHttpError as exc:
+            logger.warning("lexicon_token_not_sent", reason="plain_http")
+            return {}, exc
+        return {"Authorization": f"Bearer {self.auth.token}"}, None
+
     def _get_headers(self) -> dict[str, str]:
-        """Get request headers with auth token if available."""
-        headers = {
+        """The headers of every request."""
+        return {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "chaoscypher/1.0",
         }
-        if self.auth.is_authenticated:
-            headers["Authorization"] = f"Bearer {self.auth.token}"
-        return headers
 
     async def _request(
         self,
@@ -474,7 +607,11 @@ class LexiconClient:
                 captured error object (maps to HTTP 503).
         """
         url = f"{self.base_url}{endpoint}"
-        headers = self._get_headers()
+        is_sign_in = endpoint.startswith("/auth/")
+        if is_sign_in:
+            await self._check_transport()
+        bearer, kept_back = await self._bearer()
+        headers = {**self._get_headers(), **bearer}
 
         async def make_request() -> httpx.Response:
             """Issue the HTTP request using the pooled client when present."""
@@ -494,22 +631,14 @@ class LexiconClient:
             try:
                 response = await make_request()
 
+                # On the sign-in calls themselves a 401 is about what was typed in.
+                if response.status_code == 401 and not is_sign_in:
+                    raise kept_back or LexiconSignInError(had_token=self.auth.is_authenticated)
+
                 # Handle HTTP errors
                 if response.status_code >= 400:
-                    try:
-                        error_data = response.json()
-                        fallback_msg = response.reason_phrase or "Unknown error"
-                        message = error_data.get("message", fallback_msg)
-                        details = error_data.get("details", {})
-                    except Exception:
-                        message = response.reason_phrase or "Unknown error"
-                        details = {}
-
-                    raise LexiconClientError(
-                        status_code=response.status_code,
-                        message=message,
-                        details=details,
-                    )
+                    raise _hub_error(response, response.reason_phrase or "Unknown error")
+                _refuse_redirect(response)
 
                 # Return successful response
                 if response.status_code == 204:
@@ -520,16 +649,15 @@ class LexiconClient:
                         "lexicon_empty_response",
                         url=url,
                         status_code=response.status_code,
-                        headers=dict(response.headers),
+                        content_type=response.headers.get("content-type"),
                     )
-                    raise LexiconClientError(
+                    raise LexiconAnswerError(
+                        "Empty response from server",
                         status_code=response.status_code,
-                        message="Empty response from server",
                         details={"url": url},
                     )
                 try:
-                    data: dict[str, Any] = response.json()
-                    return data
+                    data = response.json()
                 except ValueError as json_err:
                     logger.exception(
                         "lexicon_invalid_json",
@@ -537,17 +665,21 @@ class LexiconClient:
                         status_code=response.status_code,
                         content_length=len(response.content),
                         content_type=response.headers.get("content-type"),
-                        body_preview=response.text[:500] if response.text else "(empty text)",
                     )
-                    raise LexiconClientError(
+                    # Nothing of the body: the answer to a sign-in holds the token,
+                    # and these details are logged.
+                    msg = f"Invalid JSON response: {json_err}"
+                    raise LexiconAnswerError(
+                        msg,
                         status_code=response.status_code,
-                        message=f"Invalid JSON response: {json_err}",
                         details={
                             "url": url,
-                            "body_preview": response.text[:200] if response.text else "(empty)",
                             "content_type": response.headers.get("content-type"),
                         },
                     ) from json_err
+                if not isinstance(data, dict):
+                    raise LexiconAnswerError
+                return data
 
             except httpx.RequestError as e:
                 last_error = e
@@ -580,10 +712,7 @@ class LexiconClient:
         # httpx exception fell through to the 500 path with a full
         # stack trace in operator logs.
         if last_error:
-            raise ExternalServiceError(
-                service_name="Lexicon",
-                reason=f"Lexicon unreachable: {last_error}",
-            ) from last_error
+            raise _unreachable(last_error) from last_error
         msg = "Request failed with unknown error"
         raise ExternalServiceError(service_name="Lexicon", reason=msg)
 
@@ -645,12 +774,7 @@ class LexiconClient:
             data={"username": username, "password": password},
         )
 
-        self.auth = AuthConfig(
-            token=response.get("token"),
-            refresh_token=response.get("refresh_token"),
-            expires_at=response.get("expires_at"),
-            username=username,
-        )
+        self.auth = AuthConfig.from_answer(response, username=username)
 
         logger.debug("lexicon_login_success", username=username)
         return self.auth
@@ -694,12 +818,9 @@ class LexiconClient:
             data={"client_id": client_id, "scope": scope},
         )
 
-        logger.info(
-            "device_code_requested",
-            verification_uri=response.get("verification_uri"),
-        )
-
-        return DeviceCodeResponse.from_dict(response)
+        device = DeviceCodeResponse.from_dict(response)
+        logger.info("device_code_requested", verification_uri=device.verification_uri)
+        return device
 
     async def poll_device_token(
         self,
@@ -760,12 +881,7 @@ class LexiconClient:
                 )
 
                 # Success! User completed authentication
-                self.auth = AuthConfig(
-                    token=response.get("access_token"),
-                    refresh_token=response.get("refresh_token"),
-                    expires_at=response.get("expires_at"),
-                    username=response.get("username"),
-                )
+                self.auth = AuthConfig.from_answer(response)
 
                 logger.info(
                     "device_auth_success",
@@ -849,10 +965,10 @@ class LexiconClient:
             params["conformanceClass"] = conformance_class
 
         response = await self.get("/search", params=params)
-        data = response.get("data", {})
-        hits = data.get("hits", [])
-        total = data.get("total", len(hits))
-        return [PackageInfo.from_dict(p) for p in hits], total
+        with readable_answer():
+            data = response.get("data", {})
+            hits = data.get("hits", [])
+            return [PackageInfo.from_dict(p) for p in hits], int(data.get("total", len(hits)))
 
     async def get_package_info(
         self,
@@ -932,9 +1048,7 @@ class LexiconClient:
             f"{quote(owner_username, safe='')}/{quote(repo_name, safe='')}/{quote(version, safe='')}"
         )
 
-        headers = {}
-        if self.auth.is_authenticated:
-            headers["Authorization"] = f"Bearer {self.auth.token}"
+        headers, kept_back = await self._bearer()
 
         # follow_redirects=False intentionally: the server can otherwise
         # 302-redirect package downloads to an arbitrary URL (cloud-metadata,
@@ -942,7 +1056,13 @@ class LexiconClient:
         # as a "package" to process. If a future Lexicon server needs
         # cross-host redirects we should add manual per-hop URL validation.
         client = self._get_download_client()
-        response = await client.get(download_url, headers=headers)
+        try:
+            response = await client.get(download_url, headers=headers)
+        except httpx.RequestError as exc:
+            raise _unreachable(exc) from exc
+
+        if response.status_code == 401:
+            raise kept_back or LexiconSignInError(had_token=self.auth.is_authenticated)
 
         if response.status_code == 404:
             raise LexiconClientError(
@@ -962,7 +1082,9 @@ class LexiconClient:
                 details={},
             )
 
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise _hub_error(response, "Download failed")
+        _refuse_redirect(response)
         return response.content
 
     async def upload(
@@ -995,13 +1117,12 @@ class LexiconClient:
             LexiconClientError: On upload failure or validation error.
         """
         if not self.auth.is_authenticated:
-            raise LexiconClientError(
-                status_code=401,
-                message="Authentication required",
-                details={"action": "upload"},
-            )
+            raise LexiconSignInError(had_token=False)
 
-        headers = self._get_headers()
+        bearer, kept_back = await self._bearer()
+        if kept_back:
+            raise kept_back
+        headers = {**self._get_headers(), **bearer}
         del headers["Content-Type"]  # Let httpx set multipart boundary
 
         upload_client = self._get_upload_client()
@@ -1020,43 +1141,50 @@ class LexiconClient:
         # step. Field name, MIME, filename and the async job-envelope response
         # are already aligned to CCX 3.0. Tracked in internal/TODO.md
         # (§ CCX 3.0 migration P2, Lexicon hub upload-contract pairing).
-        response = await upload_client.post(
-            f"{self.base_url}/packages",
-            files=files,
-            data=data,
-            headers=headers,
-        )
-
-        if response.status_code >= 400:
-            try:
-                error_data = response.json()
-                err_message = error_data.get("message", "Upload failed")
-                details = error_data.get("details", {})
-            except Exception:
-                err_message = "Upload failed"
-                details = {}
-
-            raise LexiconClientError(
-                status_code=response.status_code,
-                message=err_message,
-                details=details,
+        try:
+            response = await upload_client.post(
+                f"{self.base_url}/packages",
+                files=files,
+                data=data,
+                headers=headers,
             )
+        except httpx.RequestError as exc:
+            raise _unreachable(exc) from exc
+
+        if response.status_code == 401:
+            raise LexiconSignInError(had_token=True)
+        if response.status_code >= 400:
+            raise _hub_error(response, "Upload failed")
+        _refuse_redirect(response)
 
         # CCX 3.0: the hub returns 202 with the standard envelope
         # ``{"data": {jobId, status, message}}`` — unwrap ``data``. Fall back
         # to the top level so an older/bare ``{jobId, ...}`` body still parses.
-        body = response.json()
-        envelope = body.get("data") if isinstance(body, dict) else None
-        if not isinstance(envelope, dict):
-            envelope = body
-        return UploadResult.from_dict(envelope)
+        with readable_answer(
+            "The hub took the upload, but its answer cannot be read. "
+            "Look for the package on the hub before you upload it again."
+        ):
+            body = response.json()
+            envelope = body.get("data", body)
+            if not _text(envelope["jobId"]):
+                raise ValueError
+            return UploadResult(
+                job_id=envelope["jobId"],
+                status=_text(envelope.get("status")) or "",
+                message=_text(envelope.get("message")) or "",
+            )
 
 
 __all__ = [
     "AuthConfig",
     "DeviceCodeResponse",
+    "LexiconAnswerError",
     "LexiconClient",
     "LexiconClientError",
+    "LexiconPlainHttpError",
+    "LexiconSignInError",
     "PackageInfo",
     "UploadResult",
+    "readable_answer",
+    "refuse_plain_http",
 ]

@@ -12,8 +12,13 @@ mislabel its own rows, so verify instead of assuming.
 
 from __future__ import annotations
 
-import httpx
 import structlog
+
+from chaoscypher_core.adapters.llm.providers.ollama_provider import ollama_load_options
+from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.utils.checked_http import checked_client
+from chaoscypher_core.utils.ollama_auth import ollama_auth
+from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING
 
 
 logger = structlog.get_logger(__name__)
@@ -42,7 +47,11 @@ async def probe_thinking(
         unreachable server is never reported as a capability answer.
     """
     out: dict[str, bool | None] = {"thinks_when_asked": None, "obeys_think_false": None}
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    llm = get_settings().llm
+    auth = ollama_auth(llm)
+    # the load options of the run's own calls: without them Ollama loads the model again
+    options = {**ollama_load_options(llm), "seed": 42, "temperature": 0}
+    async with checked_client(OLLAMA_URL_SETTING, timeout=timeout, auth=auth) as client:
         for think, key in ((True, "thinks_when_asked"), (False, "obeys_think_false")):
             try:
                 resp = await client.post(
@@ -52,7 +61,7 @@ async def probe_thinking(
                         "messages": [{"role": "user", "content": _PROMPT}],
                         "think": think,
                         "stream": False,
-                        "options": {"seed": 42, "temperature": 0},
+                        "options": options,
                     },
                 )
                 resp.raise_for_status()

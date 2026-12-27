@@ -3,23 +3,28 @@
 
 """Health command - Check system health status.
 
-Checks Ollama connectivity, model availability, embeddings,
-search index, and database status.
+Checks the chat provider (Ollama, or a cloud provider's key), its models,
+embeddings, search index, and database status.
 
 Example:
     chaoscypher health
 """
 
-import json
+import asyncio
 import sys
-import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.app_config.stop_window import stop_window_warnings
+from chaoscypher_core.utils.checked_http import checked_sync_client
+from chaoscypher_core.utils.first_use import load_own_modules
+from chaoscypher_core.utils.ollama_auth import ollama_auth
+from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING, why_not_allowed
 
 
 console = Console()
@@ -37,6 +42,13 @@ _OK = OK
 _FAIL = FAIL
 _WARN = WARN
 
+# A cloud chat provider's name and the setting that holds its key.
+_CLOUD_PROVIDERS = {
+    "openai": ("OpenAI", "llm.openai_api_key"),
+    "anthropic": ("Anthropic", "llm.anthropic_api_key"),
+    "gemini": ("Gemini", "llm.gemini_api_key"),
+}
+
 
 def check_ollama(base_url: str) -> tuple[bool, str | None, list[str]]:
     """Check Ollama connectivity and list installed models.
@@ -51,15 +63,82 @@ def check_ollama(base_url: str) -> tuple[bool, str | None, list[str]]:
     """
     # Single call: /api/tags proves connectivity AND gives models
     try:
-        req = urllib.request.Request(f"{base_url}/api/tags", method="GET")  # noqa: S310
-        timeout_seconds = get_settings().cli.ollama_connect_timeout_seconds
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310
-            data = json.loads(resp.read().decode())
-            models = [m.get("name", "unknown") for m in data.get("models", [])]
+        settings = get_settings()
+        with checked_sync_client(
+            OLLAMA_URL_SETTING,
+            timeout=settings.cli.ollama_connect_timeout_seconds,
+            auth=ollama_auth(settings.llm),
+            follow_redirects=True,
+        ) as client:
+            answer = client.get(f"{base_url}/api/tags").raise_for_status()
+        models = [m.get("name", "unknown") for m in answer.json().get("models", [])]
     except Exception:
         return False, None, []
 
     return True, None, models
+
+
+def print_llm_checks(
+    settings: Any, ollama: tuple[bool, str | None, list[str]] | None, console: Console
+) -> int:
+    """Print the chat provider's rows (provider, chat model, extraction model).
+
+    Args:
+        settings: The app settings.
+        ollama: What :func:`check_ollama` answered; None when the chat provider is a
+            cloud one, whose key is checked for presence and form, with no network call.
+        console: Where to print.
+
+    Returns:
+        How many of the rows are a problem.
+    """
+    llm = settings.llm
+    if ollama is None:
+        return _print_cloud_checks(settings, console)
+    issues = 0
+    reachable, _version, installed = ollama
+    if reachable:
+        console.print(f"  {OK} Ollama          Connected at {llm.primary_ollama_url}")
+    else:
+        reason = why_not_allowed(llm.primary_ollama_url, OLLAMA_URL_SETTING)
+        problem = reason or f"Not reachable ({llm.primary_ollama_url})"
+        console.print(f"  {FAIL} Ollama          {problem}")
+        issues += 1
+    chat_model = llm.ollama_chat_model
+    for label, model in (
+        ("Chat Model", chat_model),
+        ("Extraction", llm.ollama_extraction_model or chat_model),
+    ):
+        if not model:
+            console.print(f"  {WARN} {label:<15} Not configured (using chat model)")
+        elif reachable and model in installed:
+            console.print(f"  {OK} {label:<15} {model}")
+        else:
+            why = "NOT INSTALLED" if reachable else "(Ollama unreachable)"
+            console.print(f"  {FAIL} {label:<15} {model} {why}")
+            issues += 1
+    return issues
+
+
+def _print_cloud_checks(settings: Any, console: Console) -> int:
+    """A cloud chat provider's rows: its key, then its models; the number of problems."""
+    from chaoscypher_core.services.llm.health import get_llm_health
+
+    provider = settings.llm.chat_provider
+    if provider not in _CLOUD_PROVIDERS:
+        console.print(f"  {WARN} {escape(str(provider)):<15} Not checked (unknown provider)")
+        return 0
+    label, key_setting = _CLOUD_PROVIDERS[provider]
+    key_ok = asyncio.run(get_llm_health(settings)).verified
+    if key_ok:
+        console.print(f"  {OK} {label:<15} API key set (not tested)")
+    else:
+        console.print(f"  {FAIL} {label:<15} No usable API key; set {key_setting}")
+    chat_model = getattr(settings.llm, f"{provider}_chat_model", None)
+    extraction_model = getattr(settings.llm, f"{provider}_extraction_model", None) or chat_model
+    console.print(f"  {OK} {'Chat Model':<15} {chat_model}")
+    console.print(f"  {OK} {'Extraction':<15} {extraction_model}")
+    return 0 if key_ok else 1
 
 
 def connect_context_stats() -> dict[str, Any]:
@@ -101,7 +180,7 @@ def connect_context_stats() -> dict[str, Any]:
 def health() -> None:
     """Check system health status.
 
-    Checks Ollama, models, embeddings, search index, and database.
+    Checks the chat provider, its models, embeddings, search index, and database.
 
     Example:
         chaoscypher health
@@ -113,50 +192,21 @@ def health() -> None:
     console.print("  [bold]Chaos Cypher System Health[/bold]")
     console.print("  " + "-" * 35)
 
-    # Read engine config from settings.yaml (the single source of truth as of
-    # the 2026-06 config unification; cli.yaml no longer carries LLM settings).
-    base_url = settings.llm.primary_ollama_url
-    chat_model = settings.llm.ollama_chat_model
-    extraction_model = settings.llm.ollama_extraction_model or settings.llm.ollama_chat_model
+    # Engine config comes from settings.yaml, the single source of truth.
     embedding_model_name = settings.embedding.model
 
-    # Kick off Ollama check and DB connect in parallel
+    # Ollama (when it is the chat provider) and the DB connect run in parallel.
+    load_own_modules()  # the checks run in threads
     pool = ThreadPoolExecutor(max_workers=settings.cli.health_check_workers)
-    ollama_future: Future[tuple[bool, str | None, list[str]]] = pool.submit(check_ollama, base_url)
+    ollama_future = (
+        pool.submit(check_ollama, settings.llm.primary_ollama_url)
+        if settings.llm.chat_provider == "ollama"
+        else None
+    )
     db_future: Future[dict[str, Any]] = pool.submit(connect_context_stats)
 
-    # Wait for Ollama result (DB connect continues in background)
-    reachable, _version, installed = ollama_future.result()
-
-    # 1. Ollama connectivity
-    if reachable:
-        console.print(f"  {_OK} Ollama          Connected at {base_url}")
-    else:
-        console.print(f"  {_FAIL} Ollama          Not reachable ({base_url})")
-        issues += 1
-
-    # 2. Chat model
-    if reachable and chat_model in installed:
-        console.print(f"  {_OK} Chat Model      {chat_model}")
-    elif reachable:
-        console.print(f"  {_FAIL} Chat Model      {chat_model} NOT INSTALLED")
-        issues += 1
-    else:
-        console.print(f"  {_FAIL} Chat Model      {chat_model} (Ollama unreachable)")
-        issues += 1
-
-    # 3. Extraction model
-    if extraction_model:
-        if reachable and extraction_model in installed:
-            console.print(f"  {_OK} Extraction      {extraction_model}")
-        elif reachable:
-            console.print(f"  {_FAIL} Extraction      {extraction_model} NOT INSTALLED")
-            issues += 1
-        else:
-            console.print(f"  {_FAIL} Extraction      {extraction_model} (Ollama unreachable)")
-            issues += 1
-    else:
-        console.print(f"  {_WARN} Extraction      Not configured (using chat model)")
+    # 1-3. The chat provider and its models (the DB connect continues in the background)
+    issues += print_llm_checks(settings, ollama_future.result() if ollama_future else None, console)
 
     # 4. Embeddings
     short_name = (
@@ -205,6 +255,10 @@ def health() -> None:
             console.print(f"  {_WARN} Database        Not available")
 
     pool.shutdown(wait=False)
+
+    # 7. Shutdown times against Docker's stop window (shown only when they do not fit)
+    for stop_warning in stop_window_warnings(settings.shutdown):
+        console.print(f"  {_WARN} Stop Window     {stop_warning}")
 
     # Summary
     console.print()

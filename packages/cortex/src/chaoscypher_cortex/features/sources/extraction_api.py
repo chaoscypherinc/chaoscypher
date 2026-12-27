@@ -19,6 +19,7 @@ from chaoscypher_core.models import AnalysisDepth
 from chaoscypher_cortex.features.sources.api import get_source_service
 from chaoscypher_cortex.features.sources.models import (
     EntityDegreeOverride,
+    ExtractionQueuedResponse,
     ExtractionStatusResponse,
     ExtractionTaskChartPoint,
     ExtractionTaskListResponse,
@@ -174,6 +175,7 @@ async def confirm_extraction_bulk(
 
 @router.post(
     "/{source_id}/extraction",
+    response_model=ExtractionQueuedResponse,
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         **COMMON_ERROR_RESPONSES,
@@ -224,6 +226,7 @@ async def trigger_extraction(
 
 @router.post(
     "/{source_id}/confirmation",
+    response_model=ExtractionQueuedResponse,
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         **COMMON_ERROR_RESPONSES,
@@ -331,6 +334,7 @@ async def cancel_extraction(
 
 @router.post(
     "/{source_id}/reclassify",
+    response_model=ExtractionQueuedResponse,
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         **COMMON_ERROR_RESPONSES,

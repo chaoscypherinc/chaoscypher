@@ -34,7 +34,9 @@ _INCREMENT_PATH = "chaoscypher_core.services.quality.counters.increment_quality_
 
 
 async def _counters_for(
-    ctx: MagicMock, chunk_metrics: dict[str, Any] | None, plan: Any
+    ctx: MagicMock,
+    chunk_metrics: dict[str, Any] | None,
+    plan: Any,
 ) -> list[QualityCounter]:
     """Drive one CLI extraction group and return the counters it incremented.
 
@@ -50,7 +52,11 @@ async def _counters_for(
 
     extraction_service = MagicMock()
     extraction_service.finalize_distributed_extraction = AsyncMock(
-        return_value={"entities": [], "relationships": []}
+        return_value={
+            "entities": [],
+            "relationships": [],
+            "quality_counts": {QualityCounter.DEDUP_ENTITIES_MERGED: 1},
+        }
     )
 
     spend_tracker = MagicMock()
@@ -79,7 +85,7 @@ async def _counters_for(
         patch(_INCREMENT_PATH, AsyncMock(side_effect=fake_increment)),
     ):
         service = CLISourceProcessingService(ctx)
-        await service._extract_and_finalize(
+        finalized = await service._extract_and_finalize(
             groups_to_process=[{"combined_content": "group zero"}],
             file_id="fid",
             plan=plan,
@@ -92,6 +98,11 @@ async def _counters_for(
         )
 
     extractor.extract_single_chunk.assert_awaited_once()
+    # Handed on for ``extract_entities`` to write, not written here.
+    assert finalized["quality_counts"] == {
+        QualityCounter.AGGREGATOR_RELATIONSHIPS_DROPPED: 0,
+        QualityCounter.DEDUP_ENTITIES_MERGED: 1,
+    }
     # The fake keeps nothing from its 5 output tokens: the zero-yield counter
     # (audit wave 5) fires on every case here and has its own test below.
     assert seen.count(QualityCounter.LLM_CHUNKS_ZERO_YIELD) == 1
@@ -181,3 +192,56 @@ async def test_a_group_that_keeps_nothing_counts_as_zero_yield(
     assert zero_yield(output_tokens=5, entities=[], relationships=[])
     assert not zero_yield(output_tokens=0, entities=[], relationships=[])
     assert not zero_yield(output_tokens=5, entities=[{"name": "x"}], relationships=[])
+
+
+@pytest.mark.asyncio
+async def test_a_retried_group_counts_only_its_kept_attempt(
+    mock_cli_context_with_llm: MagicMock, stub_extraction_plan: Any
+) -> None:
+    """What an attempt flags is counted when its output is kept, not when it is asked again."""
+    ctx = mock_cli_context_with_llm
+    outcomes = iter([{"aborted_by_loop": True}, {"finish_reason": "stop"}])
+
+    async def _attempt(*, adapter: Any, source_id: str, database_name: str, **_: Any) -> Any:
+        adapter.increment_source_counter(
+            source_id=source_id,
+            database_name=database_name,
+            column=QualityCounter.ENTITIES_UNEVIDENCED_KEPT.value,
+            n=2,
+        )
+        return [{"name": "x"}], [], 10, 5, next(outcomes)
+
+    extractor = MagicMock()
+    extractor.extract_single_chunk = AsyncMock(side_effect=_attempt)
+    outcome = await CLISourceProcessingService(ctx)._extract_group_with_retries(
+        extractor=extractor,
+        plan=stub_extraction_plan,
+        group_text="group zero",
+        group_idx=0,
+        file_id="fid",
+        metrics_collector=MagicMock(attempts=[]),
+        spend_tracker=MagicMock(),
+        retries=1,
+    )
+    assert not isinstance(outcome, str)
+    assert extractor.extract_single_chunk.await_count == 2
+    written = [
+        call.kwargs["n"]
+        for call in ctx.storage_adapter.increment_source_counter.call_args_list
+        if call.kwargs["column"] == QualityCounter.ENTITIES_UNEVIDENCED_KEPT.value
+    ]
+    assert written == [2]
+
+
+@pytest.mark.asyncio
+async def test_lines_the_parser_could_not_read_are_counted(
+    mock_cli_context_with_llm: MagicMock,
+) -> None:
+    """The queue path counts them (``PARSER_LINES_DROPPED``); the CLI path did not."""
+    service = CLISourceProcessingService(mock_cli_context_with_llm)
+    increment = mock_cli_context_with_llm.storage_adapter.increment_source_counter
+    await service._record_integrity_counters("fid", {"parser_lines_dropped": 0})
+    increment.assert_not_called()
+    await service._record_integrity_counters("fid", {"parser_lines_dropped": 3})
+    (call,) = increment.call_args_list
+    assert (call.kwargs["column"], call.kwargs["n"]) == ("parser_lines_dropped", 3)

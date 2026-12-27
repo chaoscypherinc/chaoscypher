@@ -1,7 +1,7 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import {
   Drawer,
   Box,
@@ -21,8 +21,13 @@ import RemoveIcon from '@mui/icons-material/Delete';
 import AddIcon from '@mui/icons-material/Add';
 import SearchIcon from '@mui/icons-material/Search';
 import ClearScopeIcon from '@mui/icons-material/FilterListOff';
-import { sourcesApi } from '../../services/api/sources';
-import type { Source, SourceSummary } from '../../types';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
+import { useSourceSummaries, useSourcesByIds } from '../../services/api/useSources';
+import { parseServerTime } from '../../utils/formatters';
+
+/** Candidates shown per search; the server searches the whole source set. */
+const CANDIDATE_PAGE_SIZE = 100;
+const SEARCH_DEBOUNCE_MS = 300;
 
 interface ScopePanelProps {
   open: boolean;
@@ -43,73 +48,41 @@ export default function ScopePanel({
   onUpdateScope,
   onClearScope,
 }: ScopePanelProps) {
-  const [sources, setSources] = useState<Source[]>([]);
-  const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
-  const [allSources, setAllSources] = useState<SourceSummary[]>([]);
-  const [loadingAll, setLoadingAll] = useState(false);
+  const debouncedSearch = useDebouncedValue(search, SEARCH_DEBOUNCE_MS);
 
-  // Load scoped sources. Intentional setState-in-effect: when the panel
-  // closes or scope is cleared, we need to clear the cached source list.
-  useEffect(() => {
-    if (!open || sourceIds.length === 0) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setSources([]);
-      return;
-    }
-    let cancelled = false;
-    const load = async () => {
-      setLoading(true);
-      const results: Source[] = [];
-      for (const id of sourceIds) {
-        try {
-          const source = await sourcesApi.get(id);
-          if (!cancelled) results.push(source);
-        } catch {
-          // Skip
-        }
-      }
-      if (!cancelled) {
-        setSources(results);
-        setLoading(false);
-      }
-    };
-    load();
-    return () => { cancelled = true; };
-  }, [open, sourceIds]);
+  // Scoped sources: parallel, through the shared ['source', id] cache.
+  const { sources, isLoading: loading } = useSourcesByIds(sourceIds, open);
 
-  // Load available sources when panel opens. Intentional setState-in-effect
-  // for the same reason as above (clear cache on close).
-  useEffect(() => {
-    if (!open) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setAllSources([]);
-      return;
-    }
-    let cancelled = false;
-    const load = async () => {
-      setLoadingAll(true);
-      try {
-        const response = await sourcesApi.list({ page_size: 100 });
-        if (!cancelled) setAllSources(response.data || []);
-      } catch {
-        if (!cancelled) setAllSources([]);
-      }
-      if (!cancelled) setLoadingAll(false);
-    };
-    load();
-    return () => { cancelled = true; };
-  }, [open]);
+  // Candidates: the search runs on the server, so a source past the first
+  // page is still found; the page's total says when the list is partial.
+  const candidates = useSourceSummaries(CANDIDATE_PAGE_SIZE, {
+    enabled: open,
+    search: debouncedSearch,
+  });
+  const loadingAll = candidates.isPending && candidates.fetchStatus !== 'idle';
+  const allSources = candidates.data?.data ?? [];
+  const totalSources = candidates.data?.pagination.total ?? allSources.length;
+  const partial = totalSources > allSources.length;
+  const searched = debouncedSearch.trim() !== '';
 
-  // Filter available sources: exclude already-scoped, apply search, sort by newest
+  // Exclude already-scoped, sort by newest
   const availableSources = allSources
     .filter((s) => !sourceIds.includes(s.id))
-    .filter((s) => {
-      if (!search.trim()) return true;
-      const q = search.toLowerCase();
-      return (s.title || '').toLowerCase().includes(q) || (s.filename || '').toLowerCase().includes(q);
-    })
-    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    .sort((a, b) => parseServerTime(b.created_at).getTime() - parseServerTime(a.created_at).getTime());
+
+  // Why the list is empty; it never contradicts the "first N of M" line, which
+  // shows only beside sources that can be added.
+  let emptyText: string;
+  if (candidates.isError) {
+    emptyText = 'Could not load sources';
+  } else if (allSources.length === 0) {
+    emptyText = searched ? 'No matching sources' : 'No sources available';
+  } else if (partial) {
+    emptyText = `The first ${allSources.length} of ${totalSources} are already added — type to find the others`;
+  } else {
+    emptyText = searched ? 'All matching sources already added' : 'All sources already added';
+  }
 
   const handleRemove = async (removeId: string) => {
     const newIds = sourceIds.filter((id) => id !== removeId);
@@ -254,7 +227,16 @@ export default function ScopePanel({
                 </Button>
               </ListItem>
             ))}
-            {!loadingAll && availableSources.length === 0 && (
+            {partial && availableSources.length > 0 && (
+              <Typography
+                variant="caption"
+                sx={{ color: 'text.secondary', px: 2, py: 1, display: 'block' }}
+              >
+                Showing the first {allSources.length} of {totalSources} —{' '}
+                {searched ? 'type more to narrow the list' : 'type to search them all'}
+              </Typography>
+            )}
+            {!candidates.isPlaceholderData && availableSources.length === 0 && (
               <Typography
                 variant="caption"
                 sx={{
@@ -263,7 +245,7 @@ export default function ScopePanel({
                   py: 1,
                   display: 'block'
                 }}>
-                {search.trim() ? 'No matching sources' : allSources.length > 0 ? 'All sources already added' : 'No sources available'}
+                {emptyText}
               </Typography>
             )}
           </List>

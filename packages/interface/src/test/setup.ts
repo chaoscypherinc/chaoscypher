@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { afterEach, vi } from 'vitest';
-import { cleanup } from '@testing-library/react';
+import { cleanup, configure } from '@testing-library/react';
 // Side-effect import: registers jest-dom matchers AND augments Vitest's
 // `expect` types so `.toBeInTheDocument()` etc. type-check in tests.
 import '@testing-library/jest-dom/vitest';
+
+// `findBy…` and `waitFor` end as soon as what they wait for is there. Their default limit of
+// one second is shorter than a dialog can take to open on a busy machine.
+configure({ asyncUtilTimeout: 10_000 });
 
 // Cleanup after each test
 afterEach(() => {

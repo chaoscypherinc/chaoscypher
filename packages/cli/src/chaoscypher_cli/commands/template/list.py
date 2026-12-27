@@ -8,16 +8,16 @@ import sys
 from typing import get_args
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.models import ElementKind
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command("list")
@@ -39,11 +39,11 @@ console = Console()
     type=click.Choice(list(get_args(ElementKind))),
     help="Filter by template type",
 )
-@click.option("--page", "-p", default=1, type=int, help="Page number")
+@click.option("--page", "-p", default=1, type=click.IntRange(min=1), help="Page number")
 @click.option(
     "--limit",
     "-l",
-    type=int,
+    type=click.IntRange(min=1),
     default=lambda: get_settings().cli.list_page_size,
     show_default="from settings.cli.list_page_size",
     help="Items per page",
@@ -84,9 +84,7 @@ def list_templates(
 
         elif output_format == "yaml":
             try:
-                import yaml
-
-                console.print(yaml.dump(templates, default_flow_style=False))
+                print_yaml(templates)
             except ImportError:
                 console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
                 print_json(json.dumps(templates, indent=2, default=str))
@@ -133,7 +131,7 @@ def list_templates(
                         else t.get("description", "")
                     )
 
-                table.add_row(*row)
+                table.add_row(*(escape(cell) for cell in row))
 
             console.print(table)
 

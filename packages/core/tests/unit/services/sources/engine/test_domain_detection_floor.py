@@ -1,7 +1,7 @@
 # Copyright (C) 2024-2026 Chaos Cypher, Inc.
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""DomainRegistry.get_best_domain (the first proposed pack): the evidence floor and the floor fallback.
+"""The first pack ``DomainRegistry.propose_packs`` proposes: the evidence floor and the floor fallback.
 
 A plugin's score is its own ``base_score`` plus keyword/pattern boosts, so
 the floor is on the pack's own scale (score minus base, its *evidence*). The
@@ -10,10 +10,9 @@ literary 0.74), so every auto-detect fell back to generic (audit W2-5); the
 real-plugin tests below pin that a novel auto-detects as literary with high
 confidence and a technical page does not.
 
-Since packs (spec 2026-10-07 § 5) ``get_best_domain`` is a deprecated wrapper
-over ``propose_packs`` (``test_propose_packs.py``): it returns the first
-proposed pack, and a near-tie no longer falls back (both are proposed). No
-pack over the floor returns the ``generic`` plugin at confidence 0.1.
+Since packs (spec 2026-10-07 § 5) a near-tie no longer falls back: both are
+proposed (``test_propose_packs.py``). No pack over the floor is the floor
+alone, at confidence 0.1.
 """
 
 from __future__ import annotations
@@ -85,6 +84,13 @@ def _set_plugins(reg: DomainRegistry, plugins: dict[str, Any]) -> None:
     reg._plugins = plugins
 
 
+def _first_pack(reg: DomainRegistry) -> tuple[str, float]:
+    """The first proposed pack's name, or the floor's, and the confidence the proposal reports."""
+    proposal = reg.propose_packs("any text", "x.txt", {})
+    first = reg.first_proposed(proposal)
+    return first.domain.name if first else "generic", reg.proposal_confidence(proposal)
+
+
 def test_a_clear_winner_wins(registry: DomainRegistry) -> None:
     """Evidence over the floor and a lead over the margin: returned as-is."""
     _set_plugins(
@@ -95,8 +101,8 @@ def test_a_clear_winner_wins(registry: DomainRegistry) -> None:
             "generic": _make_plugin("generic", True, 0.10),
         },
     )
-    domain, conf = registry.get_best_domain("any text", "x.txt", {})
-    assert domain.name == "biographical"
+    name, conf = _first_pack(registry)
+    assert name == "biographical"
     assert conf == pytest.approx(1.0)  # ranked raw, reported capped at 1
 
 
@@ -112,8 +118,8 @@ def test_a_winner_under_the_old_raw_floor_wins_on_its_own_scale(
             "generic": _make_plugin("generic", True, 0.10),
         },
     )
-    domain, conf = registry.get_best_domain("any text", "x.txt", {})
-    assert domain.name == "literary"
+    name, conf = _first_pack(registry)
+    assert name == "literary"
     assert conf == pytest.approx(0.74)
 
 
@@ -128,9 +134,9 @@ def test_the_floor_reads_the_winners_own_base_score(registry: DomainRegistry) ->
         },
     )
     registry._configs = {"technical": {"detection": {"confidence": {"base_score": 0.2}}}}
-    assert registry.get_best_domain("t", "x.txt", {})[0].name == "technical"
+    assert _first_pack(registry)[0] == "technical"
     registry._configs = {"technical": {"detection": {"confidence": {"base_score": 0.3}}}}
-    assert registry.get_best_domain("t", "x.txt", {})[0].name == "generic"
+    assert _first_pack(registry)[0] == "generic"
 
 
 def test_evidence_exactly_at_the_floor_wins(registry: DomainRegistry) -> None:
@@ -142,7 +148,7 @@ def test_evidence_exactly_at_the_floor_wins(registry: DomainRegistry) -> None:
             "generic": _make_plugin("generic", True, 0.10),
         },
     )
-    assert registry.get_best_domain("t", "x.txt", {})[0].name == "biographical"
+    assert _first_pack(registry)[0] == "biographical"
 
 
 def test_evidence_just_below_the_floor_falls_to_generic(registry: DomainRegistry) -> None:
@@ -154,13 +160,13 @@ def test_evidence_just_below_the_floor_falls_to_generic(registry: DomainRegistry
             "generic": _make_plugin("generic", True, 0.10),
         },
     )
-    domain, conf = registry.get_best_domain("t", "x.txt", {})
-    assert domain.name == "generic"
+    name, conf = _first_pack(registry)
+    assert name == "generic"
     assert conf == pytest.approx(0.10)
 
 
 def test_a_winner_close_to_the_runner_up_is_still_the_first_pack(registry: DomainRegistry) -> None:
-    """A near-tie proposes both (literary 0.74, intelligence 0.70); the wrapper reads the higher."""
+    """A near-tie proposes both (literary 0.74, intelligence 0.70); the higher is first."""
     _set_plugins(
         registry,
         {
@@ -169,8 +175,8 @@ def test_a_winner_close_to_the_runner_up_is_still_the_first_pack(registry: Domai
             "generic": _make_plugin("generic", True, 0.10),
         },
     )
-    domain, conf = registry.get_best_domain("t", "x.txt", {})
-    assert domain.name == "literary"
+    name, conf = _first_pack(registry)
+    assert name == "literary"
     assert conf == pytest.approx(0.74)
     assert registry.propose_packs("t", "x.txt", {}).packs == ("literary", "intelligence")
 
@@ -185,7 +191,7 @@ def test_a_lead_exactly_at_the_margin_wins(registry: DomainRegistry) -> None:
             "generic": _make_plugin("generic", True, 0.10),
         },
     )
-    assert registry.get_best_domain("t", "x.txt", {})[0].name == "literary"
+    assert _first_pack(registry)[0] == "literary"
 
 
 def test_no_can_handle_candidates_falls_to_generic(registry: DomainRegistry) -> None:
@@ -198,8 +204,8 @@ def test_no_can_handle_candidates_falls_to_generic(registry: DomainRegistry) -> 
             "generic": _make_plugin("generic", True, 0.10),
         },
     )
-    domain, conf = registry.get_best_domain("any text", "x.txt", {})
-    assert domain.name == "generic"
+    name, conf = _first_pack(registry)
+    assert name == "generic"
     assert conf == pytest.approx(0.10)
 
 
@@ -212,17 +218,9 @@ def test_generic_is_never_a_primary_winner(registry: DomainRegistry) -> None:
             "generic": _make_plugin("generic", True, 5.0),
         },
     )
-    domain, conf = registry.get_best_domain("any text", "x.txt", {})
-    assert domain.name == "biographical"
+    name, conf = _first_pack(registry)
+    assert name == "biographical"
     assert conf == pytest.approx(1.0)  # ranked raw, reported capped at 1
-
-
-def test_no_plugins_returns_minimal_fallback(registry: DomainRegistry) -> None:
-    """When no plugins are registered at all, return the minimal fallback (not crash)."""
-    _set_plugins(registry, {})
-    domain, conf = registry.get_best_domain("any text", "x.txt", {})
-    assert domain.name == "fallback"
-    assert conf == 0.0
 
 
 def test_plugin_raising_exception_is_skipped(registry: DomainRegistry) -> None:
@@ -238,8 +236,8 @@ def test_plugin_raising_exception_is_skipped(registry: DomainRegistry) -> None:
             "generic": _make_plugin("generic", True, 0.10),
         },
     )
-    domain, conf = registry.get_best_domain("any text", "x.txt", {})
-    assert domain.name == "biographical"
+    name, conf = _first_pack(registry)
+    assert name == "biographical"
     assert conf == pytest.approx(1.0)  # ranked raw, reported capped at 1
 
 
@@ -380,8 +378,8 @@ def test_the_reported_confidence_is_capped_at_the_domains_max_confidence(
     registry._configs = {
         "literary": {"detection": {"confidence": {"base_score": 0.2, "max_confidence": 0.95}}}
     }
-    domain, conf = registry.get_best_domain("t", "x.txt", {})
-    assert domain.name == "literary"
+    name, conf = _first_pack(registry)
+    assert name == "literary"
     assert conf == pytest.approx(0.95)
     # the margin is read on raw scores: a capped runner-up does not tie the winner
     assert [d.name for d, _ in registry.rank_domains("t", "x.txt", {})][:2] == [

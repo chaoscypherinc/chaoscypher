@@ -204,3 +204,16 @@ class TestOrchestratorHonoursCancel:
 
         assert res["success"] is True
         assert finalize.call_args.kwargs["status"] == WorkflowExecutionStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_runs_tools_read_the_storage_of_the_runs_own_database() -> None:
+    """Without it a workflow's graph search knew no source, so it read no pack."""
+    compiled = MagicMock()
+    compiled.ainvoke = AsyncMock(return_value={"step_results": {}})
+
+    with patch.object(orchestrator, "BackendToolExecutorAdapter") as adapter:
+        await _run(compiled, claimed=True, status=WorkflowExecutionStatus.RUNNING)
+
+    assert adapter.call_args.kwargs["source_storage"] is not None
+    assert adapter.call_args.kwargs["database_name"] == "test_db"

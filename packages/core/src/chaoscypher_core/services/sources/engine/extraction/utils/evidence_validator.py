@@ -615,7 +615,7 @@ def _try_best_effort_parse(raw_sent_ref: str) -> str | None:
     r"""Attempt best-effort extraction of sentence references from malformed sent_ref.
 
     Handles cases where ``parse_sent_ref`` returns None but the raw value
-    contains recognizable ``S\d+`` tokens (e.g. ``"S3 to S5"``, ``"S2;S4"``).
+    contains recognizable ``S`` + number tokens (e.g. ``"S3 to S5"``, ``"S2;S4"``).
 
     Args:
         raw_sent_ref: The raw sent_ref string that failed strict parsing.
@@ -627,7 +627,10 @@ def _try_best_effort_parse(raw_sent_ref: str) -> str | None:
     """
     import re as _re
 
-    nums = [int(x) for x in _re.findall(r"S(\d+)", raw_sent_ref)]
+    numerals = _re.findall(r"S([0-9]+)", raw_sent_ref)
+    if any(len(n) > 9 for n in numerals):  # no sentence number (``is_sent_ref``'s own bound)
+        return None
+    nums = [int(n) for n in numerals]
     if not nums or not all(n >= 1 for n in nums):
         return None
     if len(nums) == 1:
@@ -671,6 +674,10 @@ class EvidenceFailure(StrEnum):
     the relationship (spec 2026-10-11 D8: a title or the record's own reference aliases never
     name a known entity); or the name guard kept the endpoint's known name but flagged it
     (``KnownEntities.kept_unevidenced``), which no rung names."""
+
+
+_SHOWN_SENT_REF_CHARS = 60
+"""How much of a sentence reference a reason repeats: a model can write one of any length."""
 
 
 @dataclass(frozen=True)
@@ -725,10 +732,13 @@ class CitedSentences:
         """Why the reference cites nothing (the verdict's ``evidence_reason``), None when it does."""
         if self.failure is EvidenceFailure.NO_SENT_REF:
             return "it cites no sentence"
+        shown = self.sent_ref
+        if len(shown) > _SHOWN_SENT_REF_CHARS:
+            shown = f"{shown[:_SHOWN_SENT_REF_CHARS]}…"
         if self.failure is EvidenceFailure.UNREADABLE_SENT_REF:
-            return f"its sentence reference {self.sent_ref!r} names no sentence"
+            return f"its sentence reference {shown!r} names no sentence"
         if self.failure is EvidenceFailure.SENT_REF_OUT_OF_RANGE:
-            return f"it cites {self.sent_ref}, outside its chunk's {self.chunk_size} sentences"
+            return f"it cites {shown}, outside its chunk's {self.chunk_size} sentences"
         return None
 
     @property
@@ -1241,8 +1251,6 @@ async def filter_entities_by_evidence(
     for entity, verdict, kept in outcomes:
         logger.debug(
             "entity_unevidenced_kept" if kept else "entity_evidence_dropped",
-            entity_name=entity.get("name"),
-            sent_ref=entity.get("sent_ref"),
             failure=str(verdict.failure),
             mode=mode,
         )
@@ -1522,12 +1530,9 @@ async def filter_relationships_by_evidence(
         known=known,
     )
     unevidenced = len(sorting.flagged) + len(sorting.folded)
-    for rel, verdict in [*sorting.dropped, *sorting.flagged, *sorting.folded]:
+    for _rel, verdict in [*sorting.dropped, *sorting.flagged, *sorting.folded]:
         logger.debug(
             "relationship_evidence_dropped" if verdict.dropped else "relationship_unevidenced_kept",
-            source=rel.get("source"),
-            target=rel.get("target"),
-            sent_ref=rel.get("sent_ref"),
             failure=str(verdict.failure),
             mode=mode,
         )

@@ -114,7 +114,7 @@ def test_list_edges_by_node_reads_the_windows_in_one_query(graph_repo: GraphRepo
 
 
 # Columns the edge lists leave out on purpose: the row-to-model converter never reads them.
-NOT_PROJECTED = {"ccx_iri"}
+NOT_PROJECTED = {"ccx_iri", "person_edits"}
 
 
 def test_every_new_edge_column_is_projected_or_named_here() -> None:

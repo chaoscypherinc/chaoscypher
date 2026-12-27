@@ -84,6 +84,19 @@ describe('SourcesFilters — tags', () => {
     expect(onTagsChange).toHaveBeenLastCalledWith(['alpha', 'beta'], 'all');
   });
 
+  it('goes back to "any" when fewer than two tags are left, and lists a chosen tag that was deleted', async () => {
+    const onTagsChange = vi.fn();
+    render(<Harness onTagsChange={onTagsChange} initialTags={['alpha', 'deleted']} initialMatch="all" />, {
+      wrapper: makeWrapper(),
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /filter\(s\) active/i }));
+    const picker = await screen.findByRole('combobox', { name: /tags/i });
+    fireEvent.mouseDown(picker);
+    fireEvent.click(await screen.findByRole('option', { name: 'deleted' }));
+    expect(onTagsChange).toHaveBeenLastCalledWith(['alpha'], 'any');
+  });
+
   it('clears the tags and the match with the other filters', async () => {
     const onTagsChange = vi.fn();
     render(<Harness onTagsChange={onTagsChange} initialTags={['alpha', 'beta']} initialMatch="all" />, {

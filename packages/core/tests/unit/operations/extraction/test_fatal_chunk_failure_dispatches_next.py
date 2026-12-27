@@ -29,11 +29,16 @@ Contract:
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import structlog
+from sqlmodel import SQLModel
 
+from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
+from chaoscypher_core.adapters.sqlite.engine import get_engine
 from chaoscypher_core.exceptions import ModelCapabilityError
 
 
@@ -41,6 +46,19 @@ _TRIGGER = (
     "chaoscypher_core.operations.extraction.chunk_extraction_service."
     "trigger_next_waiting_extraction"
 )
+
+
+@pytest.fixture
+def sqlite_adapter(tmp_path: Path) -> Generator[SqliteAdapter]:
+    """File-backed adapter (CC040 forbids ``:memory:``)."""
+    db_path = tmp_path / "app.db"
+    SQLModel.metadata.create_all(get_engine(str(db_path)), checkfirst=True)
+    adapter = SqliteAdapter(str(db_path), database_name="default")
+    adapter.connect()
+    try:
+        yield adapter
+    finally:
+        adapter.disconnect()
 
 
 def _service() -> object:
@@ -99,6 +117,49 @@ async def test_fatal_error_dispatches_next_waiting_source() -> None:
     trigger.assert_awaited_once()
     assert trigger.await_args.args[0] is adapter
     assert trigger.await_args.args[1] == "default"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled_as", ["cancelled", "failed"])
+async def test_a_fatal_error_of_a_settled_job_leaves_the_source_alone(
+    sqlite_adapter: SqliteAdapter, settled_as: str
+) -> None:
+    """The user cancelled (or the job failed before) while this chunk was at the model.
+
+    Whoever settled the job set the source's status and gave its slot away:
+    this late failure must not turn the cancelled source into a failed one,
+    nor release a slot that is another source's by now.
+    """
+    adapter = sqlite_adapter
+    adapter.create_source(
+        {
+            "id": "src-late",
+            "database_name": "default",
+            "filename": "late.txt",
+            "filepath": "/tmp/late.txt",
+            "file_type": "txt",
+            "file_size": 1,
+            "content_hash": "hash-late",
+            "status": "extracting",
+        }
+    )
+    adapter.create_extraction_job(job_id="j1", source_id="src-late", database_name="default")
+    adapter.create_chunk_task(task_id="t1", job_id="j1", database_name="default", chunk_index=0)
+    adapter.start_chunk_task("t1")
+    # What the cancel endpoint writes.
+    adapter.update_extraction_job("j1", {"status": settled_as})
+    adapter.cancel_extraction("src-late")
+    trigger = AsyncMock()
+
+    result = await _run_fatal(_service(), adapter, trigger)
+
+    assert result["success"] is False
+    assert adapter.get_chunk_task("t1")["status"] == "failed", "the chunk did fail"
+    assert adapter.get_extraction_job("j1")["status"] == settled_as
+    source = adapter.get_file("src-late", "default")
+    assert source["status"] == "indexed"
+    assert not source.get("error_message")
+    trigger.assert_not_awaited()
 
 
 @pytest.mark.asyncio

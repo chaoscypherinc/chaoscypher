@@ -58,13 +58,13 @@ Workflow step implementations for the automation system.
 | Data Extract | Extract data from structured sources |
 | Data Merge | Merge multiple data sources |
 | HTTP Request | Make HTTP requests |
-| Logic Conditional | Branch workflow based on conditions |
+| Logic Conditional | Return one of two values, by a condition |
 | Logic Loop | Iterate over collections |
 | Templates List | List available templates |
 
 ### User Plugins
 
-Place custom tool plugins in `data/plugins/tools/`.
+Tools of your own are not loaded: see [Custom Tools](../user-guide/tool-plugins.md#custom-tools).
 
 ## Domain Plugins
 
@@ -130,7 +130,7 @@ Pre-configured Ollama model selections optimized for different GPU memory sizes:
 ## See also
 
 - [User guide: Document Loaders](../user-guide/loaders.md) — built-in loaders, archive handlers, and how to install a custom loader
-- [User guide: Tool Plugins](../user-guide/tool-plugins.md) — built-in workflow tools and how to install a custom tool plugin
+- [User guide: Tool Plugins](../user-guide/tool-plugins.md) — built-in workflow tools
 - [User guide: Extraction Domains](../user-guide/domains.md) — built-in domains and how to install a custom domain
 - [Developer guide: Building Document Loaders](../developer-guide/building-loaders.md) — full loader protocol and step-by-step example
 - [Developer guide: Building Tool Plugins](../developer-guide/building-tools.md) — full tool plugin interface and execution context

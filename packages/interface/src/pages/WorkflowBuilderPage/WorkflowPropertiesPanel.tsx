@@ -13,7 +13,8 @@ import { Drawer } from '@mui/material';
 import type { Node, Edge } from '@xyflow/react';
 
 import { PropertiesPanel } from './components/panels/PropertiesPanel';
-import type { WorkflowStepNodeData, FieldSchema } from './types';
+import type { PropertyPanelState } from './hooks/usePropertyPanelState';
+import type { FieldSchema } from './types';
 
 /** Width of the properties drawer in pixels. */
 const PROPERTIES_WIDTH = 360;
@@ -25,16 +26,14 @@ interface WorkflowPropertiesPanelProps {
   selectedNode: Node | null;
   /** Currently selected edge (null if none). */
   selectedEdge: Edge | null;
-  /** Callback to update a node's data by ID. */
-  onNodeUpdate: (nodeId: string, data: Partial<WorkflowStepNodeData>) => void;
+  /** The selected node's data as edited in the panel. */
+  state: PropertyPanelState;
   /** Callback to delete the selected node. */
   onDeleteNode: () => void;
   /** Callback to delete the selected edge. */
   onDeleteEdge: () => void;
   /** Callback to close the panel. */
   onClose: () => void;
-  /** Callback to save a node configuration as a reusable template. */
-  onSaveAsTemplate: (name: string, nodeData: WorkflowStepNodeData) => void;
   /** JSON Schema for the selected tool's input. */
   toolSchema: Record<string, unknown> | null;
   /** Output schema fields for the selected tool. */
@@ -59,11 +58,10 @@ export const WorkflowPropertiesPanel: React.FC<WorkflowPropertiesPanelProps> = (
   isOpen,
   selectedNode,
   selectedEdge,
-  onNodeUpdate,
+  state,
   onDeleteNode,
   onDeleteEdge,
   onClose,
-  onSaveAsTemplate,
   toolSchema,
   toolOutputSchema,
   upstreamFields,
@@ -89,11 +87,10 @@ export const WorkflowPropertiesPanel: React.FC<WorkflowPropertiesPanelProps> = (
       <PropertiesPanel
         selectedNode={selectedNode}
         selectedEdge={selectedEdge}
-        onNodeUpdate={onNodeUpdate}
+        state={state}
         onDeleteNode={onDeleteNode}
         onDeleteEdge={onDeleteEdge}
         onClose={onClose}
-        onSaveAsTemplate={onSaveAsTemplate}
         toolSchema={toolSchema}
         toolOutputSchema={toolOutputSchema}
         upstreamFields={upstreamFields}

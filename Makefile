@@ -4,77 +4,29 @@
 #
 # Run 'make' or 'make help' to see available commands
 
-.PHONY: help install lint lint-fix format typecheck test test-unit test-all test-cov test-cov-internal test-cov-interface coverage-diff coverage-diff-interface coverage-diff-advisory security docstrings deadcode deadcode-all ci ci-local ci-extended docker-test docker-ci docs docs-serve docker-dev docker-prod docker-down docker-up docker-rebuild clean clean-worktrees lint-claude lint-claude-selftest lint-secrets lint-internal-refs internal-tool-tests benchmark-list benchmark-quick benchmark-cards check-api-docs license-check license-check-python license-check-interface bundle-size mutate mutate-python mutate-interface types e2e e2e-cli e2e-docker e2e-fresh e2e-resume e2e-report-summary e2e-browser e2e-cleanup
+.PHONY: help install lint lint-fix format typecheck test test-unit test-all test-cov test-cov-internal test-cov-interface coverage-diff coverage-diff-interface security docstrings deadcode ci ci-local ci-extended docker-test docker-ci docs docker-dev docker-prod docker-down docker-up docker-rebuild clean clean-worktrees lint-claude lint-claude-selftest lint-secrets lint-internal-refs internal-tool-tests benchmark-list benchmark-quick benchmark-cards check-api-docs license-check license-check-python license-check-interface bundle-size mutate mutate-python mutate-interface types e2e e2e-cli e2e-docker e2e-fresh e2e-resume e2e-report-summary e2e-browser e2e-cleanup
 
-# Default target
+# Default target. The list is read from this file: each `target: ## text` line, under the title
+# of its `# ====` section. A target without `##` is not listed (test_repo_tool_guards.py).
 help:
 	@echo "Chaos Cypher Development Commands"
-	@echo ""
-	@echo "Setup:"
-	@echo "  make install       Install all packages + pre-commit hooks"
-	@echo ""
-	@echo "Quality (local - fast):"
-	@echo "  make lint          Run all linters (Python + Frontend)"
-	@echo "  make lint-fix      Auto-fix linting issues"
-	@echo "  make format        Format all code"
-	@echo "  make typecheck     Run mypy type checking"
-	@echo "  make lint-claude   Check CLAUDE.md architecture rules"
-	@echo "  make lint-claude-selftest  Run self-tests for every CC0xx rule"
-	@echo "  make lint-secrets  Scan for committed secrets (gitleaks)"
-	@echo "  make deadcode      Check for dead/unused code (vulture)"
-	@echo "  make bundle-size   Check frontend bundle size budgets (size-limit, brotli)"
-	@echo ""
-	@echo "Testing (Docker - isolated):"
-	@echo "  make docker-test   Run tests in Docker (isolated)"
-	@echo "  make docker-ci     Run full CI in Docker"
-	@echo ""
-	@echo "Testing (local):"
-	@echo "  make test          Run all tests locally"
-	@echo "  make test-unit     Run unit tests only"
-	@echo "  make test-cov      Run tests with 80%% coverage gate"
-	@echo "  make test-cov-interface  Run frontend tests with vitest ratchet thresholds"
-	@echo "  make coverage-diff Check >=90%% coverage on changed lines vs origin/main"
-	@echo "  make coverage-diff-interface  Check >=90%% frontend coverage on changed lines vs origin/main"
-	@echo ""
-	@echo "Security:"
-	@echo "  make security      Scan for vulnerable dependencies"
-	@echo "  make license-check          Scan runtime deps for forbidden licenses (Python + Frontend)"
-	@echo "  make license-check-python   Python runtime closure only"
-	@echo "  make license-check-interface Frontend production deps only"
-	@echo ""
-	@echo "CI Simulation:"
-	@echo "  make ci            Run full CI pipeline (lint local, test Docker)"
-	@echo "  make ci-local      Run full CI pipeline locally"
-	@echo ""
-	@echo "Docker:"
-	@echo "  make docker-up       Start all-in-one container (recommended)"
-	@echo "  make docker-rebuild  Rebuild and restart all-in-one"
-	@echo "  make docker-dev      Start multi-container dev environment"
-	@echo "  make docker-prod     Start multi-container prod environment"
-	@echo ""
-	@echo "Benchmark:"
-	@echo "  make benchmark-list    List benchmark configs and datasets"
-	@echo "  make benchmark-quick   Run quick smoke (local-only, war_and_peace_tiny)"
-	@echo ""
-	@echo "Mutation testing (weekly, manual):"
-	@echo "  make mutate            Run mutation testing for Python + TypeScript critical paths"
-	@echo "  make mutate-python     Mutation-test Python critical paths (mutmut)"
-	@echo "  make mutate-interface  Mutation-test TS API boundary (Stryker)"
-	@echo "  make ci-extended       Full CI + mutation testing (run weekly, not per-PR)"
-	@echo ""
-	@echo "Cleanup:"
-	@echo "  make clean             Remove all caches and generated artifacts (gitignored only)"
-	@echo "  make clean-worktrees   List git worktrees and flag those on branches merged into main"
+	@awk '/^# ====/ { bar = !bar; next } \
+		bar { title = substr($$0, 3); next } \
+		/^[a-z0-9-]+:.*## / { \
+			if (title) { printf "\n%s\n", title; title = "" } \
+			name = $$0; sub(/:.*/, "", name); sub(/^.*## /, ""); \
+			printf "  make %-24s %s\n", name, $$0 }' $(firstword $(MAKEFILE_LIST))
 
 # ==========================================================================
 # Development Setup
 # ==========================================================================
 
-install:
+install: ## Install all packages + pre-commit hooks
 	@echo "Installing Python packages (uv workspace sync)..."
 	uv sync --all-packages --extra dev
 	@echo "Installing frontend dependencies..."
 	cd packages/interface && npm install --include=dev --silent
+	cd packages/docs && npm ci --silent
 	@echo "Installing pre-commit hooks..."
 	uv run pre-commit install
 	uv run pre-commit install --hook-type pre-push
@@ -86,7 +38,7 @@ install:
 # Linting (local - fast)
 # ==========================================================================
 
-lint:
+lint: ## Run all linters (Python + frontend)
 	@echo "=== Python Linting ==="
 	uv run ruff check packages/
 	@echo ""
@@ -98,26 +50,29 @@ lint:
 	@echo ""
 	@echo "All linting passed"
 
-lint-fix:
+lint-fix: ## Auto-fix Python linting and formatting
 	@echo "=== Auto-fixing Python ==="
 	uv run ruff check packages/ --fix
 	uv run ruff format packages/
 	@echo "Python fixed"
 
-format:
+format: ## Format the Python code
 	uv run ruff format packages/
 
-types:
+types: ## Regenerate the frontend's TypeScript types from the OpenAPI schema
 	@echo "=== Generating TypeScript types from OpenAPI ==="
 	./scripts/generate-types.sh
 	@echo "Types generated at packages/interface/src/types/generated/api.ts"
 
-typecheck:
+typecheck: ## Type check Python (mypy), the frontend and the docs site (tsc)
 	@echo "=== Python Type Checking ==="
 	uv run mypy packages/core/src packages/cortex/src packages/neuron/src packages/cli/src --config-file=pyproject.toml
 	@echo ""
 	@echo "=== Frontend Type Checking ==="
 	cd packages/interface && npx tsc --noEmit
+	@echo ""
+	@echo "=== Docs Site Type Checking ==="
+	cd packages/docs && npm run typecheck
 	@echo ""
 	@echo "Type checking passed"
 
@@ -125,7 +80,7 @@ typecheck:
 # Testing (Docker - isolated)
 # ==========================================================================
 
-docker-test:
+docker-test: ## Run the package tests in Docker with the 80% coverage gate
 	@echo "=== Running Tests in Docker (isolated) ==="
 	@# Created here so it is ours: left to the daemon it is made root-owned and the
 	@# container's appuser (uid 1000) cannot write the coverage report into it.
@@ -135,7 +90,7 @@ docker-test:
 	@echo ""
 	@echo "Docker tests complete"
 
-docker-ci:
+docker-ci: ## Run the full CI pipeline in Docker
 	@echo "=== Running Full CI in Docker ==="
 	cd packages/docker/test && docker compose -f docker-compose.yml run --rm test make ci-local
 	cd packages/docker/test && docker compose -f docker-compose.yml down
@@ -231,16 +186,16 @@ e2e-cleanup: ## Clean up E2E Docker resources
 # Testing (local - for internal use)
 # ==========================================================================
 
-test:
+test: ## Run the package tests (no e2e, no Docker)
 	uv run pytest packages/*/tests/ --import-mode=importlib -v -n auto -m "not e2e"
 
-test-unit:
+test-unit: ## Run the tests marked `unit` only
 	uv run pytest packages/*/tests/ --import-mode=importlib -v -m unit -n auto
 
-test-all: ## Run everything: per-package tests + e2e (e2e requires Docker)
+test-all: ## Run the package tests + e2e (needs a running e2e stack: `make e2e-fresh` leaves one up)
 	uv run pytest e2e/ packages/*/tests/ --import-mode=importlib -v -n auto
 
-test-cov: docker-test
+test-cov: docker-test ## Same as docker-test
 
 # Internal target - runs inside Docker.
 # pytest-xdist note: -n auto distributes tests across worker subprocesses.
@@ -282,13 +237,11 @@ test-cov-internal:
 # Reads coverage.xml emitted by test-cov-internal. Run docker-test (or
 # test-cov-internal directly inside Docker) before invoking this.
 #
-# Currently advisory in `make ci` (prints results, does not fail). After
-# two weeks of advisory data we'll promote to blocking — see
-# CONTRIBUTING.md.
+# Advisory in `make ci` (prints the result, does not fail); this target fails.
 
 COVERAGE_XML_PATH = packages/docker/test-output/coverage.xml
 
-coverage-diff:
+coverage-diff: ## Check >=90% coverage on changed lines vs origin/main (after docker-test)
 	@if [ ! -f $(COVERAGE_XML_PATH) ]; then \
 		echo "ERROR: $(COVERAGE_XML_PATH) not found. Run 'make docker-test' first."; \
 		exit 1; \
@@ -297,15 +250,6 @@ coverage-diff:
 	uv run diff-cover $(COVERAGE_XML_PATH) --compare-branch=origin/main --fail-under=90
 	@echo ""
 	@echo "Diff coverage check passed"
-
-coverage-diff-advisory:
-	@if [ ! -f $(COVERAGE_XML_PATH) ]; then \
-		echo "(skipping diff-cover — $(COVERAGE_XML_PATH) not found; run 'make docker-test' first)"; \
-	else \
-		echo "=== Diff Coverage (advisory, >=90%% on changed lines vs origin/main) ==="; \
-		uv run diff-cover $(COVERAGE_XML_PATH) --compare-branch=origin/main --fail-under=90 || \
-			echo "(advisory mode — diff-cover threshold not met, but not failing the build)"; \
-	fi
 
 # ==========================================================================
 # Frontend coverage gate (vitest v8 provider)
@@ -323,7 +267,7 @@ coverage-diff-advisory:
 # all:true so orphan files count toward denominator):
 #   Statements 22.43% | Branches 16.42% | Functions 17.65% | Lines 23.49%
 # Threshold floors set: statements 20 | branches 14 | functions 15 | lines 21.
-test-cov-interface:
+test-cov-interface: ## Run the frontend tests with the vitest coverage thresholds
 	@echo "=== Frontend Coverage (vitest v8, ratchet thresholds) ==="
 	cd packages/interface && npm run test:coverage -- --run
 	@echo ""
@@ -332,11 +276,10 @@ test-cov-interface:
 # Frontend mirror of `make coverage-diff` (>=90%% on changed lines vs
 # origin/main). diff-cover ingests vitest's lcov.info natively. Run
 # `make test-cov-interface` first so packages/interface/coverage/lcov.info
-# exists. Currently advisory — promote to blocking by removing the `|| true`
-# once frontend coverage stabilises.
+# exists. Run by hand; no CI step runs it.
 INTERFACE_LCOV_PATH = packages/interface/coverage/lcov.info
 
-coverage-diff-interface:
+coverage-diff-interface: ## Check >=90% frontend coverage on changed lines (after test-cov-interface)
 	@if [ ! -f $(INTERFACE_LCOV_PATH) ]; then \
 		echo "ERROR: $(INTERFACE_LCOV_PATH) not found. Run 'make test-cov-interface' first."; \
 		exit 1; \
@@ -350,7 +293,7 @@ coverage-diff-interface:
 # Security
 # ==========================================================================
 
-security:
+security: ## Scan for vulnerable dependencies
 	# One list of audits and ignored advisories: the `security` step of
 	# scripts/run_ci.py (rationale for each ignore lives there). This target
 	# used to restate it and was kept in step by hand (#902 item 2).
@@ -375,15 +318,15 @@ security:
 # Pre-commit hook (.pre-commit-config.yaml) fires these only when a dep
 # manifest changes (uv.lock, pyproject.toml, package.json, package-lock.json).
 
-license-check-python:
+license-check-python: ## Scan the Python runtime closure only
 	@echo "=== License Scan (Python runtime closure) ==="
 	uv run python scripts/license_check_python.py
 
-license-check-interface:
+license-check-interface: ## Scan the frontend production deps only
 	@echo "=== License Scan (Frontend production deps) ==="
 	uv run python scripts/license_check_interface.py
 
-license-check: license-check-python license-check-interface
+license-check: license-check-python license-check-interface ## Scan runtime deps for forbidden licenses
 	@echo ""
 	@echo "License scan complete (no AGPL/GPL drift in runtime closures)"
 
@@ -391,7 +334,7 @@ license-check: license-check-python license-check-interface
 # Dead Code Detection
 # ==========================================================================
 
-deadcode:
+deadcode: ## Find unused code (vulture + knip)
 	@echo "=== Dead Code Analysis (Vulture) ==="
 	uv run vulture packages/core/src packages/cortex/src packages/neuron/src packages/cli/src .vulture_whitelist.py --min-confidence 80
 	@echo ""
@@ -399,26 +342,16 @@ deadcode:
 	cd packages/interface && npm run deadcode
 	@echo ""
 
-deadcode-all:
-	@echo "=== Dead Code Detection (vulture - verbose, confidence 60) ==="
-	uv run vulture packages/core/src packages/cortex/src packages/neuron/src packages/cli/src .vulture_whitelist.py --min-confidence 60
-	@echo ""
-	@echo "=== Dead Code Detection (knip - frontend) ==="
-	cd packages/interface && npm run deadcode
-	@echo ""
-	@echo "Dead code check passed (verbose)"
-
 # ==========================================================================
 # Bundle Size Budget (frontend, brotli)
 # ==========================================================================
 # Enforces brotli'd byte budgets on the Vite-built JS chunks. Budgets live
-# in packages/interface/.size-limit.json; baseline composition is documented
-# in internal/BUNDLE_SIZE_BASELINE.md.
+# in packages/interface/.size-limit.js.
 #
 # Always rebuilds first so the gate measures the current source — a stale
 # dist/ would let bloat slip through. ~3 s to rebuild + ~1 s to measure.
 
-bundle-size:
+bundle-size: ## Check the frontend bundle size budgets (size-limit, brotli)
 	@echo "=== Frontend Bundle Size Budget (size-limit, brotli) ==="
 	@echo "Building production bundle..."
 	cd packages/interface && npm run build >/dev/null
@@ -431,7 +364,7 @@ bundle-size:
 # Docstring Coverage
 # ==========================================================================
 
-docstrings:
+docstrings: ## Check docstring coverage (100% required)
 	@echo "=== Docstring Coverage (100%% required) ==="
 	# `-c pyproject.toml` is mandatory: interrogate's auto-config-discovery
 	# walks up from the source paths and finds the nearest `pyproject.toml`,
@@ -449,7 +382,7 @@ docstrings:
 # hardcoded lists drift): import-linter contracts in pyproject.toml
 # [tool.importlinter], semgrep rules in tools/semgrep/rules/, AST rules in
 # scripts/lint_claude_rules.py.
-lint-claude: lint-claude-selftest
+lint-claude: lint-claude-selftest ## Check the CLAUDE.md architecture rules
 	@echo "=== Module boundaries (import-linter contracts, pyproject.toml) ==="
 	uv run lint-imports
 	@echo ""
@@ -470,29 +403,29 @@ lint-claude: lint-claude-selftest
 #   - packages/core/tests/unit/scripts/test_cc*.py        (AST self-tests)
 #   - packages/core/tests/unit/scripts/test_semgrep_*.py  (semgrep sweep)
 #   - tools/semgrep/tests/                       (semgrep fixtures)
-lint-claude-selftest:
+lint-claude-selftest: ## Run the self-tests of the rules and of the gate scripts
 	@echo "=== CLAUDE.md rule self-tests (AST + semgrep) ==="
 	uv run pytest packages/core/tests/unit/scripts/ -q
 	@echo "CLAUDE.md rule self-tests passed"
 
-lint-secrets:
+lint-secrets: ## Scan for committed secrets (detect-secrets, plus gitleaks where installed)
 	@echo "=== Secret Scan (detect-secrets, plus gitleaks where installed) ==="
 	uv run python scripts/secrets_scan.py
 	@echo ""
 	@echo "Secret scan passed"
 
-lint-internal-refs:
+lint-internal-refs: ## Check what the public tree may hold (private references, SPDX headers, media)
 	@echo "=== Public-export hygiene (private-docs refs + SPDX headers + metrics artifacts + media manifest) ==="
 	uv run python scripts/check_no_internal_refs.py
 	uv run python scripts/check_spdx_headers.py
 	uv run python scripts/check_metrics_artifacts.py
 	uv run python scripts/check_media_manifest.py
 
-internal-tool-tests:
+internal-tool-tests: ## Run the operations-tooling tests (nothing to run on the public tree)
 	@echo "=== Operations-tooling tests (a no-op on the public tree) ==="
 	uv run python scripts/run_internal_tool_tests.py
 
-check-api-docs:
+check-api-docs: ## Check that the API reference covers every route
 	cd packages/docs && uv run python scripts/check_api_docs.py
 
 # ==========================================================================
@@ -500,20 +433,19 @@ check-api-docs:
 # ==========================================================================
 
 # Default CI: lint locally (fast), test in Docker (isolated). diff-cover
-# runs in advisory mode — failures print but don't fail the build. Promote
-# to the blocking `coverage-diff` target after the advisory window per
-# CONTRIBUTING.md.
+# runs in advisory mode — failures print but don't fail the build. The
+# target that fails is `make coverage-diff`.
 #
 # `ci` / `ci-local` delegate to scripts/run_ci.py so the identical chain runs
 # with OR without make — Windows Git Bash has no make, so the pre-push hook
 # calls the script directly. That script is the single source of truth for the
 # CI step list; the individual targets below (lint, typecheck, …) stay for
 # standalone use and run the same underlying commands.
-ci:
+ci: ## Run the full CI pipeline (checks local, tests in Docker)
 	uv run python scripts/run_ci.py --mode docker
 
 # Full local CI (no Docker) - used inside the Docker test container (which has make).
-ci-local:
+ci-local: ## Run the full CI pipeline without Docker
 	uv run python scripts/run_ci.py --mode local
 
 # ==========================================================================
@@ -567,7 +499,7 @@ mutate-interface: ## Mutation-test the API client + TanStack Query hooks via Str
 # run, so this target is for weekly / pre-release rituals rather than
 # per-PR feedback. e2e itself requires a Docker daemon and tears down
 # its compose stack between phases.
-ci-extended: ci mutate e2e
+ci-extended: ci mutate e2e ## Full CI + mutation testing + e2e (weekly, not per PR)
 	@echo ""
 	@echo "========================================"
 	@echo "EXTENDED CI (incl. mutation + e2e) PASSED"
@@ -577,12 +509,9 @@ ci-extended: ci mutate e2e
 # Documentation
 # ==========================================================================
 
-docs:
+docs: ## Build the documentation site
 	cd packages/docs && npm run build:with-api
 	@echo "Docs built: packages/docs/build/index.html"
-
-docs-serve:
-	cd packages/docs && npm start
 
 # ==========================================================================
 # Docker
@@ -609,7 +538,7 @@ docker-prod: types ## Start multi-container prod environment
 
 # QUEUE_PASSWORD is only interpolated, never used, by `down`; the multi-container
 # compose files hard-require it, so supply a placeholder or `down` silently aborts.
-docker-down:
+docker-down: ## Stop every ChaosCypher container stack
 	cd packages/docker/e2e && docker compose -f docker-compose.yml down -v 2>/dev/null || true
 	cd packages/docker/test && docker compose -f docker-compose.yml down 2>/dev/null || true
 	cd packages/docker/multi-container && QUEUE_PASSWORD="$${QUEUE_PASSWORD:-unused-by-down}" docker compose -f docker-compose.dev.yml down 2>/dev/null || true
@@ -620,7 +549,7 @@ docker-down:
 # Cleanup
 # ==========================================================================
 
-clean:
+clean: ## Remove all caches and generated artifacts (gitignored only)
 	@echo "Cleaning build artifacts..."
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 	find . -type d -name .pytest_cache -exec rm -rf {} + 2>/dev/null || true
@@ -643,7 +572,7 @@ clean:
 # Diagnostic: list registered git worktrees and flag those whose branch is fully
 # merged into main (safe to remove). Does not delete anything — prints the
 # `git worktree remove` + `git branch -d` commands for review.
-clean-worktrees:
+clean-worktrees: ## List git worktrees and flag those on branches merged into main
 	@echo "Scanning registered git worktrees..."
 	@git worktree list | while read -r line; do \
 		path=$$(printf '%s' "$$line" | awk '{print $$1}'); \
@@ -671,17 +600,11 @@ clean-worktrees:
 # Benchmark
 # ==========================================================================
 
-benchmark-list:
+benchmark-list: ## List benchmark configs and datasets
 	uv run chaoscypher benchmark list
 
-benchmark-quick:
+benchmark-quick: ## Run the quick smoke benchmark (local-only, war_and_peace_tiny)
 	uv run chaoscypher benchmark run quick --local-only
 
-.PHONY: benchmark-full-smoke
-benchmark-full-smoke: ## Three-stage smoke test (requires Ollama running locally + models pulled)
-	CHAOSCYPHER_BENCHMARK_INTEGRATION=1 uv run pytest \
-		packages/cli/tests/integration/benchmark/test_full_smoke.py -v
-
-.PHONY: benchmark-cards
 benchmark-cards: ## Regenerate the public model-cards docs page from the registry
 	uv run python scripts/generate_model_cards.py

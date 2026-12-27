@@ -171,18 +171,17 @@ def calculate_knowledge_stats(
     )
 
     # Embedding statistics
-    nodes_with_embeddings = sum(1 for node in nodes if node.get("embedding"))
+    vector_sizes = [
+        node.get("embedding_dimensions") or len(node.get("embedding") or ()) for node in nodes
+    ]
+    nodes_with_embeddings = sum(1 for size in vector_sizes if size)
     has_embeddings = nodes_with_embeddings > 0
     embedding_dimensions = None
     embedding_model = None
     embedding_provider = None
 
     if has_embeddings:
-        for node in nodes:
-            if node.get("embedding"):
-                embedding_dimensions = len(node["embedding"])
-                break
-
+        embedding_dimensions = next(size for size in vector_sizes if size)
         embedding_model = settings.embedding.model
         embedding_provider = settings.embedding.provider
 

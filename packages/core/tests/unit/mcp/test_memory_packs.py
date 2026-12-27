@@ -20,6 +20,7 @@ import pytest
 from sqlmodel import Session
 
 from chaoscypher_core.adapters.sqlite.models import SourceRow
+from chaoscypher_core.mcp.extraction import ExtractionOrchestrator
 from chaoscypher_core.mcp.memory_link import LinkOutcome, link_db, link_memory
 from chaoscypher_core.mcp.server import create_mcp_server
 from chaoscypher_core.models import MEMORY_SOURCE_TYPE, MemoryLinkState
@@ -196,3 +197,13 @@ def test_a_name_that_is_no_pack_fails_when_the_server_starts(tmp_path: Path) -> 
             create_mcp_server(engine)
     finally:
         engine.close()
+
+
+def test_an_mcp_extraction_plans_with_a_user_pack(tmp_path: Path) -> None:
+    """The plan reads the engine's own registry: a pack in the data dir is on the stack, not left out."""
+    engine = SimpleNamespace(settings=_settings(tmp_path, []))
+    engine.settings.current_database = "default"
+    orchestrator = ExtractionOrchestrator(engine=engine)  # type: ignore[arg-type]
+    row = {"id": "s1", "forced_packs": [PACK_NAME]}
+    with_pack = orchestrator._plan_for(row, (PACK_NAME,)).chunk_kwargs
+    assert with_pack != orchestrator._plan_for(row, ()).chunk_kwargs

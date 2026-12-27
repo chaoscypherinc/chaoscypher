@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 
+from chaoscypher_core.adapters.embedding import embedding_provider_for
+from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.exceptions import NotFoundError, ValidationError
 from chaoscypher_core.operations.workflows.repository import (
     WorkflowExecutionRepository,
@@ -112,12 +114,6 @@ async def _ensure_execution_record(
         existing = execution_repo.get_execution(execution_id)
         if existing:
             return execution_id
-        logger.warning(
-            "execution_record_not_found_creating_new",
-            provided_execution_id=execution_id,
-            workflow_id=workflow_id,
-        )
-
     final_id = execution_id or generate_id()
     await asyncio.to_thread(
         execution_repo.create_execution,
@@ -154,9 +150,13 @@ class _WorkflowExecutorWrapper:
         database_name: str,
         depth: int = 0,
         lineage: frozenset[str] = frozenset(),
-        max_recursion_depth: int = 10,
+        max_recursion_depth: int | None = None,
     ) -> None:
-        """Store outer-orchestrator references for nested workflow execution."""
+        """Store outer-orchestrator references for nested workflow execution.
+
+        ``max_recursion_depth`` left out is ``workflows.max_recursion_depth``: no
+        production caller passes one, so the setting is read here.
+        """
         self._workflow_service = workflow_service
         self._tool_service = tool_service
         self._llm_service = llm_service
@@ -165,7 +165,11 @@ class _WorkflowExecutorWrapper:
         self._database_name = database_name
         self._depth = depth
         self._lineage = lineage
-        self._max_recursion_depth = max_recursion_depth
+        self._max_recursion_depth = (
+            max_recursion_depth
+            if max_recursion_depth is not None
+            else get_settings().workflows.max_recursion_depth
+        )
 
     async def execute_workflow(
         self,
@@ -246,7 +250,7 @@ async def execute_workflow_task(
     execution_id: str | None = None,
     depth: int = 0,
     lineage: frozenset[str] | None = None,
-    max_recursion_depth: int = 10,
+    max_recursion_depth: int | None = None,
 ) -> dict[str, Any]:
     """Execute a complete workflow using refactored engine components.
 
@@ -269,7 +273,8 @@ async def execute_workflow_task(
         depth: Current recursion depth for nested workflow calls.
         lineage: Frozen set of ancestor workflow ids already on the stack, used
             to detect cycles when a workflow invokes another workflow.
-        max_recursion_depth: Hard cap on how deep nested workflow calls may go.
+        max_recursion_depth: Hard cap on how deep nested workflow calls may go
+            (default: ``workflows.max_recursion_depth``).
 
     Returns:
         Execution result dictionary with success, outputs, execution_id
@@ -435,6 +440,9 @@ async def execute_workflow_task(
             search_repository=search_repository or graph_repository,
             llm_provider=llm_service,
             tool_service=tool_service,
+            build_embedding_provider=embedding_provider_for,
+            source_storage=exec_adapter,
+            database_name=database_name,
         )
 
         # Create user tool resolver
@@ -503,7 +511,7 @@ async def execute_workflow_task(
 
         # LangGraph returns dict from ainvoke, use dict access
         state_error = final_state.get("error")
-        state_current_step = final_state.get("current_step")
+        state_failed_step = final_state.get("failed_step")
         state_step_results = final_state.get("step_results", {})
 
         # 11. Handle failure
@@ -514,7 +522,7 @@ async def execute_workflow_task(
                 status=WorkflowExecutionStatus.FAILED,
                 outputs=None,
                 error_message=state_error,
-                failed_step_id=state_current_step,
+                failed_step_id=state_failed_step,
                 duration_ms=duration_ms,
             )
             logger.error(
@@ -529,7 +537,7 @@ async def execute_workflow_task(
                 message=state_error,
                 workflow_id=workflow_id,
                 execution_id=execution_id,
-                failed_step_id=state_current_step,
+                failed_step_id=state_failed_step,
             )
 
         # 12. Extract outputs and complete execution
@@ -635,7 +643,12 @@ async def execute_step_task(
     Returns:
         Step output dictionary with success, output, error
     """
-    logger.info("workflow_step_execution_started", step_config=step_config)
+    logger.info(
+        "workflow_step_execution_started",
+        step_id=step_config.get("id"),
+        tool_type=step_config.get("tool_type"),
+        tool_id=step_config.get("tool_id"),
+    )
 
     # Create step executor
     step_executor = StepExecutor(
@@ -643,6 +656,7 @@ async def execute_step_task(
         search_repository=search_repository,
         llm_service=llm_service,
         tool_service=tool_service,
+        build_embedding_provider=embedding_provider_for,
     )
 
     # Create workflow executor for nested workflows

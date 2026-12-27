@@ -40,6 +40,20 @@ export function useGraphSelection() {
     setIsPropertiesPanelOpen(true);
   }, []);
 
+  /**
+   * Open the properties panel on a node (context menu "Edit Properties",
+   * double-click). The panel saves and deletes by `selectedNodeId`, so the id
+   * and the data are always set together: showing one node's form over
+   * another node's selection wrote the form onto the wrong node.
+   */
+  const openNodeEditor = useCallback(
+    (nodeId: string, data: GraphNodeData) => {
+      handleNodeClick(nodeId, data);
+      setIsPropertiesPanelOpen(true);
+    },
+    [handleNodeClick],
+  );
+
   const handleStageClick = useCallback(() => {
     setSelectedNodeId(null);
     setSelectedNodeData(null);
@@ -53,9 +67,11 @@ export function useGraphSelection() {
 
   const handleViewSourceDocument = useCallback(
     (data: GraphNodeData) => {
-      const sourceDocumentId = data.content?.source_document_id;
+      // The canvas payload carries the home source as `sourceDocumentId`
+      // (its `content` holds only pipeline flags); the page is /sources/:id.
+      const sourceDocumentId = data.sourceDocumentId;
       if (sourceDocumentId) {
-        navigate(`/import/${sourceDocumentId}`);
+        navigate(`/sources/${sourceDocumentId}`);
       }
     },
     [navigate],
@@ -76,14 +92,11 @@ export function useGraphSelection() {
     selectedEdgeData,
     isPropertiesPanelOpen,
     edgeCreationModal,
-    setSelectedNodeId,
-    setSelectedNodeData,
-    setSelectedEdgeId,
-    setSelectedEdgeData,
     setIsPropertiesPanelOpen,
     setEdgeCreationModal,
     handleNodeClick,
     handleEdgeClick,
+    openNodeEditor,
     handleStageClick,
     handleCopyNodeId,
     handleViewSourceDocument,

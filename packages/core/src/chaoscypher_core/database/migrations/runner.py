@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
+from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 
@@ -36,7 +37,7 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy.engine import Connection
 
-from chaoscypher_core.adapters.sqlite.engine import get_engine
+from chaoscypher_core.adapters.sqlite.engine import begin_write, get_engine
 from chaoscypher_core.exceptions import UnsupportedDatabaseLineageError
 
 
@@ -85,8 +86,13 @@ def _migration_connection(db_path: Path) -> Iterator[Connection]:
 
 def head_revision() -> str | None:
     """Return the latest revision id declared in the scripts directory."""
-    cfg = Config(str(_config_path()))
-    script = ScriptDirectory.from_config(cfg)
+    return _head_revision(_config_path())
+
+
+@lru_cache(maxsize=1)
+def _head_revision(config_path: Path) -> str | None:
+    """Read once: the scripts ship with the code, and the gates ask on every request."""
+    script = ScriptDirectory.from_config(Config(str(config_path)))
     return script.get_current_head()
 
 
@@ -202,6 +208,13 @@ class SchemaStart(StrEnum):
     Stamped at the baseline and upgraded like any old database, after a backup.
     """
 
+    UNKNOWN = "unknown"
+    """No version row; the only rows sit in tables this build does not know.
+
+    Data from before the first release, under table names since retired. Building a
+    schema beside it would leave it orphaned, so it is refused (``ensure_stamped``).
+    """
+
     VERSIONED = "versioned"
     """A version row: built before, so anything pending is an upgrade."""
 
@@ -222,14 +235,35 @@ def _migration_tables(conn: Connection) -> list[str]:
     return sorted(row[0] for row in rows if row[0] in owned)
 
 
+_NOT_DATA_TABLES = (
+    "sqlite\\_%",
+    "alembic\\_%",
+    "chaoscypher\\_%",
+    "fulltext\\_%",
+    "vec\\_%",
+    "search\\_metadata",
+)
+"""``LIKE`` patterns of the tables made outside the migrations: SQLite's, bookkeeping, the search index's."""
+
+
+def _unknown_tables(conn: Connection) -> list[str]:
+    """The tables no part of this build makes."""
+    owned = set(_migration_tables(conn))
+    named = " ".join(f"AND name NOT LIKE '{p}' ESCAPE '\\'" for p in _NOT_DATA_TABLES)
+    rows = conn.exec_driver_sql(
+        f"SELECT name FROM sqlite_master WHERE type='table' {named}"  # noqa: S608 — constants
+    )
+    return sorted(row[0] for row in rows if row[0] not in owned)
+
+
 def _quoted(table: str) -> str:
     return '"' + table.replace('"', '""') + '"'
 
 
 def _holds_rows(conn: Connection, tables: list[str]) -> bool:
-    """Whether any of ``tables`` (names from the models' metadata) holds a row."""
+    """Whether any of ``tables`` (names from the database's own catalog) holds a row."""
     for table in tables:
-        sql = f"SELECT 1 FROM {_quoted(table)} LIMIT 1"  # noqa: S608 — names from metadata
+        sql = f"SELECT 1 FROM {_quoted(table)} LIMIT 1"  # noqa: S608 — catalog names, quoted
         if conn.exec_driver_sql(sql).first() is not None:
             return True
     return False
@@ -244,6 +278,8 @@ def schema_start(db_path: Path) -> SchemaStart:
     with get_engine(db_path).connect() as conn:
         if _holds_rows(conn, _migration_tables(conn)):
             return SchemaStart.UNVERSIONED
+        if _holds_rows(conn, _unknown_tables(conn)):
+            return SchemaStart.UNKNOWN
     return SchemaStart.UNFINISHED
 
 
@@ -279,7 +315,7 @@ def drop_unfinished_schema(db_path: Path) -> bool:
         # Off before the transaction: inside one the pragma does nothing.
         conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
         try:
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            begin_write(conn)
             try:
                 tables = _migration_tables(conn)
                 versioned = "alembic_version" in tables and _holds_rows(conn, ["alembic_version"])
@@ -335,7 +371,7 @@ _BASELINE_REVISION = "0001"
 def ensure_stamped(db_path: Path) -> None:
     """Mark a DB as being at the baseline revision when needed.
 
-    Handles three pre-Alembic-or-misaligned-stamp scenarios:
+    Handles four pre-Alembic-or-misaligned-stamp scenarios:
 
     1. **Pre-Alembic install** (:attr:`SchemaStart.UNVERSIONED`): user tables
        holding rows + no ``alembic_version`` row. Stamp at ``_BASELINE_REVISION``
@@ -351,7 +387,9 @@ def ensure_stamped(db_path: Path) -> None:
        boot dies further downstream in the drift gate with an opaque
        ``SchemaIntegrityError`` and restarts forever. Failing here, loudly
        and once, is what an operator can actually act on.
-    3. **Healthy stamp:** revision is known to our script dir — no-op.
+    3. **Data only in tables we don't know** (:attr:`SchemaStart.UNKNOWN`): the same
+       error, naming them; nothing is built beside the data.
+    4. **Healthy stamp:** revision is known to our script dir — no-op.
 
     No-op on new and unfinished DBs (no version row, no rows in the migrations'
     tables) so the startup run can build the schema from scratch.
@@ -366,7 +404,8 @@ def ensure_stamped(db_path: Path) -> None:
 
     Raises:
         UnsupportedDatabaseLineageError: The DB is stamped at a revision
-            this build's script directory does not contain.
+            this build's script directory does not contain, or has no
+            version row and holds data only in tables this build does not know.
     """
     start = schema_start(db_path)
     if start is SchemaStart.VERSIONED:
@@ -379,6 +418,13 @@ def ensure_stamped(db_path: Path) -> None:
             )
             raise UnsupportedDatabaseLineageError(current, db_path=str(db_path))
         return
+    if start is SchemaStart.UNKNOWN:
+        with get_engine(db_path).connect() as conn:
+            unknown = _unknown_tables(conn)
+        logger.error(
+            "alembic_unknown_tables_hold_data", db_path=str(db_path), unknown_tables=unknown
+        )
+        raise UnsupportedDatabaseLineageError(None, db_path=str(db_path), unknown_tables=unknown)
     if start is not SchemaStart.UNVERSIONED:
         # New or unfinished: no data, nothing to stamp. The startup run builds it
         # from nothing; stamping an unfinished one would make its build an upgrade.

@@ -27,7 +27,7 @@ Authenticates with Lexicon Hub. The default flow uses **OAuth Device Authorizati
 
 | Option | Short | Description |
 |--------|-------|-------------|
-| `--url` | `-u` | Lexicon Hub URL (default: the URL of the stored login, else `lexicon.url` from settings, which `LEXICON_URL` overrides) |
+| `--url` | `-u` | Lexicon Hub URL (default: `lexicon.url` from settings, which `LEXICON_URL` overrides). Logging in to another Hub stores its URL in the settings, for the web app too |
 | `--token` | `-t` | API token for CI/automation (skips interactive auth) |
 | `--no-browser` | | Don't auto-open the browser; copy URL manually |
 
@@ -55,7 +55,7 @@ Browser opened. Complete authentication there.
 
 ✓ Logged in as jane
   Lexicon: https://lexicon.example.com
-  Credentials saved to: /home/jane/.config/chaoscypher/auth.json
+  Credentials saved to: /home/jane/.local/share/chaoscypher/settings.yaml
 
 You can now use:
   chaoscypher pull <package>            - Download packages
@@ -72,7 +72,7 @@ chaoscypher lexicon login --token ghp_xxxxx
 Username (for display): ci-bot
 ✓ Logged in as ci-bot
   Lexicon: https://lexicon.chaoscypher.com
-  Credentials saved to: /home/jane/.config/chaoscypher/auth.json
+  Credentials saved to: /home/jane/.local/share/chaoscypher/settings.yaml
 ```
 
 ---
@@ -83,12 +83,12 @@ Username (for display): ci-bot
 chaoscypher lexicon logout
 ```
 
-Removes stored credentials from the local system.
+Removes the login from the settings, for the web app on the same data directory too.
 
 ```bash
 chaoscypher lexicon logout
 ✓ Logged out (jane)
-  Credentials removed from: /home/jane/.config/chaoscypher/auth.json
+  Credentials removed from: /home/jane/.local/share/chaoscypher/settings.yaml
 ```
 
 If no credentials are stored:
@@ -244,7 +244,6 @@ No packages installed yet.
 
 To install packages:
   chaoscypher pull <package>
-  chaoscypher graph package load <file.ccx>
 ```
 
 ---
@@ -334,14 +333,16 @@ chaoscypher lexicon pull <PACKAGE>
 
 Downloads a package from the Lexicon Hub. `PACKAGE` should be in `owner/name` format or just `name` for official packages.
 
+The file is saved in the packages directory, so [`lexicon list`](#list-installed-packages) shows it and [`lexicon remove`](#remove-a-package) deletes it. `graph package load` and `mount` accept its file name from any folder. With `--output` the file is saved there instead, and those commands do not see it.
+
 #### Options
 
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--version` | `-v` | Specific version to pull (default: latest) |
 | `--force` | `-f` | Overwrite existing files |
-| `--output` | `-o` | Output directory (default: `.`) |
-| `--extract` | `-x` | Extract package after download |
+| `--output` | `-o` | Output directory (default: the packages directory) |
+| `--extract` | `-x` | Also unpack it, into the `--output` directory or the current one |
 
 #### Examples
 
@@ -349,17 +350,17 @@ Downloads a package from the Lexicon Hub. `PACKAGE` should be in `owner/name` fo
 chaoscypher lexicon pull john/medical-ontology
 Pulling package: john/medical-ontology
   Version: latest
-  Output: .
+  Output: /home/jane/.local/share/chaoscypher/packages
 
 Downloading john/medical-ontology... ━━━━━━━━━━━━━━━━━━━━━ 245.3KB
 
 ✓ Downloaded john/medical-ontology v2.1.0
-  File: john-medical-ontology.ccx
+  File: /home/jane/.local/share/chaoscypher/packages/john-medical-ontology.ccx
   Size: 245.3 KB
 
 Next steps:
-  chaoscypher graph package load john-medical-ontology.ccx
-  chaoscypher mount john-medical-ontology.ccx
+  chaoscypher graph package load /home/jane/.local/share/chaoscypher/packages/john-medical-ontology.ccx
+  chaoscypher mount /home/jane/.local/share/chaoscypher/packages/john-medical-ontology.ccx
 ```
 
 Download a specific version and extract:
@@ -390,7 +391,7 @@ If the file already exists:
 
 ```bash
 chaoscypher lexicon pull john/medical-ontology
-✗ File already exists: john-medical-ontology.ccx
+✗ File already exists: /home/jane/.local/share/chaoscypher/packages/john-medical-ontology.ccx
 Use --force to overwrite
 ```
 
@@ -412,6 +413,7 @@ Requires authentication. Run `chaoscypher lexicon login` first.
 |--------|-------|-------------|
 | `--message` | `-m` | Release message |
 | `--public` / `--private` | | Package visibility (default: `--public`) |
+| `--file-names` / `--no-file-names` | | Whether documents without a title keep the file name they are named by (default: `--file-names`). The command lists them before it asks; `--no-file-names` leaves the names out of the upload. File names on the entities of a package from 0.8 or earlier are always removed, or listed when the package is signed |
 | `--force` | `-f` | Skip confirmation prompt |
 
 #### Examples
@@ -470,14 +472,16 @@ upload is queued, and the package becomes visible once processing completes.
 chaoscypher lexicon remove <PACKAGE>
 ```
 
-Removes a locally installed package from the packages cache. This does not remove it from the Lexicon Hub.
+Removes a package file from the packages directory. This does not remove it from the Lexicon Hub, or from a database it was imported into.
+
+`PACKAGE` is `owner/name`, or a name as `lexicon list` shows it. When more than one file of a package is installed, the command lists them and asks for `--version`, `--all`, or one file name.
 
 #### Options
 
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--version` | `-v` | Remove a specific version only |
-| `--all` | | Remove all cached versions |
+| `--all` | | Remove every installed version |
 | `--force` | `-f` | Skip confirmation prompt |
 
 #### Examples
@@ -485,7 +489,7 @@ Removes a locally installed package from the packages cache. This does not remov
 ```bash
 chaoscypher lexicon remove john/medical-ontology
 Package to remove: john/medical-ontology
-  → /home/jane/.local/share/chaoscypher/packages/john/medical-ontology
+  → /home/jane/.local/share/chaoscypher/packages/john-medical-ontology.ccx
 
 Are you sure you want to remove? [y/N]: y
 ✓ Package removed successfully

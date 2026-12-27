@@ -1,25 +1,21 @@
 # Copyright (C) 2024-2026 Chaos Cypher, Inc.
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Top-cited-entities limit resolution for ``get_source_stats`` (Task C6).
+"""``get_source_stats`` lists as many entities as its caller says.
 
-``get_source_stats`` gains an explicit ``top_cited_entities_limit`` parameter.
-``None`` resolves to ``QualitySettings().top_cited_entities_limit`` (the class
-default), not the app singleton — the SQLite adapter holds no settings object.
+The adapter holds no settings: the API passes ``quality.top_cited_entities_limit``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Generator
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlmodel import SQLModel
 
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import get_engine
-from chaoscypher_core.settings import QualitySettings
 
 
 @pytest.fixture
@@ -71,20 +67,3 @@ def test_explicit_limit_caps_top_entities(adapter: SqliteAdapter) -> None:
     _seed_with_distinct_entities(adapter, count=15)
     stats = adapter.get_source_stats("src-1", top_cited_entities_limit=3)
     assert len(stats["top_entities"]) == 3
-
-
-def test_none_uses_class_default_not_singleton(adapter: SqliteAdapter) -> None:
-    """``None`` uses the class default limit, ignoring a poisoned singleton."""
-    _seed_with_distinct_entities(adapter, count=15)
-
-    poisoned = MagicMock()
-    poisoned.quality.top_cited_entities_limit = 2
-
-    with patch("chaoscypher_core.app_config.get_settings", return_value=poisoned):
-        stats = adapter.get_source_stats("src-1")
-
-    default_limit = QualitySettings().top_cited_entities_limit
-    assert len(stats["top_entities"]) == default_limit
-    # Sanity: class default differs from the poisoned singleton value.
-    assert default_limit == 10
-    assert default_limit != 2

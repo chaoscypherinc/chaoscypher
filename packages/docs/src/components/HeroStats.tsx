@@ -1,3 +1,4 @@
+import type { JSX } from "react";
 import Link from "@docusaurus/Link";
 import data from "../data/leaderboard.json";
 import { heroSections } from "../lib/heroStats";

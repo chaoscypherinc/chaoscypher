@@ -46,5 +46,6 @@ class TestSearchIndexStatus:
         resp = client.get("/api/v1/search/indexes/status")
         assert resp.status_code == 200
         data = resp.json()
-        # Expected fields
-        assert "needs_rebuild" in data or "embedding_model" in data
+        # IndexStatusResponse always serializes both fields.
+        assert isinstance(data["needs_rebuild"], bool)
+        assert "embedding_model" in data

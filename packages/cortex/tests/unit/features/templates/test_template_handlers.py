@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
+from chaoscypher_core.app_config import Settings
+from chaoscypher_core.exceptions import ConflictError
 from chaoscypher_core.models import TemplateCreate, TemplateUpdate
 from chaoscypher_cortex.features.templates.api import (
     batch_templates_operation,
@@ -89,7 +91,7 @@ class TestListTemplates:
         )
 
         mock_service.list_templates.assert_called_once_with(
-            template_type=None, page=1, page_size=50
+            template_type=None, page=1, page_size=50, include_usage=False
         )
         assert len(result.data) == 2
         assert result.data[0].id == "tmpl-1"
@@ -110,7 +112,7 @@ class TestListTemplates:
         )
 
         mock_service.list_templates.assert_called_once_with(
-            template_type="node", page=1, page_size=25
+            template_type="node", page=1, page_size=25, include_usage=False
         )
 
     @pytest.mark.asyncio
@@ -214,6 +216,7 @@ class TestUpdateTemplate:
         updated = _template_dict("tmpl-5")
         updated["description"] = "Updated desc"
         mock_service.update_template.return_value = updated
+        mock_service.take_reworded.return_value = []
 
         template_update = TemplateUpdate(description="Updated desc")
 
@@ -222,10 +225,38 @@ class TestUpdateTemplate:
             template_id="tmpl-5",
             template_update=template_update,
             template_service=mock_service,
+            settings=Settings(),
         )
 
         mock_service.update_template.assert_called_once_with("tmpl-5", template_update)
         assert result.id == "tmpl-5"
+
+    @pytest.mark.asyncio
+    async def test_new_words_queue_an_embedding_of_that_template(self) -> None:
+        """Nothing embedded a renamed template until someone called the regenerate route."""
+        service = MagicMock()
+        service.update_template.return_value = _template_dict("tmpl-5")
+        service.take_reworded.return_value = ["tmpl-5"]
+        settings = Settings()
+
+        with patch(
+            "chaoscypher_core.queue.queue_client.enqueue_task", new=AsyncMock(return_value="t")
+        ) as enqueue:
+            await update_template(
+                _="test-user",
+                template_id="tmpl-5",
+                template_update=TemplateUpdate(name="Renamed"),
+                template_service=service,
+                settings=settings,
+            )
+
+        enqueue.assert_awaited_once()
+        task = enqueue.await_args.kwargs
+        assert task["operation"] == "regenerate_template_embeddings"
+        assert task["data"] == {
+            "database_name": settings.current_database,
+            "template_ids": ["tmpl-5"],
+        }
 
     @pytest.mark.asyncio
     async def test_result_is_template_response_instance(self) -> None:
@@ -234,12 +265,14 @@ class TestUpdateTemplate:
 
         mock_service = MagicMock()
         mock_service.update_template.return_value = _template_dict()
+        mock_service.take_reworded.return_value = []
 
         result = await update_template(
             _="test-user",
             template_id="tmpl-1",
             template_update=TemplateUpdate(),
             template_service=mock_service,
+            settings=Settings(),
         )
 
         assert isinstance(result, TemplateResponse)
@@ -283,9 +316,9 @@ class TestDeleteTemplate:
 
     @pytest.mark.asyncio
     async def test_raises_409_when_template_in_use(self) -> None:
-        """Handler converts ValueError from the service into HTTP 409 CONFLICT."""
+        """Handler answers the service's conflict with the code the web page looks for."""
         mock_service = MagicMock()
-        mock_service.delete_template.side_effect = ValueError("Template is in use by 3 nodes")
+        mock_service.delete_template.side_effect = ConflictError("Template is in use by 3 nodes")
 
         with pytest.raises(HTTPException) as exc_info:
             await delete_template(
@@ -297,6 +330,20 @@ class TestDeleteTemplate:
 
         assert exc_info.value.status_code == 409
         assert exc_info.value.detail["code"] == "TEMPLATE_IN_USE"
+
+    @pytest.mark.asyncio
+    async def test_another_value_error_is_not_in_use(self) -> None:
+        """Only the in-use refusal is a 409: any other error keeps its own answer."""
+        mock_service = MagicMock()
+        mock_service.delete_template.side_effect = ValueError("unrelated")
+
+        with pytest.raises(ValueError, match="unrelated"):
+            await delete_template(
+                _="test-user",
+                template_id="tmpl-bad",
+                template_service=mock_service,
+                force=False,
+            )
 
 
 @pytest.mark.unit
@@ -413,3 +460,4 @@ class TestBatchTemplatesOperation:
 
         assert captured[0]["queue"] == QUEUE_OPERATIONS
         assert captured[0]["operation"] == "bulk_templates"
+        assert captured[0]["metadata"]["database_name"] == mock_settings.current_database

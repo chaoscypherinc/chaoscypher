@@ -12,7 +12,6 @@ needs-confirmation migration). ``apply_schema_updates()`` no longer mutates
 schema — it only runs idempotent data backfills and logs constraint drift.
 """
 
-import contextlib
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,13 +34,16 @@ from chaoscypher_core.adapters.sqlite.engine import (
     get_engine as engine_get_engine,
 )
 from chaoscypher_core.database.seed import ensure_system_templates, seed_default_data
-from chaoscypher_core.utils.filelock import lock_file, unlock_file
+from chaoscypher_core.utils.filelock import database_lock_path, held_lock
 
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
 logger = structlog.get_logger(__name__)
+
+INIT_LOCK_NAME = ".init.lock"
+"""The lock file beside a database that serializes its initialization across processes."""
 
 
 def get_db_path(
@@ -94,6 +96,8 @@ def prepare_database(
     ``chaoscypher mcp``, the Python API, a package import). A database the migrations
     alone built has none of the shipped templates, and the first edge with the default
     template fails its foreign key; this repairs one made that way, whatever its revision.
+    A database an older build kept memories in is compacted once
+    (:func:`~chaoscypher_core.adapters.sqlite.erasure.erase_free_space_once`).
 
     Returns:
         False when the upgrade is blocked (a migration needs confirmation, or applying one
@@ -102,6 +106,7 @@ def prepare_database(
     Raises:
         Exception: the seed's failure, logged at error level (``ensure_system_templates``).
     """
+    from chaoscypher_core.adapters.sqlite.erasure import erase_free_space_once
     from chaoscypher_core.database.migrations.startup import run_startup_migrations
     from chaoscypher_core.database.migrations.state import get_upgrade_state
 
@@ -109,6 +114,7 @@ def prepare_database(
     if not get_upgrade_state(db_path).ready:
         return False
     ensure_system_templates(db_path, database_name)
+    erase_free_space_once(db_path)
     return True
 
 
@@ -159,87 +165,81 @@ def init_database(
     )
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    lock_file_path = db_path.parent / ".init.lock"
-    with open(lock_file_path, "w") as lock_handle:
-        try:
-            lock_file(lock_handle, blocking=False)
-            logger.info("initialization_lock_acquired", database_name=database_name)
-        except BlockingIOError:
-            # Then run it all again rather than trust what the other process left: every
-            # step is idempotent, a finished database makes each one a read, and one the
-            # other process left half-built (it failed or was killed) is built here.
-            logger.info("waiting_for_another_process_initialization", database_name=database_name)
-            lock_file(lock_handle, blocking=True)
+    # A process that had to wait runs it all again rather than trust what the other
+    # process left: every step is idempotent, a finished database makes each one a
+    # read, and one the other process left half-built (it failed or was killed) is
+    # built here.
+    with held_lock(
+        database_lock_path(db_path, INIT_LOCK_NAME),
+        # a warning, as for the upgrade lock: the CLI and a stdio server show nothing below it
+        on_wait=lambda: logger.warning(
+            "waiting_for_another_process_initialization", database_name=database_name
+        ),
+    ):
+        logger.info("initialization_lock_acquired", database_name=database_name)
+        engine = engine_get_engine(db_path)
 
-        try:
-            engine = engine_get_engine(db_path)
+        # Import models for SQLModel.metadata registration (side-effect
+        # import) — Alembic's env.py relies on this for autogenerate.
+        from chaoscypher_core.adapters.sqlite import models as _core_models  # noqa: F401
 
-            # Import models for SQLModel.metadata registration (side-effect
-            # import) — Alembic's env.py relies on this for autogenerate.
-            from chaoscypher_core.adapters.sqlite import models as _core_models  # noqa: F401
-
-            # Migrations are the single source of truth for schema. The
-            # baseline migration 0001 creates every table; subsequent
-            # migrations apply constraint/index/data changes. We no longer
-            # call SQLModel.metadata.create_all() here because (a) the
-            # baseline duplicates its work on fresh installs, and (b) on
-            # pre-Alembic installs create_all would silently add missing
-            # tables without the new constraints, defeating the point of
-            # routing through Alembic.
-            # Everything past this point assumes a healthy, at-HEAD schema.
-            # If the upgrade gated (a needs-confirmation migration) or
-            # failed (run_startup_migrations recorded ready=False after, say,
-            # an interrupted upgrade left the schema ahead of its stamp), we
-            # MUST NOT run the post-migration steps: they assume schema
-            # invariants the blocked DB doesn't satisfy, and would re-crash
-            # the boot before the maintenance page can be served. Skip them
-            # and let the upgrade-gate middleware serve maintenance instead.
-            if not prepare_database(
-                db_path, database_name, auto_apply_destructive=auto_apply_destructive
-            ):
-                from chaoscypher_core.database.migrations.state import (
-                    get_upgrade_state,
-                )
-
-                logger.warning(
-                    "database_initialization_blocked_pending_upgrade",
-                    database_name=database_name,
-                    message=get_upgrade_state(db_path).message,
-                )
-                return
-
-            # Post-migration housekeeping: idempotent data backfills +
-            # constraint-drift logger. No-op on fresh installs.
-            engine_apply_schema_updates(engine)
-
-            # Startup schema-drift gate (P1 operability — see
-            # ``database/migrations/drift.py``). CI catches drift during
-            # development, but a release shipping without CI would
-            # silently boot into a state where the next feature query
-            # crashes on a missing column. Strict mode refuses boot;
-            # default mode emits a structured error event and continues.
-            from chaoscypher_core.database.migrations.drift import (
-                check_schema_drift,
+        # Migrations are the single source of truth for schema. The
+        # baseline migration 0001 creates every table; subsequent
+        # migrations apply constraint/index/data changes. We no longer
+        # call SQLModel.metadata.create_all() here because (a) the
+        # baseline duplicates its work on fresh installs, and (b) on
+        # pre-Alembic installs create_all would silently add missing
+        # tables without the new constraints, defeating the point of
+        # routing through Alembic.
+        # Everything past this point assumes a healthy, at-HEAD schema.
+        # If the upgrade gated (a needs-confirmation migration) or
+        # failed (run_startup_migrations recorded ready=False after, say,
+        # an interrupted upgrade left the schema ahead of its stamp), we
+        # MUST NOT run the post-migration steps: they assume schema
+        # invariants the blocked DB doesn't satisfy, and would re-crash
+        # the boot before the maintenance page can be served. Skip them
+        # and let the upgrade-gate middleware serve maintenance instead.
+        if not prepare_database(
+            db_path, database_name, auto_apply_destructive=auto_apply_destructive
+        ):
+            from chaoscypher_core.database.migrations.state import (
+                get_upgrade_state,
             )
 
-            check_schema_drift(
-                db_path,
-                strict=strict_schema_drift,
+            logger.warning(
+                "database_initialization_blocked_pending_upgrade",
+                database_name=database_name,
+                message=get_upgrade_state(db_path).message,
             )
+            return
 
-            seed_default_data(db_path, database_name)
-            logger.info("database_initialized_successfully", database_name=database_name)
+        # Post-migration housekeeping: idempotent data backfills +
+        # constraint-drift logger. No-op on fresh installs.
+        engine_apply_schema_updates(engine)
 
-            # A database from before the core entity types is not migrated in
-            # place: say so once (export, update, import), rewrite nothing.
-            from chaoscypher_core.database.core_types_guard import pre_core_types_notice
+        # Startup schema-drift gate (P1 operability — see
+        # ``database/migrations/drift.py``). CI catches drift during
+        # development, but a release shipping without CI would
+        # silently boot into a state where the next feature query
+        # crashes on a missing column. Strict mode refuses boot;
+        # default mode emits a structured error event and continues.
+        from chaoscypher_core.database.migrations.drift import (
+            check_schema_drift,
+        )
 
-            pre_core_types_notice(engine, database_name)
-        finally:
-            unlock_file(lock_handle)
+        check_schema_drift(
+            db_path,
+            strict=strict_schema_drift,
+        )
 
-    with contextlib.suppress(Exception):
-        lock_file_path.unlink(missing_ok=True)
+        seed_default_data(db_path, database_name)
+        logger.info("database_initialized_successfully", database_name=database_name)
+
+        # A database from before the core entity types is not migrated in
+        # place: say so once (export, update, import), rewrite nothing.
+        from chaoscypher_core.database.core_types_guard import pre_core_types_notice
+
+        pre_core_types_notice(engine, database_name)
 
 
 def remove_database_dir(path: Path | str) -> None:

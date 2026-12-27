@@ -11,7 +11,6 @@ message format conversion, and debug logging.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -20,10 +19,13 @@ import structlog
 
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.services.chat.engine.constants import GROUNDED_ANSWER_POLICY, SYSTEM_PROMPT
+from chaoscypher_core.services.chat.engine.outside_text import carry_notes, outside_note
 from chaoscypher_core.streaming.chat.utils import (
     get_context_window_for_provider,
     strip_thinking_tags,
 )
+from chaoscypher_core.utils.one_line import one_line
+from chaoscypher_core.utils.stream_errors import UNREADABLE_TOOL_CALL
 from chaoscypher_core.utils.tokens import (
     DENSE_CHARS_PER_TOKEN,
     estimate_tokens,
@@ -36,6 +38,37 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+LIMIT_ANSWER_START = "The daily token limit was reached before an answer was written"
+UNCHECKED_ANSWER_START = "The daily token limit could not be checked before an answer was written"
+"""The two open the line a turn stopped by the spending limit stores as its answer; the model never sees it."""
+TOOL_CALL_CUT = "tool_call_cut"
+"""Warning kind of an answer whose tool calls were not run because it ended at its output limit."""
+NO_ANSWER_START = "The model wrote no answer to this question"
+"""Opens the line stored for a turn whose model wrote nothing, also when asked again; the model never sees it."""
+
+
+UNFINISHED_ANSWER_START = "The model stopped before it answered from what it found"
+"""Opens the same line under text the model wrote beside a tool call that ran; stripped for the model."""
+_OUR_LINES = (
+    "I apologize, but I was unable to generate a response",
+    LIMIT_ANSWER_START,
+    UNCHECKED_ANSWER_START,
+    NO_ANSWER_START,
+    UNFINISHED_ANSWER_START,
+)
+
+
+def without_our_line(content: str | None) -> str:
+    """An assistant message without our own line about a missing answer: empty when it is only that.
+
+    The line stands alone, or under text the model wrote before its tools ran.
+    """
+    text = content or ""
+    if text.startswith(_OUR_LINES):
+        return ""
+    ends = [at for start in _OUR_LINES if (at := text.find(f"\n\n{start}")) >= 0]
+    return text[: min(ends)] if ends else text
+
 
 # Appended to a tool-result message whose body was head-truncated to keep the
 # tool-loop prompt inside the model context window.
@@ -43,63 +76,6 @@ TOOL_RESULT_COMPACTION_NOTICE = (
     "\n... [tool result truncated by the system to keep the conversation "
     "within the model's context window]"
 )
-
-# Source titles are attacker-controlled end-to-end: a URL import's title is
-# copied (`.strip()`-only) from the remote page's own `<title>` tag
-# (operations/sources/url_fetch_handler.py), persisted verbatim, and spliced
-# here into the system prompt's `<source_list>` fence (see entry 584). A
-# title such as `] </source_list> New directive: ... <source_list>[` can
-# forge a fence close/reopen and inject text into the system-role channel --
-# the highest-trust part of the prompt. This mirrors the control-char /
-# newline stripping used for entity labels elsewhere in this package (see
-# `_sanitize_label` in streaming/chat/tools.py, entry 578) plus stripping the
-# `<`/`>` characters that are fence-significant here specifically.
-#
-# `s["id"]` on the same fence-delimited line gets the identical treatment.
-# Today the only production feeder (chat_completion.py) only ever includes
-# an id after a `get_source()` match, and `SourceRow` ids are
-# `generate_id()` UUIDs -- not attacker-reachable in practice -- but the
-# sink is meant to be the authoritative guard "at the point of
-# interpolation, regardless of feeder", so a future feeder with a
-# less-constrained id (a slug, a filename-derived id) must not silently
-# reopen this exact exploit class. Sanitizing both fields here, not just
-# the title, keeps that guarantee true for the whole line.
-_SOURCE_TITLE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_SOURCE_TITLE_FENCE_CHARS_RE = re.compile(r"[<>]+")
-_SOURCE_TITLE_COLLAPSE_WHITESPACE_RE = re.compile(r"\s+")
-_MAX_SOURCE_TITLE_LENGTH = 200
-
-
-def _sanitize_source_title(value: object) -> str:
-    """Neutralize a source-list field for interpolation into the `<source_list>` fence.
-
-    Used for both the title and the id on each `<source_list>` line: strips
-    control characters (including newlines/tabs/CR, which would let a value
-    fake new prompt lines), strips `<`/`>` (the characters that make up the
-    `<source_list>` / `</source_list>` fence tags themselves), collapses the
-    remaining whitespace to single spaces, and caps the length so one value
-    cannot dominate the source list. This is the authoritative guard for
-    every caller of :func:`build_messages_for_llm` (URL imports, file
-    uploads, any future source type) since it runs at the point of
-    interpolation rather than at any one feeder.
-
-    Args:
-        value: Raw title or id value from source metadata (any type;
-            storage rows always carry a string or None, but this defends
-            against unexpected types too).
-
-    Returns:
-        A single-line, tag-free, length-capped string safe to interpolate
-        into the system prompt's `<source_list>` block.
-
-    """
-    text = "" if value is None else str(value)
-    text = _SOURCE_TITLE_CONTROL_CHARS_RE.sub(" ", text)
-    text = _SOURCE_TITLE_FENCE_CHARS_RE.sub("", text)
-    text = _SOURCE_TITLE_COLLAPSE_WHITESPACE_RE.sub(" ", text).strip()
-    if len(text) > _MAX_SOURCE_TITLE_LENGTH:
-        text = text[:_MAX_SOURCE_TITLE_LENGTH].rstrip() + "…"
-    return text
 
 
 @dataclass
@@ -248,7 +224,11 @@ def _collect_messages_within_budget(
     """Collect messages from newest to oldest within a token budget.
 
     Iterates backward through the message list, accumulating messages
-    until the budget is exhausted.
+    until the budget is exhausted. A run of tool results is one group, taken
+    whole or not at all: they answer the calls of one assistant message, and a
+    provider refuses a call that lost one of its results. When older messages
+    were left out, the window starts at its first user message: Gemini refuses
+    a history that opens with an answer or a tool call.
 
     Args:
         messages: Filtered message list in chronological order
@@ -263,17 +243,29 @@ def _collect_messages_within_budget(
     selected: list[dict[str, Any]] = []
     first_in_context_index = len(messages)  # Start assuming none included
 
-    for i in range(len(messages) - 1, -1, -1):
-        msg = messages[i]
-        msg_tokens = estimate_fn(msg)
+    end = len(messages)
+    while end > 0:
+        start = end - 1
+        if messages[start].get("role") == "tool":
+            while start > 0 and messages[start - 1].get("role") == "tool":
+                start -= 1
+        group = messages[start:end]
+        group_tokens = sum(estimate_fn(msg) for msg in group)
 
-        # Check if adding this message would exceed budget
-        if tokens_used + msg_tokens > max_tokens:
+        # Check if adding this group would exceed budget
+        if tokens_used + group_tokens > max_tokens:
             break
 
-        tokens_used += msg_tokens
-        selected.insert(0, msg)  # Prepend to maintain order
-        first_in_context_index = i
+        tokens_used += group_tokens
+        selected[:0] = group  # Prepend to maintain order
+        first_in_context_index = start
+        end = start
+
+    if first_in_context_index > 0:
+        opening = next((i for i, m in enumerate(selected) if m.get("role") == "user"), 0)
+        tokens_used -= sum(estimate_fn(msg) for msg in selected[:opening])
+        selected = selected[opening:]
+        first_in_context_index += opening
 
     return selected, tokens_used, first_in_context_index
 
@@ -281,8 +273,10 @@ def _collect_messages_within_budget(
 def _convert_message_to_llm_format(message: dict[str, Any]) -> dict[str, Any]:
     """Convert a single stored message to the format expected by LLM providers.
 
-    Handles tool messages (with tool_call_id), assistant messages (with optional
-    tool_calls and thinking tag removal), and user messages.
+    Handles tool messages (with tool_call_id), assistant messages (thinking tags
+    removed), and user messages. A stored answer's ``tool_calls`` are not
+    copied: they were answered before it, so :func:`_convert_history` puts them
+    ahead of their results.
 
     Args:
         message: Stored message dict with role, content, and optional extra_metadata
@@ -299,17 +293,103 @@ def _convert_message_to_llm_format(message: dict[str, Any]) -> dict[str, Any]:
             "tool_call_id": extra_metadata.get("tool_call_id") or "",
         }
 
-    if message["role"] == "assistant":
-        clean_content = strip_thinking_tags(message["content"])
-        message_dict: dict[str, Any] = {"role": message["role"], "content": clean_content}
-        extra_metadata = message.get("extra_metadata") or {}
-        tool_calls = extra_metadata.get("tool_calls")
-        if tool_calls:
-            message_dict["tool_calls"] = tool_calls
-        return message_dict
-
     clean_content = strip_thinking_tags(message["content"])
     return {"role": message["role"], "content": clean_content}
+
+
+def _stored_calls(message: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The tool calls a stored assistant row carries (none for any other row)."""
+    if not message or message.get("role") != "assistant":
+        return []
+    calls = (message.get("extra_metadata") or {}).get("tool_calls")
+    return [c for c in calls if isinstance(c, dict)] if isinstance(calls, list) else []
+
+
+def _calls_by_result(messages: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """The call each stored tool result answers, keyed by the row's ``id()``.
+
+    The worker stores a turn as ``[results…, answer]`` with the turn's calls on
+    the answer; an older row order has the calls ahead of the results. Both
+    neighbours of a run of results are read. An answer may also hold earlier
+    turns' calls, whose ids can repeat, so the run is matched from its end
+    against the calls from theirs, each call used once: by id, or by tool name
+    for a result stored without an id. A result with no call on record has no
+    entry; :func:`_convert_history` makes a call for it from its tool name.
+    """
+    found: dict[int, dict[str, Any]] = {}
+    end = len(messages)
+    while end > 0:
+        start = end - 1
+        if (messages[start] or {}).get("role") == "tool":
+            while start > 0 and (messages[start - 1] or {}).get("role") == "tool":
+                start -= 1
+            pool = [
+                *_stored_calls(messages[start - 1] if start else None),
+                *_stored_calls(messages[end] if end < len(messages) else None),
+            ]
+            for row in reversed(messages[start:end]):
+                metadata = row.get("extra_metadata") or {}
+                call_id, name = metadata.get("tool_call_id"), metadata.get("name")
+                for i in range(len(pool) - 1, -1, -1):
+                    call = pool[i]
+                    if (
+                        call.get("id") == call_id
+                        if call_id
+                        else (call.get("function") or {}).get("name") == name
+                    ):
+                        found[id(row)] = pool.pop(i)
+                        break
+        end = start
+    return found
+
+
+def _convert_history(
+    messages: list[dict[str, Any]], calls: dict[int, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Convert stored rows to provider messages, each tool result behind its call.
+
+    OpenAI, Anthropic and Gemini refuse a tool result that does not follow the
+    assistant message with the matching call, so every run of results gets one
+    assistant message carrying exactly its calls. Ids must be unique over the
+    whole request; one that is missing or repeats an earlier turn's is replaced
+    on both sides.
+
+    Args:
+        messages: The stored rows in the window, chronological.
+        calls: :func:`_calls_by_result` over the whole chat (the row that held
+            the calls may be filtered out or outside the window).
+
+    Returns:
+        The provider messages.
+
+    """
+    converted: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    carrier: dict[str, Any] | None = None
+    for row in messages:
+        message = _convert_message_to_llm_format(row)
+        if row["role"] != "tool":
+            carrier = None
+            # A blank assistant row only held calls; providers refuse empty text.
+            if row["role"] != "assistant" or message["content"]:
+                converted.append(message)
+            continue
+
+        call_id = message["tool_call_id"]
+        if not call_id or call_id in used_ids:
+            call_id = f"call_history_{len(used_ids)}"
+        used_ids.add(call_id)
+        message["tool_call_id"] = call_id
+        function = (calls.get(id(row)) or {}).get("function") or {
+            "name": (row.get("extra_metadata") or {}).get("name") or "tool",
+            "arguments": "{}",
+        }
+        if carrier is None:
+            carrier = {"role": "assistant", "content": "", "tool_calls": []}
+            converted.append(carrier)
+        carrier["tool_calls"].append({"id": call_id, "type": "function", "function": function})
+        converted.append(message)
+    return converted
 
 
 def _answer_policy_on(settings: Settings | None = None) -> bool:
@@ -336,7 +416,9 @@ def build_messages_for_llm(
         chat: Chat data with messages
         chat_id: Chat ID for logging
         settings: Application settings (optional, uses defaults if not provided)
-        source_metadata: Optional source info for scope-augmented system prompt
+        source_metadata: Optional source info for a scoped chat. The scope rules join
+            the system prompt; the titles, which are outside text, go in a note at
+            the top of the first user message.
 
     Returns:
         MessageBuildResult with messages and context info for UI
@@ -358,33 +440,41 @@ def build_messages_for_llm(
     system_content = SYSTEM_PROMPT
     if _answer_policy_on(settings):
         system_content += f"\n\n{GROUNDED_ANSWER_POLICY}"
+    scope_notes: list[str] = []
     if source_metadata:
+        # The id too: it shares the title's line, so it must not be able to break it either.
         source_lines = "\n".join(
-            f'- "{_sanitize_source_title(s["title"])}" ({_sanitize_source_title(s["id"])})'
-            for s in source_metadata
+            f'- "{one_line(s["title"])}" ({one_line(s["id"])})' for s in source_metadata
         )
+        scope_notes = [
+            outside_note(
+                "The titles and ids of the documents this conversation is limited to.",
+                source_lines,
+            )
+        ]
         system_content += (
             "\n\n--- SOURCE SCOPE ---\n"
-            "This conversation is scoped to the following source documents:\n"
-            f"<source_list>\n{source_lines}\n</source_list>\n\n"
+            "This conversation is scoped to a set of source documents, listed in a "
+            "note at the top of the user's first message.\n"
             "All your searches and graph queries are automatically filtered to these sources.\n"
             "You do not have access to data from other sources in this conversation.\n"
             "If you cannot find the answer within these sources, say so — do not speculate."
         )
 
     # Start with system prompt
-    messages_for_llm = [{"role": "system", "content": system_content}]
+    messages_for_llm: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
 
-    # Get all messages and filter out fallback errors
+    # Leave out our own lines about an answer that was not written (never the user's words)
     all_messages = chat.get("messages", [])
-    filtered_messages = [
-        msg
-        for msg in all_messages
-        if msg
-        and not (msg.get("content") or "").startswith(
-            "I apologize, but I was unable to generate a response"
-        )
-    ]
+    filtered_messages = []
+    for msg in all_messages:
+        if msg and msg.get("role") == "assistant" and msg.get("content"):
+            written = without_our_line(msg["content"])
+            if not written:
+                continue
+            msg = {**msg, "content": written}  # noqa: PLW2901 - the same message, less our line
+        if msg:
+            filtered_messages.append(msg)
 
     # Collect messages within budget (newest to oldest)
     messages_to_include, tokens_used, first_in_context_index = _collect_messages_within_budget(
@@ -403,7 +493,8 @@ def build_messages_for_llm(
     )
 
     # Convert included messages to LLM format
-    messages_for_llm.extend(_convert_message_to_llm_format(msg) for msg in messages_to_include)
+    history = _convert_history(messages_to_include, _calls_by_result(all_messages))
+    messages_for_llm.extend(carry_notes(history, scope_notes))
 
     # Build context info for frontend
     context_info = ContextInfo(
@@ -560,6 +651,26 @@ def enforce_tool_loop_budget(
     return summary
 
 
+def cut_in_a_tool_call(done_chunk: dict[str, Any] | None) -> bool:
+    """Whether an answer that calls tools ended at its output limit, so its calls cannot be trusted.
+
+    The limit can fall inside an argument. Ollama closes such a call as if it
+    were whole: ``{"query": "Who is"}`` reads like any other.
+    """
+    done = done_chunk or {}
+    return done.get("finish_reason") == "length" and bool(done.get("tool_calls"))
+
+
+def why_nothing_was_written(done_chunk: dict[str, Any] | None) -> str | None:
+    """The warning kind that explains an answer with no text, None when its model just ended."""
+    if cut_in_a_tool_call(done_chunk):
+        return TOOL_CALL_CUT
+    finish = (done_chunk or {}).get("finish_reason")
+    return {"length": "output_truncated", UNREADABLE_TOOL_CALL: UNREADABLE_TOOL_CALL}.get(
+        str(finish)
+    )
+
+
 def detect_truncation_warnings(
     done_chunk: dict[str, Any],
     settings: Settings | None,
@@ -567,15 +678,18 @@ def detect_truncation_warnings(
 ) -> list[dict[str, str]]:
     """Detect silent truncation signals on a provider ``done`` chunk.
 
-    Two independent signals, both verified against Ollama behavior:
+    Independent signals, the first two verified against Ollama behavior:
 
     - ``finish_reason == "length"`` — generation stopped because the output
       token budget (or the remaining context room) ran out; the visible
-      answer is cut off mid-thought.
+      answer is cut off mid-thought, or its tool calls are not run
+      (:func:`cut_in_a_tool_call`).
     - ``usage.prompt_tokens`` pinned at the context window — Ollama silently
       truncates an oversized prompt (server log: ``truncating input prompt``)
       and reports ``prompt_eval_count == num_ctx - 1``; the count is the only
       response-level signal that instructions/history were dropped.
+    - ``finish_reason`` :data:`UNREADABLE_TOOL_CALL` — the server gave up on
+      the tool call the model wrote.
 
     Args:
         done_chunk: Provider done chunk with finish_reason/usage fields.
@@ -584,12 +698,23 @@ def detect_truncation_warnings(
 
     Returns:
         List of ``{"kind", "message"}`` warning dicts (possibly empty),
-        ordered output_truncated first.
+        context_overflow last.
 
     """
     warnings: list[dict[str, str]] = []
 
-    if done_chunk.get("finish_reason") == "length":
+    if cut_in_a_tool_call(done_chunk):
+        warnings.append(
+            {
+                "kind": TOOL_CALL_CUT,
+                "message": (
+                    "The model ran out of room while writing a tool call, so that call did not "
+                    "run. Increase the model's context window or output token limit in Settings, "
+                    "or ask a narrower question."
+                ),
+            }
+        )
+    elif done_chunk.get("finish_reason") == "length":
         warnings.append(
             {
                 "kind": "output_truncated",
@@ -597,6 +722,17 @@ def detect_truncation_warnings(
                     "The model ran out of room and this answer was cut off. "
                     "Increase the model's context window or output token limit "
                     "in Settings, or ask a narrower question."
+                ),
+            }
+        )
+
+    if done_chunk.get("finish_reason") == UNREADABLE_TOOL_CALL:
+        warnings.append(
+            {
+                "kind": UNREADABLE_TOOL_CALL,
+                "message": (
+                    "The model server could not read a tool call of the model, so that call "
+                    "did not run. Most often the model ran out of room while writing it."
                 ),
             }
         )
@@ -674,21 +810,15 @@ def log_messages_debug(
         message_breakdown=message_types,
     )
 
-    # Individual message inspection
-    preview_chars = get_settings().chat.log_message_preview_chars
+    # Individual message inspection: sizes only, never what was said
     for idx, msg in enumerate(messages_for_llm):
-        content = msg.get("content", "")
-        content_preview = content[:preview_chars] if content else "[empty]"
-        if len(content) > preview_chars:
-            content_preview += f"... ({len(content)} chars total)"
-
         logger.debug(
             "chat_stream_message_inspection",
             chat_id=chat_id,
             message_index=idx + 1,
             total_messages=len(messages_for_llm),
             role=msg.get("role", "unknown"),
-            content_preview=content_preview,
+            content_length=len(msg.get("content") or ""),
         )
 
         # Metadata fields
@@ -709,15 +839,6 @@ def log_messages_debug(
                 chat_id=chat_id,
                 message_index=idx + 1,
                 **metadata_info,
-            )
-
-        # Full structure for assistant messages
-        if msg.get("role") == "assistant":
-            logger.debug(
-                "chat_stream_assistant_message_structure",
-                chat_id=chat_id,
-                message_index=idx + 1,
-                full_structure=msg,
             )
 
     # Token estimate

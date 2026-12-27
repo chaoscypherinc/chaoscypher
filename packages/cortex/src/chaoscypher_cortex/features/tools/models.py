@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from chaoscypher_cortex.shared.api.models import PaginationMetadata
+from chaoscypher_cortex.shared.api.models import PaginationMetadata, PatchModel
 
 
 # SQLModel tables imported from chaoscypher
@@ -69,8 +69,10 @@ class UserToolCreate(BaseModel):
     is_active: bool = True
 
 
-class UserToolUpdate(BaseModel):
+class UserToolUpdate(PatchModel):
     """Update user tool DTO."""
+
+    not_nullable = frozenset({"name", "configuration", "is_active"})
 
     name: str | None = None
     description: str | None = None

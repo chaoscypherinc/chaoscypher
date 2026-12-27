@@ -18,18 +18,24 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chaoscypher_core.services.quality.counters import QualityCounter
 from chaoscypher_core.services.sources.engine.extraction.service import (
     ExtractionService,
 )
+from chaoscypher_core.services.sources.engine.extraction.utils.filtering_config import (
+    resolve_filtering_config,
+)
+from chaoscypher_core.settings import EngineSettings
 
 
 def _fake_settings() -> SimpleNamespace:
     """Build minimal settings sufficient for finalize_distributed_extraction."""
     return SimpleNamespace(
+        current_database="default",
         source_processing=SimpleNamespace(
             entity_max_description_length=4000,
             entity_deduplication_mode="exact",
@@ -113,6 +119,62 @@ async def test_finalizer_filters_structural_entities() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_the_shared_finalize_reports_what_the_filters_did() -> None:
+    """The counts the queue's finalizer writes, and the log behind them (CLI and MCP sources).
+
+    Until 2026-12-23 both were thrown away here, so those sources read zero drops.
+    """
+    service = _make_service()
+    service.settings = EngineSettings()  # the real deduplication and filters run here
+    result = await service.finalize_distributed_extraction(
+        raw_entities=[
+            {"name": "Napoleon", "type": "Person"},
+            {"name": "Napoleon", "type": "Person"},
+            {"name": "Moscow", "type": "Place"},
+            {"name": "Chapter 5", "type": "STRUCTURAL_UNIT"},
+        ],
+        raw_relationships=[
+            {"source": 0, "target": 2, "type": "occupied"},
+            {"source": 2, "target": 1, "type": "RULED_BY"},
+        ],
+        generate_embeddings=False,
+        detected_domain="literary",
+        edge_type_constraints={
+            "occupied": {"source_types": ["Person"], "target_types": ["Place"]},
+            "RULED_BY": {"source_types": ["Person"], "target_types": ["Place"]},
+        },
+        filtering_config=resolve_filtering_config(mode="balanced"),
+    )
+
+    counts = result["quality_counts"]
+    assert counts[QualityCounter.DEDUP_ENTITIES_MERGED] == 1
+    assert counts[QualityCounter.STRUCTURAL_ENTITIES_FILTERED] == 1
+    assert counts[QualityCounter.RELATIONSHIPS_DIRECTION_CORRECTED] == 1
+    log = result["metadata"]["filtering_log"]
+    stages = [stage["stage"] for stage in log["stages"]]
+    assert "exact_entity_dedup" in stages
+    assert "relationship_direction_corrected" in stages
+    assert log["total_removed"] == sum(stage["removed_count"] for stage in log["stages"])
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_the_shared_finalize_reports_a_failed_semantic_pass() -> None:
+    """Reported with the other counts, never written here: a finalize may run again whole."""
+    service = _make_service()
+    service.settings = EngineSettings()
+    service.embedding_service = MagicMock(batch_embed=AsyncMock(side_effect=RuntimeError("down")))
+    result = await service.finalize_distributed_extraction(
+        raw_entities=[{"name": "Napoleon", "type": "Person"}, {"name": "Moscow", "type": "Place"}],
+        raw_relationships=[],
+        generate_embeddings=False,
+        detected_domain="literary",
+    )
+    assert result["quality_counts"][QualityCounter.SEMANTIC_DEDUP_FALLBACKS] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_finalizer_normalizes_generic_entity_types() -> None:
     """An entity typed 'Thing' (generic, no core type) with description matching domain rules gets re-typed."""
     service = _make_service()
@@ -145,7 +207,7 @@ async def test_finalizer_normalizes_generic_entity_types() -> None:
     # The finalize reads the source's stack (Task 7): the real floor plus the fake pack.
     from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
 
-    floor = get_domain_registry().get_domain("generic")
+    floor = get_domain_registry(None).get_domain("generic")
     fake_registry = MagicMock()
     fake_registry.get_domain.side_effect = {"generic": floor, "technical": fake_domain}.get
 

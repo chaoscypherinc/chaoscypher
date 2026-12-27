@@ -10,11 +10,19 @@ is bypassed by passing the service mock directly as a function argument.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
+from chaoscypher_core.database.adapter_factory import _request_adapters
+from chaoscypher_core.exceptions import ConflictError
+from chaoscypher_cortex.features.search import api as search_api
 from chaoscypher_cortex.features.search.api import (
     generate_embeddings,
     get_index_status,
@@ -183,42 +191,160 @@ class TestGetIndexStatus:
 # ---------------------------------------------------------------------------
 
 
+class _RebuildWorld:
+    """Stands in for ``ServiceFactory``: a rebuild that waits until it may finish."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.may_finish = threading.Event()
+        self.error: Exception | None = None
+        self.databases: list[str] = []
+        self.threads: list[int] = []
+        self.request_adapters_seen: list[Any] = []
+        self.most_at_once = 0
+        self.invalidated = MagicMock()
+        self._running = 0
+
+    def factory(self, database_name: str) -> MagicMock:
+        self.databases.append(database_name)
+        self.request_adapters_seen.append(_request_adapters.get(None))
+        factory = MagicMock()
+        factory.__enter__.return_value = factory
+        factory.__exit__.return_value = False
+        factory.search_service.return_value.rebuild_indexes.side_effect = self._rebuild
+        return factory
+
+    def _rebuild(self) -> RebuildIndexResponse:
+        self._running += 1
+        self.most_at_once = max(self.most_at_once, self._running)
+        self.threads.append(threading.get_ident())
+        self.started.set()
+        try:
+            assert self.may_finish.wait(5)
+            if self.error is not None:
+                raise self.error
+        finally:
+            self._running -= 1
+        return RebuildIndexResponse(
+            success=True, total_nodes=0, nodes_with_embeddings=0, chunks_indexed=0, message=""
+        )
+
+
+@pytest.fixture
+def rebuild_world() -> Iterator[_RebuildWorld]:
+    world = _RebuildWorld()
+    repo = MagicMock()
+    repo.needs_full_reindex = False
+    with (
+        patch.object(search_api, "get_search_repository", return_value=repo),
+        patch.object(search_api, "ServiceFactory", side_effect=world.factory),
+        patch.object(search_api, "invalidate_search_repository", world.invalidated),
+    ):
+        yield world
+        world.may_finish.set()
+
+
+async def _post_rebuild() -> RebuildIndexResponse | QueuedRebuildResponse:
+    return await rebuild_search_indexes(
+        _="test-user", response=MagicMock(), settings=_fake_settings()
+    )
+
+
 @pytest.mark.unit
 class TestRebuildSearchIndexes:
     """Tests for the rebuild_search_indexes handler."""
 
     @pytest.mark.asyncio
-    async def test_fast_rebuild_when_no_regeneration_needed(self) -> None:
-        """rebuild_search_indexes calls service.rebuild_indexes when no regen needed."""
-        mock_repo = MagicMock()
-        mock_repo.needs_full_reindex = False
+    async def test_fast_rebuild_runs_on_its_own_thread_and_session(
+        self, rebuild_world: _RebuildWorld
+    ) -> None:
+        """Off the loop (inline it stalled every request), and owning its adapter.
 
-        mock_service = MagicMock()
-        mock_service.rebuild_indexes.return_value = RebuildIndexResponse(
-            success=True,
-            total_nodes=10,
-            nodes_with_embeddings=10,
-            chunks_indexed=5,
-            message="Rebuilt",
-        )
-
-        with (
-            patch(
-                "chaoscypher_cortex.features.search.api.get_search_repository",
-                return_value=mock_repo,
-            ),
-            patch("chaoscypher_core.repo_factories.search_factory.invalidate_search_repository"),
-        ):
-            response = await rebuild_search_indexes(
-                _="test-user",
-                response=MagicMock(),
-                search_service=mock_service,
-                settings=_fake_settings(),
-            )
+        The adapter must not be in the request's cleanup list: the request can end
+        first, and its cleanup would disconnect the adapter under the rebuild.
+        """
+        request_adapters: list[Any] = []
+        token = _request_adapters.set(request_adapters)
+        rebuild_world.may_finish.set()
+        try:
+            response = await _post_rebuild()
+        finally:
+            _request_adapters.reset(token)
 
         assert isinstance(response, RebuildIndexResponse)
         assert response.success is True
-        mock_service.rebuild_indexes.assert_called_once_with()
+        assert rebuild_world.databases == ["default"]
+        assert rebuild_world.threads[0] != threading.get_ident()
+        assert rebuild_world.request_adapters_seen == [None]
+        assert rebuild_world.invalidated.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_second_rebuild_is_refused_while_one_runs(
+        self, rebuild_world: _RebuildWorld
+    ) -> None:
+        first = asyncio.create_task(_post_rebuild())
+        await asyncio.to_thread(rebuild_world.started.wait, 5)
+
+        with pytest.raises(ConflictError, match="already running"):
+            await _post_rebuild()
+
+        rebuild_world.may_finish.set()
+        await first
+        await _post_rebuild()  # free again
+        assert len(rebuild_world.threads) == 2
+        assert rebuild_world.most_at_once == 1
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_request_keeps_the_lock_until_its_rebuild_ends(
+        self, rebuild_world: _RebuildWorld
+    ) -> None:
+        first = asyncio.create_task(_post_rebuild())
+        await asyncio.to_thread(rebuild_world.started.wait, 5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        with pytest.raises(ConflictError):
+            await _post_rebuild()
+
+        rebuild_world.may_finish.set()
+        assert await asyncio.to_thread(search_api._REBUILD_LOCK.acquire, True, 5)
+        search_api._REBUILD_LOCK.release()
+        await _post_rebuild()
+        assert rebuild_world.most_at_once == 1
+
+    @pytest.mark.asyncio
+    async def test_a_request_cancelled_before_a_thread_is_free_does_not_hold_the_lock(
+        self, rebuild_world: _RebuildWorld
+    ) -> None:
+        """A cancelled queued job would never run, so nothing would release the lock."""
+        loop = asyncio.get_running_loop()
+        blocker = threading.Event()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        busy = loop.run_in_executor(None, blocker.wait, 5)
+        rebuild_world.may_finish.set()
+
+        waiting = asyncio.create_task(_post_rebuild())
+        await asyncio.sleep(0.01)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        blocker.set()
+        await busy
+
+        assert await asyncio.to_thread(search_api._REBUILD_LOCK.acquire, True, 5)
+        search_api._REBUILD_LOCK.release()
+        assert len(rebuild_world.threads) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_rebuild_releases_the_lock(self, rebuild_world: _RebuildWorld) -> None:
+        rebuild_world.may_finish.set()
+        rebuild_world.error = RuntimeError("disk full")
+        with pytest.raises(RuntimeError, match="disk full"):
+            await _post_rebuild()
+
+        rebuild_world.error = None
+        assert isinstance(await _post_rebuild(), RebuildIndexResponse)
 
     @pytest.mark.asyncio
     async def test_queues_regeneration_when_reindex_needed(self) -> None:
@@ -243,7 +369,6 @@ class TestRebuildSearchIndexes:
             response = await rebuild_search_indexes(
                 _="test-user",
                 response=fake_response,
-                search_service=mock_service,
                 settings=_fake_settings(),
             )
 

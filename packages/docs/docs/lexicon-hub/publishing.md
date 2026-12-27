@@ -1,10 +1,11 @@
 ---
 title: Publishing Packages
-description: Export your Chaos Cypher knowledge graph as a CCX package and publish it to Lexicon Hub so others can import your entities, relationships, and workflows.
+description: Export your Chaos Cypher knowledge graph as a CCX package and publish it to Lexicon Hub so others can import your entities, relationships and templates.
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import CallingTheApi from '../_partials/_calling-the-api.md';
 import PreviewBanner from "@site/src/components/PreviewBanner";
 
 <PreviewBanner service="Lexicon Hub" />
@@ -12,6 +13,8 @@ import PreviewBanner from "@site/src/components/PreviewBanner";
 # Publishing Packages
 
 Share your extracted knowledge with the community by publishing CCX packages to the Lexicon Hub.
+
+<CallingTheApi />
 
 ## Prerequisites
 
@@ -48,7 +51,7 @@ chaoscypher graph package export -d research -o research-export.ccx
 
 ```bash
 # Full export (returns task_id for async processing)
-curl -X POST "http://localhost:8080/api/v1/exports?include_templates=true&include_knowledge=true"
+curl -X POST "http://localhost/api/v1/exports?include_templates=true&include_knowledge=true"
 ```
 
 </TabItem>
@@ -104,7 +107,18 @@ chaoscypher push my-knowledge.ccx --private
 
 # Skip confirmation prompt
 chaoscypher push my-knowledge.ccx --force
+
+# Leave out the file names of documents that have no title
+chaoscypher push my-knowledge.ccx --no-file-names
 ```
+
+A document without a title is named by its file name, and everyone who can open the package sees it. `push` lists these documents before it asks. With `--no-file-names` such a document is called "Untitled document" where the package is imported, numbered when there are several.
+
+A package exported by version 0.8 or earlier also names the document's file on every entity. `push` removes those names. It cannot change a signed package, so it lists the names there; export the package again to leave them out.
+
+Such a package does not mark which titles are file names. `push` takes a title that ends like one (`report.pdf`) for a file name, lists it, and leaves it out with `--no-file-names`.
+
+When `--no-file-names` leaves a name out, it also removes a graph preview that may have it drawn on it: in a package without a title, with one document or without its sources. The text of your documents is not changed, so a file name written in it stays.
 
 ``` { .text .no-copy }
 Pushing package: my-knowledge
@@ -129,7 +143,7 @@ Once processing completes, share with:
 
 
 ```bash
-curl -X POST "http://localhost:8080/api/v1/lexicon/upload?public=true&message=Initial+release" \
+curl -X POST "http://localhost/api/v1/lexicon/upload?public=true&message=Initial+release" \
   -F "file=@my-knowledge.ccx"
 ```
 

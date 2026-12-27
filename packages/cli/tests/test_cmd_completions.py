@@ -147,27 +147,12 @@ class TestInstallRcCompletions:
         rc_file = tmp_path / (".bashrc" if shell == "bash" else ".zshrc")
         rc_file.write_text("# existing content\n")
 
-        with patch("chaoscypher_cli.commands.completions.Path") as mock_path_cls:
-            mock_home = MagicMock()
-            mock_path_cls.home.return_value = mock_home
-            mock_rc = MagicMock(wraps=rc_file)
-            mock_home.__truediv__.return_value = mock_rc
-
-            # Wire .exists() / .read_text() / .open() through to real file
-            mock_rc.exists.return_value = rc_file.exists()
-            mock_rc.read_text.return_value = rc_file.read_text()
-            written: list[str] = []
-            mock_open = MagicMock()
-            mock_file_handle = MagicMock()
-            mock_file_handle.__enter__ = lambda s: s
-            mock_file_handle.__exit__ = MagicMock(return_value=False)
-            mock_file_handle.write = lambda text: written.append(text)
-            mock_open.return_value = mock_file_handle
-            mock_rc.open.return_value = mock_file_handle
-
+        with patch("chaoscypher_cli.commands.completions.Path.home", return_value=tmp_path):
             _install_rc_completions(shell, _FAKE_SCRIPT)
 
-        assert any(_COMPLETION_START in chunk for chunk in written)
+        assert rc_file.read_text() == (
+            f"# existing content\n\n{_COMPLETION_START}\n{_FAKE_SCRIPT}\n{_COMPLETION_END}\n"
+        )
 
     @pytest.mark.parametrize("shell", ["bash", "zsh"])
     def test_update_existing_block(self, shell: str, tmp_path: Path) -> None:
@@ -177,22 +162,66 @@ class TestInstallRcCompletions:
             f"# existing content\n{_COMPLETION_START}\nold script\n{_COMPLETION_END}\n# after\n"
         )
 
-        with patch("chaoscypher_cli.commands.completions.Path") as mock_path_cls:
-            mock_home = MagicMock()
-            mock_path_cls.home.return_value = mock_home
-            mock_rc = MagicMock()
-            mock_home.__truediv__.return_value = mock_rc
-            mock_rc.exists.return_value = True
-            mock_rc.read_text.return_value = rc_file.read_text()
-            written_text: list[str] = []
-            mock_rc.write_text.side_effect = lambda t: written_text.append(t)
-
+        with patch("chaoscypher_cli.commands.completions.Path.home", return_value=tmp_path):
             _install_rc_completions(shell, _FAKE_SCRIPT)
 
-        assert written_text, "write_text should have been called (update path)"
-        new_content = written_text[0]
-        assert _FAKE_SCRIPT in new_content
-        assert "old script" not in new_content
+        assert rc_file.read_text() == (
+            f"# existing content\n{_COMPLETION_START}\n{_FAKE_SCRIPT}\n{_COMPLETION_END}\n# after\n"
+        )
+
+    @pytest.mark.parametrize(
+        "before",
+        [
+            b"# caf\xe9 \xc3\xa9t\xc3\xa9\n",
+            b"alias a=1\r\nalias b=2\r\n",
+            b"one\rtwo\n\n\n",
+            b"# no newline at the end",
+            b"",
+        ],
+        ids=["latin-1", "crlf", "blank-lines", "no-last-newline", "empty"],
+    )
+    def test_the_rest_of_the_file_stays_byte_for_byte(self, before: bytes, tmp_path: Path) -> None:
+        """Only our block is added, changed and removed."""
+        rc_file = tmp_path / ".bashrc"
+        rc_file.write_bytes(before)
+
+        with patch("chaoscypher_cli.commands.completions.Path.home", return_value=tmp_path):
+            _install_rc_completions("bash", "old script")
+            _install_rc_completions("bash", _FAKE_SCRIPT)
+            installed = rc_file.read_bytes()
+            _uninstall_completions("bash")
+
+        assert installed.startswith(before)
+        assert _FAKE_SCRIPT.encode() in installed
+        assert b"old script" not in installed
+        assert rc_file.read_bytes() == before
+
+    @pytest.mark.parametrize("before", [b"alias a=1\r\n", b"alias a=1"])
+    def test_what_was_written_under_the_block_stays_a_line_of_its_own(
+        self, before: bytes, tmp_path: Path
+    ) -> None:
+        """An installer or the user appended to the file after us."""
+        rc_file = tmp_path / ".bashrc"
+        rc_file.write_bytes(before)
+
+        with patch("chaoscypher_cli.commands.completions.Path.home", return_value=tmp_path):
+            _install_rc_completions("bash", _FAKE_SCRIPT)
+            rc_file.write_bytes(rc_file.read_bytes() + b"alias b=2\n")
+            _uninstall_completions("bash")
+
+        assert rc_file.read_bytes().splitlines() == [b"alias a=1", b"alias b=2"]
+
+    def test_a_start_without_its_end_takes_nothing_with_it(self, tmp_path: Path) -> None:
+        """The user cut the end marker away: what follows is theirs."""
+        rc_file = tmp_path / ".bashrc"
+        before = f"{_COMPLETION_START}\nalias a=1\n".encode()
+        rc_file.write_bytes(before)
+
+        with patch("chaoscypher_cli.commands.completions.Path.home", return_value=tmp_path):
+            _install_rc_completions("bash", _FAKE_SCRIPT)
+            _uninstall_completions("bash")
+
+        assert rc_file.read_bytes() == before
 
     @pytest.mark.parametrize("shell", ["bash", "zsh"])
     def test_install_via_runner_exits_0(self, shell: str) -> None:
@@ -235,7 +264,7 @@ class TestInstallFishCompletions:
             mock_comps_dir.__truediv__.return_value = mock_comps_file
 
             written: list[str] = []
-            mock_comps_file.write_text.side_effect = lambda t: written.append(t)
+            mock_comps_file.write_text.side_effect = lambda t, **_: written.append(t)
 
             _install_fish_completions(_FAKE_SCRIPT)
 
@@ -317,42 +346,28 @@ class TestUninstallCompletions:
         mock_rc.write_text.assert_not_called()
 
     @pytest.mark.parametrize("shell", ["bash", "zsh"])
-    def test_uninstall_bash_zsh_no_marker(self, shell: str) -> None:
+    def test_uninstall_bash_zsh_no_marker(self, shell: str, tmp_path: Path) -> None:
         """When the rc file exists but has no marker, uninstall is a no-op."""
-        with patch("chaoscypher_cli.commands.completions.Path") as mock_path_cls:
-            mock_home = MagicMock()
-            mock_path_cls.home.return_value = mock_home
-            mock_rc = MagicMock()
-            mock_home.__truediv__.return_value = mock_rc
-            mock_rc.exists.return_value = True
-            mock_rc.read_text.return_value = "# no chaoscypher stuff here\n"
+        rc_file = tmp_path / f".{shell}rc"
+        rc_file.write_text("# no chaoscypher stuff here\n")
 
+        with patch("chaoscypher_cli.commands.completions.Path.home", return_value=tmp_path):
             _uninstall_completions(shell)
 
-        mock_rc.write_text.assert_not_called()
+        assert rc_file.read_text() == "# no chaoscypher stuff here\n"
 
     @pytest.mark.parametrize("shell", ["bash", "zsh"])
-    def test_uninstall_bash_zsh_removes_block(self, shell: str) -> None:
+    def test_uninstall_bash_zsh_removes_block(self, shell: str, tmp_path: Path) -> None:
         """When the marker is present, uninstall removes the block."""
-        original = f"# before\n\n{_COMPLETION_START}\n# old script\n{_COMPLETION_END}\n\n# after\n"
-        with patch("chaoscypher_cli.commands.completions.Path") as mock_path_cls:
-            mock_home = MagicMock()
-            mock_path_cls.home.return_value = mock_home
-            mock_rc = MagicMock()
-            mock_home.__truediv__.return_value = mock_rc
-            mock_rc.exists.return_value = True
-            mock_rc.read_text.return_value = original
-            written: list[str] = []
-            mock_rc.write_text.side_effect = lambda t: written.append(t)
+        rc_file = tmp_path / f".{shell}rc"
+        rc_file.write_text(
+            f"# before\n\n{_COMPLETION_START}\n# old script\n{_COMPLETION_END}\n\n# after\n"
+        )
 
+        with patch("chaoscypher_cli.commands.completions.Path.home", return_value=tmp_path):
             _uninstall_completions(shell)
 
-        assert written, "write_text should have been called to persist removal"
-        new_content = written[0]
-        assert _COMPLETION_START not in new_content
-        assert _COMPLETION_END not in new_content
-        assert "# old script" not in new_content
-        assert "# after" in new_content
+        assert rc_file.read_text() == "# before\n\n# after\n"
 
     def test_uninstall_via_runner_fish(self) -> None:
         runner = CliRunner()

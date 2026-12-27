@@ -27,7 +27,7 @@ Chaos Cypher is an AI-powered knowledge graph engine that transforms unstructure
 
 **MCP Server** — Built-in [Model Context Protocol](https://modelcontextprotocol.io/) server lets AI assistants like Claude Desktop, Cursor, and ChatGPT query and build your knowledge graph directly.
 
-**Multi-LLM Support** — Works with Ollama (fully local), OpenAI, Anthropic, and Gemini. Switch providers with a single configuration change. Embeddings run locally on the CPU — no API keys needed.
+**Multi-LLM Support** — Works with Ollama (fully local), OpenAI, Anthropic, and Gemini. Switch providers with a single configuration change. Embeddings can run locally too, with no API key.
 
 ## Quick Code Preview
 

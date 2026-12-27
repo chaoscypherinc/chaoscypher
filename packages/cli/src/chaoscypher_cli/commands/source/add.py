@@ -25,13 +25,17 @@ Example:
 
 from __future__ import annotations
 
+import contextlib
+import sys
 from typing import TYPE_CHECKING, Any, get_args
 
 import click
+from rich.markup import escape
 
 from chaoscypher_cli.sources.domains import ADD_DOMAIN_CHOICES, chosen_packs, pack_option
 from chaoscypher_cli.sources.tag_options import tag_option
 from chaoscypher_cli.utils.console import print_caught_error, print_error
+from chaoscypher_core.constants import SOURCE_FETCH_LIMIT
 from chaoscypher_core.exceptions import ChaosCypherException
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.ports.types import FilteringMode
@@ -63,7 +67,9 @@ def _is_url(value: str) -> bool:
 
 def _get_pending_files(ctx: CLIContext) -> list[dict]:
     """Get files that haven't been committed yet."""
-    all_files = ctx.storage_adapter.list_files(ctx.database_name)
+    # The bulk ceiling, not the adapter's default limit=100, which would hide
+    # resumable sources older than the newest 100.
+    all_files = ctx.storage_adapter.list_files(ctx.database_name, limit=SOURCE_FETCH_LIMIT)
     # Same filter as ``source list --pending``: the enum value is
     # ``SourceStatus.ERROR`` ("error"); there is no "failed" status.
     return [
@@ -104,13 +110,12 @@ def _show_resume_picker(ctx: CLIContext, console: Any) -> str | None:
         scolor = get_status_color(status)
         status_display = f"[{scolor}]{status}[/{scolor}]"
 
-        # Get chunk count if indexed
-        chunks = ctx.storage_adapter.list_chunks(ctx.database_name, source_id=f.get("id"))
-        chunk_count = str(len(chunks)) if chunks else "--"
+        # The row's own count: a list_chunks() length capped at its default limit=100.
+        chunk_count = str(f["chunk_count"]) if f.get("chunk_count") else "--"
 
         table.add_row(
             str(i),
-            f.get("filename", ""),
+            escape(f.get("filename") or ""),
             f.get("id", ""),
             status_display,
             chunk_count,
@@ -147,10 +152,8 @@ def _validate_file(file_path: Path, settings: Any, console: Any) -> None:
         settings: EngineSettings for loader registry initialization
         console: Rich console for output
     """
-    import sys
-
     if not file_path.exists():
-        console.print(f"[red]File not found:[/red] {file_path}")
+        console.print(f"[red]File not found:[/red] {escape(str(file_path))}")
         sys.exit(1)
 
     from chaoscypher_core.services.sources.loaders.factory import get_loader_registry
@@ -161,7 +164,7 @@ def _validate_file(file_path: Path, settings: Any, console: Any) -> None:
     # suffix ``.gz``, which no loader registers, while ``.tar.gz`` is one.
     if registry.get_loader(str(file_path)) is None:
         supported = registry.list_supported_extensions()
-        console.print(f"[red]Unsupported file type:[/red] {file_path.suffix}")
+        console.print(f"[red]Unsupported file type:[/red] {escape(file_path.suffix)}")
         console.print(f"Supported: {', '.join(sorted(supported))}")
         sys.exit(1)
 
@@ -185,7 +188,6 @@ def _expand_inputs(
         List of dicts with keys: type ('file', 'url', 'file_id'),
         path (Path | None), url (str | None), file_id (str | None)
     """
-    import sys
     from pathlib import Path
 
     from chaoscypher_core.services.sources.loaders.factory import get_loader_registry
@@ -208,7 +210,7 @@ def _expand_inputs(
                     if f.is_file() and registry.get_loader(str(f)) is not None
                 )
                 if not dir_files:
-                    console.print(f"[yellow]No supported files in:[/yellow] {p}")
+                    console.print(f"[yellow]No supported files in:[/yellow] {escape(str(p))}")
                     continue
                 items.extend(
                     {"type": "file", "path": f, "url": None, "file_id": None} for f in dir_files
@@ -216,7 +218,7 @@ def _expand_inputs(
             elif p.exists():
                 items.append({"type": "file", "path": p, "url": None, "file_id": None})
             else:
-                console.print(f"[red]File not found:[/red] {value}")
+                console.print(f"[red]File not found:[/red] {escape(str(value))}")
                 sys.exit(1)
 
     return items
@@ -252,6 +254,7 @@ def _add_site(
     options: Any,
     *,
     yes: bool,
+    exclude: tuple[str, ...],
     quiet: bool,
     console: Any,
 ) -> None:
@@ -260,7 +263,6 @@ def _add_site(
     Exits 1 when the address is refused, nothing is found, or a page fails.
     """
     import dataclasses
-    import sys
 
     from chaoscypher_cli.sources import CLISourceProcessingService
     from chaoscypher_cli.sources.sites import add_site
@@ -277,7 +279,7 @@ def _add_site(
         return yes or click.confirm(question, default=True)
 
     with CLISourceProcessingService(ctx) as service:
-        code = add_site(service, console, inputs[0], options, confirm=_confirm)
+        code = add_site(service, console, inputs[0], options, confirm=_confirm, exclude=exclude)
     if code:
         sys.exit(code)
 
@@ -372,13 +374,13 @@ def _show_batch_summary(
 
     for i, r in enumerate(results, 1):
         status = "[green]done[/green]" if r.success else "[red]failed[/red]"
-        table.add_row(str(i), r.filename, status, f"{r.duration_seconds:.1f}s")
+        table.add_row(str(i), escape(r.filename), status, f"{r.duration_seconds:.1f}s")
 
     table.add_row("", "", "", "")
-    summary = f"{succeeded} succeeded"
+    totals = f"{succeeded} succeeded"
     if failed:
-        summary += f", [red]{failed} failed[/red]"
-    table.add_row("", "[bold]Total[/bold]", summary, f"{total_time:.1f}s")
+        totals += f", [red]{failed} failed[/red]"
+    table.add_row("", "[bold]Total[/bold]", totals, f"{total_time:.1f}s")
 
     icon = "[green]✓[/green]" if failed == 0 else "[yellow]![/yellow]"
     title = f"{icon} [bold]Batch Complete ({succeeded}/{len(results)})[/bold]"
@@ -472,6 +474,13 @@ def _show_batch_summary(
     is_flag=True,
     help="With --site: import without asking, once it has shown what it found.",
 )
+@click.option(
+    "--exclude",
+    "exclude",
+    multiple=True,
+    metavar="URL",
+    help="With --site: leave this page out (repeatable); a refresh keeps it out too.",
+)
 @tag_option(
     "Tag the document (repeatable: --tag alpha --tag beta); with --skip-duplicates, "
     "a document already there gets them added to its own. With --site every page "
@@ -508,6 +517,7 @@ def add(
     no_confirm: bool,
     as_site: bool,
     yes: bool,
+    exclude: tuple[str, ...],
     tags: tuple[str, ...],
     summary: str | None,
 ) -> None:
@@ -542,8 +552,6 @@ def add(
         chaoscypher source add notes.pdf --tag alpha --summary "Field notes"
     """  # noqa: D301
     # Defer heavy imports to runtime (not completion time)
-    import sys
-
     from rich.console import Console
 
     from chaoscypher_cli.context import get_context
@@ -558,8 +566,15 @@ def add(
     if as_site and (refused := [flag for flag, on in site_ignores.items() if on]):
         msg = f"{', '.join(refused)} cannot be used with --site."
         raise click.UsageError(msg)
+    if exclude and not as_site:
+        raise click.UsageError("--exclude needs --site.")
 
     console = Console()
+    stdout = sys.stdout
+    if output_json:
+        # stdout is the JSON's alone: not only this command writes, but every question on the
+        # way, the setup wizard and a model's download too
+        click.get_current_context().with_resource(contextlib.redirect_stdout(sys.stderr))
     if as_site and summary is not None:
         print_error(SITE_SUMMARY_REFUSAL, console=console)
         sys.exit(1)
@@ -587,7 +602,15 @@ def add(
                 skip_duplicates=skip_duplicates,
                 tags=tags,
             )
-            _add_site(ctx, files_or_ids, site_options, yes=yes, quiet=quiet, console=console)
+            _add_site(
+                ctx,
+                files_or_ids,
+                site_options,
+                yes=yes,
+                exclude=exclude,
+                quiet=quiet,
+                console=console,
+            )
             return
 
         # Build items list from any input mode
@@ -644,11 +667,13 @@ def add(
             file_id = files_or_ids[0]
             file_record = ctx.storage_adapter.get_file(file_id, ctx.database_name)
             if not file_record:
-                console.print(f"[red]File ID not found:[/red] {file_id}")
+                console.print(f"[red]File ID not found:[/red] {escape(file_id)}")
                 console.print("\nList files with: chaoscypher source list")
                 sys.exit(1)
             if not quiet:
-                console.print(f"[cyan]Resuming:[/cyan] {file_record.get('filename')} ({file_id})\n")
+                console.print(
+                    f"[cyan]Resuming:[/cyan] {escape(str(file_record.get('filename')))} ({file_id})\n"
+                )
             items = [{"type": "file_id", "path": None, "url": None, "file_id": file_id}]
 
         else:
@@ -677,7 +702,7 @@ def add(
         # Process each item
         results: list[PipelineResult] = []
         with CLISourceProcessingService(ctx) as service:
-            pipeline = SourcePipeline(service, console if not quiet else None)
+            pipeline = SourcePipeline(service, console)
 
             for item in items:
                 result = pipeline.run(
@@ -718,7 +743,8 @@ def add(
 
             output = [_result_to_dict(r) for r in results]
             # Single file: output dict directly (backwards compatible)
-            print_json(json.dumps(output[0] if len(output) == 1 else output, indent=2))
+            with contextlib.redirect_stdout(stdout):
+                print_json(json.dumps(output[0] if len(output) == 1 else output, indent=2))
 
         elif quiet:
             for r in results:
@@ -728,10 +754,10 @@ def add(
                         f"(detected: {r.detected_domain}) — chaoscypher source confirm {r.file_id}"
                     )
                 elif r.success:
-                    extra = f" — domain: {r.detected_domain}" if r.detected_domain else ""
+                    extra = f" — domain: {escape(r.detected_domain)}" if r.detected_domain else ""
                     console.print(f"[green]OK[/green] {r.file_id}{extra}")
                 else:
-                    console.print(f"[red]FAILED[/red] {r.error}")
+                    console.print(f"[red]FAILED[/red] {escape(str(r.error))}")
 
         # Exit with error if any failed
         if any(not r.success for r in results):
@@ -755,10 +781,10 @@ def add(
         sys.exit(130)
 
     except FileNotFoundError as e:
-        console.print(f"[red]Error:[/red] File not found: {e.filename or e}")
+        console.print(f"[red]Error:[/red] File not found: {escape(str(e.filename or e))}")
         sys.exit(1)
     except PermissionError as e:
-        console.print(f"[red]Error:[/red] Permission denied: {e.filename or e}")
+        console.print(f"[red]Error:[/red] Permission denied: {escape(str(e.filename or e))}")
         sys.exit(1)
     except ChaosCypherException as e:
         # Escaped: the message can quote a user's value (a tag like "[/x]").

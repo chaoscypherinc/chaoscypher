@@ -31,6 +31,7 @@ export const PROVENANCE_KEYS = [
 export const OVERRIDE_FLAGS = [
   "--allow-unpinned",
   "--allow-mixed",
+  "--allow-mixed-probes",
   "--allow-oracle",
   "--include-errored",
   "--drop-errored-models",

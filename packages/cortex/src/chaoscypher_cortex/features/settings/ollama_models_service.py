@@ -14,6 +14,8 @@ from typing import Any
 import httpx
 import structlog
 
+from chaoscypher_core.utils.checked_http import checked_client
+from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING, refused_address
 from chaoscypher_cortex.features.settings.models import (
     OllamaInstanceModels,
     OllamaModelDetails,
@@ -34,13 +36,17 @@ class OllamaModelsService:
     or broadcasting to all.
     """
 
-    def __init__(self, instances: list[dict[str, Any]], timeout: int) -> None:
+    def __init__(
+        self, instances: list[dict[str, Any]], timeout: int, auth: httpx.Auth | None = None
+    ) -> None:
         """Initialize with Ollama instance configurations.
 
         Args:
             instances: List of instance dicts with id, name, base_url, enabled, healthy.
             timeout: HTTP request timeout in seconds (from settings.timeouts).
+            auth: Gives each request its server's API key (``ollama_auth(settings.llm)``).
         """
+        self._auth = auth
         self._instances = {inst["id"]: inst for inst in instances if inst.get("enabled", True)}
         self._timeout = timeout
 
@@ -87,9 +93,19 @@ class OllamaModelsService:
             healthy = True
 
             try:
-                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                async with checked_client(
+                    OLLAMA_URL_SETTING, timeout=self._timeout, auth=self._auth
+                ) as client:
                     response = await client.get(f"{inst['base_url']}/api/tags")
-                    if response.status_code == 200:
+                    if response.status_code != 200:
+                        # An empty list must mean "no models", not "no answer".
+                        healthy = False
+                        logger.warning(
+                            "ollama_list_models_failed",
+                            instance_id=inst["id"],
+                            status_code=response.status_code,
+                        )
+                    else:
                         data = response.json()
                         for m in data.get("models", []):
                             details_data = m.get("details", {})
@@ -158,13 +174,15 @@ class OllamaModelsService:
 
             try:
                 async with (
-                    httpx.AsyncClient(
+                    checked_client(
+                        OLLAMA_URL_SETTING,
                         timeout=httpx.Timeout(
                             connect=float(self._timeout),
                             read=None,
                             write=float(self._timeout),
                             pool=float(self._timeout),
-                        )
+                        ),
+                        auth=self._auth,
                     ) as client,
                     client.stream(
                         "POST",
@@ -197,12 +215,12 @@ class OllamaModelsService:
 
                 logger.info("ollama_pull_completed", model=model, instance_id=inst_id)
 
-            except httpx.ConnectError:
+            except httpx.ConnectError as exc:
                 yield json.dumps(
                     {
                         "status": "error",
                         "instance_id": inst_id,
-                        "error": "Connection refused",
+                        "error": refused_address(exc) or "Connection refused",
                     }
                 )
                 logger.warning(
@@ -257,7 +275,9 @@ class OllamaModelsService:
         for inst in targets:
             inst_id = inst["id"]
             try:
-                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                async with checked_client(
+                    OLLAMA_URL_SETTING, timeout=self._timeout, auth=self._auth
+                ) as client:
                     response = await client.request(
                         "DELETE",
                         f"{inst['base_url']}/api/delete",
@@ -309,7 +329,9 @@ class OllamaModelsService:
         """
         inst = self._get_instance(instance_id)
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with checked_client(
+            OLLAMA_URL_SETTING, timeout=self._timeout, auth=self._auth
+        ) as client:
             response = await client.post(
                 f"{inst['base_url']}/api/show",
                 json={"name": model},

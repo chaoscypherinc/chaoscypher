@@ -127,7 +127,7 @@ describe('EdgeDetailPage', () => {
     await waitFor(() => {
       expect(mockedApiClient.patch).toHaveBeenCalledWith(
         '/edges/e1',
-        expect.objectContaining({ label: 'reinforces' }),
+        { label: 'reinforces' },
       );
     });
   });

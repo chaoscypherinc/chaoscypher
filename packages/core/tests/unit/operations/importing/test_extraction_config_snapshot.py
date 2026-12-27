@@ -33,11 +33,8 @@ def _make_settings(
     extraction_max_tokens: int = 32768,
     extraction_examples_enabled: bool = True,
     extraction_examples_max_chars: int = 800,
-    loop_max_out_of_bounds: int = 3,
     loop_max_source_type_repeat: int = 4,
     loop_max_property_repeat: int = 5,
-    loop_invalid_relationship_rate_warmup: int = 20,
-    loop_invalid_relationship_rate_threshold: float = 0.7,
 ) -> Settings:
     """Build a real ``app_config.Settings`` for ``_build_extraction_config``.
 
@@ -59,11 +56,8 @@ def _make_settings(
     # ``EngineSettings.extraction`` defaults. Tests assert the defaults
     # those produce, which is the contract we ship today.
     del (
-        loop_max_out_of_bounds,
         loop_max_source_type_repeat,
         loop_max_property_repeat,
-        loop_invalid_relationship_rate_warmup,
-        loop_invalid_relationship_rate_threshold,
     )
     settings = Settings()
     settings.llm.extraction_temperature = extraction_temperature
@@ -134,11 +128,10 @@ def test_snapshot_carries_llm_tuning_and_loop_thresholds(monkeypatch) -> None:
     # converter falls through to defaults. If/when an `extraction` group
     # is added to backend settings these defaults stay correct because
     # the field defaults are a single source of truth.
-    assert cfg["loop_max_out_of_bounds"] == 3
     assert cfg["loop_max_source_type_repeat"] == 10
     assert cfg["loop_max_property_repeat"] == 5
-    assert cfg["loop_invalid_relationship_rate_warmup"] == 10
-    assert cfg["loop_invalid_relationship_rate_threshold"] == 0.5
+    # An out-of-range entity number stops nothing: no limit for it to carry.
+    assert not {key for key in cfg if "out_of_bounds" in key or "invalid_relationship" in key}
     # The KNOWN ENTITIES block's size: one limit for every chunk task of the job.
     assert cfg["known_entities_limit"] == EngineSettings().extraction.known_entities_limit
     assert cfg["snapshot_version"] == 2
@@ -189,11 +182,8 @@ def test_build_extraction_config_accepts_backend_settings_without_attribute_erro
     # the call returned). A future regression that silently dropped the
     # extraction.* reads would still pass an "it didn't crash" assertion.
     for required_key in (
-        "loop_max_out_of_bounds",
         "loop_max_source_type_repeat",
         "loop_max_property_repeat",
-        "loop_invalid_relationship_rate_warmup",
-        "loop_invalid_relationship_rate_threshold",
         "known_entities_limit",
     ):
         assert required_key in cfg, f"snapshot missing {required_key}"
@@ -339,7 +329,7 @@ def test_apply_snapshot_overrides_patches_extraction_thresholds() -> None:
     engine_settings.model_copy = MagicMock(return_value=new_settings)
 
     snapshot = {
-        "loop_max_out_of_bounds": 9,
+        "loop_max_out_of_bounds": 9,  # a job queued before the key was retired
         "loop_max_source_type_repeat": 8,
         "extraction_examples_enabled": False,
     }
@@ -348,7 +338,6 @@ def test_apply_snapshot_overrides_patches_extraction_thresholds() -> None:
 
     extraction.model_copy.assert_called_once_with(
         update={
-            "loop_max_out_of_bounds": 9,
             "loop_max_source_type_repeat": 8,
         }
     )

@@ -6,8 +6,11 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from valkey.exceptions import ConnectionError as ValkeyConnectionError
+from valkey.exceptions import TimeoutError as ValkeyTimeoutError
 
 from chaoscypher_core.constants import SYSTEM_TEMPLATE_IDS
+from chaoscypher_core.exceptions import ExternalServiceError
 from chaoscypher_cortex.features.dashboard.models import DashboardResponse
 from chaoscypher_cortex.features.dashboard.service import DashboardService
 from chaoscypher_cortex.shared.models.summaries import (
@@ -109,6 +112,29 @@ def _make_service(
         source_recovery=source_recovery,
         database_name=database_name,
     )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        ExternalServiceError("Queue", "away"),
+        ValkeyConnectionError("refused"),
+        ValkeyTimeoutError("silent"),
+    ],
+)
+async def test_without_valkey_the_rest_is_still_shown(error: Exception) -> None:
+    service = _make_service()
+    service._queue.get_all_stats.side_effect = error
+    service._llm.get_stats.side_effect = error
+
+    response = await service.get_dashboard()
+
+    assert response.queue.queues == []
+    assert response.queue.note == "Queue service unavailable"
+    assert response.llm.data == {}
+    assert response.counts.knowledge_nodes == 42
 
 
 @pytest.mark.unit

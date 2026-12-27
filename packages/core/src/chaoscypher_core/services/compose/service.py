@@ -33,7 +33,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 import structlog
 
@@ -42,15 +42,22 @@ from chaoscypher_core.services.compose.merger import (
     COMPOSED_DATABASE_NAME,
     MergerError,
     NamespaceMerger,
+    composition_is_complete,
+    finish_swap,
+    snapshot_dir,
+    unmarked_database,
 )
 from chaoscypher_core.services.compose.models import (
     ComposeConfig,
     CompositionResult,
 )
 from chaoscypher_core.services.compose.resolver import PackageResolver, ResolverError
+from chaoscypher_core.utils.filelock import lock_file
 
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+
     from chaoscypher_core.services.lexicon import AuthConfig
     from chaoscypher_core.settings import EngineSettings
 
@@ -62,6 +69,11 @@ logger = structlog.get_logger(__name__)
 # the two CLI invocations, since the Popen handle lives in the `up` process.
 PID_FILENAME = "compose.pid"
 RUNTIME_SETTINGS_FILENAME = "settings.yaml"
+# Held for a whole build, so two builds into one output directory never overlap.
+BUILD_LOCK_FILENAME = ".build.lock"
+_BUILD_LOCK_POLL_SECONDS = 0.5
+# How long a build waits for another one in the same output directory.
+BUILD_LOCK_WAIT_SECONDS = 600.0
 # The runtime settings `compose build` writes next to the composed database.
 # A composition is a local, read-mostly knowledge server: it needs neither a
 # queue backend (Cortex would otherwise spend a minute retrying `valkey:6379`
@@ -84,6 +96,54 @@ SERVER_HOST = "127.0.0.1"
 # surfaces at bind time, so the wait has to reach past it.
 STARTUP_TIMEOUT_SECONDS = 60.0
 STARTUP_POLL_SECONDS = 0.25
+
+
+def _open_build_lock(output_dir: Path) -> TextIO | None:
+    """``output_dir``'s lock file, open; None when the directory takes none (read-only)."""
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        return (output_dir / BUILD_LOCK_FILENAME).open("a", encoding="utf-8")
+    except OSError:
+        return None
+
+
+@contextlib.asynccontextmanager
+async def _build_lock(
+    output_dir: Path, say: Callable[[str], None] | None = None
+) -> AsyncIterator[None]:
+    """Hold ``output_dir``'s build lock, waiting while another process builds there.
+
+    Released by the system when the holder dies. Without a lock file the build goes on:
+    it fails in that directory with its own message. ``say`` is told once that it waits.
+
+    Raises:
+        ComposeError: When the other build is not done after ``BUILD_LOCK_WAIT_SECONDS``.
+    """
+    lock = _open_build_lock(output_dir)
+    if lock is None:
+        yield
+        return
+    with lock:
+        started = asyncio.get_running_loop().time()
+        waiting = False
+        while True:
+            try:
+                lock_file(lock, blocking=False)
+                break
+            except BlockingIOError:
+                if not waiting:
+                    logger.warning("compose_waiting_for_another_build", path=str(output_dir))
+                    if say is not None:
+                        say(f"Waiting for another build in {output_dir} to finish...")
+                waiting = True
+                if asyncio.get_running_loop().time() - started >= BUILD_LOCK_WAIT_SECONDS:
+                    msg = (
+                        f"another build in {output_dir} is still running after "
+                        f"{BUILD_LOCK_WAIT_SECONDS / 60:.0f} minutes; stop it or try again later"
+                    )
+                    raise ComposeError(msg, stage="lock") from None
+                await asyncio.sleep(_BUILD_LOCK_POLL_SECONDS)
+        yield
 
 
 class ComposeError(ChaosCypherException):
@@ -140,6 +200,7 @@ class ComposeService:
         auth: AuthConfig | None = None,
         lexicon_url: str | None = None,
         settings: EngineSettings | None = None,
+        say: Callable[[str], None] | None = None,
     ) -> None:
         """Initialize compose service.
 
@@ -148,7 +209,9 @@ class ComposeService:
             lexicon_url: Lexicon API URL.
             settings: The engine settings a build runs under; None reads the application's
                 (the configured embedding provider reaches the build, 2026-10-20).
+            say: Given a line for the person who waits (another build holds the directory).
         """
+        self._say = say
         self.auth = auth
         self.lexicon_url = lexicon_url
         self.settings = settings
@@ -158,32 +221,50 @@ class ComposeService:
         self,
         config: ComposeConfig,
         clean: bool = True,
+        *,
+        only_if_needed: bool = False,
+        replace_unmarked: bool = False,
     ) -> CompositionResult:
         """Build a composed database from configuration.
 
         Resolves all packages, downloads hub packages,
-        and merges them into a unified database.
+        and merges them into a unified database. One build at a time runs in an
+        output directory: a second waits for the first.
 
         Args:
             config: Composition configuration.
             clean: Whether to clean output directory before building.
+            only_if_needed: Build only when no finished composition is there, and choose
+                ``clean`` here: a cut-off upsert build is finished from its copy.
+            replace_unmarked: Also replace a database here that no build is known to have
+                made. Without it such a database is refused and left alone.
 
         Returns:
             CompositionResult with build statistics.
 
         Raises:
-            ComposeError: If build fails.
+            ComposeError: If build fails, or the output directory holds a database no build
+                is known to have made.
         """
-        logger.info(
-            "compose_build_starting",
-            name=config.name,
-            package_count=len(config.packages),
-            strategy=config.settings.merge_strategy.value,
-        )
-
         output_dir = config.resolved_output_dir
+        async with _build_lock(output_dir, self._say):
+            self._finish_cut_off_swap(output_dir)
+            if only_if_needed and composition_is_complete(output_dir):
+                return self._existing_composition(output_dir)
+            self._refuse_unsafe_build(config, replace_unmarked=replace_unmarked)
+            if only_if_needed:
+                clean = not snapshot_dir(output_dir).exists()
+            return await self._build(config, clean=clean)
 
-        # A rebuild deletes the database a running detached server is
+    def _refuse_unsafe_build(self, config: ComposeConfig, *, replace_unmarked: bool) -> None:
+        """Refuse a build that would take away a database in use.
+
+        Raises:
+            ComposeError: While the composition's server runs, or when the output directory
+                holds a database without a build's manifest.
+        """
+        output_dir = config.resolved_output_dir
+        # A build replaces the database a running detached server is
         # reading; refuse until it is stopped.
         live = self._read_pid_file(config)
         if (
@@ -196,6 +277,50 @@ class ComposeService:
                 "run `chaoscypher compose down` before rebuilding"
             )
             raise ComposeError(msg, stage="resolve")
+        foreign = None if replace_unmarked else unmarked_database(output_dir)
+        if foreign is not None:
+            msg = (
+                f"{foreign} holds a database that no finished `compose build` made, so it was "
+                "left alone. Set another `output_dir` in the config, or, to delete that "
+                "database and build in its place, run `chaoscypher compose build --replace`"
+            )
+            raise ComposeError(msg, stage="resolve")
+
+    @staticmethod
+    def _finish_cut_off_swap(output_dir: Path) -> None:
+        """Put a finished build in place whose swap was cut off.
+
+        Raises:
+            ComposeError: When it cannot be moved, or the folder is not known to be a build's.
+        """
+        try:
+            finish_swap(output_dir)
+        except MergerError as e:
+            raise ComposeError(e.message, stage="resolve") from e
+        except OSError as e:
+            msg = f"The last build in {output_dir} could not be put in place: {e}"
+            raise ComposeError(msg, stage="resolve") from e
+
+    @staticmethod
+    def _existing_composition(output_dir: Path) -> CompositionResult:
+        """The answer for a composition that needed no build."""
+        logger.info("compose_using_existing_database", path=str(output_dir))
+        return CompositionResult(
+            success=True,
+            output_dir=output_dir,
+            packages_included=[],  # Unknown for existing DB
+        )
+
+    async def _build(self, config: ComposeConfig, *, clean: bool) -> CompositionResult:
+        """Resolve and merge; the caller holds the build lock."""
+        logger.info(
+            "compose_build_starting",
+            name=config.name,
+            package_count=len(config.packages),
+            strategy=config.settings.merge_strategy.value,
+        )
+
+        output_dir = config.resolved_output_dir
 
         try:
             # Stage 1: Resolve packages
@@ -266,11 +391,11 @@ class ComposeService:
     ) -> CompositionResult:
         """Build and start the composition.
 
-        Builds the database if needed, then starts the server.
+        Builds the database if there is no finished one, then starts the server.
 
         Args:
             config: Composition configuration.
-            rebuild: Force rebuild even if database exists.
+            rebuild: Force a rebuild even if a finished database exists.
             detach: Run server in background.
 
         Returns:
@@ -280,20 +405,14 @@ class ComposeService:
             ComposeError: If build or server start fails.
         """
         output_dir = config.resolved_output_dir
-        db_exists = (output_dir / "databases" / COMPOSED_DATABASE_NAME).exists()
 
         # Build if needed
-        if rebuild or not db_exists:
-            result = await self.build(config, clean=rebuild)
+        if rebuild or not composition_is_complete(output_dir):
+            result = await self.build(config, clean=rebuild, only_if_needed=not rebuild)
             if not result.success:
                 return result
         else:
-            logger.info("compose_using_existing_database", path=str(output_dir))
-            result = CompositionResult(
-                success=True,
-                output_dir=output_dir,
-                packages_included=[],  # Unknown for existing DB
-            )
+            result = self._existing_composition(output_dir)
 
         # Start the server
         try:
@@ -534,8 +653,15 @@ class ComposeService:
 
         Returns:
             Command exit code.
+
+        Raises:
+            ComposeError: If the composed database is half built.
         """
         output_dir = config.resolved_output_dir
+        database = output_dir / "databases" / COMPOSED_DATABASE_NAME
+        if database.exists() and not composition_is_complete(output_dir):
+            msg = f"The composition under {output_dir} is half built; run `compose build` first"
+            raise ComposeError(msg, stage="run")
 
         # Point the child at the composed database exactly the way `up` does:
         # data dir = the composition's output dir, database = "default".
@@ -578,8 +704,8 @@ class ComposeService:
         if not (1 <= port <= 65535):
             raise ComposeError("Invalid port number", stage="serve")
 
-        if not (output_dir / "databases" / COMPOSED_DATABASE_NAME).exists():
-            msg = f"No composed database under {output_dir}; run `compose build` first"
+        if not composition_is_complete(output_dir):
+            msg = f"No finished composition under {output_dir}; run `compose build` first"
             raise ComposeError(msg, stage="serve")
 
         # Launch Cortex the way `chaoscypher serve` does — the composed

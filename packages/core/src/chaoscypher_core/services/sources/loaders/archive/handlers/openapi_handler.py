@@ -346,16 +346,9 @@ class OpenAPIHandler:
             return cast("dict[str, Any]", json.loads(content))
 
         # YAML parsing
-        try:
-            import yaml
+        from chaoscypher_core.utils.untrusted_yaml import load_untrusted_yaml
 
-            return cast("dict[str, Any]", yaml.safe_load(content))
-        except ImportError:
-            logger.warning("pyyaml_not_installed", fallback="json_only")
-            raise OperationError(
-                "PyYAML required for YAML spec files",
-                operation="archive_load",
-            )
+        return cast("dict[str, Any]", load_untrusted_yaml(content))
 
     @staticmethod
     def _reject_external_ref(uri: str, **_kwargs: Any) -> Any:

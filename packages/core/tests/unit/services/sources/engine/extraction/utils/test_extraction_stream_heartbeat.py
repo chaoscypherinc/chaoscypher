@@ -221,7 +221,6 @@ async def test_extract_relationships_forwards_on_stream_progress() -> None:
         sentinel_calls.append(None)
 
     extraction_cfg = MagicMock(
-        loop_max_out_of_bounds=10,
         loop_max_source_type_repeat=5,
     )
     filtering_config = MagicMock(

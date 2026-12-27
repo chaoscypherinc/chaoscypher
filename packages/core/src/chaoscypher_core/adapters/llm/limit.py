@@ -169,14 +169,14 @@ class PrioritySemaphore:
         else:
             await self.low_priority_waiters.put(my_event)
 
-        # Try to grant slots (might grant to us immediately)
-        await self._try_grant_slots()
-
         # Wait until we're granted a slot. If we're cancelled here (request
         # timeout / client disconnect) the `try/finally` below never runs, so
         # we must clean up our slot accounting before the CancelledError
-        # propagates — otherwise the slot leaks.
+        # propagates — otherwise the slot leaks. From here on our event is
+        # queued, so the grant attempt, which waits for the lock, is inside too.
         try:
+            # Try to grant slots (might grant to us immediately)
+            await self._try_grant_slots()
             await my_event.wait()
         except asyncio.CancelledError:
             await self._handle_cancelled_wait(my_event, high_priority)

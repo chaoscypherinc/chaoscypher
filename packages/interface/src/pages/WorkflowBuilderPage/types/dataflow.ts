@@ -80,21 +80,15 @@ export type DataFlowEdgeData = {
 }
 
 /**
- * Unified entry node data combining workflow inputs and event triggers
+ * The start box: the workflow's inputs
  */
 export type UnifiedEntryNodeData = {
   /** Node label */
   label: string;
   /** Workflow input fields from input_schema */
   workflowInputs: FieldSchema[];
-  /** Selected event trigger source */
-  eventSource?: string;
-  /** Event trigger fields (derived from eventSource) */
-  eventFields?: FieldSchema[];
   /** Combined available output ports */
   outputPorts: DataPort[];
-  /** Event filters (optional) */
-  filters?: Record<string, unknown>;
 }
 
 /**

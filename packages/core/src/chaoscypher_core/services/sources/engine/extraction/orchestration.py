@@ -31,7 +31,6 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
     ATTESTED_NAMES_KEY,
     GIVEN_ALIASES_KEY,
 )
-from chaoscypher_core.services.sources.engine.extraction.extraction_plan import domain_guidance
 from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter import (
     GROUP_TEXT_SEPARATOR,
     resolve_evidence,
@@ -289,16 +288,6 @@ def _build_ranking(
     return [{"domain": fallback_name, "score": fallback_score}]
 
 
-def _packs_guidance(registry: Any, packs: Sequence[str], domain: Any) -> tuple[str, str]:
-    """``(entity, relationship)`` guidance of the floor plus ``packs``; one domain's for a registry without a floor."""
-    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
-
-    try:
-        return DomainStack.from_stored(registry, packs).guidance()
-    except Exception:  # a registry without a floor (a stand-in): the one domain's guidance
-        return domain_guidance(domain)
-
-
 def detect_extraction_domain(
     registry: Any,
     forced_domain: str | None,
@@ -344,6 +333,7 @@ def detect_extraction_domain(
         ordered_packs,
         packs_of_name,
     )
+    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 
     forced = (
         ordered_packs(forced_packs) if forced_packs is not None else packs_of_name(forced_domain)
@@ -351,7 +341,9 @@ def detect_extraction_domain(
     if forced is not None:
         name = first_domain_name(forced)
         domain = registry.get_domain(name)
-        entity_guidance, relationship_guidance = _packs_guidance(registry, forced, domain)
+        entity_guidance, relationship_guidance = DomainStack.from_stored(
+            registry, forced
+        ).guidance()
         logger.info(
             "domain_forced",
             packs=list(forced),
@@ -378,7 +370,7 @@ def detect_extraction_domain(
     name = first_domain_name(packs)
     confidence = registry.proposal_confidence(proposal)
     domain = registry.get_domain(name)
-    entity_guidance, relationship_guidance = _packs_guidance(registry, packs, domain)
+    entity_guidance, relationship_guidance = DomainStack.from_stored(registry, packs).guidance()
     ranking = _build_ranking(proposal.ranking, fallback_name=name, fallback_score=confidence)
 
     logger.info(
@@ -800,8 +792,8 @@ def cache_quality_scores(
     relationships: list[dict[str, Any]],
     domain_name: str | None,
     database_name: str,
+    settings: EngineSettings,
     chunk_count: int = 0,
-    settings: EngineSettings | None = None,
 ) -> dict[str, Any] | None:
     """Compute quality scores and persist them to the source file record.
 
@@ -816,10 +808,8 @@ def cache_quality_scores(
         relationships: Remapped relationship list.
         domain_name: Domain name for domain-specific scoring config.
         database_name: Database name for registry lookup.
+        settings: Engine settings: they name the folder of the user's own packs.
         chunk_count: Total number of chunks in the source document (for coverage score).
-        settings: Engine settings forwarded to ``get_domain_registry`` so the
-            correct user-plugin root is used.  Defaults to ``None`` (module
-            default).
 
     Returns:
         Cached scores dict on success, or ``None`` on failure.

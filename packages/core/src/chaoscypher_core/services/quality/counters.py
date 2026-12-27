@@ -307,6 +307,28 @@ class _SupportsIncrement(Protocol):
         ...
 
 
+class CounterTally:
+    """Counter increments held back until the work they describe is stored.
+
+    Takes the adapter's place where one extraction attempt counts what it
+    dropped and flagged, so an attempt that fails or is thrown away counts
+    nothing. The caller writes :attr:`counts` once, with ``record_counts``,
+    after it kept the output.
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing counted."""
+        self.counts: dict[QualityCounter, int] = {}
+
+    def increment_source_counter(
+        self, *, source_id: str, database_name: str, column: str, n: int
+    ) -> None:
+        """Add ``n`` to the held count of ``column`` (one attempt has one source)."""
+        del source_id, database_name
+        counter = QualityCounter(column)
+        self.counts[counter] = self.counts.get(counter, 0) + n
+
+
 async def increment_quality_counter(
     *,
     adapter: _SupportsIncrement,
@@ -509,6 +531,7 @@ def mark_search_indexing_failed(
 
 
 __all__ = [
+    "CounterTally",
     "QualityCounter",
     "increment_quality_counter",
     "mark_search_indexing_degraded",

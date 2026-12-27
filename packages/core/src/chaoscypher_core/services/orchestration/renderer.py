@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
-from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+from jinja2 import Environment, FileSystemLoader, StrictUndefined, Undefined, select_autoescape
 
 from chaoscypher_core.exceptions import ConfigError
 
@@ -32,7 +33,31 @@ _TEMPLATE_OUTPUT_MAP: dict[str, str] = {
     "multi-interface-nginx.conf": "multi-interface-nginx.conf",
     "supervisord.conf": "supervisord.conf",
     "valkey-args.txt": "valkey-args.txt",
+    "cortex-port.txt": "cortex-port.txt",
 }
+
+
+# What a value may be made of. None of it means anything to nginx, supervisord, the
+# shell or Valkey's argument file, so one rule serves all four; quoting would need one
+# per syntax, and supervisord.conf holds a shell line inside its own.
+_INERT_VALUE = re.compile(r"[A-Za-z0-9_./:@+=,-]+")
+
+
+def _inert(value: Any) -> str:
+    """The text of a value written into a template, refused if it could be read as syntax.
+
+    Jinja calls this on every ``{{ ... }}``. The settings models already refuse such
+    values when they are saved; this holds for a field added later, and for a
+    ``settings.yaml`` edited by hand.
+    """
+    text = str(value)
+    if isinstance(value, Undefined) or _INERT_VALUE.fullmatch(text):
+        return text
+    msg = (
+        f"Setting value {text!r} cannot be written into a server configuration: "
+        "only letters, digits and _ . / : @ + = , - are allowed"
+    )
+    raise ConfigError(msg)
 
 
 def _build_env() -> Environment:
@@ -41,6 +66,7 @@ def _build_env() -> Environment:
         loader=FileSystemLoader(str(_TEMPLATE_DIR)),
         autoescape=select_autoescape(disabled_extensions=("j2",), default=False),
         undefined=StrictUndefined,  # fail loud on typos in templates
+        finalize=_inert,
         trim_blocks=True,
         lstrip_blocks=True,
         keep_trailing_newline=True,
@@ -63,7 +89,8 @@ def render_template(name: str, settings: Settings) -> str:
         The rendered template as a string.
 
     Raises:
-        ConfigError: if ``name`` is not a known template. This is a
+        ConfigError: if a setting's value could be read as syntax (see
+            ``_inert``), or if ``name`` is not a known template. This is a
             programmer-error condition (the call site passed a name the
             renderer doesn't know about) but is raised as a domain
             exception rather than a stdlib ``KeyError`` so the Cortex

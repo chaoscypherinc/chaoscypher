@@ -45,7 +45,7 @@ from chaoscypher_core.cache.chat import (
     is_degenerate_answer,
 )
 from chaoscypher_core.cache.embedding import EMBEDDINGS_NAMESPACE, CachedEmbeddingProvider
-from chaoscypher_core.cache.export import export_store, file_sha256, import_store
+from chaoscypher_core.cache.export import export_store, import_store
 from chaoscypher_core.cache.keys import (
     Decoding,
     build_names_model,
@@ -89,7 +89,6 @@ __all__ = [
     "embedding_key",
     "encode_value",
     "export_store",
-    "file_sha256",
     "import_store",
     "is_degenerate_answer",
     "model_build_id",

@@ -10,7 +10,7 @@ internal interactive helpers directly. All I/O is mocked:
   settings.yaml is written under an isolated data dir, so no real config is
   touched and we can assert WHAT was persisted.
 - The `_test_*_connection` network helpers are patched (or their underlying
-  `urllib`/`get_settings` mocked) so no real network calls occur.
+  the clients and `get_settings` mocked) so no real network calls occur.
 - Rich's `Prompt.ask` / `Confirm.ask` / `IntPrompt.ask` are scripted via a
   small helper so interactive flows are deterministic.
 
@@ -35,12 +35,13 @@ Scenarios covered:
 
 from __future__ import annotations
 
-import urllib.error
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -54,6 +55,7 @@ from chaoscypher_cli.commands.setup import (
     setup,
 )
 from chaoscypher_core.app_config import Settings
+from chaoscypher_core.settings import LLMSettings
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +100,9 @@ class _ScriptedPrompt:
         return int(value)
 
     def confirm(self, *args: Any, **kwargs: Any) -> bool:
+        # Every full run ends with this one; its own tests are in TestNetworkAccess.
+        if "Let other computers" in str(args[0]):
+            return bool(kwargs["default"])
         return bool(self._next(kwargs.get("default")))
 
 
@@ -238,12 +243,21 @@ class TestWizardMapping:
         # The saved list is one the settings schema accepts.
         assert len(Settings(llm={"ollama_instances": saved}).llm.ollama_instances) == 3
 
-    def test_a_short_api_key_is_never_shown(self) -> None:
-        from chaoscypher_cli.commands.setup import _mask_api_key
+    @pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+    def test_no_part_of_a_key_is_shown(self, provider: str, capsys) -> None:
+        """The summary and the "use the existing key?" step say it is configured, no more."""
+        state = WizardState()
+        state.llm.provider = provider
+        setattr(state.llm, f"{provider}_api_key", SecretStr("abcdefgh-ijkl-mnop-qrst"))
 
-        assert _mask_api_key("sk-test1") is None  # was printed whole as sk-test1...est1
-        assert _mask_api_key("k" * 12) is None
-        assert _mask_api_key("sk-abcdefghijklmnop") == "sk-abcde...mnop"
+        setup_mod._show_summary(state)
+        with patch.object(setup_mod.Confirm, "ask", side_effect=KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                setup_mod._configure_cloud_provider_interactive(state, provider, test=False)
+
+        shown = capsys.readouterr().out
+        assert "configured" in shown
+        assert not any(part in shown for part in ("abcd", "qrst"))
 
     def test_cloud_provider_maps_key_and_models(self) -> None:
         state = WizardState()
@@ -394,7 +408,16 @@ class TestNonInteractive:
         save_mock.assert_called_once_with(save_mock.captured_state)
         assert "Configured ollama" in result.output
 
-    def test_explicit_openai(self, isolated_settings) -> None:
+    @pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+    def test_a_cloud_provider_without_a_key_is_refused(self, isolated_settings, provider) -> None:
+        """It used to say "Configured" and mark setup done with a provider that cannot answer."""
+        result, save_mock = _run_setup(["--non-interactive", "--provider", provider])
+        assert result.exit_code == 1
+        assert f"{provider.upper()}_API_KEY" in result.output
+        save_mock.assert_not_called()
+
+    def test_explicit_openai(self, isolated_settings, monkeypatch) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         result, save_mock = _run_setup(["--non-interactive", "--provider", "openai"])
         assert result.exit_code == 0, result.output
         assert save_mock.captured_state.llm.provider == "openai"
@@ -779,9 +802,26 @@ class TestCloudProviderInteractive:
         assert (
             save_mock.captured_state.llm.openai_api_key.get_secret_value() == "sk-existingkey-7890"
         )
-        # Masked hint printed
-        assert "Found existing API key" in result.output
+        assert "An API key is already configured." in result.output
+        assert "7890" not in result.output
         save_mock.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("base_url", "host"),
+        [(None, "api.openai.com"), ("http://127.0.0.1:8000/v1", "127.0.0.1:8000")],
+    )
+    def test_the_host_a_key_goes_to_is_named_before_the_test(
+        self, isolated_settings, base_url: str | None, host: str
+    ) -> None:
+        llm = {"chat_provider": "openai", "openai_api_key": "sk-existingkey-7890"}
+        result, _save = _run_setup(
+            ["--provider", "openai"],
+            data_dir=isolated_settings,
+            settings_seed={"llm": {**llm, **({"openai_base_url": base_url} if base_url else {})}},
+            prompts=[True, "gpt-4o", "gpt-4o", "disabled", False],
+        )
+        assert result.exit_code == 0, result.output
+        assert f"Validating API key with {host}..." in result.output
 
     def test_openai_existing_key_declined_then_manual(self, isolated_settings) -> None:
         prompts: list[Any] = [
@@ -978,7 +1018,6 @@ class TestEmbeddingConfiguration:
         state = _fresh_state()
         state.llm.provider = "openai"
         state.llm.openai_api_key = SecretStr("sk-llmkey-12345")
-        state.embedding.api_key = None
         script = _ScriptedPrompt(
             [
                 "3",  # Select embedding provider -> openai
@@ -1000,10 +1039,47 @@ class TestEmbeddingConfiguration:
         assert state.embedding.api_key.get_secret_value() == "sk-llmkey-12345"
         assert state.embedding.is_configured is True
 
+    @pytest.mark.parametrize(
+        ("choice", "llm_base", "embedding_base", "offered"),
+        [
+            ("3", "http://127.0.0.1:8000/v1", None, False),
+            ("3", "https://api.openai.com/v1", "http://127.0.0.1:8000", False),
+            ("3", "http://127.0.0.1:8000/v1", "http://127.0.0.1:8000", True),
+            ("4", None, "http://127.0.0.1:8000", False),
+            ("4", None, None, True),
+        ],
+    )
+    def test_the_llm_key_is_offered_only_for_the_same_server(
+        self, choice: str, llm_base: str | None, embedding_base: str | None, offered: bool
+    ) -> None:
+        """A key for one server is not offered for embeddings that go to another."""
+        state = _fresh_state()
+        state.llm.openai_api_key = SecretStr("llm-key")
+        state.llm.gemini_api_key = SecretStr("llm-key")
+        state.embedding.openai_api_key = state.embedding.gemini_api_key = None
+        setattr(
+            state.embedding,
+            "openai_api_base" if choice == "3" else "gemini_api_base",
+            embedding_base,
+        )
+        settings = _settings_with_timeouts()
+        settings.llm = LLMSettings(**({"openai_base_url": llm_base} if llm_base else {}))
+        # provider, first model, then "reuse the key?" or the key itself
+        script = _ScriptedPrompt([choice, "1", True if offered else "own-key"])
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(setup_mod, "get_settings", return_value=settings))
+            for cm in _patch_prompts(script):
+                stack.enter_context(cm)
+            setup_mod._configure_embedding_interactive(state)
+
+        assert state.embedding.api_key is not None
+        assert state.embedding.api_key.get_secret_value() == ("llm-key" if offered else "own-key")
+
     def test_embedding_gemini_cloud_manual_key(self) -> None:
         state = _fresh_state()
         state.llm.provider = "ollama"  # no gemini llm key to reuse
-        state.embedding.api_key = None
         from chaoscypher_core.embedding_registry import CLOUD_EMBEDDING_MODELS
 
         cloud_custom_idx = len(CLOUD_EMBEDDING_MODELS["gemini"]) + 1
@@ -1026,6 +1102,24 @@ class TestEmbeddingConfiguration:
         assert state.embedding.model == "my-gemini-embed"
         assert state.embedding.api_key.get_secret_value() == "emb-key-987654"
         assert state.embedding.is_configured is True
+
+    def test_a_switch_of_embedding_provider_asks_for_that_providers_key(self) -> None:
+        """OpenAI's key stays OpenAI's: Gemini needs its own, and the save names whose it is."""
+        state = _fresh_state()
+        state.llm.provider = "ollama"
+        state.embedding.provider = "openai"
+        state.embedding.openai_api_key = SecretStr("openai-emb")
+        script = _ScriptedPrompt(["4", "1", "gemini-emb"])
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for cm in _patch_prompts(script):
+                stack.enter_context(cm)
+            setup_mod._configure_embedding_interactive(state)
+
+        saved = _wizard_updates(state)["embedding"]
+        assert saved["gemini_api_key"].get_secret_value() == "gemini-emb"
+        assert "openai_api_key" not in saved
 
     def test_embedding_configured_via_full_flow(self, isolated_settings) -> None:
         """Confirm 'Configure embedding provider?' -> True wires embedding."""
@@ -1219,17 +1313,6 @@ class TestGetVramPresetSettings:
 # ===========================================================================
 
 
-class _FakeResponse:
-    def __init__(self, status: int) -> None:
-        self.status = status
-
-    def __enter__(self) -> _FakeResponse:
-        return self
-
-    def __exit__(self, *args: Any) -> bool:
-        return False
-
-
 def _settings_with_timeouts() -> MagicMock:
     settings = MagicMock()
     settings.cli.setup_ollama_test_timeout_seconds = 2
@@ -1240,24 +1323,29 @@ def _settings_with_timeouts() -> MagicMock:
 class TestOllamaConnectionHelper:
     def test_success(self) -> None:
         with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", return_value=_FakeResponse(200)):
+            with patch(
+                "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+                return_value=httpx.Response(200),
+            ):
                 ok, msg = setup_mod._test_ollama_connection("http://localhost:11434/")
         assert ok is True
         assert "Connected" in msg
 
     def test_unexpected_status(self) -> None:
         with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", return_value=_FakeResponse(500)):
+            with patch(
+                "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+                return_value=httpx.Response(500),
+            ):
                 ok, msg = setup_mod._test_ollama_connection("http://localhost:11434")
         assert ok is False
         assert "500" in msg
 
     def test_url_error(self) -> None:
         with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(
-                setup_mod.urllib.request,
-                "urlopen",
-                side_effect=urllib.error.URLError("refused"),
+            with patch(
+                "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+                side_effect=httpx.ConnectError("refused"),
             ):
                 ok, msg = setup_mod._test_ollama_connection("http://localhost:11434")
         assert ok is False
@@ -1265,135 +1353,141 @@ class TestOllamaConnectionHelper:
 
     def test_timeout(self) -> None:
         with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=TimeoutError()):
+            with patch(
+                "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+                side_effect=httpx.ConnectTimeout("slow"),
+            ):
                 ok, msg = setup_mod._test_ollama_connection("http://localhost:11434")
         assert ok is False
         assert "timed out" in msg
 
     def test_generic_exception(self) -> None:
         with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=ValueError("weird")):
+            with patch(
+                "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+                side_effect=ValueError("weird"),
+            ):
                 ok, msg = setup_mod._test_ollama_connection("http://localhost:11434")
         assert ok is False
         assert "Error" in msg
 
 
+def _ask_probe(
+    probe: str, answer: httpx.Response | Exception, **llm: Any
+) -> tuple[bool, str, httpx.Request]:
+    """Run the wizard's key test ``probe`` against a server that gives ``answer``."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
+    settings = _settings_with_timeouts()
+    settings.llm = LLMSettings(**llm)
+    with (
+        patch.object(setup_mod, "get_settings", return_value=settings),
+        patch("chaoscypher_core.services.llm.connectivity.httpx.AsyncClient", client),
+    ):
+        ok, message = getattr(setup_mod, probe)("made-up-key")
+    return ok, message, seen[0]
+
+
 class TestOpenAIConnectionHelper:
-    def test_success(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", return_value=_FakeResponse(200)):
-                ok, msg = setup_mod._test_openai_connection("sk-key")
+    """The wizard's OpenAI test is Core's probe, against the server the person set."""
+
+    @staticmethod
+    def _ask(answer: httpx.Response | Exception, **llm: Any) -> tuple[bool, str, httpx.Request]:
+        return _ask_probe("_test_openai_connection", answer, **llm)
+
+    def test_openai_itself(self) -> None:
+        ok, message, request = self._ask(httpx.Response(200))
+        assert (ok, message) == (True, "API key valid")
+        assert str(request.url) == "https://api.openai.com/v1/models"
+
+    def test_the_persons_own_server(self) -> None:
+        ok, _message, request = self._ask(
+            httpx.Response(200),
+            openai_base_url="http://127.0.0.1:8000/v1",
+            openai_default_headers={"X-Route": "local"},
+        )
         assert ok is True
-        assert "valid" in msg
+        assert str(request.url) == "http://127.0.0.1:8000/v1/models"
+        assert request.headers["x-route"] == "local"
 
-    def test_unexpected_status(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", return_value=_FakeResponse(500)):
-                ok, msg = setup_mod._test_openai_connection("sk-key")
-        assert ok is False
-        assert "500" in msg
-
-    def test_invalid_key_401(self) -> None:
-        err = urllib.error.HTTPError(url="x", code=401, msg="unauthorized", hdrs=None, fp=None)
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=err):
-                ok, msg = setup_mod._test_openai_connection("sk-bad")
-        assert ok is False
-        assert msg == "Invalid API key"
-
-    def test_http_error_other(self) -> None:
-        err = urllib.error.HTTPError(url="x", code=500, msg="err", hdrs=None, fp=None)
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=err):
-                ok, msg = setup_mod._test_openai_connection("sk-bad")
-        assert ok is False
-        assert "HTTP error: 500" in msg
-
-    def test_generic_exception(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=ValueError("weird")):
-                ok, msg = setup_mod._test_openai_connection("sk-key")
-        assert ok is False
-        assert "Error" in msg
+    @pytest.mark.parametrize(
+        ("answer", "message"),
+        [
+            (httpx.Response(401), "Invalid API key"),
+            (httpx.Response(500), "Unexpected status: 500"),
+            (httpx.ConnectTimeout("slow"), "Connection timed out"),
+            (httpx.ConnectError("refused"), "Network error: refused"),
+        ],
+    )
+    def test_failures(self, answer: httpx.Response | Exception, message: str) -> None:
+        ok, said, _request = self._ask(answer)
+        assert (ok, said) == (False, message)
 
 
-class TestAnthropicConnectionHelper:
-    def test_success(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", return_value=_FakeResponse(200)):
-                ok, msg = setup_mod._test_anthropic_connection("ak-key")
-        assert ok is True
-        assert "valid" in msg
+class TestAnthropicAndGeminiConnectionHelpers:
+    """The wizard's other two key tests are Core's probes too: no model named, no key in the URL."""
 
-    def test_unexpected_status(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", return_value=_FakeResponse(503)):
-                ok, msg = setup_mod._test_anthropic_connection("ak-key")
-        assert ok is False
-        assert "503" in msg
+    @pytest.mark.parametrize(
+        ("probe", "url", "header"),
+        [
+            (
+                "_test_anthropic_connection",
+                "https://api.anthropic.com/v1/models",
+                "x-api-key",
+            ),
+            (
+                "_test_gemini_connection",
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                "x-goog-api-key",
+            ),
+        ],
+    )
+    def test_the_key_travels_in_a_header(self, probe: str, url: str, header: str) -> None:
+        ok, message, request = _ask_probe(probe, httpx.Response(200))
+        assert (ok, message) == (True, "API key valid")
+        assert (request.method, str(request.url)) == ("GET", url)
+        assert request.headers[header] == "made-up-key"
 
-    def test_invalid_key_401(self) -> None:
-        err = urllib.error.HTTPError(url="x", code=401, msg="no", hdrs=None, fp=None)
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=err):
-                ok, msg = setup_mod._test_anthropic_connection("ak-bad")
-        assert ok is False
-        assert msg == "Invalid API key"
-
-    def test_http_error_other(self) -> None:
-        err = urllib.error.HTTPError(url="x", code=429, msg="rate", hdrs=None, fp=None)
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=err):
-                ok, msg = setup_mod._test_anthropic_connection("ak-bad")
-        assert ok is False
-        assert "HTTP error: 429" in msg
-
-    def test_generic_exception(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=ValueError("weird")):
-                ok, msg = setup_mod._test_anthropic_connection("ak-key")
-        assert ok is False
-        assert "Error" in msg
+    @pytest.mark.parametrize("probe", ["_test_anthropic_connection", "_test_gemini_connection"])
+    @pytest.mark.parametrize(
+        ("answer", "message"),
+        [
+            (httpx.Response(401), "Invalid API key"),
+            (httpx.Response(503), "Unexpected status: 503"),
+            (httpx.ConnectTimeout("slow"), "Connection timed out"),
+            (httpx.ConnectError("refused"), "Network error: refused"),
+        ],
+    )
+    def test_failures(self, probe: str, answer: httpx.Response | Exception, message: str) -> None:
+        ok, said, _request = _ask_probe(probe, answer)
+        assert (ok, said) == (False, message)
 
 
-class TestGeminiConnectionHelper:
-    def test_success(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", return_value=_FakeResponse(200)):
-                ok, msg = setup_mod._test_gemini_connection("gk-key")
-        assert ok is True
-        assert "valid" in msg
-
-    def test_unexpected_status(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", return_value=_FakeResponse(500)):
-                ok, msg = setup_mod._test_gemini_connection("gk-key")
-        assert ok is False
-        assert "500" in msg
-
-    @pytest.mark.parametrize("code", [400, 401, 403])
-    def test_invalid_key_codes(self, code: int) -> None:
-        err = urllib.error.HTTPError(url="x", code=code, msg="no", hdrs=None, fp=None)
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=err):
-                ok, msg = setup_mod._test_gemini_connection("gk-bad")
-        assert ok is False
-        assert msg == "Invalid API key"
-
-    def test_http_error_other(self) -> None:
-        err = urllib.error.HTTPError(url="x", code=500, msg="err", hdrs=None, fp=None)
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=err):
-                ok, msg = setup_mod._test_gemini_connection("gk-bad")
-        assert ok is False
-        assert "HTTP error: 500" in msg
-
-    def test_generic_exception(self) -> None:
-        with patch.object(setup_mod, "get_settings", return_value=_settings_with_timeouts()):
-            with patch.object(setup_mod.urllib.request, "urlopen", side_effect=ValueError("weird")):
-                ok, msg = setup_mod._test_gemini_connection("gk-key")
-        assert ok is False
-        assert "Error" in msg
+@pytest.mark.parametrize(
+    "probe",
+    ["_test_openai_connection", "_test_anthropic_connection", "_test_gemini_connection"],
+)
+@pytest.mark.parametrize("key", ["made-up-key\n", "made-\u0443p-key"])
+def test_a_key_that_cannot_be_sent_is_answered_in_words(probe: str, key: str) -> None:
+    """A pasted line break or a Cyrillic letter ended the wizard with a traceback."""
+    settings = _settings_with_timeouts()
+    settings.llm = LLMSettings()
+    with (
+        patch.object(setup_mod, "get_settings", return_value=settings),
+        patch("chaoscypher_core.services.llm.connectivity.httpx.AsyncClient") as client,
+    ):
+        client.side_effect = AssertionError("the key was about to be sent")
+        ok, message = getattr(setup_mod, probe)(key)
+    assert ok is False
+    assert "plain English" in message
+    assert "made" not in message
 
 
 # ===========================================================================
@@ -1433,17 +1527,20 @@ class TestShowSummary:
         text = self._render(state)
         assert "openai" in text
         assert "gpt-4o" in text
-        # Long key is masked: first 8 + last 4 chars
-        assert "sk-abcde...mnop" in text
+        assert "configured" in text
+        assert "abcde" not in text
+        assert "mnop" not in text
 
     def test_summary_anthropic_short_key(self, isolated_settings) -> None:
         state = _fresh_state()
         state.llm.provider = "anthropic"
-        state.llm.anthropic_api_key = SecretStr("short")
+        state.llm.anthropic_api_key = SecretStr("zq7")
         text = self._render(state)
         assert "anthropic" in text
-        # Short key (<= 12 chars) renders as the literal "set" marker.
-        assert "set" in text
+        assert "configured" in text
+        assert "not set" not in text
+        # Not "short": the settings path in the summary holds this test's name.
+        assert "zq7" not in text
 
     def test_summary_gemini(self, isolated_settings) -> None:
         state = _fresh_state()

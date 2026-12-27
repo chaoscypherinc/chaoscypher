@@ -13,16 +13,15 @@ chunks — it **coalesces** them into a neighbor so natural prose
 (dialogue, transitions, short paragraphs) keeps reaching extraction.
 ``ChunksResult.chunks_filtered`` now records merge events, not drops.
 
-2026-05-09 (Phase 7 audit P1 #5): ``quick_mode_max_groups`` lifted from
-hardcoded ``5`` in ``chunk.py:878,950`` to ``ChunkingSettings`` so
-operators with larger documents can override.
+Quick mode samples ``analysis.quick_sample_size`` groups, here as in the
+extraction step: one setting for one number.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from chaoscypher_core.settings import ChunkingSettings, EngineSettings
+from chaoscypher_core.settings import AnalysisSettings, ChunkingSettings, EngineSettings
 from chaoscypher_core.utils.chunk import ChunkingService
 
 
@@ -209,8 +208,8 @@ async def test_respect_boundaries_true_vs_false_diverges_on_sentence_text() -> N
     )
 
 
-def test_quick_mode_max_groups_honored_from_settings() -> None:
-    """ChunkingSettings.quick_mode_max_groups overrides the hardcoded 5.
+def test_quick_sample_size_honored_from_settings() -> None:
+    """analysis.quick_sample_size is the number of groups in quick mode.
 
     Build 12 synthetic groups and call _filter_by_depth directly:
     - default max (5) → sample_size == 5
@@ -236,19 +235,21 @@ def test_quick_mode_max_groups_honored_from_settings() -> None:
         all_chunks, all_groups, "quick"
     )
     assert len(selected_groups) == 5, (
-        f"default quick_mode_max_groups=5 must select 5 groups; got {len(selected_groups)}"
+        f"default quick_sample_size=5 must select 5 groups; got {len(selected_groups)}"
     )
     assert groups_skipped == 7, f"expected 7 groups skipped; got {groups_skipped}"
 
     # --- override cap=8 ---------------------------------------------------------
-    svc_capped8 = _build_service(quick_mode_max_groups=8)
+    svc_capped8 = ChunkingService(
+        settings=EngineSettings(analysis=AnalysisSettings(quick_sample_size=8))
+    )
     all_groups = _make_groups(12)
     all_chunks = _make_chunks(12)
     selected_groups_8, _, groups_skipped_8 = svc_capped8._filter_by_depth(
         all_chunks, all_groups, "quick"
     )
     assert len(selected_groups_8) == 8, (
-        f"quick_mode_max_groups=8 must select 8 groups; got {len(selected_groups_8)}"
+        f"quick_sample_size=8 must select 8 groups; got {len(selected_groups_8)}"
     )
     assert groups_skipped_8 == 4, f"expected 4 groups skipped; got {groups_skipped_8}"
 

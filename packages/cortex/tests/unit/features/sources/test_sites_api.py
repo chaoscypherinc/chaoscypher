@@ -20,6 +20,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
@@ -36,7 +37,6 @@ from chaoscypher_core.services.sources.web import (
 from chaoscypher_cortex.features.sources.sites_api import get_sites_service
 from chaoscypher_cortex.features.sources.sites_repository import SitesRepository
 from chaoscypher_cortex.features.sources.sites_service import SitesService
-from chaoscypher_cortex.shared.auth.dependencies import get_current_username
 
 
 DB = "default"
@@ -107,12 +107,8 @@ def harness(tmp_path: Path) -> Iterator[_Harness]:
 
 
 @pytest.fixture
-def client(harness: _Harness) -> Iterator[TestClient]:
-    from chaoscypher_cortex.app_factory import create_app
-
-    app = create_app()
-    app.dependency_overrides[get_current_username] = lambda: "test-user"
-    app.dependency_overrides[get_sites_service] = harness.service
+def client(harness: _Harness, real_app: FastAPI) -> Iterator[TestClient]:
+    real_app.dependency_overrides[get_sites_service] = harness.service
 
     async def _record(site_id: str, **kwargs: Any) -> str:
         harness.enqueued.append({"site_id": site_id, **kwargs})
@@ -122,7 +118,7 @@ def client(harness: _Harness) -> Iterator[TestClient]:
         patch(f"{_SERVICE}.queue_utils.queue_import_site", new=AsyncMock(side_effect=_record)),
         patch("chaoscypher_core.services.llm.require_extraction_ready", new=AsyncMock()),
     ):
-        yield TestClient(app, base_url="http://localhost")
+        yield TestClient(real_app, base_url="http://localhost")
 
 
 # --------------------------------------------------------------------------- preview

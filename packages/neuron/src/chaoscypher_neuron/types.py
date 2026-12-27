@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from chaoscypher_core.llm_queue.queue_service import LLMQueueService
     from chaoscypher_core.services.workflows.triggers.engine.executor import TriggerExecutor
     from chaoscypher_core.settings import EngineSettings
+    from chaoscypher_neuron.task_databases import TaskDatabases
 
 
 class WorkerContext(TypedDict, total=False):
@@ -50,6 +51,11 @@ class WorkerContext(TypedDict, total=False):
 
     # Populated by setup_operations_handlers()
     trigger_dispatcher: TriggerExecutor
+    # Every running one by database: an active database left by a switch keeps its own
+    trigger_dispatchers: dict[str, TriggerExecutor]
+
+    # Set by install_task_databases()
+    task_databases: TaskDatabases
 
     # Populated by run_worker() after setup
     settings_listener_task: asyncio.Task[Any]

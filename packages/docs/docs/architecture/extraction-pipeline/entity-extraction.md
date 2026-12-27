@@ -82,20 +82,6 @@ declares it is refused at load.
 This is useful for operators running models that have been fine-tuned with
 domain-specific system prompts, or for A/B testing prompt variants.
 
-#### Phase 6: Template fallback for empty-template domains (2026-05-08)
-
-When a domain has no node templates defined (e.g., a sparse custom domain
-that relies entirely on the LLM's generic extraction), the formatter falls
-back to the built-in generic templates by default
-(`allow_template_fallback=True`, the legacy behaviour), logging a
-`domain_node_templates_empty_using_fallback` warning so extraction always
-has baseline type guidance.
-
-Passing `allow_template_fallback=False` — a code-level option on
-`format_domain_node_templates()`, not a `settings.yaml` key — turns an
-empty template list into a hard `ValidationError` so misconfigured domains
-surface immediately rather than silently producing generic output.
-
 ## Depth Strategy
 
 Extraction operates at two depth levels, determined by the `analysis_depth` parameter:
@@ -125,7 +111,7 @@ Each hierarchical group is extracted using a **2-pass approach** that eliminates
 flowchart TD
     subgraph "Pass 1: Entities"
         A1["Split text into\nnumbered sentences"] --> A2["Build entity harvest prompt\n(templates + guidance + examples)"]
-        A2 --> A3["LLM Call (streaming)\nwith loop detection"]
+        A2 --> A3["LLM Call (streaming)\nwith repetition check"]
         A3 --> A4["Parse E| and P| lines"]
         A4 --> A5["Apply properties\nto entities"]
     end
@@ -140,7 +126,7 @@ flowchart TD
     subgraph "Pass 2: Relationships"
         B4 --> C1["Serialize filtered entity list\nfor pass 2 prompt"]
         C1 --> C2["Build relationship prompt\n(entity list + edge templates)"]
-        C2 --> C3["LLM Call (streaming)\nwith loop detection"]
+        C2 --> C3["LLM Call (streaming)\nwith repetition check"]
         C3 --> C4["Parse R| lines"]
         C4 --> C5["Validate relationships\nagainst entity list"]
         C5 --> C6["Edge type constraint validation\n(fuzzy matching)"]
@@ -281,21 +267,24 @@ for the full cascade description.
 
 ## Loop Detection
 
-LLMs can enter degenerate output states where they repeat the same pattern indefinitely. The `call_llm()` method streams the response and monitors completed lines in real-time for seven loop patterns:
+A model can fall into repeating the same pattern until it runs out of tokens. The `call_llm()` method streams the response and reads each completed line. **Only an answer that repeats itself is stopped early**, and that means the same text written again. A limit alone ends nothing: reaching one is when the pipeline starts to look for repetition, and it looks again at every line after it. An answer that keeps saying new things runs until it is finished, or until `llm.extraction_max_tokens`.
 
-| Pattern | Detection | Threshold Setting |
+| Looked at from | Setting | Stopped when |
 |---------|-----------|-------------------|
-| **Entity count exceeded** | More than N entity lines | `loop_max_entity_count` |
-| **Out-of-bounds indices** | Relationship lines referencing non-existent entity indices | `loop_max_out_of_bounds` consecutive OOB |
-| **Repeating source-type** | Same `(source_index, relationship_type)` pair repeating | `loop_max_source_type_repeat` consecutive repeats |
-| **Repeating property key** | Same `(entity_index, key)` pair repeating | `loop_max_property_repeat` consecutive repeats |
-| **Invalid-relationship rate** | Fraction of relationship lines with out-of-bounds indices exceeds the threshold (checked only after a warmup count of lines) | `loop_invalid_relationship_rate_warmup` / `loop_invalid_relationship_rate_threshold` |
-| **Total relationship count** | More relationship lines than `loop_max_relationship_multiplier` x the entity-count cap | `loop_max_relationship_multiplier` |
-| **Repeated (source, target) pair** | Same `(source_index, target_index)` pair appearing too many times | `loop_max_same_pair` (default 6) |
+| N entities in the answer | `loop_max_entity_count` | At least five, and a tenth, of the latest N entities had been written before: same name, type, sentence and description |
+| N `P\|` lines in a row for one entity and key | `loop_max_property_repeat` (5) | At least three, and half, of the latest N values had been written before |
+| N lines for one `(source_index, target_index)` pair | `loop_max_same_pair` (6) | At least three, and half, of the pair's latest N lines had been written before: same relation, same justification |
+| N copies of one line (source, relation, target and justification) | `loop_max_source_type_repeat` (10) | At once: this is repetition. The pair rule sees it first at the default limits |
+| One `(source_index, relationship_type)` with more lines than the entity count plus `loop_max_same_pair` | `loop_max_same_pair` | More than `loop_max_same_pair` of its lines, and a tenth, had been written before: the list is cycling |
+| `loop_max_relationship_multiplier` x `loop_max_entity_count` relationship lines (200) | `loop_max_relationship_multiplier` | At least five, and a tenth, of the latest 200 lines had been written before |
 
-When a loop is detected, the stream is **aborted early**, saving GPU time. The content collected up to that point is still usable -- the parser handles partial output gracefully.
+Upper and lower case, spaces and punctuation make no difference. One relation between two people that ten different sentences support is ten statements, not a repetition, and a list that joins every guest with every party is only long: neither is stopped. An answer that never repeats but never ends either (a model that relates everything to everything) therefore runs to the token limit, and what it wrote until then is kept. Relationship lines that point at an entity number that does not exist stop nothing either: those lines are dropped and the rest is kept. Lines behind a bullet (`- E|...`) are read by the parser but not checked.
 
-The line parser (`_parse_mixed_lines`) also performs independent loop detection during parsing as a safety net, truncating output when the same degenerate patterns appear.
+On slow hardware a very long answer can run into the worker's deadline (`timeouts.llm_worker_default`, one hour for both passes of a chunk). The chunk is then asked again with a quarter of the output tokens, and once more with a sixteenth, so that it ends in time and its lines are kept; `llm_chunks_truncated` counts it. The CLI has no such deadline.
+
+The content of a stopped answer is still used -- the parser handles partial output gracefully. The chunk's `aborted_by_loop` is set, and the source's `llm_chunks_aborted_by_loop` counts it.
+
+The rules are in one module, `utils/repetition.py`. The line parser runs the pair and list rules of one source (`RelationshipRepeatGuard`) too when it parses an answer that did not stream (an MCP client's submission): there a flagged line is skipped and the lines after it are kept.
 
 ## Entity Filtering Pipeline
 
@@ -460,7 +449,7 @@ flowchart TD
 The first pass uses `EntityProcessor.deduplicate_entities_with_mapping()` to merge entities with identical or alias-matching names. Two entities are candidates for merging when:
 
 - Their names match (case-insensitive) or one's name matches another's alias
-- Their types are compatible (either identical, or within the same type compatibility group if the domain defines one)
+- Their core types are the same (a subtype such as `Person/character` counts as its core type, `Person`)
 
 Merged entities combine descriptions, aliases, properties, and source chunk references. The highest confidence is kept.
 

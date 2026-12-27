@@ -28,7 +28,7 @@ class TestFreshSetup:
         if e2e_phase != "fresh":
             pytest.skip("Fresh phase only")
         # /auth/setup is in the auth rate-limit zone (5 r/s burst 3);
-        # 20 attempts × 2 s = 40 s headroom past any transient 429.
+        # 20 attempts x 2 s = 40 s headroom past any transient 429.
         for _ in range(20):
             resp = httpx.post(
                 f"{base_url}/api/v1/auth/setup",
@@ -36,6 +36,7 @@ class TestFreshSetup:
                     "username": "hacker",
                     "password": "HackAttempt123",
                     "email": "hack@test.com",
+                    "network_access": "home_network",
                 },
                 timeout=10.0,
             )

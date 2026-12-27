@@ -346,10 +346,9 @@ async def test_run_indexing_skips_counter_increments_when_no_removals(
     settings.priorities.background = 50
     settings.data_dir = str(tmp_path)
 
-    # Pin the MagicMock's data_dir to tmp_path: _run_indexing computes
-    # Path(engine_settings.paths.data_dir) / "sources" / <id> / "original.txt",
-    # and an unpinned MagicMock stringifies into a literal
-    # "<MagicMock name='mock.paths.data_dir' ...>" directory at the repo root.
+    # Pin the MagicMock's data_dir to tmp_path: in a path, an unpinned one
+    # stringifies into a literal "<MagicMock name='mock.paths.data_dir' ...>"
+    # directory at the repo root.
     engine_settings = MagicMock()
     engine_settings.paths.data_dir = str(tmp_path)
 

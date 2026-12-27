@@ -1,20 +1,11 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import React, { useState } from 'react';
+import { createElement, useState } from 'react';
 import { Box, IconButton, Typography } from '@mui/material';
 import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
 import ChevronRightIcon from '@mui/icons-material/ChevronRight';
-import {
-  Bar,
-  BarChart,
-  Cell,
-  ResponsiveContainer,
-  Tooltip as RechartsTooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
-import { ChartTooltip, CategoricalPalette } from '../../../../../theme/charts';
+import { CategoricalPalette } from '../../../../../theme/charts';
 import { surfaceSx } from '../../../../../theme/cardStyles';
 import { getColorForTemplate } from '../../../../../utils/colorUtils';
 import { getMuiIcon } from '../../../../../utils/icons';
@@ -27,40 +18,6 @@ interface DistributionChartProps {
   distribution: Record<string, number>;
   typeToTemplate: Map<string, TemplateInfo>;
   defaultIcon: string;
-}
-
-interface ChartTickInfo {
-  icon: string;
-  color: string;
-}
-
-interface ChartTickProps {
-  x?: number | string;
-  y?: number | string;
-  payload?: { value: string };
-  iconLookup: Map<string, ChartTickInfo>;
-}
-
-function ChartTick({ x, y, payload, iconLookup }: ChartTickProps) {
-  const info = iconLookup.get(payload?.value ?? '');
-  const iconColor = info?.color || ChartTooltip.tick;
-  const iconElement = info
-    ? React.createElement(getMuiIcon(info.icon), {
-        style: { fontSize: 16, color: iconColor },
-      })
-    : null;
-  return (
-    <g transform={`translate(${x},${y})`}>
-      <text x={-28} y={0} dy={4} textAnchor="end" fill={ChartTooltip.tick} fontSize={12}>
-        {payload?.value ?? ''}
-      </text>
-      {iconElement && (
-        <foreignObject x={-22} y={-10} width={20} height={20}>
-          {iconElement}
-        </foreignObject>
-      )}
-    </g>
-  );
 }
 
 /** Rows shown per page. Fixed so both distribution charts are the same height. */
@@ -83,7 +40,6 @@ export function DistributionChart({
   typeToTemplate,
   defaultIcon,
 }: DistributionChartProps) {
-  const [activeBarIndex, setActiveBarIndex] = useState<number | null>(null);
   const [page, setPage] = useState(0);
 
   const allChartData = Object.entries(distribution)
@@ -107,55 +63,45 @@ export function DistributionChart({
   const chartData = allChartData.slice(start, start + PAGE_SIZE);
   const dedupedColors = deduplicateColors(chartData, CategoricalPalette);
 
-  const iconLookup = new Map<string, ChartTickInfo>(
-    chartData.map((d, i) => [d.name, { icon: d.templateIcon, color: dedupedColors[i] }]),
-  );
+  const largest = Math.max(1, ...chartData.map((d) => d.count));
 
   return (
     <Box sx={{ flex: 1, p: 2, ...surfaceSx }}>
       <Typography variant="subtitle2" sx={{ color: 'text.secondary', mb: 1 }}>
         {title}
       </Typography>
-      <ResponsiveContainer width="100%" height={PAGE_SIZE * ROW_HEIGHT + 20}>
-        <BarChart data={chartData} layout="vertical" margin={{ left: 20, right: 40 }}>
-          <XAxis type="number" hide />
-          <YAxis
-            type="category"
-            dataKey="name"
-            tick={(props) => <ChartTick {...props} iconLookup={iconLookup} />}
-            width={140}
-            axisLine={false}
-            tickLine={false}
-          />
-          <RechartsTooltip
-            cursor={{ fill: ChartTooltip.cursor }}
-            contentStyle={{
-              backgroundColor: ChartTooltip.background,
-              border: `1px solid ${ChartTooltip.border}`,
-              borderRadius: '4px',
-            }}
-            itemStyle={{ color: ChartTooltip.text }}
-            labelStyle={{ color: ChartTooltip.text }}
-            formatter={(value) => [String(value), 'Count']}
-          />
-          <Bar
-            dataKey="count"
-            radius={[0, 4, 4, 0]}
-            barSize={24}
-            onMouseEnter={(_, index) => setActiveBarIndex(index)}
-            onMouseLeave={() => setActiveBarIndex(null)}
+      <Box
+        sx={{ height: PAGE_SIZE * ROW_HEIGHT + 20, display: 'flex', flexDirection: 'column', justifyContent: 'space-around' }}
+      >
+        {chartData.map((d, index) => (
+          <Box
+            key={`${d.name}-${index}`}
+            sx={{ display: 'grid', gridTemplateColumns: '132px 16px 1fr', alignItems: 'center', gap: 1, pr: 6 }}
           >
-            {chartData.map((_entry, index) => (
-              <Cell
-                key={`cell-${index}`}
-                fill={dedupedColors[index]}
-                fillOpacity={activeBarIndex === index ? 0.7 : 1}
-                style={{ cursor: 'pointer', transition: 'fill-opacity 0.2s ease' }}
+            <Typography noWrap title={d.name} sx={{ fontSize: 12, textAlign: 'right', color: 'text.secondary' }}>
+              {d.name}
+            </Typography>
+            {createElement(getMuiIcon(d.templateIcon), {
+              style: { fontSize: 16, color: dedupedColors[index] },
+            })}
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+              <Box
+                data-testid="distribution-bar"
+                sx={{
+                  flexShrink: 0,
+                  width: `${(d.count / largest) * 100}%`,
+                  // Next to a very large count, a small one is still there.
+                  minWidth: d.count > 0 ? 2 : 0,
+                  height: 24,
+                  bgcolor: dedupedColors[index],
+                  borderRadius: '0 4px 4px 0',
+                }}
               />
-            ))}
-          </Bar>
-        </BarChart>
-      </ResponsiveContainer>
+              <Typography sx={{ fontSize: 12, color: 'text.secondary' }}>{d.count.toLocaleString()}</Typography>
+            </Box>
+          </Box>
+        ))}
+      </Box>
       {/* Fixed-height footer (pager when multi-page, count otherwise) so both
           charts stay the same overall size. */}
       <Box

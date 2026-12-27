@@ -32,7 +32,9 @@ logger = structlog.get_logger(__name__)
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Sliding-window rate limiter for authentication endpoints.
 
-    Applies per-IP rate limits to configured POST paths. Expired entries
+    Applies per-IP rate limits to configured POST paths. The setup is not one of them: it
+    counts wrong setup codes itself (``SetupGate``), so that nobody's guesses keep the
+    right code out. Expired entries
     are pruned on each check so memory usage stays bounded.
     """
 
@@ -45,7 +47,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         super().__init__(app)  # type: ignore[arg-type]
         self._rules: dict[str, tuple[int, int]] = {
             "/api/v1/auth/login": (settings.login_max_requests, settings.login_window_seconds),
-            "/api/v1/auth/setup": (settings.setup_max_requests, settings.setup_window_seconds),
             "/api/v1/auth/keys": (
                 settings.api_key_max_requests,
                 settings.api_key_window_seconds,

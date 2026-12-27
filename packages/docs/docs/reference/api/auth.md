@@ -44,7 +44,7 @@ Cortex (internal only)
 
 Cookie takes priority when both are present. Every request goes through `/verify`; both mechanisms are checked there.
 
-**Server-side invalidation.** The session cookie is stateless HMAC-SHA256 — no session store. Invalidation works by incrementing `session_epoch` in the credentials file. Any cookie that carries a stale epoch is rejected. Epoch is bumped on: logout, password change, username change.
+**Server-side invalidation.** The session cookie is stateless HMAC-SHA256 — no session store. Invalidation works by incrementing `session_epoch` in the credentials file. Any cookie that carries a stale epoch is rejected. Epoch is bumped on: a signed-in caller's logout, password change, username change.
 
 ---
 
@@ -61,12 +61,13 @@ Returns setup state and whether the current caller is authenticated. No auth req
 **Response — 200 OK**
 
 ```json
-{"setup_needed": false, "authenticated": true, "username": "alice"}
+{"setup_needed": false, "setup_code_needed": false, "authenticated": true, "username": "alice"}
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `setup_needed` | boolean | `true` when no credentials file exists (first-run state). |
+| `setup_code_needed` | boolean | `true` when this caller must send the [setup code](../../getting-started/first-login.md#the-setup-code) to create the account. |
 | `authenticated` | boolean | `true` when the request carries a valid session cookie. |
 | `username` | string \| null | Present only when `authenticated` is `true`. |
 
@@ -74,7 +75,7 @@ Returns setup state and whether the current caller is authenticated. No auth req
 
 ```bash
 curl -s http://localhost/api/v1/auth/status
-{"setup_needed": true, "authenticated": false}
+{"setup_needed": true, "setup_code_needed": false, "authenticated": false}
 ```
 
 ---
@@ -93,9 +94,12 @@ Creates the single admin account. Only available when no credentials file exists
 |-------|------|----------|-------------|
 | `username` | string | Yes | 3–64 chars |
 | `password` | string | Yes | 8–128 chars |
+| `network_access` | string | Yes | `this_computer` or `home_network`: who may reach the installation from now on |
+| `setup_code` | string | If `setup_code_needed` | The code from the server's log or terminal |
+| `accept_losing_access` | boolean | No | Send `true` to choose `this_computer` from another computer all the same |
 
 ```json
-{"username": "alice", "password": "a-good-passphrase"}
+{"username": "alice", "password": "a-good-passphrase", "network_access": "this_computer"}
 ```
 
 **Response — 201 Created** (+ `Set-Cookie: cc_session=...`)
@@ -108,20 +112,25 @@ Creates the single admin account. Only available when no credentials file exists
 
 | Status | Condition |
 |--------|-----------|
+| `403 Forbidden` | The setup code is missing (`SETUP_CODE_NEEDED`) or wrong (`SETUP_CODE_WRONG`). |
+| `400 Bad Request` | `HOST_HEADER_MISSING`: the request has no `Host` header. |
 | `409 Conflict` | Already initialized — setup has been completed. |
-| `422 Unprocessable Entity` | Validation failed (username/password constraints). |
+| `409 Conflict` | `WOULD_LOSE_ACCESS`: with `this_computer`, this caller could not come back. Send `accept_losing_access` to do it all the same. |
+| `409 Conflict` | `SET_BY_ENVIRONMENT`: an environment variable wins over the answer, or over the list of names that the name you use would have to join. The message names the variable. No account is made. |
+| `429 Too Many Requests` | `rate_limited`: 10 wrong setup codes within a minute from this address (`rate_limit.setup_max_requests`). The right code still works, unless it is one you chose with `CHAOSCYPHER_SETUP_CODE`. |
+| `422 Unprocessable Entity` | Validation failed. |
 
 **curl example**
 
 ```bash
 curl -s -X POST http://localhost/api/v1/auth/setup \
     -H "Content-Type: application/json" \
-    -d '{"username": "alice", "password": "a-good-passphrase"}'
+    -d '{"username": "alice", "password": "a-good-passphrase", "network_access": "this_computer"}'
 {"username": "alice"}
 
 # Already initialized:
 curl -s -X POST http://localhost/api/v1/auth/setup \
-    -d '{"username": "alice", "password": "a-good-passphrase"}' \
+    -d '{"username": "alice", "password": "a-good-passphrase", "network_access": "this_computer"}' \
     -H "Content-Type: application/json"
 {"error": "HTTP_409", "message": "already initialized"}
 ```
@@ -181,7 +190,7 @@ curl -s -b cookies.txt http://localhost/api/v1/auth/me
 POST /api/v1/auth/logout
 ```
 
-Clears the session cookie and bumps `session_epoch`, which immediately invalidates every outstanding session for the account — including sessions on other browsers or API clients using the old cookie.
+Clears the session cookie. When the caller is signed in (a valid cookie or API key), it also bumps `session_epoch`, which immediately invalidates every outstanding session for the account — including sessions on other browsers or API clients using the old cookie. A sign-out with an API key therefore ends every browser session. A caller who is not signed in only gets their own cookie cleared, so nobody else on the network can sign you out.
 
 **Response — 204 No Content**
 
@@ -499,7 +508,7 @@ curl -s -o /dev/null -w "%{http_code}" \
 | `Secure` | Set when TLS is active (`local_auth.cookie_secure`) |
 | `Path` | `/` |
 
-**Invalidation:** bumping `session_epoch` in the credentials file immediately invalidates all outstanding cookies without any network round-trip. Epoch is bumped on logout, password change, and username change.
+**Invalidation:** bumping `session_epoch` in the credentials file immediately invalidates all outstanding cookies without any network round-trip. Epoch is bumped on a signed-in caller's logout, password change, and username change.
 
 ---
 

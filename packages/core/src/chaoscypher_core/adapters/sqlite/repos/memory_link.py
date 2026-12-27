@@ -22,7 +22,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ColumnElement, and_, case, or_, update
-from sqlalchemy.orm import load_only
 from sqlmodel import Session, col, select
 
 from chaoscypher_core.adapters.sqlite.models import SourceRow
@@ -59,6 +58,7 @@ class LinkRow:
     packs: tuple[str, ...] = ()  # the packs it was stored under (``mcp.memory.packs`` then)
     instructions: tuple[str, ...] = ()  # the lines it was remembered with (``instructions``)
     about: tuple[str, ...] = ()  # the names it was remembered as about (``about``)
+    linked_at: datetime | None = None  # aware UTC; None while it is not linked
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -89,6 +89,7 @@ def _link_row(row: SourceRow, *, with_text: bool) -> LinkRow:
         or (),
         instructions=tuple(row.memory_instructions or ()),
         about=tuple(row.memory_about or ()),
+        linked_at=_aware(row.memory_linked_at),
     )
 
 
@@ -112,6 +113,7 @@ _LINK_COLUMNS = (
     SourceRow.forced_domain,
     SourceRow.memory_instructions,
     SourceRow.memory_about,
+    SourceRow.memory_linked_at,
 )
 
 
@@ -250,8 +252,7 @@ class MemoryLinkRepository:
         SQL so a large scope never becomes an id list past SQLite's variable limit.
         """
         statement = (
-            select(SourceRow)
-            .options(load_only(*_LINK_COLUMNS))  # type: ignore[arg-type]  # SQLModel column attrs
+            select(*_LINK_COLUMNS)  # type: ignore[call-overload]  # columns: 40,000 ORM rows took seconds
             .where(col(SourceRow.database_name) == database_name)
             .where(col(SourceRow.source_type) == MEMORY_SOURCE_TYPE)
             .order_by(col(SourceRow.created_at), col(SourceRow.id))

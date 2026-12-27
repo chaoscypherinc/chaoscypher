@@ -27,15 +27,13 @@ import base64
 import copy
 import hashlib
 import json
-import os
 import sqlite3
-import tempfile
 from array import array
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chaoscypher_core.benchmark import recipe_hash
 from chaoscypher_core.benchmark.retrieval import (
     NAIVE_CHUNK_OVERLAP,
     NAIVE_CHUNK_SIZE,
@@ -44,11 +42,13 @@ from chaoscypher_core.benchmark.retrieval import (
     llama_index_version,
     naive_recipe,
 )
-from chaoscypher_core.cache.export import file_sha256  # the one file hash (re-exported)
+from chaoscypher_core.utils.atomic_write import write_text_atomic
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from pathlib import Path
     from types import ModuleType
 
     from chaoscypher_core.settings import EngineSettings
@@ -508,32 +508,50 @@ def _compute_retrieval_recipe(tables: str | None = None) -> str:
     from chaoscypher_core.services.workflows.tools.engine import chunk_hydration, context_render
     from chaoscypher_core.services.workflows.tools.engine.handlers import graphrag_handlers
 
-    parts = [
-        context_render.render_retrieved_context(
-            {
-                **copy.deepcopy(_RECIPE_CONTEXT),
-                "retrieval_stats": {**_RECIPE_CONTEXT["retrieval_stats"], "shape": shape},
-            },
-            explain=explain,
-            graph_last=graph_last,
+    def rendered() -> list[str]:
+        """The context renderer, the chunk formatter and the splitter on their own samples."""
+        parts = [
+            context_render.render_retrieved_context(
+                {
+                    **copy.deepcopy(_RECIPE_CONTEXT),
+                    "retrieval_stats": {**_RECIPE_CONTEXT["retrieval_stats"], "shape": shape},
+                },
+                explain=explain,
+                graph_last=graph_last,
+            )
+            for shape in _RECIPE_SHAPES
+            for explain in (False, True)
+            for graph_last in (False, True)
+        ]
+        parts.append(chat_prompt.format_retrieved_context(copy.deepcopy(_RECIPE_CONTEXT)))
+        parts.append(
+            repr(chunk_hydration.format_chunk_content(_RECIPE_CHUNK_TEXT, "book.txt", "C3"))
         )
-        for shape in _RECIPE_SHAPES
-        for explain in (False, True)
-        for graph_last in (False, True)
-    ]
-    parts.append(chat_prompt.format_retrieved_context(copy.deepcopy(_RECIPE_CONTEXT)))
-    parts.append(repr(chunk_hydration.format_chunk_content(_RECIPE_CHUNK_TEXT, "book.txt", "C3")))
-    parts.append(repr(sentence_splitter.split_into_sentences(_RECIPE_CHUNK_TEXT)))
-    for module, names in recipe_constants():
-        parts.extend(_constant_repr(getattr(module, name)) for name in names)
-    parts.extend(_constant_repr(getattr(search_repo, name)) for name in SEARCH_RECIPE_CONSTANTS)
-    parts.append(search_repo._fts5_query(_RECIPE_QUESTION))  # noqa: SLF001 - the keyword arm's own query builder
-    for case in copy.deepcopy(_RECIPE_RESERVE):
-        reserved = graphrag_handlers.GraphRAGToolHandlers._reserve_hybrid_hits(*case)  # noqa: SLF001 - the reserve rule itself
-        parts.append(repr([c["chunk_id"] for c in reserved]))
-    parts.extend(sample_retrievals())
-    parts.append(tables if tables is not None else name_conventions_part())
-    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:12]
+        parts.append(repr(sentence_splitter.split_into_sentences(_RECIPE_CHUNK_TEXT)))
+        return parts
+
+    def constants() -> list[str]:
+        """The hashed constants, the keyword arm's expression and the hybrid reserve's cases."""
+        parts = [
+            _constant_repr(getattr(module, name))
+            for module, names in recipe_constants()
+            for name in names
+        ]
+        parts.extend(_constant_repr(getattr(search_repo, name)) for name in SEARCH_RECIPE_CONSTANTS)
+        parts.append(search_repo._fts5_query(_RECIPE_QUESTION))  # noqa: SLF001 - the keyword arm's own query builder
+        for case in copy.deepcopy(_RECIPE_RESERVE):
+            reserved = graphrag_handlers.GraphRAGToolHandlers._reserve_hybrid_hits(*case)  # noqa: SLF001 - the reserve rule itself
+            parts.append(repr([c["chunk_id"] for c in reserved]))
+        return parts
+
+    return recipe_hash.hash_parts(
+        {
+            "rendered": rendered,
+            "constants": constants,
+            "retrievals": sample_retrievals,
+            "naming tables": lambda: [tables if tables is not None else name_conventions_part()],
+        }
+    )[:12]
 
 
 def recipe_constants() -> tuple[tuple[ModuleType, tuple[str, ...]], ...]:
@@ -764,18 +782,10 @@ def dir_digest(path: Path) -> str:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON via a temp file and a rename, so a reader never sees half a file."""
+    """Write JSON with sorted keys whole or not at all (:func:`write_text_atomic`)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=1, sort_keys=True)
-            handle.write("\n")
-        Path(tmp).chmod(0o644)  # mkstemp makes it private; pins are shared files
-        Path(tmp).replace(path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    text = json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True)
+    write_text_atomic(path, text + "\n")
 
 
 ROUTER_MODEL_MODES: frozenset[str] = frozenset({"llm", "rules_then_llm"})
@@ -1114,7 +1124,6 @@ __all__ = [
     "QueryVectorCache",
     "RetrievalPins",
     "dir_digest",
-    "file_sha256",
     "find_pins",
     "index_digest",
     "name_conventions_part",

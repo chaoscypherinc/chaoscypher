@@ -523,7 +523,8 @@
         // platform itself is fully up and ready to render.
         if (confirmed.valkey && confirmed.cortex && confirmed.neuron) {
           setTimeout(function() {
-            location.replace('/?cc-boot=' + Date.now());
+            // The setup link keeps its '#code=': the app reads it and takes it off.
+            location.replace('/?cc-boot=' + Date.now() + location.hash);
           }, 1200);
         }
       })

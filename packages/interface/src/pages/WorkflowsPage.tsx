@@ -40,6 +40,7 @@ import {
   useExecuteWorkflow,
   useUpdateWorkflow,
 } from '../services/api/useWorkflows';
+import { useWorkflowExecutionCount, useWorkflowTriggerCount } from '../services/api/useWorkflowExecutions';
 import type { Workflow } from '../services/api/workflows';
 
 const CYAN = ChaosCypherPalette.primary;
@@ -52,6 +53,18 @@ interface JsonSchema {
   default?: unknown;
   description?: string;
   [key: string]: unknown;
+}
+
+function counted(count: number | undefined, one: string, many: string, unknown: string): string {
+  if (count === undefined) return unknown;
+  return count === 1 ? `its 1 ${one}` : `its ${count} ${many}`;
+}
+
+/** What goes with a workflow, with the numbers once they are known. */
+function deleteMessage(runs: number | undefined, triggers: number | undefined): string {
+  const history = counted(runs, 'recorded run', 'recorded runs', 'its whole run history');
+  const starts = counted(triggers, 'trigger', 'triggers', 'its triggers');
+  return `This deletes the workflow, its steps, ${history} and ${starts}. It cannot be undone.`;
 }
 
 const WorkflowsPage: React.FC = () => {
@@ -77,6 +90,9 @@ const WorkflowsPage: React.FC = () => {
   const [executeDialogOpen, setExecuteDialogOpen] = useState(false);
   const [stepsDialogOpen, setStepsDialogOpen] = useState(false);
   const deleteDialog = useConfirmDialog<string>();
+  const doomedId = deleteDialog.isOpen ? deleteDialog.data : null;
+  const runCount = useWorkflowExecutionCount(doomedId).data;
+  const triggerCount = useWorkflowTriggerCount(doomedId).data;
 
   // Form / result state
   const [executionInputs, setExecutionInputs] = useState('{}');
@@ -326,7 +342,7 @@ const WorkflowsPage: React.FC = () => {
       <ConfirmDialog
         open={deleteDialog.isOpen}
         title="Confirm Delete"
-        message="Are you sure you want to delete this workflow?"
+        message={deleteMessage(runCount, triggerCount)}
         onConfirm={handleConfirmDeleteWorkflow}
         onCancel={deleteDialog.close}
       />

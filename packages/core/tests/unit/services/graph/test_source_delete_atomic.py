@@ -23,6 +23,9 @@ from chaoscypher_core.services.graph.management.source import SourceService
 # ---------------------------------------------------------------------------
 
 
+_DELETE_FOLDERS = "chaoscypher_core.services.sources.source_folders.delete_source_folders"
+
+
 @pytest.fixture(autouse=True)
 def _graph_on_the_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     """The delete builds its graph repository on the adapter's session: hand it ``repo.graph``."""
@@ -41,6 +44,7 @@ def _make_repo(
 ) -> MagicMock:
     """Build a mock repository with sensible defaults; ``repo.graph`` is its graph repository."""
     repo = MagicMock()
+    repo.db_path = "/nonexistent/databases/test_db/app.db"
     repo.graph.release_source.return_value = ReleasedRows(
         deleted_node_ids=frozenset(deleted_nodes or [])
     )
@@ -147,9 +151,9 @@ class TestSuccessfulDelete:
             ["chunk:c1", "chunk:c2"], "chunk"
         )
 
-    def test_files_deleted_post_transaction(self) -> None:
-        """delete_source_files is called after the transaction commits."""
-        repo = _make_repo(filepath="/data/sources/src1/file.txt")
+    def test_files_deleted_post_transaction(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The source's folders are deleted after the transaction commits."""
+        repo = _make_repo()
         service = _service(repo)
 
         call_order: list[str] = []
@@ -160,13 +164,11 @@ class TestSuccessfulDelete:
             call_order.append("transaction_committed")
 
         repo.transaction.side_effect = _tracking_transaction
-        repo.delete_source_files.side_effect = lambda *a, **kw: call_order.append("delete_files")
+        monkeypatch.setattr(_DELETE_FOLDERS, lambda *a, **kw: call_order.append("delete_files"))
 
         service.delete_source("src1")
 
-        assert "transaction_committed" in call_order
-        assert "delete_files" in call_order
-        assert call_order.index("transaction_committed") < call_order.index("delete_files")
+        assert call_order == ["transaction_committed", "delete_files"]
 
     def test_returns_false_when_source_not_found(self) -> None:
         """Returns False and does not raise when delete_source_db returns False."""
@@ -251,8 +253,12 @@ class TestAtomicRollback:
 
         assert rolled_back[0] is True
 
-    def test_sql_failure_does_not_call_post_transaction_cleanup(self) -> None:
+    def test_sql_failure_does_not_call_post_transaction_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """If the transaction raises, search + file cleanup are not called."""
+        delete_folders = MagicMock()
+        monkeypatch.setattr(_DELETE_FOLDERS, delete_folders)
         repo = _make_repo(
             deleted_nodes=["ns/entity/node1"],
             chunks=[{"id": "c1"}],
@@ -274,7 +280,7 @@ class TestAtomicRollback:
         # Post-transaction steps must NOT run
         search_repo.delete_nodes_batch.assert_not_called()
         search_repo.remove_embeddings_batch.assert_not_called()
-        repo.delete_source_files.assert_not_called()
+        delete_folders.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -326,25 +332,19 @@ class TestBestEffortCleanup:
 
         assert result.deleted is True
 
-    def test_file_cleanup_failure_returns_true(self, caplog) -> None:
-        """File deletion failure is warn-only; source is still considered deleted."""
-        import logging
+    def test_file_cleanup_failure_returns_true(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A failure while deleting files is logged; the source is still deleted."""
+        delete_folders = MagicMock(side_effect=RuntimeError("simulated cleanup explosion"))
+        monkeypatch.setattr(_DELETE_FOLDERS, delete_folders)
 
-        repo = _make_repo(filepath="/data/sources/src1/file.txt")
-        repo.delete_source_files.side_effect = OSError("permission denied")
-        service = _service(repo)
+        result = _service(_make_repo()).delete_source("src1")
 
-        with caplog.at_level(logging.WARNING):
-            result = service.delete_source("src1")
-
-        # Even if file cleanup raises, the function should not propagate it.
-        # delete_source_files is called (best-effort), but failure is swallowed.
-        # Since the mock raises, we verify the function still returns True
-        # (the adapter's delete_source_files should handle this gracefully,
-        # but the service itself should not re-raise).
+        delete_folders.assert_called_once()
         assert result.deleted is True
 
-    def test_all_post_transaction_failures_return_true(self) -> None:
+    def test_all_post_transaction_failures_return_true(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """All post-transaction failures together still return True."""
         repo = _make_repo(
             deleted_nodes=["ns/entity/node1"],
@@ -354,7 +354,7 @@ class TestBestEffortCleanup:
         search_repo = _make_search_repo()
         search_repo.delete_nodes_batch.side_effect = RuntimeError("fail")
         search_repo.remove_embeddings_batch.side_effect = RuntimeError("fail")
-        repo.delete_source_files.side_effect = OSError("fail")
+        monkeypatch.setattr(_DELETE_FOLDERS, MagicMock(side_effect=OSError("fail")))
         service = _service(repo)
 
         result = service.delete_source("src1", search_repo=search_repo)
@@ -407,15 +407,6 @@ class TestNoOpCases:
         service.delete_source("src1", search_repo=search_repo)
 
         search_repo.remove_embeddings_batch.assert_not_called()
-
-    def test_no_filepath_skips_file_cleanup(self) -> None:
-        """Null filepath → delete_source_files not called."""
-        repo = _make_repo(filepath=None)
-        service = _service(repo)
-
-        service.delete_source("src1")
-
-        repo.delete_source_files.assert_not_called()
 
     def test_deleted_node_ids_reach_the_caller(self) -> None:
         """The release's deleted node ids come back for the caller's refresh."""
@@ -522,8 +513,8 @@ class TestVisionImagesCleanupOnDelete:
     """Source delete must remove the rendered vision PNG directory.
 
     The directory lives at ``{data_dir}/databases/<db>/images/<source_id>/``
-    — outside the staged-file parent that ``delete_source_files`` removes.
-    Without explicit cleanup it would orphan forever.
+    — outside the upload's own folder. All three folders of a source, on a real
+    database: ``tests/unit/services/sources/test_source_delete_files.py``.
     """
 
     def _engine_settings_with_data_dir(self, tmp_path) -> MagicMock:
@@ -576,28 +567,6 @@ class TestVisionImagesCleanupOnDelete:
         assert not vision_images_dir(
             data_dir=tmp_path, database_name="test_db", source_id="src1"
         ).exists()
-
-        result = service.delete_source("src1")
-        assert result.deleted is True
-
-    def test_vision_cleanup_failure_does_not_break_delete(self, tmp_path, monkeypatch) -> None:
-        """Vision cleanup raising must not affect the delete return value."""
-        from chaoscypher_core.operations.importing import indexing_handler
-
-        repo = _make_repo(filepath="/data/sources/src1/file.txt")
-        service = SourceService(
-            repository=repo,
-            database_name="test_db",
-            settings=self._engine_settings_with_data_dir(tmp_path),
-        )
-
-        # Force the cleanup helper to raise something OTHER than OSError —
-        # the surrounding try/except in _delete_source_impl must still
-        # swallow it and return True.
-        def _boom(**kwargs) -> None:
-            raise RuntimeError("simulated cleanup explosion")
-
-        monkeypatch.setattr(indexing_handler, "cleanup_vision_images", _boom)
 
         result = service.delete_source("src1")
         assert result.deleted is True

@@ -18,6 +18,8 @@ Usage in services:
 The API layer will automatically convert NotFoundError to HTTP 404.
 """
 
+from collections.abc import Iterable, Mapping, Sequence
+
 
 class ChaosCypherException(Exception):
     """Base exception for all ChaosCypher domain errors.
@@ -109,6 +111,47 @@ class TriggerValidationError(ValidationError):
     """
 
 
+class MissingWorkflowInputError(ValidationError):
+    """A workflow was started without an input its ``input_schema.required`` names.
+
+    Maps to HTTP 422.
+    """
+
+    def __init__(self, problems: list[str]):
+        """Initialize the instance.
+
+        Args:
+            problems: One sentence per missing input.
+
+        """
+        super().__init__("; ".join(problems), field="inputs", details={"errors": problems})
+        self.code = "MISSING_WORKFLOW_INPUT"
+
+
+class EmbeddingLengthError(ValidationError):
+    """A caller's embedding is not as long as the vectors the search compares.
+
+    Maps to HTTP 422.
+    """
+
+    def __init__(self, given: int, expected: int):
+        """Initialize the instance.
+
+        Args:
+            given: How many values the caller's embedding has.
+            expected: How many the search needs (``search.vector_dimensions``).
+
+        """
+        super().__init__(
+            f"The embedding has {given} values, but search needs {expected} "
+            "(the setting search.vector_dimensions). Send one of that length, or leave "
+            "embedding out.",
+            field="embedding",
+            details={"given": given, "expected": expected},
+        )
+        self.code = "EMBEDDING_LENGTH"
+
+
 class SchemaValidationError(ValidationError):
     """Workflow output failed JSON-Schema validation.
 
@@ -134,6 +177,14 @@ class SchemaValidationError(ValidationError):
             error_details["path"] = path
         super().__init__(message=message, details=error_details)
         self.path = path or []
+
+
+class InvalidSchemaError(ValidationError):
+    """A JSON Schema cannot be used, whatever is checked against it.
+
+    Not a schema, refers to something outside itself, or refers to itself
+    without end. Maps to HTTP 400.
+    """
 
 
 class DataIntegrityError(ChaosCypherException):
@@ -233,7 +284,13 @@ class UnsupportedDatabaseLineageError(ChaosCypherException):
 
     """
 
-    def __init__(self, revision: str, db_path: str | None = None):
+    def __init__(
+        self,
+        revision: str | None,
+        db_path: str | None = None,
+        *,
+        unknown_tables: Sequence[str] = (),
+    ):
         """Initialize the error with a guided, operator-facing message.
 
         The message deliberately leads with the recoverable, non-destructive
@@ -242,14 +299,25 @@ class UnsupportedDatabaseLineageError(ChaosCypherException):
 
         Args:
             revision: The ``alembic_version`` revision id found on the
-                database — the one this build cannot resolve.
+                database — the one this build cannot resolve; None when the
+                database has no version row and ``unknown_tables`` hold its data.
             db_path: Path to the offending database file, when known, so an
                 operator running several databases knows which one to move.
+            unknown_tables: The tables holding data that this build does not know.
 
         """
         where = f" (database file: {db_path})" if db_path else ""
-        super().__init__(
-            message=(
+        if revision is None:
+            message = (
+                f"This database{where} has no version record, and its data is in tables "
+                f"this version of ChaosCypher does not know: {', '.join(unknown_tables)}. "
+                "Nothing in it was changed.\n\n"
+                "It is from before the first public release and has no upgrade path: move "
+                "the file aside and let ChaosCypher build a new database, then import "
+                "your data into it."
+            )
+        else:
+            message = (
                 f"This database is stamped at migration revision {revision!r}, which "
                 f"is not part of this build's migration history{where}. It is either "
                 "from the retired pre-2026-06-02 lineage (pre-v0.1.0), whose "
@@ -267,9 +335,15 @@ class UnsupportedDatabaseLineageError(ChaosCypherException):
                 "ChaosCypher. If you just downgraded, put the newer version back. If "
                 "not, the database is older than the first public release — save a "
                 "copy, start a new database, and import your data into it."
-            ),
+            )
+        super().__init__(
+            message=message,
             code="UNSUPPORTED_DATABASE_LINEAGE",
-            details={"revision": revision, "db_path": db_path},
+            details={
+                "revision": revision,
+                "db_path": db_path,
+                "unknown_tables": list(unknown_tables),
+            },
         )
         self.revision = revision
         self.db_path = db_path
@@ -463,6 +537,51 @@ class ConflictError(ChaosCypherException):
 
         """
         super().__init__(message=message, code="CONFLICT", details=details or {})
+
+
+class DatabaseNotReadyError(ChaosCypherException):
+    """A database waits for an upgrade, so nothing may use it yet.
+
+    Raised before a task begins, so the queue puts the task off: it stays queued
+    without using up a try (``QueueWorker._put_off_task``).
+
+    Example:
+        raise DatabaseNotReadyError("research", "One upgrade needs your OK.")
+
+    """
+
+    def __init__(self, database_name: str, reason: str = "") -> None:
+        """Initialize the instance.
+
+        Args:
+            database_name: The database that is not ready.
+            reason: What the upgrade record says about it.
+
+        """
+        super().__init__(
+            message=f"The database {database_name!r} is waiting for an upgrade. {reason}".strip(),
+            code="DATABASE_NOT_READY",
+            details={"database_name": database_name},
+        )
+
+
+class DatabaseReplacedError(ChaosCypherException):
+    """The database file was replaced or deleted while a transaction was writing to it.
+
+    A restore over an unreadable database, or a rebuild, in this or another process.
+    What the transaction wrote went into the old file and is gone; doing the work again
+    writes to the new one, so the queue retries it. Maps to HTTP 409.
+    """
+
+    def __init__(self) -> None:
+        """Initialize the instance."""
+        super().__init__(
+            message=(
+                "The database was replaced (restored or rebuilt) while this was being "
+                "saved. Nothing was saved; try again."
+            ),
+            code="DATABASE_REPLACED",
+        )
 
 
 class WorkflowBusyError(ConflictError):
@@ -1050,6 +1169,52 @@ class LLMContextLengthError(LLMError):
         self.max_tokens = max_tokens
 
 
+class EmbeddingTextTooLongError(LLMError):
+    """A text to embed is longer than the model may read; nothing was cut, nothing embedded.
+
+    Maps to HTTP 400. The other texts of the same call are fine: a caller that embeds many
+    goes on without the refused ones (``services.embedding_skips.embed_readable``).
+
+    Attributes:
+        refused: The position in the call of each refused text, with its length in characters.
+        reason: Why, without the length and without a word of the text.
+
+    """
+
+    def __init__(self, refused: dict[int, int], reason: str, provider: str, model: str):
+        """Initialize the instance.
+
+        Args:
+            refused: Position of each refused text in the call -> its length in characters.
+            reason: Reads after "the text is": what it does not fit, and what helps.
+            provider: Embedding provider name.
+            model: Embedding model name.
+
+        """
+        longest = max(refused.values())
+        what = (
+            f"A text of {longest:,} characters is"
+            if len(refused) == 1
+            else f"{len(refused)} texts, the longest of {longest:,} characters, are"
+        )
+        super().__init__(
+            message=f"{what} {reason}. Nothing was cut and nothing was embedded.",
+            code="LLM_CONTEXT_LENGTH_ERROR",
+            provider=provider,
+            model=model,
+            is_retryable=False,
+        )
+        self.refused = refused
+        self.reason = reason
+
+    def at(self, positions: Mapping[int, Iterable[int]]) -> EmbeddingTextTooLongError:
+        """The same refusal in a call whose texts stand elsewhere (old position -> new ones)."""
+        moved = {new: chars for old, chars in self.refused.items() for new in positions[old]}
+        return EmbeddingTextTooLongError(
+            moved, self.reason, provider=self.provider or "", model=self.model or ""
+        )
+
+
 class LLMServiceError(LLMError):
     """LLM provider service error (server error, timeout, etc.).
 
@@ -1306,6 +1471,36 @@ class LLMSpendCapExceededError(LLMError):
         self.source_id = source_id
 
 
+class LLMSpendCheckError(LLMError):
+    """A daily token limit is set, but today's total cannot be read.
+
+    Raised BEFORE the next LLM call: whether it still fits the limit is
+    unknown, so it is not made. ``is_retryable=True``: the queue tries again.
+
+    Maps to HTTP 503.
+
+    Example:
+        raise LLMSpendCheckError("database is locked")
+
+    """
+
+    def __init__(self, reason: str):
+        """Initialize the error.
+
+        Args:
+            reason: Why the total cannot be read.
+        """
+        super().__init__(
+            message=(
+                f"The daily token limit could not be checked, so the model was not called: {reason}"
+            ),
+            code="LLM_SPEND_CHECK_FAILED",
+            is_retryable=True,
+            suggested_action="Try again in a moment. If it stays, check the database's health.",
+        )
+        self.reason = reason
+
+
 class EncryptedPDFError(ValidationError):
     """PDF is password-protected and cannot be read without decryption.
 
@@ -1338,13 +1533,14 @@ class EncryptedPDFError(ValidationError):
 
 
 class LoaderFileTooLargeError(ValidationError):
-    """Source file exceeds the per-loader max_disk_bytes cap.
+    """Source file exceeds a loader cap, on disk or unpacked.
 
     Maps to HTTP 400 (via ValidationError). Raised by the per-loader
     size guard BEFORE invoking the heavyweight parser (pypdf,
     python-docx, full-text read), so a malicious or accidental
     multi-GB upload cannot OOM the worker. The cap lives at
-    ``LoaderSettings.max_disk_bytes`` and defaults to 500 MiB.
+    ``LoaderSettings.max_disk_bytes`` and defaults to 500 MiB; what a
+    zip-type document may unpack to is ``LoaderSettings.max_unpacked_bytes``.
 
     Example:
         raise LoaderFileTooLargeError("video.pdf", actual_bytes=2_000_000_000, max_bytes=524288000)
@@ -1352,23 +1548,34 @@ class LoaderFileTooLargeError(ValidationError):
 
     """
 
-    def __init__(self, filename: str, actual_bytes: int, max_bytes: int):
+    def __init__(self, filename: str, actual_bytes: int, max_bytes: int, *, unpacked: bool = False):
         """Initialize the error with a clear, actionable message.
 
         Args:
             filename: Name (or path) of the oversized file.
             actual_bytes: Actual size of the file in bytes.
-            max_bytes: Configured cap from settings.loader.max_disk_bytes.
+            max_bytes: Configured cap from settings.loader: ``max_disk_bytes``, or
+                ``max_unpacked_bytes`` when *unpacked*.
+            unpacked: Whether ``actual_bytes`` is what a zip-type document unpacks
+                to, as far as it was unpacked before the cap was passed.
 
         """
         actual_mib = actual_bytes / (1024 * 1024)
         max_mib = max_bytes / (1024 * 1024)
-        super().__init__(
-            message=(
+        if unpacked:
+            message = (
+                f"File '{filename}' unpacks to more than the configured cap of "
+                f"{max_mib:.1f} MiB. Reduce its contents or raise the cap via "
+                f"settings.loader.max_unpacked_bytes."
+            )
+        else:
+            message = (
                 f"File '{filename}' is {actual_mib:.1f} MiB which exceeds the "
                 f"configured loader cap of {max_mib:.1f} MiB. Reduce the file size "
                 f"or raise the cap via settings.loader.max_disk_bytes."
-            ),
+            )
+        super().__init__(
+            message=message,
             details={
                 "filename": filename,
                 "actual_bytes": actual_bytes,

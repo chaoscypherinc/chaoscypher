@@ -18,6 +18,7 @@ import pytest
 
 from chaoscypher_core.exceptions import ConflictError, NotFoundError
 from chaoscypher_core.queue.client import QueueClient
+from chaoscypher_core.testing.queue_fakes import serve_pipeline_hgetall
 from chaoscypher_cortex.features.sources.chunk_rerun_service import ChunkRerunService
 
 
@@ -254,6 +255,7 @@ def _make_store_backed_queue_client() -> QueueClient:
 
     valkey.hgetall = AsyncMock(side_effect=_hgetall)
 
+    serve_pipeline_hgetall(valkey)
     client.client = valkey
     return client
 

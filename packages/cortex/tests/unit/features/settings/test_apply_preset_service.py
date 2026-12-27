@@ -89,3 +89,28 @@ def test_apply_unknown_preset_raises_and_writes_nothing(
     after = ConfigManager(settings_path=str(settings_path)).get_settings().llm.model_dump()
     assert after == before
     reload_hook.assert_not_called()
+
+
+def test_a_preset_of_ones_own_under_a_built_in_name_says_why_it_is_not_selected(
+    settings_path: Path, reload_hook: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its number is kept; the name beside it would read as the built-in preset's old number."""
+    manager = ConfigManager(settings_path=str(settings_path))
+    preset = MagicMock(display_name="My card")
+    preset.get_all_settings.return_value = {"ollama_num_batch": 2048}
+    registry = MagicMock(get_required=MagicMock(return_value=preset))
+    monkeypatch.setattr(
+        "chaoscypher_core.services.presets.get_preset_registry", lambda _settings: registry
+    )
+
+    for _ in range(2):  # and when it is applied again
+        response = _service(manager).apply_preset(PRESET_ID)
+        assert "batch size 2048" in response.message
+        assert response.settings_updated == {"ollama_num_batch": 2048}
+        assert manager.get_settings().llm.ollama_num_batch == 2048
+
+    saved = manager.update_settings({"llm": {"ollama_quick_preset": PRESET_ID}})
+    assert SettingsService.get_environment_warnings(saved) == []
+    (warning,) = SettingsService.get_preset_warnings(saved)
+    assert warning.field == "llm.ollama_quick_preset"
+    assert "environment" not in warning.message

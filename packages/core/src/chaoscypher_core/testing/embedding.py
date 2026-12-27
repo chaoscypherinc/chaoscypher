@@ -19,6 +19,7 @@ import hashlib
 
 import numpy as np
 
+from chaoscypher_core.exceptions import EmbeddingTextTooLongError
 from chaoscypher_core.models import BatchEmbedResult, EmbedResult, TokenUsage
 
 
@@ -51,14 +52,17 @@ class FakeEmbeddingProvider:
 
     model_name: str = "fake-embed-test"
 
-    def __init__(self, dimensions: int = 384) -> None:
+    def __init__(self, dimensions: int = 384, max_chars: int | None = None) -> None:
         """Build a deterministic fake provider.
 
         Args:
             dimensions: Vector length. Defaults to the production
                 all-MiniLM-L6-v2 dimension.
+            max_chars: The longest text it reads, as a small-window model; a call with a
+                longer one is refused as a whole, as Ollama does. None reads any.
         """
         self.dimensions = dimensions
+        self.max_chars = max_chars
         self.call_count = 0
 
     @property
@@ -69,6 +73,7 @@ class FakeEmbeddingProvider:
     async def embed(self, text: str) -> EmbedResult:
         """Embed a single text deterministically."""
         self.call_count += 1
+        self._refuse_long([text])
         return EmbedResult(
             embedding=self._deterministic_vector(text),
             provider=self.provider_type,
@@ -82,12 +87,21 @@ class FakeEmbeddingProvider:
     async def batch_embed(self, texts: list[str], batch_size: int = 64) -> BatchEmbedResult:
         """Embed a list of texts; each text → same vector across runs."""
         self.call_count += 1
+        self._refuse_long(texts)
         embeddings = [self._deterministic_vector(t) for t in texts]
         return BatchEmbedResult(
             embeddings=embeddings,
             total=len(embeddings),
             provider=self.provider_type,
         )
+
+    def _refuse_long(self, texts: list[str]) -> None:
+        """Raise for the whole call when a text is longer than ``max_chars``."""
+        limit = self.max_chars
+        refused = {i: len(t) for i, t in enumerate(texts) if limit is not None and len(t) > limit}
+        if refused:
+            reason = f"longer than {self.model_name} can read ({limit:,} tokens)"
+            raise EmbeddingTextTooLongError(refused, reason, self.provider_type, self.model_name)
 
     def _deterministic_vector(self, text: str) -> list[float]:
         """Build a stable vector for ``text``.

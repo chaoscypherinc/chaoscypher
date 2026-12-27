@@ -15,11 +15,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from pptx import Presentation
-from pptx.exc import PackageNotFoundError
 
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.plugins import PluginMetadata
+from chaoscypher_core.services.sources.loaders.base import reads_zip_document
+from chaoscypher_core.utils.first_use import FirstUse
 
 
 if TYPE_CHECKING:
@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 
 logger = structlog.get_logger(__name__)
+
+Presentation = FirstUse("pptx", "Presentation")
+PackageNotFoundError = FirstUse("pptx.exc", "PackageNotFoundError")
 
 
 class PPTXLoader:
@@ -60,6 +63,7 @@ class PPTXLoader:
         """
         self.settings = settings
 
+    @reads_zip_document
     def load_document(self, filepath: str) -> list[dict[str, Any]]:
         """Load a PowerPoint presentation.
 
@@ -74,14 +78,10 @@ class PPTXLoader:
             ValidationError: If the file is not a valid PPTX (corrupt
                 OPC package, missing zip central directory, etc.).
         """
-        from chaoscypher_core.services.sources.loaders.base import check_loader_file_size
-
-        check_loader_file_size(filepath, self.settings)
-
         path = Path(filepath)
         try:
             pres = Presentation(str(path))
-        except (PackageNotFoundError, KeyError, zipfile.BadZipFile) as exc:
+        except (PackageNotFoundError.load(), KeyError, zipfile.BadZipFile) as exc:
             msg = f"File '{path.name}' is not a valid PPTX: {exc}"
             raise ValidationError(msg, field="content") from exc
 

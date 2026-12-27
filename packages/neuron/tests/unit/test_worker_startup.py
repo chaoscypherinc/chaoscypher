@@ -49,7 +49,7 @@ def _patch_upgrade_gate():
     """Bypass the cross-process upgrade gate inside ``run_worker``.
 
     ``run_worker`` calls ``get_db_path(current_database)`` then
-    ``get_upgrade_state(db_path)`` to decide whether to sleep-poll for an
+    ``serving_state(db_path)`` to decide whether to sleep-poll for an
     operator-driven migration confirmation. With no patches the test
     resolves the developer's real local DB (under ``%LOCALAPPDATA%``) and,
     if it sits behind unapplied migrations, the worker spins on
@@ -70,7 +70,7 @@ def _patch_upgrade_gate():
             return_value=Path("/tmp/unused-upgrade-gate.db"),
         ),
         patch(
-            "chaoscypher_core.database.migrations.state.get_upgrade_state",
+            "chaoscypher_core.database.migrations.gate.serving_state",
             return_value=fake_state,
         ),
     ):
@@ -115,6 +115,7 @@ class TestQueueConnectionFailure:
             # the same RuntimeError the production wrapper would emit after
             # all retries fail (see ``QueueClient.connect_with_retry``).
             mock_qc.client = None
+            mock_qc.disconnect = AsyncMock()
             mock_qc.connect = AsyncMock(return_value=False)
             mock_qc.connect_with_retry = AsyncMock(
                 side_effect=RuntimeError(
@@ -170,6 +171,7 @@ class TestQueueConnectionFailure:
             ) as mock_qc,
         ):
             mock_qc.client = None
+            mock_qc.disconnect = AsyncMock()
             mock_qc.connect = mock_connect
 
             # Drive ``connect_with_retry`` to call our stubbed ``connect``
@@ -245,6 +247,7 @@ class TestWorkerContextInitialization:
             ) as mock_qc,
         ):
             mock_qc.client = None
+            mock_qc.disconnect = AsyncMock()
             mock_qc.connect = AsyncMock(return_value=False)
             mock_qc.connect_with_retry = AsyncMock(
                 side_effect=RuntimeError("Queue server connection failed")
@@ -397,6 +400,7 @@ class TestConfigLoading:
             ) as mock_qc,
         ):
             mock_qc.client = None
+            mock_qc.disconnect = AsyncMock()
             mock_qc.connect = AsyncMock(return_value=False)
             mock_qc.connect_with_retry = AsyncMock(
                 side_effect=RuntimeError("Queue server connection failed")
@@ -439,8 +443,8 @@ class TestOrphanTaskCleanupLoop:
         two_calls = threading.Event()
 
         class FakeAdapter:
-            @contextlib.asynccontextmanager
-            async def session_scope(self):  # type: ignore[no-untyped-def]
+            @contextlib.contextmanager
+            def thread_session_scope(self):  # type: ignore[no-untyped-def]
                 yield None
 
             def cleanup_orphaned_chunk_tasks(self, *, older_than_seconds: int) -> int:
@@ -456,6 +460,7 @@ class TestOrphanTaskCleanupLoop:
                 adapter=adapter,
                 retention_days=7,
                 interval_seconds=0.05,
+                pass_timeout_seconds=60,
             )
         )
         # Wait on the second call, not a fixed sleep: CI load varies.
@@ -480,8 +485,8 @@ class TestOrphanTaskCleanupLoop:
         recovered = asyncio.Event()
 
         class FakeAdapter:
-            @contextlib.asynccontextmanager
-            async def session_scope(self):  # type: ignore[no-untyped-def]
+            @contextlib.contextmanager
+            def thread_session_scope(self):  # type: ignore[no-untyped-def]
                 yield None
 
             def cleanup_orphaned_chunk_tasks(self, *, older_than_seconds: int) -> int:
@@ -500,6 +505,7 @@ class TestOrphanTaskCleanupLoop:
                 adapter=adapter,
                 retention_days=7,
                 interval_seconds=0.01,
+                pass_timeout_seconds=60,
             )
         )
         try:
@@ -521,8 +527,8 @@ class TestOrphanTaskCleanupLoop:
         from chaoscypher_neuron.worker import _orphan_task_cleanup_loop
 
         class FakeAdapter:
-            @contextlib.asynccontextmanager
-            async def session_scope(self):  # type: ignore[no-untyped-def]
+            @contextlib.contextmanager
+            def thread_session_scope(self):  # type: ignore[no-untyped-def]
                 yield None
 
             def cleanup_orphaned_chunk_tasks(self, *, older_than_seconds: int) -> int:
@@ -536,6 +542,7 @@ class TestOrphanTaskCleanupLoop:
                 adapter=adapter,
                 retention_days=7,
                 interval_seconds=3600,
+                pass_timeout_seconds=60,
             )
         )
         await asyncio.sleep(0.01)

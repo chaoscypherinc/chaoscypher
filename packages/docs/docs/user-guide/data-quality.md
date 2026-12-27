@@ -47,7 +47,7 @@ exist for visibility, never for control flow.
 
 ## The counters
 
-The table below shows the most frequently-consulted counters. The complete field set (the `QualityCounter` enum, `chaoscypher_core.services.quality.counters`, is the source of truth and the only place the count lives) spans every silent-drop site in the pipeline and is documented in the [Quality Metrics API reference](../reference/api/quality-metrics.md) with per-field semantics. The Pipeline flow board in the UI does not render the complete field set — it surfaces a curated subset of these counters, grouped by stage and shown only when non-zero for the current source.
+The table below shows the most frequently-consulted counters. The complete field set (the `QualityCounter` enum, `chaoscypher_core.services.quality.counters`, is the source of truth and the only place the count lives) covers every stage of the pipeline and is documented in the [Quality Metrics API reference](../reference/api/quality-metrics.md) with per-field semantics. The Pipeline flow board in the UI does not render the complete field set — it surfaces a curated subset of these counters, grouped by stage and shown only when non-zero for the current source.
 
 | Counter | What it measures | Stage |
 |---------|------------------|-------|
@@ -58,7 +58,7 @@ The table below shows the most frequently-consulted counters. The complete field
 | `cleaner_chars_removed` | Net character delta from text cleaning (encoding fixes, control-character removal, whitespace collapse). | Normalization |
 | `chunks_coalesced_count` | Chunks that were merged into a neighbor (coalesced) by the chunker because they fell below `min_chunk_size`. The content still reaches extraction — it's just folded into an adjacent chunk so the LLM sees larger, more contextful units. Phase 7 rename of the legacy `chunks_filtered_count`. | Chunking |
 | `llm_chunks_truncated` | Chunks where the LLM hit its token cap and the response was cut off mid-output. Some content was extracted; some was lost. | LLM extraction |
-| `llm_chunks_aborted_by_loop` | Chunks where the streaming loop detector aborted the LLM mid-response (degenerate repetition, out-of-bounds indices, runaway entity counts). | LLM extraction |
+| `llm_chunks_aborted_by_loop` | Chunks whose answer was stopped early because it repeated itself. | LLM extraction |
 | `parser_lines_dropped` | Malformed `E\|`/`R\|`/`P\|` lines the parser couldn't make sense of (missing fields, out-of-bounds indices, bad numeric values). | LLM extraction |
 | `dedup_entities_merged` | Entities collapsed into another entity by exact-name or semantic deduplication. The merge keeps the highest-confidence record and combines aliases / properties. | Post-extraction |
 | `structural_entities_filtered` | Entities representing document structure (chapters, sections, page headers) removed by the structural filter. Configured per-domain. | Post-extraction |

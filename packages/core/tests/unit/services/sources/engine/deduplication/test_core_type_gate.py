@@ -14,10 +14,12 @@ subtypes; two core types never merge under the type switch. Until
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from chaoscypher_core.app_config import Settings
 from chaoscypher_core.services.sources.engine.deduplication import name_identity as ni
 from chaoscypher_core.services.sources.engine.deduplication.service import (
     EntityProcessor,
@@ -188,11 +190,16 @@ def test_the_name_rule_reads_the_core_type() -> None:
     assert not ni.plan_name_pairs(apart, conventions=conventions)
 
 
-def test_an_old_settings_file_with_the_type_compatibility_map_still_loads() -> None:
+def test_an_old_settings_file_with_the_type_compatibility_map_still_loads(
+    tmp_path: Path,
+) -> None:
     """``dedup_type_compatibility_map`` is removed (the core type is the group) and tolerated."""
     assert "dedup_type_compatibility_map" not in SourceProcessingSettings.model_fields
-    parsed = SourceProcessingSettings.model_validate(
-        {"dedup_type_compatibility_map": {"Person": ["Character"]}}
+    path = tmp_path / "settings.yaml"
+    path.write_text(
+        "source_processing: {dedup_type_compatibility_map: {Person: [Character]}}\n",
+        encoding="utf-8",
     )
+    parsed = Settings.load_from_yaml(path).source_processing
 
     assert "dedup_type_compatibility_map" not in parsed.model_dump()

@@ -9,7 +9,7 @@ with the ChaosCypher Lexicon package registry. Works in CLI, Cortex, and Neuron.
 Components:
 - LexiconClient: Low-level HTTP client for lexicon API
 - LexiconService: High-level service with credential management
-- Storage adapters: FileLexiconStorage (CLI), DictLexiconStorage (Cortex)
+- Storage adapters: SettingsLexiconStorage (settings.yaml), DictLexiconStorage (in memory)
 - Pydantic models: Type-safe request/response models
 
 Low-level client example:
@@ -22,12 +22,11 @@ Low-level client example:
 High-level service example:
     from chaoscypher_core.services.lexicon import (
         LexiconService,
-        FileLexiconStorage,
         LexiconSearchRequest,
+        SettingsLexiconStorage,
     )
 
-    storage = FileLexiconStorage()
-    service = LexiconService(storage)
+    service = LexiconService(SettingsLexiconStorage())
 
     # Search packages
     results = await service.search(LexiconSearchRequest(query="medical"))
@@ -39,10 +38,14 @@ High-level service example:
 from chaoscypher_core.services.lexicon.client import (
     AuthConfig,
     DeviceCodeResponse,
+    LexiconAnswerError,
     LexiconClient,
     LexiconClientError,
+    LexiconPlainHttpError,
+    LexiconSignInError,
     PackageInfo,
     UploadResult,
+    refuse_plain_http,
 )
 
 # Models (Pydantic)
@@ -64,13 +67,14 @@ from chaoscypher_core.services.lexicon.models import (
 )
 
 # Service
-from chaoscypher_core.services.lexicon.service import LexiconService
+from chaoscypher_core.services.lexicon.service import LexiconService, environment_token_note
 
 # Storage
 from chaoscypher_core.services.lexicon.storage import (
     DictLexiconStorage,
-    FileLexiconStorage,
     LexiconCredentialStorage,
+    SettingsLexiconStorage,
+    stored_lexicon_settings,
 )
 
 
@@ -80,7 +84,7 @@ __all__ = [
     "DeviceCodeResponse",
     # Storage
     "DictLexiconStorage",
-    "FileLexiconStorage",
+    "LexiconAnswerError",
     # Models (Pydantic)
     "LexiconAuthConfig",
     "LexiconAuthResponse",
@@ -93,14 +97,20 @@ __all__ = [
     "LexiconDownloadRequest",
     "LexiconLoginRequest",
     "LexiconPackageInfo",
+    "LexiconPlainHttpError",
     "LexiconPollRequest",
     "LexiconSearchRequest",
     "LexiconSearchResponse",
     # Service
     "LexiconService",
+    "LexiconSignInError",
     "LexiconTokenRequest",
     "LexiconUploadRequest",
     "LexiconUploadResponse",
     "PackageInfo",
+    "SettingsLexiconStorage",
     "UploadResult",
+    "environment_token_note",
+    "refuse_plain_http",
+    "stored_lexicon_settings",
 ]

@@ -82,7 +82,6 @@ interface Callbacks {
   onNewTagChange: Mock<(tag: string) => void>;
   onAddTag: Mock<() => void>;
   onDeleteTag: Mock<(tag: string) => void>;
-  onMarkChanged: Mock<() => void>;
   onSave: Mock<() => void>;
   onDelete: Mock<() => void>;
   onSelectNode: Mock<(nodeId: string) => void>;
@@ -95,7 +94,6 @@ function makeCallbacks(): Callbacks {
     onNewTagChange: vi.fn<(tag: string) => void>(),
     onAddTag: vi.fn<() => void>(),
     onDeleteTag: vi.fn<(tag: string) => void>(),
-    onMarkChanged: vi.fn<() => void>(),
     onSave: vi.fn<() => void>(),
     onDelete: vi.fn<() => void>(),
     onSelectNode: vi.fn<(nodeId: string) => void>(),
@@ -116,7 +114,6 @@ function buildProps(cb: Callbacks, overrides: FormPropsOverride = {}) {
     onAddTag: cb.onAddTag,
     onDeleteTag: cb.onDeleteTag,
     hasChanges: false,
-    onMarkChanged: cb.onMarkChanged,
     template: null as Template | null,
     loadingTemplate: false,
     onSave: cb.onSave,
@@ -139,12 +136,11 @@ describe('NodePropertiesForm', () => {
     expect(title).toHaveValue('Acme Corp');
   });
 
-  it('calls onTitleChange and onMarkChanged when the title is edited', () => {
+  it('calls onTitleChange when the title is edited', () => {
     renderForm(<NodePropertiesForm {...buildProps(cb)} />);
     const title = screen.getByRole('textbox', { name: 'Title' });
     fireEvent.change(title, { target: { value: 'New Title' } });
     expect(cb.onTitleChange).toHaveBeenCalledWith('New Title');
-    expect(cb.onMarkChanged).toHaveBeenCalledTimes(1);
   });
 
   it('copies the node id to the clipboard from the metadata tooltip', async () => {
@@ -257,7 +253,6 @@ describe('NodePropertiesForm', () => {
     fireEvent.change(editField, { target: { value: '{"a":1}' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save property' }));
     expect(cb.onPropertyChange).toHaveBeenCalledWith('notes', { a: 1 });
-    expect(cb.onMarkChanged).toHaveBeenCalled();
   });
 
   it('commits a plain-string fact edit via Enter key', () => {
@@ -410,7 +405,6 @@ describe('NodePropertiesForm', () => {
         entity_node_ids: ['node-1'],
       },
       memberNodeIds: ['node-1'],
-      externalNodeIds: new Set<string>(),
       expanded: false,
     };
     const getNodeSourceGroup = vi.fn<(nodeId: string) => SourceGroupState | undefined>(
@@ -475,8 +469,10 @@ describe('NodePropertiesForm', () => {
         <NodePropertiesForm
           {...buildProps(cb, { hasChanges: changed })}
           nodeTitle={titleVal}
-          onTitleChange={setTitleVal}
-          onMarkChanged={() => setChanged(true)}
+          onTitleChange={(title) => {
+            setTitleVal(title);
+            setChanged(true);
+          }}
         />
       );
     }

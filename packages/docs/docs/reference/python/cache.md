@@ -220,6 +220,32 @@ Remove the entries of `namespace` (every one when None); the stats are kept.
 
 Close the connection.
 
+#### `erase_between(namespace: str, start: float, end: float) -> bool`
+
+Remove what `namespace` stored or served from `start` to `end` (epoch seconds).
+
+The entries a memory's link left in a store written by a build that still cached
+them (a key is a hash and names no memory, so the time is what is left to find them
+by). An answer of anything else that ran in that time goes too: it costs a model
+call, never data. Nothing after this file was first opened by a build that keeps
+private text out (`_PRIVATE_SINCE`) is touched. The first call with
+something to remove also rewrites the file, whose free space can hold answers
+an older build evicted.
+
+Args:
+    namespace: The cache the entries are in.
+    start: One end of the time.
+    end: The other end (a clock set back can put it first).
+
+Returns:
+    Whether nothing of that time is left on disk.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `namespace` | `str` |  |
+| `start` | `float` |  |
+| `end` | `float` |  |
+
 #### `get(namespace: str, key: str) -> CacheEntry | None`
 
 The entry under `key` (bumping `last_hit_at` and `hits`), or None.
@@ -232,6 +258,16 @@ The entry under `key` (bumping `last_hit_at` and `hits`), or None.
 #### `namespaces() -> list[str]`
 
 The namespaces that hold entries, sorted.
+
+#### `one_per_build(namespace: str) -> dict[str, CacheEntry]`
+
+One entry of each model build `namespace` holds answers of, by build.
+
+The first call indexes the builds, which reads the whole file once.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `namespace` | `str` |  |
 
 #### `put(namespace: str, key: str, entry: CacheEntry) -> None`
 
@@ -276,6 +312,17 @@ Count `count` calls: hits (`True`, adding `latency_saved_ms`), misses or bypasse
 | `latency_saved_ms` | `int` |  |
 | `count` | `int` |  |
 
+#### `remove(namespace: str, keys: Iterable[str]) -> bool`
+
+Remove the entries under `keys`; whether nothing of them is left on disk.
+
+Removing one also rewrites the file once, as `erase_between` does.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `namespace` | `str` |  |
+| `keys` | `Iterable[str]` |  |
+
 #### `stats(namespace: str, max_bytes: int) -> CacheStats`
 
 The size of `namespace` now and its history per call site.
@@ -318,7 +365,8 @@ A call is looked up under `chaoscypher_core.cache.keys.completion_key`
 tools) when the policy says its decoding is pinned
 (`chaoscypher_core.cache.policy.cacheable`); anything else (a sampled
 temperature, an unseeded Ollama call, an unknown model build, input that is
-not plain message dicts) bypasses and goes to the inner provider as it came.
+not plain message dicts, a memory's private text) bypasses and goes to the
+inner provider as it came.
 
 A non-stream answer is stored as its response dict and served as a fresh
 copy; a stream is stored as its ordered chunk list and replayed as an async
@@ -356,7 +404,9 @@ answer = await provider.chat([{"role": "user", "content": "hi"}])
 The answer: from the store when pinned and seen, else from the inner provider (then stored).
 
 Returns a response dict, or an async generator of chunk dicts when
-`stream` (a hit replays the stored chunks).
+`stream` (a hit replays the stored chunks). A hit carries `cached: True`
+(a stream's on its done chunk) beside its original `usage`, so whoever
+counts tokens or cost knows none were spent; a live answer has no such key.
 
 Raises:
     ValidationError: Under `require_hit` (a replay) when the call would
@@ -431,7 +481,9 @@ prefix); only the misses go to the inner provider, in one `batch_embed`
 call, in first-appearance order, and the answer comes back in input order.
 Embeddings are deterministic, so no decoding policy applies. A miss records
 the model time it cost (the inner call's wall clock shared over its texts);
-a hit adds that time to the time saved.
+a hit adds that time to the time saved. Inside
+`chaoscypher_core.utils.logging.privacy.private_text` (a memory) every
+text bypasses the store.
 
 ### `class CachedEmbeddingProvider`
 
@@ -473,6 +525,14 @@ The vector of `text`: from the store, else from the inner provider (then stored)
 - `model_name`: `str` — The wrapped provider's model (a protocol member, so defined, not delegated).
 - `provider_type`: `str` — The wrapped provider's type.
 - `query_prefix`: `str` — The wrapped provider's query prefix (a protocol member, so defined, not delegated).
+
+### `is_vector(value: Any) -> bool`
+
+Whether a stored value is a vector: a list of numbers (never a bool).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `value` | `Any` |  |
 
 ## `chaoscypher_core.cache.call_site`
 

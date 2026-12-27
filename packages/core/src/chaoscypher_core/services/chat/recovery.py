@@ -9,8 +9,9 @@ runs. This module provides a simple sweep that finds such chats and
 moves them to ``error`` so the user sees a failure instead of an
 infinite spinner.
 
-``chat.updated_at`` is never bumped mid-turn (no ``onupdate``, and the
-loop's only persistence point is at the very end of a successful run),
+A running turn writes ``chat.updated_at`` again between its steps, about
+once a minute (the worker's ``_step_boundary_check``). One step can still
+outlast the threshold (a slow local model, a tool waiting for approval),
 so a stale timestamp alone cannot distinguish a healthy long-running
 turn from a genuinely crashed one — the worker gets up to 3600s per
 turn. Before declaring a chat dead, the sweep consults the queue for a

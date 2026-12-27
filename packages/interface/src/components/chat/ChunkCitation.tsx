@@ -1,7 +1,7 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { Tooltip, Box, Typography, Stack, Dialog } from '@mui/material';
 import SourceIcon from '@mui/icons-material/Description';
@@ -9,7 +9,7 @@ import ImageIcon from '@mui/icons-material/Image';
 import type { ChunkCitationSummary } from '../../types';
 import { CardColors, hexToRgba } from '../../theme/cardStyles';
 import { ChatTheme } from '../../theme/chatTheme';
-import { apiClient, API_BASE } from '../../services/api/client';
+import { useSourceImages } from '../../services/api/useSourceImages';
 import { formatMediaRange } from '../../utils/formatters';
 
 interface ChunkCitationProps {
@@ -99,7 +99,6 @@ function CitationTooltipContent({ citation, imageUrl }: { citation: ChunkCitatio
  */
 export default function ChunkCitation({ citation }: ChunkCitationProps) {
   const navigate = useNavigate();
-  const [imageUrl, setImageUrl] = useState<string | undefined>();
   const [expandedImage, setExpandedImage] = useState(false);
   const iconColor = citation.validation_verdict === 'correct'
     ? ChatTheme.citation.verdictCorrect
@@ -108,28 +107,16 @@ export default function ChunkCitation({ citation }: ChunkCitationProps) {
       : CardColors.info;
   const canNavigate = !!citation.source_id;
 
-  // Fetch first image for vision citations
-  useEffect(() => {
-    if (!citation.has_vision_image || !citation.source_id) return;
-    const fetchImage = async () => {
-      try {
-        const response = await apiClient.get<{ filename: string; url: string }[]>(
-          `/sources/${citation.source_id}/images`
-        );
-        if (response.data.length > 0) {
-          // Use page-specific image if page_number available, otherwise first
-          const pageFile = citation.page_number
-            ? response.data.find(img => img.filename === `page_${citation.page_number}.png`)
-            : null;
-          const img = pageFile || response.data[0];
-          setImageUrl(`${API_BASE}${img.url}`);
-        }
-      } catch {
-        // No images available
-      }
-    };
-    fetchImage();
-  }, [citation.has_vision_image, citation.source_id, citation.page_number]);
+  // One request per source, shared by all of its chips. Without images (or
+  // when the list cannot be read) the chip stays a document icon.
+  const { data: images = [] } = useSourceImages(
+    citation.source_id ?? '',
+    !!citation.has_vision_image && !!citation.source_id,
+  );
+  const pageImage = citation.page_number
+    ? images.find((img) => img.filename === `page_${citation.page_number}.png`)
+    : undefined;
+  const imageUrl = (pageImage ?? images[0])?.url;
 
   const handleClick = useCallback((event: React.MouseEvent) => {
     event.preventDefault();
@@ -147,7 +134,7 @@ export default function ChunkCitation({ citation }: ChunkCitationProps) {
       if (citation.sentence_refs) params.set('sentence', citation.sentence_refs);
       navigate(`/sources/${citation.source_id}?${params.toString()}`);
     }
-  }, [citation.source_id, citation.chunk_id, citation.has_vision_image, imageUrl, navigate]);
+  }, [citation.source_id, citation.chunk_id, citation.sentence_refs, citation.has_vision_image, imageUrl, navigate]);
 
   // Vision citation: show inline thumbnail
   if (citation.has_vision_image && imageUrl) {

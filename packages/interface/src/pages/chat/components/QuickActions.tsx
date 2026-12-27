@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * Quick action buttons for confirmation prompts.
+ * Quick replies to an answer that asks or proposes something.
  *
- * Displays "Approve" and "Decline" ghost-styled buttons when the AI
- * asks for permission or proposes an action.
+ * Each button sends an ordinary chat message. They are not the tool approval
+ * (`ToolApprovalDialog`), so they carry neither its words nor a tick.
  */
 
 import { Box, Button } from '@mui/material';
-import ApproveIcon from '@mui/icons-material/Check';
-import DeclineIcon from '@mui/icons-material/Close';
 import { ghostButtonSx } from '../../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../../theme/palette';
+
+const QUICK_REPLIES = [
+  { label: 'Reply yes', reply: 'Yes, please proceed.', color: ChaosCypherPalette.success },
+  { label: 'Reply no', reply: 'No, please stop.', color: ChaosCypherPalette.error },
+];
 
 interface QuickActionsProps {
   /** Callback invoked with the quick action response text. */
@@ -22,24 +25,18 @@ interface QuickActionsProps {
 export default function QuickActions({ onQuickAction }: QuickActionsProps) {
   return (
     <Box sx={{ mt: 2, display: 'flex', gap: 1, flexWrap: 'wrap' }}>
-      <Button
-        size="small"
-        variant="outlined"
-        startIcon={<ApproveIcon />}
-        onClick={() => onQuickAction('Yes, please proceed.')}
-        sx={{ ...ghostButtonSx(ChaosCypherPalette.success), textTransform: 'none' }}
-      >
-        Approve
-      </Button>
-      <Button
-        size="small"
-        variant="outlined"
-        startIcon={<DeclineIcon />}
-        onClick={() => onQuickAction('No, please stop.')}
-        sx={{ ...ghostButtonSx(ChaosCypherPalette.error), textTransform: 'none' }}
-      >
-        Decline
-      </Button>
+      {QUICK_REPLIES.map(({ label, reply, color }) => (
+        <Button
+          key={label}
+          size="small"
+          variant="outlined"
+          aria-label={`${label}. Sends: ${reply}`}
+          onClick={() => onQuickAction(reply)}
+          sx={{ ...ghostButtonSx(color), textTransform: 'none' }}
+        >
+          {label}
+        </Button>
+      ))}
     </Box>
   );
 }

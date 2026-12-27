@@ -20,6 +20,8 @@ from chaoscypher_core.services.export import CcxExporter
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from chaoscypher_core.bootstrap import Engine
 
 
@@ -36,12 +38,19 @@ def memory_source_ids(engine: Engine, scope: str | None) -> list[str]:
     return [str(r["id"]) for r in rows]
 
 
-def export_memory_pack(engine: Engine, *, scope: str | None, title: str | None = None) -> bytes:
+def export_memory_pack(
+    engine: Engine,
+    *,
+    scope: str | None,
+    title: str | None = None,
+    on_warning: Callable[[str], None] | None = None,
+) -> bytes:
     """The ``.ccx`` bytes of the memories of ``scope`` (every memory when None).
 
     The package holds the memory sources and what they attest, with no vectors (the
     importing engine embeds with its own model) and no lenses or workflows. Its title is
-    ``title``, else ``memory:SCOPE`` (``memory:all`` without a scope).
+    ``title``, else ``memory:SCOPE`` (``memory:all`` without a scope). ``on_warning`` is
+    called with each thing the package had to leave out.
 
     Raises:
         ValidationError: When the scope holds no memory.
@@ -56,7 +65,7 @@ def export_memory_pack(engine: Engine, *, scope: str | None, title: str | None =
         settings=engine.settings,
         workflow_db=None,
     )
-    return exporter.export(
+    data = exporter.export(
         source_ids=source_ids,
         include_sources=True,
         include_embeddings=False,
@@ -64,6 +73,10 @@ def export_memory_pack(engine: Engine, *, scope: str | None, title: str | None =
         include_workflows=False,
         title=title or f"memory:{scope or 'all'}",
     )
+    if on_warning is not None:
+        for warning in exporter.warnings:
+            on_warning(warning)
+    return data
 
 
 __all__ = ["export_memory_pack", "memory_source_ids"]

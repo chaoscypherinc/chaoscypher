@@ -17,7 +17,9 @@ graph release and the source-row reset are fully atomic.
 
 The release takes the source's memberships and only the nodes and edges no
 other source attests (#795): a node merged with another source's survives,
-rebuilt from the sources it still has (``release_source_graph``).
+rebuilt from the sources it still has (``release_source_graph``). What a person had
+changed on the deleted ones is held for the source's next commit
+(``hold_person_edits``), which lays it back on the items that return.
 """
 
 from __future__ import annotations
@@ -69,8 +71,10 @@ def force_re_extract(
             context manager rolls back both writes on any exception.
     """
     with storage_adapter.transaction():
+        graph = get_transaction_graph_repository(storage_adapter, database_name)
+        graph.hold_person_edits(source_id)  # for the next commit, whenever it comes
         released = release_source_graph(
-            get_transaction_graph_repository(storage_adapter, database_name),
+            graph,
             source_id,
             sources=storage_adapter,
             database_name=database_name,

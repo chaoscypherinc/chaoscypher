@@ -113,6 +113,10 @@ follow a handful of conventions worth borrowing for any new loader:
   PDF, text, CSV, and DOCX loaders all call it at the top of
   `load_document()`; custom loaders should do the same. It is a
   no-op when `settings` is `None` or the cap is disabled.
+  A format that is a zip inside (DOCX, PPTX, XLSX, EPUB) decorates its
+  `load_document()` with `@reads_zip_document` instead, which also holds
+  what the file unpacks to under `settings.loader.max_unpacked_bytes`
+  (200 MiB), with or without settings.
 
   ```python
   from chaoscypher_core.services.sources.loaders.base import check_loader_file_size

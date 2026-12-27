@@ -4,9 +4,8 @@
 """Unit tests for services/graph/engine/traversal.py.
 
 Covers the rustworkx-backed builders (``build_graph`` / ``build_digraph`` /
-``build_adjacency``), shortest-path finding (success, same-node, missing-node,
-no-path branches), and Tarjan bridge detection (empty, single-bridge, cycle,
-disconnected-component, relationship-type enrichment).
+``build_adjacency``) and shortest-path finding (success, same-node, missing-node,
+no-path branches).
 
 All inputs are lightweight ``SimpleNamespace`` node/edge stand-ins — no
 database or repository is touched.
@@ -22,7 +21,6 @@ from chaoscypher_core.services.graph.engine.traversal import (
     build_adjacency,
     build_digraph,
     build_graph,
-    find_bridges,
     find_shortest_path,
 )
 
@@ -168,68 +166,3 @@ class TestFindShortestPath:
         result = find_shortest_path(nodes, edges, "a", "c")
         assert result["success"] is False
         assert "No path" in result["error"]
-
-
-# ---------------------------------------------------------------------------
-# find_bridges
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestFindBridges:
-    def test_empty_edges_returns_zero(self) -> None:
-        result = find_bridges([_node("a")], [])
-        assert result == {"bridges": [], "num_bridges": 0}
-
-    def test_single_edge_is_a_bridge(self) -> None:
-        nodes = [_node("a"), _node("b")]
-        edges = [_edge("a", "b", label="LINKS")]
-        result = find_bridges(nodes, edges)
-        assert result["num_bridges"] == 1
-        bridge = result["bridges"][0]
-        # relationship_type enriched from edge_lookup
-        assert bridge["relationship_type"] == "LINKS"
-        assert {bridge["source_id"], bridge["target_id"]} == {"a", "b"}
-
-    def test_cycle_has_no_bridges(self) -> None:
-        # Triangle a-b-c-a: every edge is on a cycle, so no bridges.
-        nodes = [_node("a"), _node("b"), _node("c")]
-        edges = [_edge("a", "b"), _edge("b", "c"), _edge("c", "a")]
-        result = find_bridges(nodes, edges)
-        assert result["num_bridges"] == 0
-        assert result["bridges"] == []
-
-    def test_bridge_connecting_two_clusters(self) -> None:
-        # Two triangles joined by a single bridge edge c-d.
-        nodes = [_node(n) for n in ("a", "b", "c", "d", "e", "f")]
-        edges = [
-            _edge("a", "b"),
-            _edge("b", "c"),
-            _edge("c", "a"),
-            _edge("c", "d", label="BRIDGE"),
-            _edge("d", "e"),
-            _edge("e", "f"),
-            _edge("f", "d"),
-        ]
-        result = find_bridges(nodes, edges)
-        assert result["num_bridges"] == 1
-        bridge = result["bridges"][0]
-        assert {bridge["source_id"], bridge["target_id"]} == {"c", "d"}
-        assert bridge["relationship_type"] == "BRIDGE"
-
-    def test_disconnected_components_each_dfs_visited(self) -> None:
-        # Two separate single-edge components — both edges are bridges.
-        nodes = [_node(n) for n in ("a", "b", "c", "d")]
-        edges = [_edge("a", "b"), _edge("c", "d")]
-        result = find_bridges(nodes, edges)
-        assert result["num_bridges"] == 2
-
-    def test_unknown_relationship_type_defaults(self) -> None:
-        # A path a-b-c: both edges are bridges. Enrichment must find each label;
-        # verify the lookup fallback path by using a chain where the bridge's
-        # (source,target) order is reversed relative to the original edge.
-        nodes = [_node("a"), _node("b")]
-        edges = [_edge("a", "b", label="KNOWS")]
-        result = find_bridges(nodes, edges)
-        # edge_lookup stores both directions, so type resolves regardless of order
-        assert result["bridges"][0]["relationship_type"] == "KNOWS"

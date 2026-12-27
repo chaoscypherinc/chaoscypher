@@ -18,7 +18,7 @@ import {
 } from '@mui/material';
 import Download from '@mui/icons-material/Download';
 import type { LexiconPackageInfo } from '../../types/lexicon';
-import { formatCompactNumber } from '../../utils/formatters';
+import { formatCompactNumber, parseServerTime } from '../../utils/formatters';
 import { ghostButtonSx, ghostTableHeadCellSx } from '../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../theme/palette';
 
@@ -31,7 +31,7 @@ interface PackageTableProps {
 export function PackageTable({ packages, importingId, onImport }: PackageTableProps) {
   const formatDate = (timestamp: number) => {
     if (!timestamp) return 'Unknown';
-    return new Date(timestamp).toLocaleDateString();
+    return parseServerTime(timestamp).toLocaleDateString();
   };
 
   const formatNumber = formatCompactNumber;

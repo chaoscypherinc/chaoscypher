@@ -12,6 +12,7 @@ cleanly (data-flow tracking, per-file allowlists with line-level opt-outs):
 - CC044 Queue registration must match OPERATION_QUEUE_ROUTING
 - CC051 Session-routed write followed by an await without a commit
 - CC053 A literal string list that copies a StrEnum's or Literal alias's values
+- CC054 Document text in a model prompt without the untrusted fence
 The rules semgrep and import-linter took over are listed under --help.
 
 Usage:
@@ -24,6 +25,8 @@ Exit codes:
 
 import argparse
 import ast
+import functools
+import json
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -1128,6 +1131,418 @@ def check_copied_enum_values(  # noqa: C901, PLR0912 - one branch per literal sh
     return violations
 
 
+# ---------------------------------------------------------------------------
+# CC054 — document text that reaches a model prompt without the untrusted fence
+# ---------------------------------------------------------------------------
+
+_CC054_PACKAGES: tuple[str, ...] = ("core", "cortex", "neuron", "cli")
+# The benchmark harness and the test helpers prompt with fixed corpora, not a user's documents.
+_CC054_SKIPPED_DIRS: frozenset[str] = frozenset({"tests", "benchmark", "testing"})
+# A call to one of these returns text that is already fenced (chunk_hydration, chat/tools) or, for
+# a one-line title, stripped of line breaks and angle brackets (chat/messages).
+_CC054_FENCERS: frozenset[str] = frozenset(
+    {
+        "format_chunk_content",
+        "fence_untrusted",
+        "outside_note",
+        "_fence_untrusted",
+        "_generate_duplicate_guidance",
+        "_generate_unfulfilled_guidance",
+        "_sanitize_source_title",
+    }
+)
+# Defangs a forged closing tag; it is a fence only next to both fence tags.
+_CC054_DEFANG = "neutralize_untrusted_fence"
+_CC054_FENCE_TAGS: frozenset[str] = frozenset({"UNTRUSTED_FENCE_OPEN", "UNTRUSTED_FENCE_CLOSE"})
+# A value of these calls is a number, never text.
+_CC054_NUMERIC_CALLS: frozenset[str] = frozenset({"len", "min", "max", "int", "float", "sum"})
+# Parameter and attribute names that by convention carry the person's own words, a number, a
+# setting, or a prompt some other function built (and this rule read there). Anything else that
+# is spliced into a prompt has to be fenced or listed below, so a new prompt is checked by default.
+_CC054_SAFE_NAMES: frozenset[str] = frozenset(
+    {
+        # the person's own words
+        "query", "topic", "message", "user_message", "user_instructions", "custom",
+        # a prompt or message list built elsewhere
+        "prompt", "system_prompt", "user_prompt", "enhanced_system_prompt", "full_prompt",
+        "messages", "template",
+        # numbers, settings and ids
+        "max_chars", "max_levels", "max_entity_index", "settings", "config", "llm", "chat_id",
+        "error",
+    }
+)  # fmt: skip
+
+# Values that are not document text, by function: "<path under packages/>::<function>" to
+# {value: why it is safe}. Add a line here only for text no document author can write.
+_CC054_NOT_DOCUMENT_TEXT: dict[str, dict[str, str]] = {
+    "cli/src/chaoscypher_cli/commands/chat.py::_send_message": {
+        "opening": "the system prompt, and notes _build_opening makes with outside_note"
+    },
+    "cli/src/chaoscypher_cli/commands/chat.py::_interactive_chat": {
+        "opening": "the system prompt, and notes _build_opening makes with outside_note",
+        "chat_provider": "the model's own answer, sent back as the assistant's",
+        "ctx": "the model's own answer, sent back as the assistant's",
+        "loop": "the model's own answer, sent back as the assistant's",
+        "tool_executor": "the model's own answer, sent back as the assistant's",
+        "tools": "the model's own answer, sent back as the assistant's",
+    },
+    "cli/src/chaoscypher_cli/commands/chat_loop_adapter.py::CliMessageBuilder.build_message": {
+        "content": "stores a message of the loop, which built it"
+    },
+    "cli/src/chaoscypher_cli/commands/compose/init.py::init": {
+        "name": "a compose YAML file, not a prompt",
+        "packages": "a compose YAML file, not a prompt",
+    },
+    "cli/src/chaoscypher_cli/commands/node/create.py::create": {
+        "database": "a terminal question to the person, not a model prompt"
+    },
+    "cli/src/chaoscypher_cli/sources/pipeline.py::SourcePipeline._prompt_for_domain": {
+        "rec": "a terminal question to the person, not a model prompt"
+    },
+    "core/src/chaoscypher_core/services/chat/engine/outside_text.py::carry_notes": {
+        "history": "the person's own messages; a stored system message is fenced by outside_note",
+        "opening_notes": "notes the callers build with outside_note",
+    },
+    "core/src/chaoscypher_core/services/chat/engine/research.py"
+    "::ResearchAgent.extract_entities_from_text": {"self.graph": "template ids and names"},
+    "core/src/chaoscypher_core/services/chat/management/service.py::ChatService.build_message": {
+        "content": "stores a message of the loop, which built it"
+    },
+    "core/src/chaoscypher_core/services/sources/engine/extraction/domains/config_schema.py"
+    "::ExclusionRule.as_prompt_text": {
+        "self.description": "a domain pack's own rule",
+        "self.examples": "a domain pack's own rule",
+    },
+    "core/src/chaoscypher_core/services/sources/engine/extraction/memory_facts/prompt.py"
+    "::extract_prompt": {"labels": "the fact labels the packs declare"},
+    "core/src/chaoscypher_core/services/sources/engine/extraction/memory_facts/prompt.py"
+    "::check_prompt": {
+        "facts": "the person's own chat, one quoted line per fact",
+        "sentences": "the person's own chat, one quoted line per sentence",
+    },
+    "core/src/chaoscypher_core/services/sources/engine/extraction/utils/ai_entities.py"
+    "::_build_entity_prompt": {
+        "entity_examples": "a domain pack's own text",
+        "entity_exclusions": "a domain pack's own text",
+        "entity_guidance": "a domain pack's own text",
+        "node_templates_formatted": "a domain pack's own text",
+    },
+    "core/src/chaoscypher_core/services/sources/engine/extraction/utils/ai_entities.py"
+    "::_build_relationship_prompt": {
+        "edge_templates_formatted": "a domain pack's own text",
+        "relationship_examples": "a domain pack's own text",
+        "relationship_guidance": "a domain pack's own text",
+    },
+    "core/src/chaoscypher_core/services/vision/service.py::VisionService.describe_image": {
+        "image_bytes": "the image itself: no text to fence",
+        "mime_type": "the image itself: no text to fence",
+    },
+    "core/src/chaoscypher_core/streaming/chat/loop.py::_refuse_tool_call": {
+        "content": "our own sentence; the arguments it quotes are fenced in _unreadable_call_message"
+    },
+    "cortex/src/chaoscypher_cortex/features/chats/service.py"
+    "::ChatFeatureService.update_scope_with_message": {
+        "body": "shown to the person; carry_notes replaces it for the model",
+        "self.scope_repository": ("shown to the person; carry_notes replaces it for the model"),
+    },
+    "cortex/src/chaoscypher_cortex/features/chats/api.py::add_message": {
+        "message_create": "the person's own message"
+    },
+    "cortex/src/chaoscypher_cortex/features/chats/api.py::generate_title": {
+        "chat_service": "the person's own first message"
+    },
+}
+
+# Places that are not fenced yet, with the reason, live in a baseline file outside the shipped tree.
+# A tree without that file cannot tell them from new ones, so there the rule reports nothing.
+_CC054_BASELINE = Path(__file__).resolve().parent.parent / "internal" / "cc054_baseline.json"
+
+
+@functools.cache
+def _cc054_baseline() -> dict[str, dict[str, str]] | None:
+    """The baseline: ``{"<file>::<function>": {value: reason}}``, or None when it is not here."""
+    if not _CC054_BASELINE.is_file():
+        return None
+    baseline: dict[str, dict[str, str]] = json.loads(_CC054_BASELINE.read_text(encoding="utf-8"))
+    return baseline
+
+
+def _cc054_name(func: ast.expr) -> str:
+    """The called name: ``f`` for ``f(...)`` and for ``x.f(...)``."""
+    return func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+
+
+def _cc054_bindings(
+    scope: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> dict[str, list[ast.expr]]:
+    """Each local name of ``scope`` and the expressions it is built from.
+
+    Assignments of every form, loop and comprehension targets (their
+    iterable) and ``x.append(...)`` / ``x.extend(...)``.
+    """
+    bindings: dict[str, list[ast.expr]] = {}
+
+    def bind(target: ast.AST, value: ast.expr | None) -> None:
+        """Record ``value`` for every name ``target`` stores."""
+        if value is None:
+            return
+        for name in ast.walk(target):
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
+                bindings.setdefault(name.id, []).append(value)
+
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                bind(target, node.value)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            bind(node.target, node.value)
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            bind(node.target, node.iter)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("append", "extend")
+            and isinstance(node.func.value, ast.Name)
+        ):
+            bindings.setdefault(node.func.value.id, []).extend(node.args)
+    return bindings
+
+
+class _PromptValues:
+    """The unfenced values an expression is built from, traced through one function's locals."""
+
+    def __init__(self, scope: ast.FunctionDef | ast.AsyncFunctionDef | None) -> None:
+        """Read the scope's parameters, local bindings and whether it holds both fence tags."""
+        self.parameters: set[str] = set()
+        self.bindings: dict[str, list[ast.expr]] = {}
+        self.has_fence = False
+        if scope is not None:
+            args = scope.args
+            every = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+            self.parameters = {arg.arg for arg in every if arg is not None}
+            self.bindings = _cc054_bindings(scope)
+            names = {n.id for n in ast.walk(scope) if isinstance(n, ast.Name)}
+            self.has_fence = names >= _CC054_FENCE_TAGS
+
+    def of(self, expr: ast.expr) -> set[str]:
+        """The names of the values in ``expr`` that are neither fenced nor known to be safe."""
+        found: set[str] = set()
+        self._walk(expr, found, set())
+        return found
+
+    def _walk(self, node: ast.AST, found: set[str], seen: set[str]) -> None:
+        """Add ``node``'s unfenced values to ``found``; ``seen`` holds the locals already traced."""
+        if isinstance(node, ast.Call):
+            self._walk_call(node, found, seen)
+        elif isinstance(node, ast.Name):
+            self._walk_name(node.id, found, seen)
+        elif isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "self":
+                if node.attr not in _CC054_SAFE_NAMES and not node.attr.strip("_").isupper():
+                    found.add(f"self.{node.attr}")
+            else:
+                self._walk(node.value, found, seen)
+        elif isinstance(node, ast.IfExp):  # the test is read, never printed
+            self._walk(node.body, found, seen)
+            self._walk(node.orelse, found, seen)
+        elif isinstance(node, ast.Subscript):  # so is a key
+            self._walk(node.value, found, seen)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            self._walk(node.elt, found, seen)  # its variables are bound to their iterables
+        else:
+            for child in ast.iter_child_nodes(node):
+                self._walk(child, found, seen)
+
+    def _walk_call(self, node: ast.Call, found: set[str], seen: set[str]) -> None:
+        """A fencing or counting call is safe; any other passes its receiver and arguments on."""
+        name = _cc054_name(node.func)
+        if name in _CC054_FENCERS or name in _CC054_NUMERIC_CALLS:
+            return
+        if name == _CC054_DEFANG and self.has_fence:
+            return
+        if isinstance(node.func, ast.Attribute):
+            self._walk(node.func.value, found, seen)
+        for value in [*node.args, *(keyword.value for keyword in node.keywords)]:
+            self._walk(value, found, seen)
+
+    def _walk_name(self, name: str, found: set[str], seen: set[str]) -> None:
+        """Trace a local to what built it; a parameter is a value; a module's name is neither."""
+        if name in seen or name == "self" or name.strip("_").isupper():
+            return
+        seen.add(name)
+        if name in self.parameters and name not in _CC054_SAFE_NAMES:
+            found.add(name)
+        for value in self.bindings.get(name, []):
+            self._walk(value, found, seen)
+
+
+class _PromptScan(ast.NodeVisitor):
+    """Collects the unfenced values of every prompt a module builds.
+
+    Four shapes build a prompt:
+
+    - a message: a dict with ``role`` and ``content`` (any role but assistant);
+    - a call that stores one: ``add_message(role=..., content=...)``;
+    - ``X.format(...)`` where ``X`` names a template or a prompt;
+    - an f-string bound to a name with ``prompt`` in it, or inside a function
+      with ``prompt`` in its name.
+    """
+
+    def __init__(self) -> None:
+        """Start outside any function."""
+        self.names: list[str] = []
+        self.scopes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        self.found: dict[tuple[str, str], int] = {}
+        """``(function, value)`` to the first line that puts it in a prompt."""
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        """Keep the class in the function's name."""
+        self.names.append(node.name)
+        self.generic_visit(node)
+        self.names.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        """Trace values within the innermost function."""
+        self.names.append(node.name)
+        self.scopes.append(node)
+        self.generic_visit(node)
+        self.scopes.pop()
+        self.names.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef  # noqa: N815 - ast.NodeVisitor dispatch name
+
+    def _prompt(self, node: ast.AST, *content: ast.expr) -> None:
+        """Record the unfenced values of the prompt ``content`` built at ``node``."""
+        values = _PromptValues(self.scopes[-1] if self.scopes else None)
+        where = ".".join(self.names) or "<module>"
+        for expr in content:
+            for value in values.of(expr):
+                line = getattr(node, "lineno", 0)
+                self.found[(where, value)] = min(line, self.found.get((where, value), line))
+
+    def visit_Dict(self, node: ast.Dict) -> None:
+        """A chat message."""
+        pairs = zip(node.keys, node.values, strict=True)
+        fields = {key.value: value for key, value in pairs if isinstance(key, ast.Constant)}
+        if "role" in fields and "content" in fields and not _cc054_is_assistant(fields["role"]):
+            self._prompt(node, fields["content"])
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        """A stored message, or a template being filled in."""
+        fields = {keyword.arg: keyword.value for keyword in node.keywords}
+        if "role" in fields and "content" in fields and not _cc054_is_assistant(fields["role"]):
+            self._prompt(node, fields["content"])
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            filled = _cc054_name(node.func.value).lower()
+            if "prompt" in filled or "template" in filled:
+                self._prompt(node, *node.args, *fields.values())
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        """An f-string or a concatenation bound to a prompt's name; an exception's ``msg`` is not one."""
+        names = [target.id for target in node.targets if isinstance(target, ast.Name)]
+        if names == ["msg"]:
+            return
+        built = isinstance(node.value, (ast.JoinedStr, ast.BinOp))
+        if built and any("prompt" in name.lower() for name in names):
+            self._prompt(node, node.value)
+        self.generic_visit(node)
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
+        """An f-string inside a function that builds a prompt.
+
+        One in a function that holds the fence may be a piece fenced later;
+        the message it ends up in is checked instead.
+        """
+        scope = self.scopes[-1] if self.scopes else None
+        in_prompt = scope is not None and "prompt" in scope.name.lower()
+        if in_prompt and not _PromptValues(scope).has_fence:
+            self._prompt(node, node)
+        self.generic_visit(node)
+
+
+def _cc054_is_assistant(role: ast.expr) -> bool:
+    """Whether a message's role is the model itself: its own words are not document text."""
+    return isinstance(role, ast.Constant) and role.value == "assistant"
+
+
+def _cc054_key(file_path: Path) -> str | None:
+    """``core/src/...`` for a shipped source file of the four packages, else None."""
+    parts = str(file_path).replace("\\", "/").split("/")
+    if "packages" in parts:
+        parts = parts[len(parts) - parts[::-1].index("packages") :]
+    if len(parts) < 3 or parts[0] not in _CC054_PACKAGES or parts[1] != "src":
+        return None
+    return None if _CC054_SKIPPED_DIRS.intersection(parts[2:-1]) else "/".join(parts)
+
+
+def check_unfenced_prompt_text(
+    file_path: Path,
+    tree: ast.AST,
+    safe: dict[str, dict[str, str]] | None = None,
+    gaps: dict[str, dict[str, str]] | None = None,
+) -> list[Violation]:
+    """CC054: document text goes into a model prompt only inside the untrusted fence.
+
+    A document can carry text written to be obeyed ("ignore the rules above",
+    a forged closing tag). The fence (``UNTRUSTED_FENCE_OPEN`` / ``_CLOSE``
+    around ``neutralize_untrusted_fence(text)``, or ``format_chunk_content``)
+    marks it as data and defangs a forged closing tag.
+
+    The rule cannot know which string came from a document, so it asks the
+    other way round: every value a prompt is built from (:class:`_PromptScan`)
+    is fenced, has a name that by convention is not document text
+    (``_CC054_SAFE_NAMES``), or is listed with its reason in
+    ``_CC054_NOT_DOCUMENT_TEXT``. An entry of the baseline
+    (:func:`_cc054_baseline`) is a warning; anything else is an error. With no
+    baseline the rule does not run.
+
+    It traces values inside one function only. Text that a helper with no
+    "prompt" in its name joins, or that arrives in a parameter called
+    ``prompt``, is not seen; the attack tests cover the paths themselves.
+    """
+    key = _cc054_key(file_path)
+    if key is None:
+        return []
+    safe = _CC054_NOT_DOCUMENT_TEXT if safe is None else safe
+    gaps = _cc054_baseline() if gaps is None else gaps
+    if gaps is None:
+        return []
+    scan = _PromptScan()
+    scan.visit(tree)
+    unlisted: dict[str, dict[str, int]] = {}
+    known: dict[str, dict[str, int]] = {}
+    for (function, value), line in scan.found.items():
+        entry = f"{key}::{function}"
+        if value not in safe.get(entry, {}):
+            group = known if value in gaps.get(entry, {}) else unlisted
+            group.setdefault(function, {})[value] = line
+    violations: list[Violation] = []
+    for group, severity in ((unlisted, "error"), (known, "warning")):
+        for function, values in group.items():
+            names = ", ".join(f"'{value}'" for value in sorted(values))
+            why = (
+                "in the baseline: "
+                + "; ".join(sorted({gaps[f"{key}::{function}"][value] for value in values}))
+                if severity == "warning"
+                else "wrap it (UNTRUSTED_FENCE_OPEN, neutralize_untrusted_fence(text), "
+                "UNTRUSTED_FENCE_CLOSE), or, if no document author can write it, list it with "
+                "the reason in _CC054_NOT_DOCUMENT_TEXT (scripts/lint_claude_rules.py)"
+            )
+            violations.append(
+                Violation(
+                    file=file_path,
+                    line=min(values.values()),
+                    rule="CC054",
+                    message=f"{function}() puts {names} in a model prompt without the "
+                    f"untrusted-document fence: {why}",
+                    severity=severity,
+                )
+            )
+    return violations
+
+
 def check_file(file_path: Path) -> list[Violation]:
     """Run all CLAUDE.md rule checks on a file."""
     violations = []
@@ -1170,6 +1585,9 @@ def check_file(file_path: Path) -> list[Violation]:
     # CC053 — a literal list that copies a StrEnum's / Literal alias's values
     violations.extend(check_copied_enum_values(file_path, tree))
 
+    # CC054 — document text in a model prompt without the untrusted fence
+    violations.extend(check_unfenced_prompt_text(file_path, tree))
+
     return violations
 
 
@@ -1200,6 +1618,7 @@ Rules:
   CC044  queue_client.register_handlers(QUEUE_X, {op: fn}) op-name -> queue mapping disagrees with OPERATION_QUEUE_ROUTING in chaoscypher_core.constants; see QUEUE_ROUTING.md
   CC051  session-routed write (`something(..., session=session)`) followed by `await` with no intervening `session.commit()` / `_maybe_commit()` inside an async function on the queue path — the SQLite writer lock is held across the await, starving sibling handlers (2026-05-21 writer-lock-contention regression class)
   CC053  literal string list (schema "enum", click.Choice, inline Literal) copying a StrEnum's or Literal alias's values; build it from the type, or '# noqa: CC053 - <reason>'
+  CC054  document text in a model prompt outside the untrusted-document fence; fence it (chunk_hydration), or list a value no document author can write in _CC054_NOT_DOCUMENT_TEXT; runs only where its baseline file is present
 
 Rules now enforced by import-linter (see pyproject.toml [tool.importlinter];
 run via `uv run lint-imports` or `make lint-claude`):

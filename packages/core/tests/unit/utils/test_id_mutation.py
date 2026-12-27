@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import uuid
 
-from chaoscypher_core.utils.id import generate_hex_id, generate_id
+from chaoscypher_core.utils.id import generate_hex_id, generate_id, generate_tool_call_id
 
 
 # RFC 4122 v4 UUID: 8-4-4-4-12 hex with the canonical version (4) +
@@ -88,3 +88,10 @@ def test_hex_id_is_a_bare_32_char_v4_hex() -> None:
     assert re.fullmatch(r"[0-9a-f]{32}", out) is not None
     assert uuid.UUID(hex=out).version == 4
     assert generate_hex_id() != out
+
+
+def test_tool_call_id_fits_the_providers() -> None:
+    """At most 40 characters (OpenAI) of letters, digits, ``_`` and ``-`` (Anthropic), never twice the same."""
+    out = generate_tool_call_id()
+    assert re.fullmatch(r"call_[0-9a-f]{32}", out) is not None
+    assert generate_tool_call_id() != out

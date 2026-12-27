@@ -34,10 +34,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from chaoscypher_core.constants import OP_VISION_PAGE, QUEUE_LLM
-from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.exceptions import NotFoundError, ValidationError
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.operations.importing.fanout_limits import (
     enforce_source_fanout_ceiling,
@@ -48,6 +47,7 @@ from chaoscypher_core.operations.queue_utils import (
 from chaoscypher_core.queue import queue_client
 from chaoscypher_core.services.events import event_bus
 from chaoscypher_core.services.sources import source_heartbeat
+from chaoscypher_core.services.sources.management.paths import resolve_source_file
 from chaoscypher_core.utils.safe_paths import PathOutsideSandboxError
 from chaoscypher_core.vision.states import VisionPageKind, VisionPageStatus
 
@@ -165,8 +165,8 @@ def cleanup_vision_images(
     """Best-effort removal of a source's rendered vision PNG directory.
 
     Used by the indexing failure path (so a crash mid-vision does not
-    leave orphan PNGs forever) and by the source-delete cascade (so the
-    images directory disappears with the source). Wrapped in
+    leave orphan PNGs forever); a deleted source's go with its other
+    folders (``source_folders.delete_source_folders``). Wrapped in
     ``contextlib.suppress(OSError)``; failure is logged at WARNING and
     never re-raised — vision PNGs are derived data and a leftover
     directory is harmless beyond disk usage. Audit fix F32.
@@ -331,6 +331,8 @@ async def handle_index_document(
     Raises:
         ValidationError: If ``file_info`` is missing from the task data, or if
             ``file_id`` is not a string.
+        NotFoundError: If the source or its file is gone.
+        PathOutsideSandboxError: If the source's file is outside the upload folders.
     """
     from chaoscypher_core.app_config import get_settings
     from chaoscypher_core.operations.pause_guard import check_paused
@@ -340,7 +342,6 @@ async def handle_index_document(
     if file_info is None:
         msg = "file_info is required"
         raise ValidationError(msg, field="file_info")
-    filepath = file_info.get("filepath")
 
     # PR 2 (2026-05-13, Task 12): the vision finalizer re-enqueues this
     # handler with ``resume_after_vision=True`` once every per-page LLM
@@ -398,23 +399,15 @@ async def handle_index_document(
     # Workstream 1 (2026-05-07): user upload settings (extraction_depth /
     # enable_normalization / enable_vision) live authoritatively on the
     # source row so recovery / retry / re-extract preserve user choice.
-    # We still fall back to the queue payload when the row hasn't been
-    # written yet (legacy or test-only flows) to keep the handler
-    # tolerant under recovery scenarios.
-    row_settings: dict[str, Any] = {}
-    if isinstance(file_id, str):
-        try:
-            row = adapter.get_source(file_id, database_name)
-        except (SQLAlchemyError, OperationalError) as exc:
-            logger.warning(
-                "indexing_row_settings_lookup_failed",
-                source_id=file_id,
-                database_name=database_name,
-                error_type=type(exc).__name__,
-            )
-            row = None
-        if row:
-            row_settings = row
+    # The row is also the only word on which file to read, so without it
+    # there is nothing to index; the payload fills in settings it leaves unset.
+    if not isinstance(file_id, str):
+        msg = "file_id must be a string"
+        raise ValidationError(msg, field="file_id")
+    row_settings: dict[str, Any] | None = adapter.get_source(file_id, database_name)
+    if not row_settings:
+        msg = "Source"
+        raise NotFoundError(msg, file_id)
 
     def _row_or_payload(key: str, default: Any) -> Any:
         """Prefer the persisted source row's value; fall back to the queue payload."""
@@ -456,82 +449,40 @@ async def handle_index_document(
         analysis_depth=analysis_depth,
         enable_normalization=enable_normalization,
         enable_vision=enable_vision,
-        settings_source="row" if row_settings else "payload",
     )
 
     # Pause guard: if the source or the system is paused, return
     # {"skipped": "paused"} without touching any real work. Paused is
     # NOT an error — the worker frees up immediately and picks up the
     # next queued task.
-    if isinstance(file_id, str):
-        pause_check = check_paused(
+    pause_check = check_paused(
+        source_id=file_id,
+        database_name=database_name,
+        adapter=adapter,
+    )
+    if pause_check.paused:
+        logger.info(
+            "handler_skipped_paused",
+            handler="handle_index_document",
             source_id=file_id,
-            database_name=database_name,
-            adapter=adapter,
+            scope=pause_check.scope,
+            reason=pause_check.reason,
         )
-        if pause_check.paused:
-            logger.info(
-                "handler_skipped_paused",
-                handler="handle_index_document",
-                source_id=file_id,
-                scope=pause_check.scope,
-                reason=pause_check.reason,
-            )
-            return {"skipped": "paused"}
+        return {"skipped": "paused"}
 
-    if not isinstance(file_id, str):
-        msg = "file_id must be a string"
-        raise ValidationError(msg, field="file_id")
-
-    # Phase 4 Task 4 (2026-05-08): resolve per-domain normalizer overrides.
-    # The forced_domain (user-selected) is the only domain available at
-    # indexing time — extraction_domain (auto-detected) is written later.
-    # Best-effort: a missing registry, unknown domain name, or config-parse
-    # error all fall through to ``None`` so the normalizer uses global defaults
-    # and indexing never stalls.
-    domain_normalizer_overrides: Any = None
-    from chaoscypher_core.services.sources.engine.extraction.domains.packs import forced_packs_of
-
-    # The first forced pack's overrides: a normalizer has one set, and a
-    # forced list keeps its request order (only ``packs_label`` sorts), so
-    # the first pack the request named wins; a second pack's overrides are
-    # not merged (filed 2026-10-12). None for the floor alone.
-    _forced = forced_packs_of(row_settings)
-    if _forced is None:
-        _forced = forced_packs_of(file_info)
-    forced_domain_name: str | None = _forced[0] if _forced else None
-    if forced_domain_name and enable_normalization:
-        try:
-            from chaoscypher_core.services.sources.engine.extraction.domains.factory import (
-                get_domain_registry,
-            )
-
-            domain_registry = get_domain_registry(engine_settings, database_name=database_name)
-            domain_obj = domain_registry.get_domain(forced_domain_name)
-            if domain_obj is not None:
-                raw_overrides = getattr(domain_obj, "config", {}).get("normalizer_overrides")
-                if raw_overrides is not None:
-                    from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
-                        DomainNormalizerOverrides,
-                    )
-
-                    domain_normalizer_overrides = DomainNormalizerOverrides.model_validate(
-                        raw_overrides
-                    )
-                    logger.info(
-                        "indexing_domain_normalizer_overrides_applied",
-                        source_id=file_id,
-                        domain=forced_domain_name,
-                        overrides=domain_normalizer_overrides.model_dump(exclude_none=True),
-                    )
-        except Exception as exc:  # best-effort; never block indexing
-            logger.warning(
-                "indexing_domain_normalizer_overrides_failed",
-                source_id=file_id,
-                domain=forced_domain_name,
-                error_type=type(exc).__name__,
-                error=str(exc),
-            )
+    # Never from the payload: a caller can reach a payload, and what is read
+    # here ends up in chunks that caller can fetch.
+    try:
+        filepath = resolve_source_file(
+            row_settings.get("filepath"),
+            source_id=file_id,
+            paths=engine_settings.paths,
+            database_name=database_name,
+        )
+    except (NotFoundError, PathOutsideSandboxError) as exc:
+        logger.warning("indexing_source_file_refused", source_id=file_id, error=str(exc))
+        adapter.fail_indexing(file_id, str(exc))
+        raise
 
     # Source liveness heartbeat — keeps last_activity_at fresh while
     # this handler is running so the source-recovery reconciler does
@@ -554,7 +505,6 @@ async def handle_index_document(
             engine_settings=engine_settings,
             settings=settings,
             database_name=database_name,
-            domain_normalizer_overrides=domain_normalizer_overrides,
             resume_after_vision=resume_after_vision,
         )
 
@@ -572,7 +522,6 @@ async def _run_indexing(
     engine_settings: EngineSettings,
     settings: Any,
     database_name: str,
-    domain_normalizer_overrides: Any | None = None,
     resume_after_vision: bool = False,
 ) -> dict[str, Any]:
     """Inner indexing pipeline body, wrapped by the heartbeat CM in the public handler.
@@ -857,22 +806,15 @@ async def _run_indexing(
 
         # Optionally normalize content (clean OCR artifacts, encoding, whitespace)
         # Phase 5a (2026-05-08): capture raw loader text before normalization
-        # so chunk offsets can later be recomputed against the original upload.
-        # For archives / multi-document loaders we only preserve the first
-        # document's text (most common case; full multi-doc support is a future
-        # enhancement). Write is best-effort — never block indexing on an I/O
-        # failure here. The toggle ``preserve_original_text_for_citations``
-        # (default True) lets storage-conscious operators opt out.
+        # so chunk offsets can be recomputed against the original upload. The
+        # toggle ``preserve_original_text_for_citations`` (default True) lets
+        # storage-conscious operators opt out.
         original_text_for_citations: str | None = None
         if (
             engine_settings is not None
             and engine_settings.chunking.preserve_original_text_for_citations
         ):
-            original_text_for_citations = _persist_original_text(
-                documents=documents,
-                source_id=file_id,
-                data_dir=engine_settings.paths.data_dir,
-            )
+            original_text_for_citations = _original_text(documents, file_id)
 
         # Offloaded like ``load_document`` above: normalization is seconds of
         # pure-Python CPU on a large PDF (OCR cleaner dedup simhash) and must
@@ -884,7 +826,6 @@ async def _run_indexing(
             filepath=filepath,
             file_id=file_id,
             engine_settings=engine_settings,
-            domain_normalizer_overrides=domain_normalizer_overrides,
         )
 
         # Workstream 11 (2026-05-08): surface the aggregated cleaner-stage
@@ -1038,7 +979,7 @@ async def _run_indexing(
         # Use cached chunking_service from worker initialization.
         # Phase 5a: pass original_text so the chunker can recompute char offsets
         # against the upload rather than the post-cleaner text. None when the
-        # toggle is disabled or the write failed (best-effort).
+        # toggle is disabled or there is no text.
         chunking_result = await chunking_service.create_chunks(
             source_id=file_id,
             full_text=full_text,
@@ -1061,7 +1002,7 @@ async def _run_indexing(
         # ``preserve_original_text_for_citations`` toggle is off or the raw
         # capture found no content — skip the write in that case. Best-effort:
         # a failure persisting the (potentially large) text must not abort an
-        # otherwise-successful index, mirroring the on-disk write above.
+        # otherwise-successful index.
         if original_text_for_citations:
             try:
                 adapter.update_source(file_id, {"full_text": original_text_for_citations})
@@ -1375,7 +1316,6 @@ def _extract_text(
     filepath: str,
     file_id: str,
     engine_settings: EngineSettings | None = None,
-    domain_normalizer_overrides: Any | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Extract and optionally normalize text from loaded documents.
 
@@ -1387,13 +1327,6 @@ def _extract_text(
         engine_settings: Engine settings to thread into the normalizer so
             operator flags (``enable_ocr_cleaning`` etc.) and the real
             ``data_dir`` for plugin discovery actually take effect.
-        domain_normalizer_overrides: Optional ``DomainNormalizerOverrides``
-            from the source's resolved domain config.  When provided, each
-            non-``None`` flag overrides the corresponding global
-            ``NormalizerSettings`` flag for this source only.  Per-source
-            granularity is intentionally limited to the existing single
-            ``enable_normalization`` kill-switch — the per-cleaner
-            granularity lives at the domain level.
 
     Returns:
         Tuple of ``(full_text, cleaner_counts)`` where ``cleaner_counts``
@@ -1409,7 +1342,6 @@ def _extract_text(
     from chaoscypher_core.services.sources.normalizer import (
         ContentNormalizerService,
     )
-    from chaoscypher_core.services.sources.normalizer.service import _resolved_settings
 
     cleaner_counts: dict[str, int] = {
         "lines_removed": 0,
@@ -1421,25 +1353,7 @@ def _extract_text(
     }
 
     if enable_normalization:
-        # Phase 4 Task 4 (2026-05-08): apply per-domain cleaner overrides on
-        # top of the global NormalizerSettings before handing settings to the
-        # normalizer.  When ``domain_normalizer_overrides`` is ``None`` (the
-        # common case) ``_resolved_settings`` is a no-op and returns the
-        # global settings unchanged.
-        if engine_settings is not None and domain_normalizer_overrides is not None:
-            merged_normalizer = _resolved_settings(
-                engine_settings.normalizer, domain_normalizer_overrides
-            )
-            # Build a lightweight EngineSettings copy with the merged normalizer
-            # so plugin discovery (data_dir) is still driven by the real
-            # engine_settings while the cleaner flags reflect domain overrides.
-            effective_engine_settings: EngineSettings | None = engine_settings.model_copy(
-                update={"normalizer": merged_normalizer}
-            )
-        else:
-            effective_engine_settings = engine_settings
-
-        normalizer = ContentNormalizerService(settings=effective_engine_settings)
+        normalizer = ContentNormalizerService(settings=engine_settings)
 
         # Phase 6 (2026-05-08): read once after registry init so the count
         # is per-source (not multiplied by document count).
@@ -1499,31 +1413,24 @@ def _extract_text(
     return raw_text, cleaner_counts
 
 
-def _persist_original_text(
-    documents: list[dict[str, Any]],
-    source_id: str,
-    data_dir: Any,
-) -> str | None:
-    """Write raw loader text to ``original.txt`` for citation recomputation.
+def _original_text(documents: list[dict[str, Any]], source_id: str) -> str | None:
+    """The raw loader text the chunks' offsets are worked out against.
 
-    Called *before* normalization so the file captures the user's actual
-    upload content. For archives / multi-document loaders only the first
-    document's text is written (most common case; full multi-doc support is a
-    future enhancement). Logs and returns ``None`` on any failure so the
-    calling pipeline is never blocked by an I/O error here.
+    Read *before* normalization, so it is the user's actual upload content. For
+    archives / multi-document loaders it is only the first document's text (most
+    common case; full multi-doc support is a future enhancement). Kept in memory
+    for the run, then in ``sources.full_text``; a resumed or retried run loads the
+    documents again.
 
     Args:
         documents: Loader output documents.
-        source_id: Source UUID (used as sub-directory name).
-        data_dir: Application data root (``engine_settings.paths.data_dir``).
+        source_id: Source UUID, for the log.
 
     Returns:
-        The raw text that was written, or ``None`` if nothing was written
-        (empty document list, first doc has no content, or I/O error).
+        The raw text, or ``None`` when there is none (empty document list, or a
+        first document with no content).
 
     """
-    from chaoscypher_core.services.sources.management.paths import get_original_text_path
-
     if not documents:
         return None
 
@@ -1537,29 +1444,10 @@ def _persist_original_text(
 
     if len(documents) > 1:
         logger.info(
-            "original_text_persist_first_doc_only",
+            "original_text_first_doc_only",
             source_id=source_id,
             total_docs=len(documents),
         )
-
-    try:
-        dest = get_original_text_path(source_id=source_id, data_dir=Path(str(data_dir)))
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(raw_text, encoding="utf-8")
-        logger.debug(
-            "original_text_persisted",
-            source_id=source_id,
-            path=str(dest),
-            chars=len(raw_text),
-        )
-    except OSError as exc:
-        logger.warning(
-            "original_text_persist_failed",
-            source_id=source_id,
-            error_type=type(exc).__name__,
-            error_message=str(exc),
-        )
-        return None
 
     return raw_text
 

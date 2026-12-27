@@ -12,6 +12,7 @@ user-cancelled chunk keeps its queued/running status (the cancel writes only
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Generator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy import event
 from sqlmodel import SQLModel
 
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
@@ -97,6 +99,25 @@ def _seed(adapter: SqliteAdapter) -> None:
                     queue_task_id=f"gone-{task_id}",
                 )
             )
+
+
+@pytest.mark.asyncio
+async def test_no_statement_runs_on_the_event_loop(adapter: SqliteAdapter) -> None:
+    """Thousands of stranded rows are as many commits; each held the loop."""
+    _seed(adapter)
+    on_loop: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if threading.current_thread() is threading.main_thread():
+            on_loop.append(statement)
+
+    engine = adapter.session.get_bind()
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert await rehydrate_queue_from_db(_WipedQueue(), adapter.session) == 3  # type: ignore[arg-type]
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert on_loop == []
 
 
 @pytest.mark.asyncio

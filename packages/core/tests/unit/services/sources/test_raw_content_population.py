@@ -82,7 +82,7 @@ async def test_raw_content_present_on_every_chunk_when_original_text_supplied() 
     """Every chunk dict gets a non-None ``raw_content`` when ``original_text``
     is threaded into ``create_chunks``.
 
-    This is the production path: ``indexing_handler._persist_original_text``
+    This is the production path: ``indexing_handler._original_text``
     captures the raw upload, then passes it into ``create_chunks(...,
     original_text=...)`` (chunk.py:321). With Task 1.2's plumbing, the value
     must flow one level deeper into ``_create_small_chunks`` so each emitted

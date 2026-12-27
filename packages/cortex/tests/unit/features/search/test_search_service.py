@@ -17,6 +17,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from chaoscypher_core.models import BatchEmbedResult
+from chaoscypher_core.services.sources.engine.deduplication.embedding_generator import (
+    node_embedding_text,
+)
+from chaoscypher_core.testing.embedding import FakeEmbeddingProvider
 from chaoscypher_cortex.features.search.models import (
     GenerateEmbeddingsResponse,
     RebuildIndexResponse,
@@ -733,60 +737,49 @@ class TestGenerateEmbeddings:
         assert "1 failed" in response.message
 
 
-# ---------------------------------------------------------------------------
-# TestNodeToEmbeddingText
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.unit
-class TestNodeToEmbeddingText:
-    """Tests for SearchService._node_to_embedding_text."""
+class TestTooLongTexts:
+    """A node longer than the model may read costs its own vector only."""
 
-    def test_builds_label_and_properties_string(self) -> None:
-        """_node_to_embedding_text joins label and non-reserved properties."""
-        service, _ = _make_service()
-        node = _fake_node(
-            "n-1",
-            label="Alice",
-            properties={"role": "engineer", "team": "alpha"},
-        )
+    @pytest.mark.asyncio
+    async def test_the_rest_of_the_wave_is_embedded_and_the_node_is_named(self) -> None:
+        nodes = [_fake_node(f"n-{i}", label=f"Person {i}") for i in range(7)]
+        nodes[3].properties = {"definition": "long " * 1000}
+        graph_repo = MagicMock()
+        graph_repo.count_nodes.return_value = 7
+        graph_repo.list_nodes_without_embeddings.return_value = nodes
+        graph_repo.update_node_embeddings_batch.side_effect = len
+        search_repo = MagicMock()
+        service, _ = _make_service(graph_repository=graph_repo, search_repository=search_repo)
 
-        text = service._node_to_embedding_text(node)
+        with patch(
+            "chaoscypher_core.repo_factories.get_embedding_service",
+            return_value=FakeEmbeddingProvider(dimensions=4, max_chars=2048),
+        ):
+            response = await service.generate_embeddings()
 
-        assert text.startswith("Label: Alice")
-        assert "role: engineer" in text
-        assert "team: alpha" in text
+        assert response.processed_count == 6
+        (skipped,) = response.skipped
+        assert (skipped.node_id, skipped.label) == ("n-3", "Person 3")
+        assert skipped.characters > 5000 and "2,048 tokens" in skipped.reason
+        assert "1 text was skipped (1 node)" in response.message
+        assert "failed" not in response.message
+        assert len(search_repo.index_nodes_batch.call_args.args[0]) == 6
 
-    def test_skips_reserved_and_none_property_keys(self) -> None:
-        """_node_to_embedding_text skips id, embedding, created_at, None values."""
-        service, _ = _make_service()
-        node = _fake_node(
-            "n-1",
-            label="Bob",
-            properties={
-                "id": "should-skip",
-                "embedding": [0.1, 0.2],
-                "created_at": "skip",
-                "updated_at": "skip",
-                "empty": None,
-                "keep": "yes",
-            },
-        )
-
-        text = service._node_to_embedding_text(node)
-
-        assert "id: should-skip" not in text
-        assert "embedding:" not in text
-        assert "created_at:" not in text
-        assert "updated_at:" not in text
-        assert "empty:" not in text
-        assert "keep: yes" in text
-
-    def test_handles_empty_properties(self) -> None:
-        """_node_to_embedding_text works when properties is empty dict."""
-        service, _ = _make_service()
-        node = _fake_node("n-1", label="Solo", properties={})
-
-        text = service._node_to_embedding_text(node)
-
-        assert text == "Label: Solo"
+    @pytest.mark.asyncio
+    async def test_the_text_is_the_one_every_other_path_embeds_capped(self) -> None:
+        node = _fake_node("n-1", label="Alice", properties={"definition": "long " * 10000})
+        graph_repo = MagicMock()
+        graph_repo.list_nodes_without_embeddings.return_value = [node]
+        graph_repo.count_nodes.return_value = 1
+        graph_repo.update_node_embeddings_batch.side_effect = len
+        service, _ = _make_service(graph_repository=graph_repo)
+        embedding_service = _fake_embedding_service([[0.1]])
+        with patch(
+            "chaoscypher_core.repo_factories.get_embedding_service",
+            return_value=embedding_service,
+        ):
+            await service.generate_embeddings()
+        (texts,) = embedding_service.batch_embed.call_args.args
+        assert texts == [node_embedding_text(node)]
+        assert len(texts[0]) <= 16000

@@ -64,7 +64,7 @@ def test_every_quick_depth_site_reads_the_last_group() -> None:
     assert [g["group_index"] for g in picked] == expected
 
     service = ChunkingService(settings=EngineSettings())
-    assert service.quick_mode_max_groups == 5
+    assert service.quick_sample_size == 5
     chunks = [{"id": str(i), "chunk_index": i, "content": f"c{i}"} for i in range(9)]
     # ``_filter_by_depth`` re-numbers what it keeps, so read the chunk ids.
     _, stored_chunks, skipped = service._filter_by_depth(chunks, _groups(9), "quick")

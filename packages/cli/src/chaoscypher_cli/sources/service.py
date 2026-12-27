@@ -34,6 +34,8 @@ from chaoscypher_cli.context import cli_release_embedder
 from chaoscypher_cli.utils.event_loops import cancel_pending_tasks
 from chaoscypher_core.adapters.embedding import require_embedding_provider
 from chaoscypher_core.models import ReleasedRows, SourceErrorStage, SourceStatus
+from chaoscypher_core.operations.sources.url_fetch_handler import page_upload_problem
+from chaoscypher_core.services.embedding_skips import SkippedText, embed_readable, tell_skipped
 from chaoscypher_core.services.graph.management.release import refresh_after_release
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     detected_packs_of,
@@ -48,7 +50,7 @@ from chaoscypher_core.services.sources.labels import (
     validate_source_labels,
 )
 from chaoscypher_core.services.sources.management.re_extraction import force_re_extract
-from chaoscypher_core.services.sources.web import MIN_PAGE_CONTENT_CHARS, fetch_page, page_names
+from chaoscypher_core.services.sources.web import fetch_page, page_names
 from chaoscypher_core.utils.id import generate_id
 
 
@@ -449,10 +451,10 @@ class CLISourceProcessingService:
             )
             raise ValueError(msg)
 
-        content = result.content
-        if not content or len(content) < MIN_PAGE_CONTENT_CHARS:
-            msg = "Extracted content is too short or empty. The page may require JavaScript."
-            raise ValueError(msg)
+        # The checks every URL import shares: too little text, over the upload cap.
+        max_bytes = self.ctx.settings.batching.max_upload_bytes
+        if (problem := page_upload_problem(result, url, max_bytes)) is not None:
+            raise ValueError(problem)
 
         # The stored title and filename: the rule every URL import shares.
         names = page_names(result.title, self.ctx.settings)
@@ -531,7 +533,6 @@ class CLISourceProcessingService:
             "url_uploaded",
             file_id=file_id,
             url=url,
-            title=page_title,
             size=len(file_content),
         )
 
@@ -552,7 +553,7 @@ class CLISourceProcessingService:
 
         Uses ChunkingService for:
         - Text normalization (PDF headers, mid-sentence joins, line wraps)
-        - RecursiveCharacterTextSplitter with 8 separator levels
+        - A recursive splitter with 8 separator levels
         - Hierarchical grouping (group_size=4, group_overlap=1)
         - Depth-based filtering (quick/full)
 
@@ -1013,6 +1014,7 @@ class CLISourceProcessingService:
         batch_size = self.ctx.settings.batching.embedding_api_batch_size
         dimensions = 0
         failed_chunks = 0
+        too_long: list[SkippedText] = []
 
         async def generate_all_embeddings() -> None:
             """Generate embeddings for all batches in a single async context."""
@@ -1032,18 +1034,30 @@ class CLISourceProcessingService:
                 )
 
                 try:
-                    batch_result = await embedding_service.batch_embed(texts, batch_size=batch_size)
+                    vectors, refused = await embed_readable(
+                        embedding_service, texts, batch_size=batch_size
+                    )
+                    too_long.extend(
+                        SkippedText.of(
+                            "chunk",
+                            batch[j]["id"],
+                            f"{batch[j].get('chunk_index', '?')} of source {file_id}",
+                            texts[j],
+                            reason,
+                        )
+                        for j, reason in refused.items()
+                    )
                     logger.info(
                         "embedding_batch_completed",
                         batch=batch_num,
                         total=total_batches,
-                        embeddings_count=batch_result.total,
+                        embeddings_count=len(vectors) - len(refused),
                     )
 
                     # embedding_dimensions is applied batch-wide by the batch
                     # write (one UPDATE for the whole wave), so a chunk whose
-                    # embedding came back empty (BatchEmbedResult.embeddings:
-                    # "empty list for failures") must never enter the dict —
+                    # embedding came back empty (its text is longer than the
+                    # model may read) must never enter the dict —
                     # otherwise it would be written with someone else's
                     # borrowed nonzero dimensions instead of an honest 0.
                     # Excluded chunks get the same "not persisted, counts as
@@ -1051,7 +1065,7 @@ class CLISourceProcessingService:
                     embeddings_by_chunk: dict[str, str] = {}
                     wave_dimensions = 0
                     empty_count = 0
-                    for j, embedding in enumerate(batch_result.embeddings):
+                    for j, embedding in enumerate(vectors):
                         chunk = batch[j]
                         chunk_id = chunk["id"]
                         if not embedding:
@@ -1098,6 +1112,7 @@ class CLISourceProcessingService:
                     logger.warning("embedding_batch_failed", batch=batch_num, error=str(e))
 
         self._run_async(generate_all_embeddings())
+        tell_skipped(too_long, database_name=self.ctx.database_name)
 
         return (model_name, dimensions, failed_chunks)
 
@@ -1400,6 +1415,7 @@ class CLISourceProcessingService:
             collector_summary = metrics_collector.get_summary()
 
             # Cache quality scores (shared Core logic)
+            from chaoscypher_core.services.quality.finalization import record_counts
             from chaoscypher_core.services.sources.engine.extraction.orchestration import (
                 cache_quality_scores,
             )
@@ -1415,6 +1431,7 @@ class CLISourceProcessingService:
                 relationships=extraction_results.get("relationships", []),
                 domain_name=forced_domain or detected_domain_name,
                 database_name=self.ctx.database_name,
+                settings=self.ctx.settings,
                 chunk_count=cli_chunk_count,
             )
 
@@ -1431,6 +1448,18 @@ class CLISourceProcessingService:
                 forced_packs=forced_packs,
                 detected_packs=packs,
             )
+            # What the queue's finalizer counts, through the same helper, and as there
+            # only once the result is stored.
+            quality_counts = extraction_results.pop("quality_counts", None)
+            if quality_counts:
+                self._run_async(
+                    record_counts(
+                        quality_counts,
+                        adapter=self.ctx.storage_adapter,
+                        source_id=file_id,
+                        database_name=self.ctx.database_name,
+                    )
+                )
 
             entity_count = len(extraction_results.get("entities", []))
             rel_count = len(extraction_results.get("relationships", []))
@@ -1481,12 +1510,12 @@ class CLISourceProcessingService:
     async def _record_integrity_counters(
         self, file_id: str, chunk_metrics: dict[str, Any] | None
     ) -> None:
-        """Bump the source's truncation / loop-abort counters for one chunk.
+        """Bump the source's truncation / loop-abort / unread-line counters for one chunk.
 
         ``AIEntityExtractor`` reports ``finish_reason`` ("length" means the
         model ran out of generation budget mid-answer) and ``aborted_by_loop``
-        on every chunk. The queue path acts on both; the CLI path dropped them,
-        so truncation was invisible for every ``chaoscypher load``.
+        on every chunk, and ``parser_lines_dropped`` (output lines the parser
+        could not read). The queue path counts all three.
 
         Never raises: bookkeeping must not fail an extraction that succeeded.
         """
@@ -1498,6 +1527,8 @@ class CLISourceProcessingService:
             await self._increment_counter(file_id, QualityCounter.LLM_CHUNKS_TRUNCATED)
         if chunk_metrics.get("aborted_by_loop"):
             await self._increment_counter(file_id, QualityCounter.LLM_CHUNKS_ABORTED_BY_LOOP)
+        if lines := int(chunk_metrics.get("parser_lines_dropped", 0) or 0):
+            await self._increment_counter(file_id, QualityCounter.PARSER_LINES_DROPPED, lines)
 
     async def _extract_and_finalize(
         self,
@@ -1550,6 +1581,7 @@ class CLISourceProcessingService:
         Raises:
             IncompleteExtractionError: When any group failed after its retries.
         """
+        from chaoscypher_core.services.quality.counters import QualityCounter
         from chaoscypher_core.services.sources.engine.extraction.chunk_failures import (
             max_chunk_retries,
         )
@@ -1671,6 +1703,13 @@ class CLISourceProcessingService:
             edge_type_constraints=plan.edge_type_constraints,
             filtering_config=plan.filtering_config,
         )
+        # Written by ``extract_entities`` once the result is stored.
+        finalized["quality_counts"] = {
+            QualityCounter.AGGREGATOR_RELATIONSHIPS_DROPPED: aggregated[
+                "dropped_relationships_invalid_index"
+            ],
+            **finalized.get("quality_counts", {}),
+        }
 
         # Merge finalized data with stats for pipeline compatibility
         finalized["stats"] = {
@@ -1711,7 +1750,8 @@ class CLISourceProcessingService:
         ``known`` (the source's ``KnownEntities``) is handed to every attempt;
         the caller adds the group to it once, from the returned outcome.
         """
-        from chaoscypher_core.services.quality.counters import QualityCounter
+        from chaoscypher_core.services.quality.counters import CounterTally, QualityCounter
+        from chaoscypher_core.services.quality.finalization import record_counts
         from chaoscypher_core.services.sources.engine.extraction.chunk_failures import (
             completion_counters,
             decode_fallback,
@@ -1748,6 +1788,7 @@ class CLISourceProcessingService:
                 database_name=self.ctx.database_name,
             )
             first_attempt = len(getattr(metrics_collector, "attempts", None) or [])
+            tally = CounterTally()  # an attempt that is retried counts nothing
             try:
                 with decoding_applied(fallback):
                     (
@@ -1761,7 +1802,7 @@ class CLISourceProcessingService:
                         **plan.chunk_kwargs,
                         metrics_collector=metrics_collector,
                         temperature_override=fallback.temperature if fallback else None,
-                        adapter=self.ctx.storage_adapter,
+                        adapter=tally,
                         source_id=file_id,
                         database_name=self.ctx.database_name,
                         known=known,
@@ -1796,6 +1837,12 @@ class CLISourceProcessingService:
                 )
                 if degenerate is not None:
                     raise degenerate
+                await record_counts(
+                    tally.counts,
+                    adapter=self.ctx.storage_adapter,
+                    source_id=file_id,
+                    database_name=self.ctx.database_name,
+                )
                 # Record extraction-integrity counters (truncation, loop aborts)
                 # as the queue's chunk handler does.
                 await self._record_integrity_counters(file_id, chunk_metrics)

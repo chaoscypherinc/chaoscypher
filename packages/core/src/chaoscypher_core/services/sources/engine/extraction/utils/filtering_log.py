@@ -153,3 +153,20 @@ class FilteringLog:
             "total_removed": self.total_removed,
             "stages": [s.to_dict() for s in self._stages],
         }
+
+
+def extended_log(earlier: dict[str, Any] | None, later: FilteringLog) -> dict[str, Any] | None:
+    """The serialized log ``earlier`` with ``later``'s stages after its own.
+
+    One log per finalize: deduplication's stages, then the cross-chunk filters'.
+
+    Returns:
+        ``earlier``, extended in place; ``later`` alone when there is no earlier one, or
+        None when that recorded no stage.
+    """
+    added = later.to_dict()
+    if earlier is None:
+        return added if added["stages"] else None
+    earlier.setdefault("stages", []).extend(added["stages"])
+    earlier["total_removed"] = earlier.get("total_removed", 0) + added["total_removed"]
+    return earlier

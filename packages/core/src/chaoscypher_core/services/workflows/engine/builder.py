@@ -9,10 +9,9 @@ Works in both backend (async) and CLI (sync if using langgraph-sync fork).
 
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
-from langgraph.graph import END, START, StateGraph
 
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.services.workflows.engine.executor import (
@@ -22,7 +21,12 @@ from chaoscypher_core.services.workflows.engine.executor import (
     create_tool_execution_node,
 )
 from chaoscypher_core.services.workflows.engine.state import WorkflowState
+from chaoscypher_core.services.workflows.engine.validator import without_start_links
+from chaoscypher_core.utils import first_use
 
+
+if TYPE_CHECKING:
+    from langgraph.graph import StateGraph
 
 logger = structlog.get_logger(__name__)
 
@@ -43,6 +47,7 @@ def build_workflow_graph(
             - id: Workflow identifier
             - name: Workflow name
             - steps: List of workflow steps
+            - input_schema: Optional JSON Schema of the inputs, with their defaults
         tool_executor: ToolExecutor implementation (backend or CLI)
         workflow_executor: Optional WorkflowExecutor for nested workflows
         user_tool_resolver: Optional function(tool_id) -> user_tool_dict
@@ -75,7 +80,8 @@ def build_workflow_graph(
     )
 
     # Create state graph
-    graph = StateGraph(WorkflowState)
+    langgraph = first_use.load("langgraph.graph")
+    graph: StateGraph = langgraph.StateGraph(WorkflowState)
 
     # Get workflow steps
     steps = workflow_def.get("steps", [])
@@ -84,7 +90,7 @@ def build_workflow_graph(
         msg = "Workflow has no steps"
         raise ValidationError(msg)
 
-    steps = _order_steps_by_dependencies(steps)
+    steps = _order_steps_by_dependencies(without_start_links(steps))
 
     # Workflow-level retry default, overridable per step
     workflow_max_retries = int(workflow_def.get("max_retries", 0))
@@ -106,6 +112,7 @@ def build_workflow_graph(
             tool_executor=tool_executor,
             workflow_executor=workflow_executor,
             user_tool_resolver=user_tool_resolver,
+            input_schema=workflow_def.get("input_schema"),
         )
         graph.add_node(step_id, node_fn)
 
@@ -158,14 +165,14 @@ def build_workflow_graph(
         if dependents_by_id[step_id]:
             continue
         graph.add_conditional_edges(
-            step_id, _should_continue, {"continue": END, "error": "error_handler"}
+            step_id, _should_continue, {"continue": langgraph.END, "error": "error_handler"}
         )
         logger.debug(
             "workflow_terminal_edge_added", from_step=step_id, error_handler="error_handler"
         )
 
     # Error handler always ends
-    graph.add_edge("error_handler", END)
+    graph.add_edge("error_handler", langgraph.END)
 
     # Entry-point wiring: a single zero-dependency step keeps the legacy
     # set_entry_point shape; multiple zero-dependency steps fan out from START.
@@ -174,7 +181,7 @@ def build_workflow_graph(
         graph.set_entry_point(entry_step_ids[0])
     else:
         for entry_step_id in entry_step_ids:
-            graph.add_edge(START, entry_step_id)
+            graph.add_edge(langgraph.START, entry_step_id)
 
     logger.info(
         "workflow_graph_built",

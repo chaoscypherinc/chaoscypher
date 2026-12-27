@@ -8,15 +8,15 @@ import sys
 from typing import Any
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()
@@ -50,7 +50,7 @@ def get(workflow_id: str, output_format: str, database: str) -> None:
             matching = [w for w in workflows if w.get("name") == workflow_id]
 
             if not matching:
-                console.print(f"[red]Workflow not found:[/red] {workflow_id}")
+                console.print(f"[red]Workflow not found:[/red] {escape(workflow_id)}")
                 sys.exit(1)
 
             workflow = matching[0]
@@ -68,10 +68,8 @@ def get(workflow_id: str, output_format: str, database: str) -> None:
 
         elif output_format == "yaml":
             try:
-                import yaml
-
                 workflow_dict["steps"] = steps
-                console.print(yaml.dump(workflow_dict, default_flow_style=False))
+                print_yaml(workflow_dict)
             except ImportError:
                 console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
                 workflow_dict["steps"] = steps
@@ -86,7 +84,7 @@ def get(workflow_id: str, output_format: str, database: str) -> None:
 
             console.print(
                 Panel(
-                    f"[bold]{name}[/bold] {status_badge}\n"
+                    f"[bold]{escape(name)}[/bold] {status_badge}\n"
                     f"[dim]ID: {workflow_dict.get('id', workflow_id)}[/dim]",
                     title="Workflow",
                     border_style="cyan",
@@ -99,7 +97,7 @@ def get(workflow_id: str, output_format: str, database: str) -> None:
             info_table.add_column("Value", style="white")
 
             if workflow_dict.get("description"):
-                info_table.add_row("Description", workflow_dict.get("description"))
+                info_table.add_row("Description", escape(workflow_dict["description"]))
 
             info_table.add_row(
                 "Active", "[green]Yes[/green]" if is_active else "[yellow]No[/yellow]"
@@ -109,8 +107,8 @@ def get(workflow_id: str, output_format: str, database: str) -> None:
             if workflow_dict.get("updated_at"):
                 info_table.add_row("Updated", str(workflow_dict.get("updated_at")))
 
-            if workflow_dict.get("last_run_at"):
-                info_table.add_row("Last Run", str(workflow_dict.get("last_run_at")))
+            if workflow_dict.get("last_executed_at"):
+                info_table.add_row("Last Run", str(workflow_dict.get("last_executed_at")))
 
             console.print(info_table)
 
@@ -126,23 +124,15 @@ def get(workflow_id: str, output_format: str, database: str) -> None:
 
                 for i, step in enumerate(steps, 1):
                     step_table.add_row(
-                        str(step.get("order", i)),
-                        step.get("name", "Unnamed"),
+                        str(step.get("step_number", i)),
+                        escape(step.get("name") or "Unnamed"),
                         step.get("tool_type", "N/A"),
-                        step.get("tool_id", "N/A"),
+                        escape(step.get("tool_id") or "N/A"),
                     )
 
                 console.print(step_table)
             else:
                 console.print("\n[dim]No steps defined.[/dim]")
-
-            # Statistics if available
-            stats = workflow_dict.get("statistics", {})
-            if stats:
-                console.print("\n[cyan]Statistics:[/cyan]")
-                console.print(f"  Total runs: {stats.get('total_runs', 0)}")
-                console.print(f"  Successful: {stats.get('successful_runs', 0)}")
-                console.print(f"  Failed: {stats.get('failed_runs', 0)}")
 
     except Exception as e:
         print_caught_error(e, console=console)

@@ -6,29 +6,21 @@
  * source document) in step with the graph, and holds which hubs show their
  * members.
  *
- * Membership is re-read when real nodes or document roots are added or
- * dropped, the graph is cleared, or a real node's properties (`content`) are
- * replaced; position updates (drags, layouts) and the hubs' own changes do
- * not touch it. After each change the hubs and their edges are synced into
- * the graph (`syncUnresolvedBuckets`). Every hub starts collapsed: only the
- * hub and its count show.
+ * Membership is re-read when the graph's nodes change
+ * (`useGraphNodesVersion`), not when they move. After each change the hubs
+ * and their edges are synced into the graph (`syncUnresolvedBuckets`). Every
+ * hub starts collapsed: only the hub and its count show.
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type Graph from 'graphology';
 import type { NodeAttributes, EdgeAttributes } from '../types';
-import { isUnresolvedBucketNode, isSyntheticNode } from '../types';
 import {
   groupUnresolvedBySource,
   syncUnresolvedBuckets,
   unresolvedHiddenIds,
 } from '../utils/unresolvedBucket';
-
-interface NodeAttributesUpdatedPayload {
-  key: string;
-  type: string;
-  name?: string;
-}
+import { useGraphNodesVersion } from './useGraphNodesVersion';
 
 interface UseUnresolvedBucketReturn {
   /** Every unresolved node, hub by hub. */
@@ -58,29 +50,7 @@ export function useUnresolvedBucket(
   collapsedSources: ReadonlySet<string> = NO_COLLAPSED_SOURCES,
 ): UseUnresolvedBucketReturn {
   const [expandedHubs, setExpandedHubs] = useState<ReadonlySet<string>>(() => new Set());
-  const [membershipVersion, setMembershipVersion] = useState(0);
-
-  useEffect(() => {
-    const bump = () => setMembershipVersion((v) => v + 1);
-    // Real nodes and document roots change membership; the hubs themselves do not.
-    const onNode = ({ key }: { key: string }) => {
-      if (!isUnresolvedBucketNode(key)) bump();
-    };
-    const onAttributes = (payload: NodeAttributesUpdatedPayload) => {
-      if (isSyntheticNode(payload.key)) return;
-      if (payload.type !== 'set' || payload.name === 'content') bump();
-    };
-    graph.on('nodeAdded', onNode);
-    graph.on('nodeDropped', onNode);
-    graph.on('cleared', bump);
-    graph.on('nodeAttributesUpdated', onAttributes);
-    return () => {
-      graph.off('nodeAdded', onNode);
-      graph.off('nodeDropped', onNode);
-      graph.off('cleared', bump);
-      graph.off('nodeAttributesUpdated', onAttributes);
-    };
-  }, [graph]);
+  const membershipVersion = useGraphNodesVersion(graph);
 
   const hubs = useMemo(
     () => groupUnresolvedBySource(graph),

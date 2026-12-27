@@ -8,7 +8,6 @@ and spawns long-lived pollers), these target the discrete extracted helpers
 that ``_process_task`` and ``run()`` delegate to:
 
 - ``_allows_queue_transient_retry`` — policy lookup with/without queue_client.
-- ``_get_retry_after`` — None / float / non-numeric raw values.
 - ``_payload_version_supported`` — supported vs. unsupported (terminal mark +
   best-effort upgrade recovery dispatch).
 - ``_mark_task_failed_terminal`` — routed vs. bare-HSET fallback.
@@ -17,7 +16,7 @@ that ``_process_task`` and ``run()`` delegate to:
 - ``_startup_reconcile`` / ``_reconcile_loop`` — no-op without client; per-queue
   exception isolation.
 - ``_drain_active_tasks`` — empty-return + cancel-pending.
-- ``_request_shutdown`` — flips _running once.
+- ``request_shutdown`` — flips _running once.
 - ``_publish_health`` — one tick writes health hash + EXPIRE, then exits on
   CancelledError.
 - ``_run_with_heartbeat`` — cancels the refresher in finally even on raise.
@@ -127,35 +126,6 @@ def test_allows_transient_retry_honors_policy_false() -> None:
     worker, _ = _make_worker(queue_client=qc)
     assert worker._allows_queue_transient_retry(QUEUE_OPERATIONS, "test_op") is False
     qc.get_transient_retry_policy.assert_called_once_with(QUEUE_OPERATIONS, "test_op")
-
-
-# ---------------------------------------------------------------------------
-# _get_retry_after
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_get_retry_after_none_when_unset() -> None:
-    """A missing retry_after field returns None."""
-    worker, valkey = _make_worker()
-    valkey.hget = AsyncMock(return_value=None)
-    assert await worker._get_retry_after("t-1") is None
-
-
-@pytest.mark.asyncio
-async def test_get_retry_after_parses_float() -> None:
-    """A numeric retry_after parses to a float epoch timestamp."""
-    worker, valkey = _make_worker()
-    valkey.hget = AsyncMock(return_value=b"1234.5")
-    assert await worker._get_retry_after("t-1") == 1234.5
-
-
-@pytest.mark.asyncio
-async def test_get_retry_after_non_numeric_returns_none() -> None:
-    """A non-numeric retry_after is treated as absent (None)."""
-    worker, valkey = _make_worker()
-    valkey.hget = AsyncMock(return_value=b"not-a-number")
-    assert await worker._get_retry_after("t-1") is None
 
 
 # ---------------------------------------------------------------------------
@@ -564,12 +534,12 @@ async def test_drain_active_tasks_cancels_pending() -> None:
 
 
 # ---------------------------------------------------------------------------
-# _request_shutdown
+# request_shutdown
 # ---------------------------------------------------------------------------
 
 
-def test_request_shutdown_flips_running_once() -> None:
-    """_request_shutdown flips _running to False; a second call is a no-op.
+def testrequest_shutdown_flips_running_once() -> None:
+    """request_shutdown flips _running to False; a second call is a no-op.
 
     The early return is observed through the ``shutdown_requested`` log
     line: re-asserting ``_running is False`` after the second call was
@@ -581,10 +551,10 @@ def test_request_shutdown_flips_running_once() -> None:
     worker._running = True
 
     with structlog.testing.capture_logs() as logs:
-        worker._request_shutdown()
+        worker.request_shutdown()
         assert worker._running is False
         # Second call returns early (already shutting down) without logging again.
-        worker._request_shutdown()
+        worker.request_shutdown()
 
     assert [e["event"] for e in logs if e["event"] == "shutdown_requested"] == [
         "shutdown_requested"
@@ -594,6 +564,40 @@ def test_request_shutdown_flips_running_once() -> None:
 # ---------------------------------------------------------------------------
 # _publish_health
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_publish_health_outlives_a_queue_server_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One failed write is logged and the next tick reports again.
+
+    The task used to end there, and the healthy worker was shown offline, then
+    restarted by its container, for as long as it ran.
+    """
+    import structlog.testing
+
+    import chaoscypher_core.queue.worker as worker_mod
+
+    worker, valkey = _make_worker()
+    worker._running = True
+    valkey.hset.side_effect = [ConnectionError("connection reset"), 1]
+    waits: list[float] = []
+
+    async def _two_ticks(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker_mod.asyncio, "sleep", _two_ticks)
+
+    with structlog.testing.capture_logs() as logs:
+        await worker._publish_health()
+
+    assert [e["event"] for e in logs] == ["health_publish_failed"]
+    assert valkey.hset.call_count == 2
+    assert valkey.expire.call_count == 1
+    assert waits == [worker._health_report_interval] * 2
 
 
 @pytest.mark.asyncio

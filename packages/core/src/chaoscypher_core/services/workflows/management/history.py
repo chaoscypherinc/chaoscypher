@@ -12,11 +12,13 @@ import structlog
 
 from chaoscypher_core.exceptions import (
     AuthorizationError,
+    MissingWorkflowInputError,
     NotFoundError,
     OperationError,
     ValidationError,
 )
 from chaoscypher_core.models import UserPrincipal
+from chaoscypher_core.services.workflows.engine.validator import WorkflowValidator
 from chaoscypher_core.utils.id import generate_id
 
 
@@ -114,6 +116,8 @@ class WorkflowExecutionService:
             NotFoundError: If workflow not found
             AuthorizationError: If access denied
             ValidationError: If workflow is not active
+            MissingWorkflowInputError: If an input that ``input_schema.required``
+                names is missing and has no default
 
         """
         # Check workflow exists and is active
@@ -142,6 +146,10 @@ class WorkflowExecutionService:
         if not workflow.get("is_active"):
             msg = f"Workflow {workflow_id} is not active"
             raise ValidationError(msg)
+
+        missing = WorkflowValidator.validate_inputs(workflow, inputs)
+        if missing:
+            raise MissingWorkflowInputError(missing)
 
         # AI-tool-exposed workflows require workflow:execute permission
         if workflow.get("expose_as_ai_tool") and triggered_by == "ai_tool" and not is_admin:

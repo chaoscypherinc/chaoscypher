@@ -53,6 +53,7 @@ from chaoscypher_core.services.graph.resolution.apply import (
     node_create_snapshot,
     node_record,
 )
+from tests.fakes.other_writer import writes_beside_another_process
 
 
 if TYPE_CHECKING:
@@ -916,7 +917,7 @@ def test_migration_backfills_one_membership_per_row(tmp_path: Path) -> None:
             session.commit()
         # Homes a membership cannot name: '' and a source row that is gone (written with the
         # foreign keys off, as the 0019 backfill itself runs). Plus enough rows for several
-        # streamed batches.
+        # batches.
         conn = sqlite3.connect(str(db))
         conn.execute("PRAGMA foreign_keys=OFF")
         conn.executemany(
@@ -937,7 +938,10 @@ def test_migration_backfills_one_membership_per_row(tmp_path: Path) -> None:
         conn.close()
         evict_engine(db)
 
-        upgrade_to(db, "0019")
+        # another process commits at every write: each batch is read whole before it is written
+        with writes_beside_another_process(get_engine(db), db) as other:
+            upgrade_to(db, "0019")
+        assert other.commits_inside
 
         # n3 has no source; n_empty and n_ghost name none that exists
         assert _count(db, "graph_node_sources") == 2 + 1200
@@ -965,6 +969,8 @@ def test_migration_backfills_one_membership_per_row(tmp_path: Path) -> None:
             assert repo.node_members("n1")["a"]["aliases_given"] == ["Pierre"]
             assert repo.node_members("n2")["b"]["label"] == "Natasha"
             assert repo.node_members("n3") == {}
+            # an old graph's sources are all found, so their packs are read (release.graph_packs)
+            assert repo.member_source_ids() == {"a", "b"}
             assert repo.edge_members("e1") == {"a": edge_snapshot(e1)}
     finally:
         evict_engine(db)

@@ -140,9 +140,9 @@ async def test_a_forget_whose_delete_committed_answers_forgotten_while_the_lock_
     holder = sqlite3.connect(db_path(tmp_path), timeout=0.1)
     real_refresh = release.refresh_after_release
 
-    async def lock_taken_after_the_delete(*args: Any, **kwargs: Any) -> None:
+    async def lock_taken_after_the_delete(*args: Any, **kwargs: Any) -> tuple[str, ...]:
         holder.execute("BEGIN IMMEDIATE")
-        await real_refresh(*args, **kwargs)
+        return await real_refresh(*args, **kwargs)
 
     monkeypatch.setattr(release, "refresh_after_release", lock_taken_after_the_delete)
     try:

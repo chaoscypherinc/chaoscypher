@@ -60,8 +60,18 @@ export function LexiconAuthStatus({
     );
   }
 
+  // A token is stored, but it expired or the hub refused it.
+  const again = authStatus?.token_present ?? false;
+
   return (
-    <Tooltip title="Login to Lexicon to import packages">
+    <Tooltip
+      describeChild
+      title={
+        again
+          ? `Your sign-in${authStatus?.username ? ` as ${authStatus.username}` : ''} has expired`
+          : 'Login to Lexicon to publish or to see private packages'
+      }
+    >
       <Button
         size="small"
         variant="outlined"
@@ -69,7 +79,7 @@ export function LexiconAuthStatus({
         startIcon={<Login />}
         sx={{ height: 40, ...ghostButtonSx(ChaosCypherPalette.primary) }}
       >
-        Login to Lexicon
+        {again ? 'Sign in again' : 'Login to Lexicon'}
       </Button>
     </Tooltip>
   );

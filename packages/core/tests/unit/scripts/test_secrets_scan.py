@@ -73,6 +73,105 @@ def test_the_worst_status_wins(
     assert _run_main(monkeypatch, gitleaks=gitleaks, detect_secrets=detect_secrets)[0] == want
 
 
+# Notes the files it was handed and the baseline, waits for ``together`` hooks to have begun, and
+# exits as the first of its files named "exit-N" says; a drift rewrites its baseline, as the real one.
+_FAKE_HOOK = """#!{python}
+import sys, time
+from pathlib import Path
+
+notes, together = Path({notes!r}), {together}
+baseline, files = sys.argv[2], sys.argv[3:]
+(notes / Path(baseline).name).write_text("\\n".join([baseline, *files]))
+deadline = time.monotonic() + 30
+while len(list(notes.iterdir())) < together:
+    if time.monotonic() > deadline:
+        sys.exit("the chunks do not run side by side")
+    time.sleep(0.01)
+code = max((int(f.removeprefix("exit-")) for f in files if f.startswith("exit-")), default=0)
+if code == 3:
+    Path(baseline).write_text("rewritten")
+print("chunk said", code)
+sys.exit(code)
+"""
+
+
+class _Scan:
+    """The scan over made-up files, by a hook that does as they say."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.notes = tmp_path / "notes"
+        self.notes.mkdir()
+        self.hook = tmp_path / "hook"
+        self.baseline = tmp_path / "tracked.baseline"
+        self.baseline.write_text("as committed")
+        self._monkeypatch = monkeypatch
+        monkeypatch.setattr(_SCAN, "BASELINE", self.baseline)
+        monkeypatch.setattr(_SCAN, "_CHUNK", 3)
+        monkeypatch.setattr(_SCAN.os, "cpu_count", lambda: 2)
+
+    def run(self, files: list[str], *, together: int = 1, refresh: bool = False) -> int:
+        self.hook.write_text(
+            _FAKE_HOOK.format(python=sys.executable, notes=str(self.notes), together=together)
+        )
+        self.hook.chmod(0o755)
+        self._monkeypatch.setattr(_SCAN, "_preflight", lambda _refresh: (str(self.hook), files))
+        return _SCAN._run_detect_secrets(refresh=refresh)
+
+    def chunks(self) -> list[list[str]]:
+        """What each hook was handed: its baseline, then its files."""
+        return [note.read_text().split("\n") for note in self.notes.iterdir()]
+
+
+@pytest.fixture
+def scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scan:
+    if sys.platform == "win32":
+        pytest.skip("the fake hook is a script with a #! line")
+    return _Scan(tmp_path, monkeypatch)
+
+
+def test_the_chunks_run_side_by_side_and_leave_no_file_out(scan: _Scan) -> None:
+    files = [f"file-{n}" for n in range(10)]
+    assert scan.run(files, together=2) == 0
+    chunks = scan.chunks()
+    assert len(chunks) == 4
+    assert sorted(name for _, *names in chunks for name in names) == files
+    baselines = {baseline for baseline, *_ in chunks}
+    assert len(baselines) == 4  # one each: a hook may rewrite the one it is given
+    assert str(scan.baseline) not in baselines
+
+
+@pytest.mark.parametrize("place", [0, 5, 9])
+@pytest.mark.parametrize(
+    ("hook_exit", "want", "says"),
+    [(1, 1, "potential secrets found"), (3, 0, "have drifted"), (7, 2, "exited 7")],
+    ids=["a secret", "line drift", "a broken hook"],
+)
+def test_what_any_chunk_says_decides(
+    scan: _Scan,
+    capsys: pytest.CaptureFixture[str],
+    place: int,
+    hook_exit: int,
+    want: int,
+    says: str,
+) -> None:
+    files = [f"file-{n}" for n in range(10)]
+    files[place] = f"exit-{hook_exit}"
+    assert scan.run(files) == want
+    out, err = capsys.readouterr()
+    assert says in out + err
+    assert f"chunk said {hook_exit}" in out  # the hook's own words name the secret
+    assert scan.baseline.read_text() == "as committed"
+
+
+def test_a_refresh_rewrites_the_tracked_baseline_one_chunk_at_a_time(
+    scan: _Scan, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_SCAN, "_normalize_baseline", lambda: None)
+    assert scan.run(["exit-3", *(f"file-{n}" for n in range(5))], refresh=True) == 0
+    assert scan.baseline.read_text() == "rewritten"
+    assert {baseline for baseline, *_ in scan.chunks()} == {str(scan.baseline)}
+
+
 def _hook_flags(tmp_path: Path, line: str, rel: str = "board.json") -> bool:
     """Whether the real detect-secrets hook, on the committed baseline's filters, flags ``line``."""
     import shutil

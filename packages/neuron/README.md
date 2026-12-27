@@ -54,7 +54,7 @@ cortex, valkey, and nginx. In the multi-container deployments
 worker runs in its own `neuron` service:
 
 ```bash
-docker run -e QUEUE_HOST=valkey -e QUEUE_PORT=6379 chaoscypher-neuron
+docker run -e QUEUE_HOST=valkey.chaoscypher.internal. -e QUEUE_PORT=6379 chaoscypher-neuron
 ```
 
 ## Configuration

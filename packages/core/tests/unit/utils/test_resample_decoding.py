@@ -176,7 +176,7 @@ async def test_a_regenerates_tool_call_into_ai_extract_json_keeps_the_regenerate
             context,
         )
 
-    assert result["name"] == "Pierre"
+    assert result["extracted_data"]["name"] == "Pierre"
     assert [seed for seed, _ in provider.calls] == [44, 45, 46]
 
 

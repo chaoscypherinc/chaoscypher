@@ -9,10 +9,19 @@ and the allow-list-aware mask_settings_dict.
 
 from __future__ import annotations
 
-import pytest
-from pydantic import SecretStr
+from typing import get_args
 
-from chaoscypher_core.app_config import mask_secret_value, mask_settings_dict
+import pytest
+from pydantic import BaseModel, SecretStr
+
+from chaoscypher_core.app_config import (
+    _SECRET_FIELD_PATHS,
+    _SECRET_MAPPING_PATHS,
+    Settings,
+    is_secret_path,
+    mask_secret_value,
+    mask_settings_dict,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -293,27 +302,11 @@ class TestMaskedRoundTripPathFields:
         undeclared = sorted(
             path for path in _diff_paths(before, stripped) if path not in _SECRET_FIELD_PATHS
         )
-        # One known gap, filed as a judgment item and pinned field-by-field by
-        # the strict xfail below: logs.supervisor_password is keyword-masked but
-        # absent from _SECRET_FIELD_PATHS. Asserted as an equality rather than
-        # allowlisted away, so adding the field to _SECRET_FIELD_PATHS fails
-        # here too and this allowance is deleted alongside that xfail.
-        assert undeclared == ["logs.supervisor_password"], (
+        assert undeclared == [], (
             "mask->strip corrupted fields outside _SECRET_FIELD_PATHS "
             f"(placeholder would persist through PATCH /settings): {undeclared}"
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "Known gap (parked P3, found 2026-08-07): logs.supervisor_password "
-            "is keyword-masked but absent from _SECRET_FIELD_PATHS, so the "
-            "placeholder survives strip_masked_values. Docker env re-override "
-            "masks the damage in shipped containers. When the field is added "
-            "to _SECRET_FIELD_PATHS this xfail flips to XPASS and must be "
-            "deleted."
-        ),
-    )
     def test_supervisor_password_round_trip(self) -> None:
         from chaoscypher_core.app_config import Settings, strip_masked_values
 
@@ -324,4 +317,57 @@ class TestMaskedRoundTripPathFields:
         sentinel = "swordfish-nine"
         dump["logs"]["supervisor_password"] = sentinel
         stripped = strip_masked_values(mask_settings_dict(dump))
-        assert stripped["logs"]["supervisor_password"] != "configured"
+        assert "supervisor_password" not in stripped["logs"]
+
+
+def _secret_paths(
+    model: type[BaseModel], prefix: str = "", holders: set[type[BaseModel]] | None = None
+) -> set[str]:
+    """Every dotted path of a ``SecretStr`` in ``model``'s annotations, nested models included.
+
+    ``holders`` collects the models that declare one.
+    """
+
+    def _types(annotation: object) -> set[object]:
+        args = get_args(annotation)
+        return {annotation}.union(*(_types(arg) for arg in args)) if args else {annotation}
+
+    paths: set[str] = set()
+    for name, field in model.model_fields.items():
+        for kind in _types(field.annotation):
+            if kind is SecretStr:
+                paths.add(f"{prefix}{name}")
+                if holders is not None:
+                    holders.add(model)
+            elif isinstance(kind, type) and issubclass(kind, BaseModel):
+                paths |= _secret_paths(kind, f"{prefix}{name}.", holders)
+    return paths
+
+
+def test_every_secret_field_of_the_settings_is_a_declared_secret_path() -> None:
+    """A new ``SecretStr`` setting that nobody declared would be saved as "configured"."""
+    assert _secret_paths(Settings) == _SECRET_FIELD_PATHS | _SECRET_MAPPING_PATHS
+
+
+def test_no_section_with_a_secret_quotes_the_input_it_refused() -> None:
+    """The error text reaches the log and the terminal (``lexicon.token: 12345678`` in the YAML)."""
+    holders: set[type[BaseModel]] = {Settings}
+    _secret_paths(Settings, holders=holders)
+    assert len(holders) > 1
+    assert [m.__name__ for m in holders if not m.model_config.get("hide_input_in_errors")] == []
+
+
+@pytest.mark.parametrize(
+    ("key", "secret"),
+    [
+        ("llm.openai_api_key", True),
+        ("logs.supervisor_password", True),
+        ("llm.openai_default_headers", True),
+        ("llm.openai_default_headers.X-Route", True),
+        ("llm.openai_default_headers_note", False),
+        ("llm.chat_provider", False),
+        ("local_auth.session_secret_path", False),
+    ],
+)
+def test_is_secret_path(key: str, secret: bool) -> None:
+    assert is_secret_path(key) is secret

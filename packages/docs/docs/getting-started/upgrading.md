@@ -27,6 +27,7 @@ Cortex runs `alembic upgrade head` on startup before serving any request.
 2. Read the [changelog](../about/changelog) for breaking changes between your tag and the target tag.
 3. Verify disk space — migrations may rewrite tables.
 4. **Drain the queue** (see next section).
+5. Stop every older ChaosCypher that uses the same data folder (containers, `chaoscypher serve`, MCP servers), and do not run it beside the new version afterwards. Versions up to 0.8.0 delete the lock file that keeps two processes from preparing one database at once, so with an old and a new version running together that protection is gone.
 
 ## Drain the queue before upgrading
 
@@ -49,7 +50,7 @@ This advisory is temporary — version negotiation is on the roadmap.
 4. Watch the logs: `docker compose logs -f chaoscypher`.
    - You'll see `alembic.runtime.migration` lines as Alembic walks pending revisions.
    - When you see `Application startup complete`, the server is up. A migration that waits for confirmation (one that lists changes to your data first, such as `0026`'s tag renames) does not stop startup: the server starts, `/api/v1/health` answers, and every other `/api/` route returns `503` until you confirm it from the **Maintenance** page, with `chaoscypher upgrade`, or with `chaoscypher db migrate apply`. `chaoscypher db migrate status` shows whether one is waiting.
-5. Verify health: `curl http://localhost/api/v1/health`, then open the web UI; if it shows the **Maintenance** page, a migration is waiting for you.
+5. Verify health with an API key: `curl http://localhost/api/v1/health -H "Authorization: Bearer <api key>"`. Without a key the answer only says that the server responds; it checks nothing. The key helps on the all-in-one container only; the multi-container setup gives that short answer with a key too. Then open the web UI; if it shows the **Maintenance** page, a migration is waiting for you.
 
 ## Upgrade flow (multi-container dev)
 
@@ -73,6 +74,8 @@ If migrations fail or the new tag is unhealthy:
 3. Point the `image:` line back at the previous tag (`ghcr.io/chaoscypherinc/chaoscypher:<previous-tag>`) and pull it: `docker compose pull` (or check out the previous commit for the multi-container layout). If you were on `:latest`, pin the previous version explicitly — restarting `:latest` starts the new build again, which re-migrates the backup you just restored.
 4. Start: `docker compose up -d`.
 
+If you use a cloud provider for embeddings, change one name in `settings.yaml` before step 4 when you go back to v0.8.0 or older. Those versions have a single `embedding.api_key` and refuse to start on `embedding.openai_api_key` or `embedding.gemini_api_key`: rename the active provider's key to `api_key` and delete the other, also one that was moved there from `api_key` because it is a Gemini key (`AIza…`) while another provider, a local one included, is active. The same goes for `openai_api_base`, `gemini_api_base` and `ollama_api_base`, which were one `api_base`.
+
 ### Auto-backup location
 
 Cortex takes a backup automatically before applying any pending migrations. The file is written to the database's own folder:
@@ -87,7 +90,7 @@ For example, if your data directory is `/data`, the database is `default`, and t
 /data/databases/default/backups/pre-0031-20260601T123045Z.db
 ```
 
-A new database is not upgraded: building its schema the first time takes no backup and records no upgrade, so there is no post-upgrade notice and nothing to roll back — on any surface (startup, `chaoscypher upgrade`, `chaoscypher db migrate apply`, the **Maintenance** page, MCP `apply_upgrade`). If that first build is cut short (a crash or restart partway), the database is left with empty tables and no recorded version; the next start drops them and builds it again, still without a backup, since nothing in it is data. A database that has tables holding rows but no recorded version is treated as an existing install: it is backed up and upgraded.
+A new database is not upgraded: building its schema the first time takes no backup and records no upgrade, so there is no post-upgrade notice and nothing to roll back — on any surface (startup, `chaoscypher upgrade`, `chaoscypher db migrate apply`, the **Maintenance** page, MCP `apply_upgrade`). If that first build is cut short (a crash or restart partway), the database is left with empty tables and no recorded version; the next start drops them and builds it again, still without a backup, since nothing in it is data. A database that has tables holding rows but no recorded version is treated as an existing install: it is backed up and upgraded. The exception is a database whose only data is in tables this version does not know: it is refused with the names of those tables, and nothing in it is changed.
 
 On the all-in-one image `/data` is a named Docker volume, so restore the auto-backup inside a helper container that mounts it (find the volume name with `docker volume ls | grep chaoscypher`, and use the newest `pre-*.db` file in the backups folder):
 
@@ -103,7 +106,18 @@ The CLI rollback restores the same file without the copy:
 chaoscypher db migrate rollback
 ```
 
-It works only while the upgrade-state row still records that backup — after a failed or blocked upgrade, or a data-changing one, whose record lasts until the next upgrade or a rollback (a restart keeps it). A successful upgrade that applied only safe migrations clears the record, and the command then exits with "No pre-upgrade backup available"; use the copy above. It also reads the data directory of the machine it runs on, so a CLI installed on the host does not see the all-in-one container's volume. You can also trigger a rollback from the maintenance UI — when a failed upgrade recorded its auto-backup, the **Maintenance** page shows a **Roll back to pre-upgrade backup** button that restores it without needing the CLI (startup blocks on a failed migration, on too little disk space for the backup, and on a migration that waits for confirmation because it lists changes to your data; other `needs_confirmation` migrations apply on their own). For an operator-initiated backup (not the migration auto-backup) the restore path is `POST /api/v1/backup/<filename>/restore` or the manual procedure documented in [Backup and Restore](./backup-restore.md#manual-restore-container-stopped).
+It works only while the upgrade-state row still records that backup — after a failed or blocked upgrade, or a data-changing one, whose record lasts until the next upgrade or a rollback (a restart keeps it). A successful upgrade that applied only safe migrations clears the record, and the command then exits with "No pre-upgrade backup available"; use the copy above. It also reads the data directory of the machine it runs on, so a CLI installed on the host does not see the all-in-one container's volume. You can also trigger a rollback from the maintenance UI — when a failed upgrade recorded its auto-backup, the **Maintenance** page shows a **Roll back to pre-upgrade backup** button that restores it without needing the CLI (startup blocks on a failed migration, on too little disk space for the backup, and on a migration that waits for confirmation because it lists changes to your data; other `needs_confirmation` migrations apply on their own). For an operator-initiated backup (not the migration auto-backup) the restore path is `POST /api/v1/backup/<filename>/restore?database=<name>` or the manual procedure documented in [Backup and Restore](./backup-restore.md#manual-restore-container-stopped).
+
+After a rollback the database stays blocked: the version you rolled back from would otherwise apply the same upgrade again at its next start. The web app shows the **Maintenance** page, the worker stops taking work, and the CLI and MCP say so too. Choose one:
+
+- **Stay on the older version.** Install and start it (step 3 above). It opens the database normally and clears the block.
+- **Upgrade again.** Press **Upgrade again** on the Maintenance page, or run `chaoscypher db migrate apply`. A new backup is taken first.
+
+Either way the worker takes up work again by itself, without a restart. The app also refuses to switch to a database that is blocked, and says why.
+
+A rollback or restore that was cut short (a crash, a kill) is sorted out at the next start: if the backup was already in place, the database is blocked as above; if not, nothing changed, and the rollback is still on offer. Until then the web app and the worker wait.
+
+The same happens when you restore an operator-made backup from before an upgrade. Copying a backup over `app.db` by hand leaves no such mark: start the older version, or the upgrade runs again.
 
 ### A note on Alembic downgrades
 
@@ -140,6 +154,16 @@ To bring such a database onto the core types:
 3. **Import the export** into a new database — **Settings → General → Import & Export → Import** (see [Import & Export](../user-guide/import-export.md#importing)).
 
 The import maps the old types: each node is stored under its core type with the old name as its `entity_subtype`, a name the mapping table does not hold is kept as a `Concept` flagged `unplaced_type`, the old per-type templates give way to one per core type, and relationships come across unchanged. The import's result lists the mapping (`core_types_mapped`: old type, core type, count).
+
+### Triggers switched off by an update
+
+The release after 0.8.0 is the first in which a workflow can run the steps from the tool list: `http.request`, `ai.prompt`, `ai.extract_json`, `ai.generate_embedding`, `ai.vector_search`, `data.extract`, `data.merge`, `logic.conditional`, `logic.loop` and `templates.list`. Until then every run with one of them failed, and so did every run of a workflow the builder had saved with a link from its start box. So that no forgotten trigger starts sending requests or calling a model by itself, migration `0031` switches off, once, each enabled trigger you made whose workflow has such a step, or runs another workflow that has one. Running a workflow by hand is not affected.
+
+A notice above every page says how many were switched off and links to their workflows; the log has one `triggers_switched_off_by_update` line with the triggers' ids. Check each workflow, then switch its trigger on under **Automations → Triggers**. It stays on from then on, and triggers you make after the update are never touched. **Leave them off** closes the notice.
+
+### Failed nested workflows fail their parent step
+
+A step that runs another workflow now fails when that workflow fails or is cancelled. Before, a cancelled one, or one whose tools answered with an error, counted as done, and the parent went on with empty outputs. To keep going past it, set `continue_on_error` on that step.
 
 ## Operator-grade upgrade: chaoscypher upgrade
 

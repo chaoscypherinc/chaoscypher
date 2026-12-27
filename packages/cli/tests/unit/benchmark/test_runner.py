@@ -292,12 +292,16 @@ async def test_the_default_fetch_asks_the_configured_ollama_with_the_sent_option
     monkeypatch.undo()  # the suite's autouse fake; this test fakes one layer lower
     calls: list[tuple[str, str, dict[str, Any]]] = []
 
-    async def fake_ollama_model_build(base_url: str, model: str, *, options: Any) -> dict:
+    async def fake_ollama_model_build(
+        base_url: str, model: str, *, options: Any, timeout: float, auth: Any
+    ) -> dict:
+        assert auth is not None
         calls.append((base_url, model, dict(options)))
         return {**_BUILD, **options}
 
     llm = SimpleNamespace(
         primary_ollama_url="http://gpu-5090:11434",
+        ollama_api_keys={},
         ollama_num_batch=1024,
         ollama_num_thread=None,
         ollama_num_parallel=1,
@@ -331,9 +335,9 @@ async def test_the_default_fetch_asks_the_configured_ollama_with_the_sent_option
         * 2
     )
     assert rows[0].extras["model_build"]["num_batch"] == 1024
-    # audit wave 5: requested is not sent; ChatOllama drops num_batch and num_parallel
+    # audit wave 5: requested is not sent; ChatOllama drops num_parallel
     assert rows[0].extras["model_build"]["options_sent"] == {
-        "num_batch": False,
+        "num_batch": True,
         "num_thread": False,  # unset
         "num_parallel": False,
         "repeat_penalty": False,  # sent only under an override (the retry ladder's rung 2)

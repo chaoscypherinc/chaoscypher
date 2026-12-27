@@ -38,7 +38,7 @@ def _bare_client() -> QueueClient:
     client._operations_result_ttl = 7200
     client._llm_result_ttl = 3600
     client._failed_result_ttl = 14 * 86_400
-    client._cancel_ttl = 300
+    client._worker_timeouts = {}
     client._atomic_complete_sha = None
     client._guarded_status_write_sha = None
     client._guarded_delete_sha = None

@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from chaoscypher_cortex.features.triggers.api import (
     create_trigger,
@@ -81,6 +82,7 @@ class TestListTriggers:
             _="test-user",
             event_source=None,
             enabled=None,
+            switched_off_by_update=None,
         )
 
         mock_service.list_triggers.assert_called_once_with(event_source=None, enabled=None)
@@ -101,11 +103,39 @@ class TestListTriggers:
             _="test-user",
             event_source="source.created",
             enabled=True,
+            switched_off_by_update=None,
         )
 
         mock_service.list_triggers.assert_called_once_with(
             event_source="source.created", enabled=True
         )
+
+    @pytest.mark.asyncio
+    async def test_lists_the_ones_an_update_switched_off(self) -> None:
+        """The notice in the interface reads these, and their number."""
+        mock_service = MagicMock()
+        mock_service.list_triggers.return_value = [
+            {**_summary_dict("t-1"), "switched_off_by_update": True},
+            {**_summary_dict("t-2"), "switched_off_by_update": False},
+        ]
+
+        result = await list_triggers(
+            trigger_service=mock_service,
+            pagination=(1, 50),
+            _="test-user",
+            event_source=None,
+            enabled=None,
+            switched_off_by_update=True,
+        )
+
+        assert [(t.id, t.switched_off_by_update) for t in result.data] == [("t-1", True)]
+        assert result.pagination.total == 1
+
+    def test_the_mark_can_only_be_taken_off(self) -> None:
+        """Only an update sets it."""
+        assert TriggerUpdate(switched_off_by_update=False).switched_off_by_update is False
+        with pytest.raises(ValidationError):
+            TriggerUpdate(switched_off_by_update=True)
 
     @pytest.mark.asyncio
     async def test_returns_empty_list_when_no_triggers(self) -> None:
@@ -119,6 +149,7 @@ class TestListTriggers:
             _="test-user",
             event_source=None,
             enabled=None,
+            switched_off_by_update=None,
         )
 
         assert result.data == []
@@ -137,6 +168,7 @@ class TestListTriggers:
             _="test-user",
             event_source=None,
             enabled=None,
+            switched_off_by_update=None,
         )
 
         assert len(result.data) == 2

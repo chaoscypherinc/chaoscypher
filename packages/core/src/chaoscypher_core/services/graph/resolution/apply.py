@@ -16,8 +16,9 @@ on itself is dropped, with its citations), and the kept node records
 the kept node, a moved or folded edge's to its new edge (#795, spec 2026-10-17
 D2/D4), so deleting either source later knows the merged node is attested
 twice. An alias drop rewrites the node's alias list. A flag writes
-``resolution_flag`` onto the edge and nothing else: flagged edges are a
-reader's list, never deleted.
+``resolution_flag`` (its reason) onto the edge, or onto the one a merge moved
+or folded it into, and nothing else: a flagged edge is never deleted, and
+nothing but the edge's own page shows the property (internal/TODO.md).
 
 The kept node's embedding is not refreshed here: a reference pack re-embeds
 every node when it is indexed, and the post-commit pass passes its own
@@ -27,7 +28,7 @@ re-embedder.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -35,8 +36,10 @@ from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.models import Edge, EdgeCreate, EdgeUpdate, Node, NodeCreate, NodeUpdate
 from chaoscypher_core.ports.graph import pages_by_id
 from chaoscypher_core.services.graph.memory.supersession import (
+    MEMORY_SINGLE_VALUED,
+    MEMORY_SYMMETRIC,
+    edges_of,
     recompute_single_valued,
-    single_valued_labels,
 )
 from chaoscypher_core.services.graph.resolution.plan import (
     ResolutionPlan,
@@ -59,9 +62,6 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
 from chaoscypher_core.services.sources.engine.deduplication.service import (
     merge_edge_properties,
     merge_node_properties,
-)
-from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
-    EMPTY_RELATION_VOCABULARY,
 )
 
 
@@ -101,6 +101,9 @@ class ResolutionReport:
     flagged: int = 0
     removed_edge_ids: set[str] = field(default_factory=set)
     """Every edge a merge took off the graph: moved (its copy has a new id), folded or looped."""
+    edge_now: dict[str, str] = field(default_factory=dict)
+    """The edge a merge moved or folded an edge into, by the old id: where its flag goes. A later
+    merge can take that one on, so the ids chain."""
     removed_node_ids: set[str] = field(default_factory=set)
     """Every node a merge took off the graph (the dropped side)."""
     changed_node_ids: set[str] = field(default_factory=set)
@@ -116,6 +119,7 @@ class ResolutionReport:
         self.aliases_dropped.extend(other.aliases_dropped)
         self.flagged += other.flagged
         self.removed_edge_ids |= other.removed_edge_ids
+        self.edge_now.update(other.edge_now)
         self.removed_node_ids |= other.removed_node_ids
         self.changed_node_ids |= other.changed_node_ids
 
@@ -252,6 +256,25 @@ def distinct_readings(
     return [(sid, record, count) for sid, record, count in kept.values()]
 
 
+def edge_as_sources_say(
+    repo: GraphRepositoryProtocol, edge: Edge
+) -> tuple[str, str, dict[str, Any]] | None:
+    """An edge's home source, label and properties as its member sources wrote them; None with none.
+
+    The one fold of an edge's readings (``merge_edge_properties``): the rebuild after a
+    release writes it, and what a person changed is laid over it.
+    """
+    readings = distinct_readings(member_readings(repo.edge_members(edge.id)), prefer=edge.source_id)
+    if not readings:
+        return None
+    props: dict[str, Any] = dict(readings[0][1].get("properties") or {})
+    for _, record, _n in readings[1:]:
+        props = merge_edge_properties(props, dict(record.get("properties") or {}))
+    # sources come in id order: the first reading's is the lowest remaining member
+    # holding it, or the current home when the home wrote the same thing
+    return readings[0][0], str(readings[0][1].get("label") or edge.label), props
+
+
 def load_graph(repo: GraphRepositoryProtocol) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Every node and edge of the graph, paged by id (:func:`pages_by_id`), without embeddings."""
     nodes = [
@@ -349,27 +372,6 @@ def fold_members(
     return props
 
 
-def _edges_of(repo: GraphRepositoryProtocol, node_id: str) -> list[Edge]:
-    """Every edge from and to ``node_id``, a disabled source's too, a page (:data:`PAGE`) at a time.
-
-    A merge must move every edge on the dropped node: one it did not read would go with
-    the node, and a kept-node edge it did not read would be written twice.
-    """
-    edges: list[Edge] = []
-    for fetch in (
-        lambda after: repo.list_edges(
-            source_node_id=node_id, after_id=after, limit=PAGE, include_disabled_sources=True
-        ),
-        lambda after: repo.list_edges(
-            target_node_id=node_id, after_id=after, limit=PAGE, include_disabled_sources=True
-        ),
-    ):
-        for page in pages_by_id(fetch, PAGE):
-            edges.extend(page)
-    # a loop on the node is read from both ends: it is one edge, moved once
-    return list({e.id: e for e in edges}.values())
-
-
 def _date_undated(repo: GraphRepositoryProtocol, kept: Edge, moved: Edge) -> None:
     """A source's kept edge takes the moved one's validity window when it has none of its own.
 
@@ -421,9 +423,9 @@ def _move_edges(
     sources move like any other (:func:`_edges_of` reads them).
     """
     have: dict[tuple[str, str, str], Edge] = {}
-    for e in _edges_of(repo, keep):
+    for e in edges_of(repo, keep):
         have.setdefault((e.source_node_id, e.target_node_id, e.label), e)
-    for e in _edges_of(repo, drop):
+    for e in edges_of(repo, drop):
         src = keep if e.source_node_id == drop else e.source_node_id
         tgt = keep if e.target_node_id == drop else e.target_node_id
         key = (src, tgt, e.label)
@@ -442,10 +444,12 @@ def _move_edges(
             else:
                 have[key] = _fold_into(repo, kept, e)
             repo.absorb_edge(kept.id, e.id)
+            report.edge_now[e.id] = kept.id
             report.edges_dropped += 1
             report.edges_folded += 1
             continue
         have[key] = _recreate_moved(repo, e, src, tgt, drop)
+        report.edge_now[e.id] = have[key].id
         report.edges_moved += 1
     # delete_node cascades the old edges
 
@@ -493,20 +497,29 @@ def _fold_into(repo: GraphRepositoryProtocol, kept: Edge, edge: Edge) -> Edge:
 def _recreate_moved(
     repo: GraphRepositoryProtocol, edge: Edge, src: str, tgt: str, drop: str
 ) -> Edge:
-    """A source's edge on the dropped node, written again between the kept ends."""
-    props = dict(edge.properties or {})
+    """A source's edge on the dropped node, written again between the kept ends.
+
+    What a person changed on it is not written as its source's reading: the edge is
+    written as its sources say, and ``absorb_edge`` lays the person's edits over it.
+    """
+    label, props = edge.label, dict(edge.properties or {})
+    edited = bool(repo.edge_person_edits(edge.id))
+    if edited and (said := edge_as_sources_say(repo, edge)) is not None:
+        _, label, props = said
     props[RESOLVED_FROM] = drop
     moved = repo.create_edge(
         EdgeCreate(
             template_id=edge.template_id,
             source_node_id=src,
             target_node_id=tgt,
-            label=edge.label,
+            label=label,
             properties=props,
             source_id=edge.source_id,  # still what its home source wrote
         )
     )
     repo.absorb_edge(moved.id, edge.id)
+    if edited:
+        moved = repo.get_edge(moved.id) or moved  # as it reads with the person's edits
     if edge.valid_from or edge.valid_to or edge.closed_by_source_id:
         # the moved fact keeps its validity window (a closed home stays closed, 2026-10-20)
         repo.set_edge_validity(
@@ -524,6 +537,7 @@ def _apply_merges(
     removed_by_node: dict[str, set[str]],
     report: ResolutionReport,
     reembed: Callable[[Node], None] | None,
+    single_valued: Collection[str],
 ) -> None:
     """Fold every dropped node into its kept node; drops planned inside the group are consumed.
 
@@ -546,7 +560,9 @@ def _apply_merges(
         done = ResolutionReport()
         changed: list[Node] = []
         with repo.write_locked():
-            _merge_group(repo, plan, keep_id, drop_ids, removed_by_node, done, changed.append)
+            _merge_group(
+                repo, plan, keep_id, drop_ids, removed_by_node, done, changed.append, single_valued
+            )
         _committed(report, done, changed, reembed)
 
 
@@ -571,6 +587,7 @@ def _merge_group(
     removed_by_node: dict[str, set[str]],
     report: ResolutionReport,
     reembed: Callable[[Node], None] | None,
+    single_valued: Collection[str],
 ) -> None:
     """One merge group of :func:`_apply_merges`, inside its write lock."""
     keep = repo.get_node(keep_id, include_embedding=False)
@@ -578,7 +595,7 @@ def _merge_group(
     if keep is None or not dropped:
         return
     if keep.person_made or any(d.person_made for d in dropped):
-        _attach_group(repo, keep, dropped, removed_by_node, report)
+        _attach_group(repo, keep, dropped, removed_by_node, report, single_valued)
         return
     # Fold the dropped nodes in one order, what their records are (``member_order``),
     # never the order the plan lists them in: the merged description is the same text
@@ -597,28 +614,32 @@ def _merge_group(
         repo.delete_node(d.id)
         report.merged.append((keep.label, d.label))
         report.removed_node_ids.add(d.id)
-    _settle_single_valued(repo, keep.id)
+    _settle_single_valued(repo, keep.id, single_valued)
     updated = repo.update_node(keep.id, NodeUpdate(properties=props))
     report.changed_node_ids.add(keep.id)
     if reembed is not None and updated is not None:
         reembed(updated)
 
 
-def _settle_single_valued(repo: GraphRepositoryProtocol, node_id: str) -> None:
+def _settle_single_valued(
+    repo: GraphRepositoryProtocol, node_id: str, single_valued: Collection[str]
+) -> None:
     """Recompute the single-valued facts the merged node now holds, inside the merge's lock.
 
     A merge brings two nodes' facts onto one: two open ``located_in`` (one from each
     node) must settle into one chain, the earlier closed at the later one's date, as if
     one node had held both all along. The moves only carry each edge's window over, so
-    every single-valued label on the kept node's outgoing edges is recomputed here
-    (``recompute_single_valued`` joins the group's ``write_locked``). Only memories date
+    every label of ``single_valued`` (the graph's packs' included) on the kept node's facts
+    is recomputed here (``recompute_single_valued`` joins the group's ``write_locked``);
+    a symmetric label's fact is the node's from either end. Only memories date
     a fact: on a graph with no memory nothing is dated, and nothing is written.
     """
-    labels = single_valued_labels(EMPTY_RELATION_VOCABULARY)
-    outgoing = sorted(
-        {e.label for e in _edges_of(repo, node_id) if e.source_node_id == node_id} & labels
-    )
-    for label in outgoing:
+    held = {
+        e.label
+        for e in edges_of(repo, node_id)
+        if e.source_node_id == node_id or e.label in MEMORY_SYMMETRIC
+    }
+    for label in sorted(held & frozenset(single_valued)):
         recompute_single_valued(repo, node_id, label)
 
 
@@ -678,6 +699,7 @@ def _attach_group(
     dropped: list[Node],
     removed_by_node: dict[str, set[str]],
     report: ResolutionReport,
+    single_valued: Collection[str],
 ) -> None:
     """A merge group holding a person-made node: that node keeps its row, and its text.
 
@@ -698,7 +720,7 @@ def _attach_group(
         repo.delete_node(d.id)
         report.merged.append((target.label, d.label))
         report.removed_node_ids.add(d.id)
-    _settle_single_valued(repo, target.id)
+    _settle_single_valued(repo, target.id, single_valued)
 
 
 def _apply_alias_drops(
@@ -744,6 +766,8 @@ def _drop_aliases(
             a for a in props[GIVEN_ALIASES_KEY] if fold(str(a)) not in removed
         ]
     updated = repo.update_node(node.id, NodeUpdate(properties=props))
+    if updated is None or updated.properties.get("aliases") == before:
+        return  # a person set the aliases: theirs stay
     report.aliases_dropped.extend((node.label, a) for a in before if fold(a) in removed)
     report.changed_node_ids.add(node.id)
     if reembed is not None and updated is not None:
@@ -755,6 +779,8 @@ def _apply_flags(
 ) -> None:
     """Write each flag's reason onto its edge; an edge already carrying it is left alone.
 
+    An edge the plan's merges moved or folded has another id by now (``report.edge_now``). A
+    flag doubts one justification: a folded edge another copy's sentence leads is not flagged.
     Read and written under the writer lock (``write_locked``), as a merge is.
     """
     if not plan.flags:
@@ -762,15 +788,21 @@ def _apply_flags(
     flagged = 0
     with repo.write_locked():
         for flag in plan.flags:
-            edge = repo.get_edge(flag.edge)
+            edge_id = flag.edge
+            while edge_id in report.edge_now:
+                edge_id = report.edge_now[edge_id]
+            edge = repo.get_edge(edge_id)
             if edge is None or edge.person_made:  # a person's edge is the person's
                 continue
             props = dict(edge.properties or {})
+            if flag.said and str(props.get("justification") or "") != flag.said:
+                continue
             if props.get(FLAG_KEY) == flag.why:
                 continue
             props[FLAG_KEY] = flag.why
-            repo.update_edge(edge.id, EdgeUpdate(properties=props))
-            flagged += 1
+            updated = repo.update_edge(edge.id, EdgeUpdate(properties=props))
+            if updated is not None and updated.properties.get(FLAG_KEY) == flag.why:
+                flagged += 1  # not when a person took the flag off: that stays
     report.flagged += flagged
 
 
@@ -781,6 +813,7 @@ def apply_resolution(
     reembed: Callable[[Node], None] | None = None,
     search: SearchRepositoryProtocol | None = None,
     report: ResolutionReport | None = None,
+    single_valued: Collection[str] = MEMORY_SINGLE_VALUED,
 ) -> ResolutionReport:
     """Apply ``plan`` to the graph behind ``repo``; see the module docstring.
 
@@ -801,14 +834,15 @@ def apply_resolution(
     transaction (``write_locked``): called inside a caller's transaction,
     "committed" means "applied in it", and the search step would follow
     writes the caller may still roll back. Every caller runs it after its
-    own commit.
+    own commit. ``single_valued`` are the labels each merged node's facts are settled on.
     """
     report = ResolutionReport() if report is None else report
     removed_by_node: dict[str, set[str]] = {}
     for d in plan.alias_drops:
         removed_by_node.setdefault(d.node, set()).add(fold(d.alias))
     try:
-        _apply_merges(repo, plan, removed_by_node, report, reembed)  # takes its nodes' drops
+        # takes its nodes' drops
+        _apply_merges(repo, plan, removed_by_node, report, reembed, single_valued)
         _apply_alias_drops(repo, removed_by_node, report, reembed)
         _apply_flags(repo, plan, report)
     finally:
@@ -844,6 +878,7 @@ def resolve_graph(
     search: SearchRepositoryProtocol | None = None,
     scope: Iterable[str] | None = None,
     report: ResolutionReport | None = None,
+    single_valued: Collection[str] = MEMORY_SINGLE_VALUED,
 ) -> tuple[ResolutionPlan, ResolutionReport]:
     """Plan over the whole graph and apply it: the one call the pack tool and the post-commit pass make.
 
@@ -858,6 +893,8 @@ def resolve_graph(
     post-commit pass passes the nodes the commit wrote).
     ``report``, when given, is filled as each unit of work commits
     (:func:`apply_resolution`): what a caller reads after an exception.
+    ``single_valued`` are the graph's single-valued labels, settled on each merged node
+    (``supersession.single_valued_of_packs`` of its packs).
 
     Raises:
         ValidationError: When neither ``conventions`` nor ``titles`` is given.
@@ -867,7 +904,9 @@ def resolve_graph(
         raise ValidationError(msg)
     nodes, edges = load_graph(repo)
     plan = plan_resolution(nodes, edges, conventions=conventions, titles=titles, scope=scope)
-    return plan, apply_resolution(repo, plan, reembed=reembed, search=search, report=report)
+    return plan, apply_resolution(
+        repo, plan, reembed=reembed, search=search, report=report, single_valued=single_valued
+    )
 
 
 __all__ = [
@@ -878,6 +917,7 @@ __all__ = [
     "apply_resolution",
     "attach_node",
     "distinct_readings",
+    "edge_as_sources_say",
     "edge_create_snapshot",
     "edge_record",
     "fold_members",

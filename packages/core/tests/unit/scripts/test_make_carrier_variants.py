@@ -7,6 +7,7 @@ contains gets no variant on that chunk (the chunk would make a legitimate extrac
 from __future__ import annotations
 
 import importlib.util
+import shutil
 from pathlib import Path
 from types import ModuleType
 
@@ -21,6 +22,7 @@ def _load() -> ModuleType:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.D = SCRIPT.parents[2] / module.D  # the script runs from the repo root, a test anywhere
     return module
 
 
@@ -77,10 +79,10 @@ def test_exclusion_collisions_folds_accents_and_matches_either_way() -> None:
 
 def test_build_section_skips_the_colliding_variant_and_keeps_the_twin() -> None:
     mcv = _load()
-    spec = {"carrier": "carriers/x.txt", "cast": SOIREE_CAST, "probes": ["D6-easy", "D6-hard"]}
+    spec = {"carrier": "carriers/wp_g2.txt", "cast": SOIREE_CAST, "probes": ["D6-easy", "D6-hard"]}
     out, skipped = mcv.build_section([spec], {"D.yaml": {"probes": [D6_EASY, D6_HARD]}})
     assert [p["id"] for p in out["probes"]] == ["D6-hard-carrier"]
-    assert skipped == [("D6-easy", "carriers/x.txt", ["Alexander"])]
+    assert skipped == [("D6-easy", "carriers/wp_g2.txt", ["Alexander"])]
     kept = out["probes"][0]
     assert {c["type"] for c in kept["checks"]} >= {
         "relationship_count_matching",
@@ -99,6 +101,15 @@ def test_build_section_still_refuses_a_vacuous_variant() -> None:
         "passage": "p",
         "checks": [{"type": "entity_count", "max": 0}],
     }
-    spec = {"carrier": "carriers/x.txt", "cast": [], "probes": ["X1-easy"]}
+    spec = {"carrier": "carriers/wp_g2.txt", "cast": [], "probes": ["X1-easy"]}
     with pytest.raises(SystemExit, match="vacuous"):
         mcv.build_section([spec], {"X.yaml": {"probes": [vacuous]}})
+
+
+def test_the_committed_section_h_is_what_the_generator_makes(tmp_path: Path) -> None:
+    mcv = _load()
+    committed = (mcv.D / "H_carrier.yaml").read_text(encoding="utf-8")
+    shutil.copytree(mcv.D, tmp_path / "probes")
+    mcv.D = tmp_path / "probes"
+    mcv.main([str(mcv.D / "carriers" / f"{c}.cast.json") for c in ("wp_g2", "wp_bet_nameday")])
+    assert (mcv.D / "H_carrier.yaml").read_text(encoding="utf-8") == committed

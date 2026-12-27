@@ -196,7 +196,9 @@
   document.title = 'Chaos Cypher \u2014 ' + info[0];
 
   /* Request details */
-  document.getElementById('d-url').textContent = location.href;
+  // Without the part after '#': it can carry the setup code.
+  var pageUrl = location.origin + location.pathname + location.search;
+  document.getElementById('d-url').textContent = pageUrl;
   document.getElementById('d-status').textContent = statusLabel;
   document.getElementById('d-time').textContent = new Date().toLocaleString();
 
@@ -223,7 +225,7 @@
     '| Field | Value |',
     '|-------|-------|',
     '| **Status** | `' + statusLabel + '` |',
-    '| **URL** | `' + location.href + '` |',
+    '| **URL** | `' + pageUrl + '` |',
     '| **Time (UTC)** | `' + now + '` |',
     '| **Browser** | `' + navigator.userAgent + '` |',
     '| **Platform** | `' + navigator.platform + '` |',

@@ -34,6 +34,11 @@ from chaoscypher_core.exceptions import LLMError
 logger = structlog.get_logger(__name__)
 
 
+def _l2_norm(vector: Sequence[float]) -> float:
+    """The L2 norm; NaN or infinite when a value is, or when the values are that large."""
+    return math.sqrt(math.fsum(float(v) * float(v) for v in vector))
+
+
 def normalize_vector(vector: Sequence[float]) -> list[float]:
     """``vector`` scaled to unit L2 norm (a zero vector is returned unchanged).
 
@@ -43,7 +48,7 @@ def normalize_vector(vector: Sequence[float]) -> list[float]:
     Returns:
         A new list of floats whose L2 norm is 1.0 (or all zeros).
     """
-    norm = math.sqrt(math.fsum(float(v) * float(v) for v in vector))
+    norm = _l2_norm(vector)
     if norm == 0.0:
         return [float(v) for v in vector]
     return [float(v) / norm for v in vector]
@@ -61,7 +66,8 @@ def fit_dimensions(vector: Sequence[float], dimensions: int) -> list[float]:
 
     Raises:
         ValueError: When the model's vector is shorter than ``dimensions``
-            (padding would invent values the index then ranks on).
+            (padding would invent values the index then ranks on), or when its
+            norm is not finite (a NaN would be stored, and match nothing).
     """
     if dimensions < 1:
         msg = f"dimensions must be at least 1, got {dimensions}"
@@ -73,7 +79,11 @@ def fit_dimensions(vector: Sequence[float], dimensions: int) -> list[float]:
             f"native size or below"
         )
         raise ValueError(msg)
-    return normalize_vector(vector[:dimensions])
+    cut = vector[:dimensions]
+    if not math.isfinite(_l2_norm(cut)):
+        msg = "the embedding model returned a vector with NaN, infinite or overflowing values"
+        raise ValueError(msg)
+    return normalize_vector(cut)
 
 
 def fit_provider_vector(
@@ -93,7 +103,8 @@ def fit_provider_vector(
         The unit-length vector of exactly ``dimensions`` values.
 
     Raises:
-        LLMError: When the model returned fewer dimensions than configured.
+        LLMError: When the model returned fewer dimensions than configured, or
+            values that are no finite numbers.
     """
     if len(vector) > dimensions and (provider, model) not in _TRUNCATION_LOGGED:
         # Once per model: ``search.vector_dimensions`` promises the provider logs the
@@ -117,4 +128,18 @@ _TRUNCATION_LOGGED: set[tuple[str, str]] = set()
 """``(provider, model)`` pairs whose MRL cut has been logged this process."""
 
 
-__all__ = ["fit_dimensions", "fit_provider_vector", "normalize_vector"]
+def check_vector_count(returned: int, sent: int, *, provider: str) -> None:
+    """Refuse an answer with another number of vectors than texts sent.
+
+    Vectors are matched to their texts by position, so a short answer would
+    give every later text of the batch its neighbour's vector.
+
+    Raises:
+        LLMError: When the numbers differ.
+    """
+    if returned != sent:
+        msg = f"{provider} returned {returned} embeddings for {sent} texts"
+        raise LLMError(msg)
+
+
+__all__ = ["check_vector_count", "fit_dimensions", "fit_provider_vector", "normalize_vector"]

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -18,19 +19,19 @@ from chaoscypher_core.services.sources.engine.extraction import domain_resolver
 from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
     DomainResolver,
     conventions_of_packs,
-    conventions_of_sources,
     domain_name_conventions,
     name_conventions_of_packs,
     registered_name_conventions,
     source_packs,
     sources_packs,
-    vocabulary_of_sources,
+    vocabulary_of_packs,
 )
 from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
 from chaoscypher_core.services.sources.engine.extraction.domains.configurable import (
     ConfigurableDomain,
 )
 from chaoscypher_core.services.sources.engine.extraction.domains.core_types import FLOOR_NAME
+from chaoscypher_core.services.sources.engine.extraction.domains.packs import InvalidPacksError
 from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
     UNIVERSAL_VOCABULARY,
@@ -368,12 +369,50 @@ class TestSourcePacks:
         settings = EngineSettings()
         rows = [{"forced_domain": "literary"}, {"forced_domain": "historical"}]
         assert (
-            conventions_of_sources(rows, settings) == _stack("historical", "literary").conventions()
+            conventions_of_packs(sources_packs(rows), settings)
+            == _stack("historical", "literary").conventions()
         )
-        assert conventions_of_sources([{"forced_domain": None}], settings) == _stack().conventions()
+        assert conventions_of_packs((), settings) == _stack().conventions()
         assert conventions_of_packs(["literary", "no-such-pack"], settings) == (
             _stack("literary").conventions()
         )
+
+    def test_unreadable_packs_have_no_conventions(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """None, not the universal tables passed off as the packs'; naming no pack, the universal ones."""
+        monkeypatch.setattr(domain_resolver, "packs_stack", lambda *_a, **_k: None)
+        assert conventions_of_packs(["literary"], EngineSettings()) is None
+        assert conventions_of_packs((), EngineSettings()) == DEFAULT_NAME_CONVENTIONS
+
+    def test_a_stack_is_read_from_the_settings_database(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No database named: the settings' own registry, not the ``default`` one's; a named one wins."""
+        from chaoscypher_core.services.sources.engine.extraction import domains
+
+        asked: list[str] = []
+        real = domains.get_domain_registry
+
+        def spy(settings: Any = None, database_name: str = "default") -> Any:
+            asked.append(database_name)
+            return real(settings, database_name=database_name)
+
+        monkeypatch.setattr(domains, "get_domain_registry", spy)
+        settings = EngineSettings(current_database="work")
+        domain_resolver.packs_stack(("literary",), settings)
+        domain_resolver.packs_stack(("literary",), settings, database_name="other")
+        assert asked == ["work", "other"]
+
+    def test_a_pack_choice_names_registered_packs(self) -> None:
+        """Order kept, the floor alone is ``()``, detection None; an unknown pack is refused."""
+        settings = EngineSettings()
+        read = domain_resolver.registered_packs
+        assert read(["news", "legal"], settings=settings) == ("news", "legal")
+        assert read([], settings=settings) == ()
+        assert read(None, "generic", settings=settings) == ()
+        assert read(None, "__auto__", settings=settings) is None
+        for choice in ((["no-such-pack"], None), (None, "no-such-pack")):
+            with pytest.raises(InvalidPacksError, match="no-such-pack"):
+                read(*choice, settings=settings)
 
     def test_the_vocabulary_of_sources_is_their_stacks(
         self, monkeypatch: pytest.MonkeyPatch
@@ -382,14 +421,14 @@ class TestSourcePacks:
         settings = EngineSettings()
         rows = [{"forced_domain": "literary"}, {"forced_domain": "historical"}]
         assert (
-            vocabulary_of_sources(rows, settings)
+            vocabulary_of_packs(sources_packs(rows), settings)
             == _stack("historical", "literary").relation_vocabulary()
         )
-        monkeypatch.setattr(domain_resolver, "packs_stack", lambda packs, settings: None)
+        monkeypatch.setattr(domain_resolver, "packs_stack", lambda *_a, **_k: None)
         # packs the registry cannot build: None, so the reader records its fault
-        assert vocabulary_of_sources(rows, settings) is None
+        assert vocabulary_of_packs(sources_packs(rows), settings) is None
         # no pack listed: the universal vocabulary is the answer, not a failure
-        assert vocabulary_of_sources([{"forced_domain": None}], settings) is UNIVERSAL_VOCABULARY
+        assert vocabulary_of_packs((), settings) is UNIVERSAL_VOCABULARY
 
 
 @pytest.mark.unit

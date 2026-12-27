@@ -1,7 +1,7 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useState, useCallback, useRef, useMemo } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import {
   Box,
@@ -11,103 +11,78 @@ import {
 import AddIcon from '@mui/icons-material/Add';
 import DeleteSweepIcon from '@mui/icons-material/DeleteSweep';
 import LinkIcon from '@mui/icons-material/Link';
-import { edgeApi } from '../../services/api/edges';
-import { nodeApi } from '../../services/api/nodes';
-import { templateApi } from '../../services/api/templates';
-import { settingsApi } from '../../services/api/settings';
-import type { Edge, Node, Template, EdgeCreateRequest } from '../../types';
+import { edgeApi, type EdgeSort } from '../../services/api/edges';
+import { editsBetween } from '../../services/api/edits';
+import { useUpdateEdge } from '../../services/api/useEdges';
+import { useNodeSearch } from '../../services/api/useNodes';
+import { useTemplates } from '../../services/api/useTemplates';
+import type { Edge, Template } from '../../types';
 import { LoadingState } from '../../components/LoadingState';
 import { EmptyState } from '../../components/EmptyState';
+import { LoadFailed } from '../../components/LoadFailed';
 import { filterNonSystemTemplates } from '../../constants/templates';
-import { useCRUDPage } from '../../hooks/useCRUDPage';
+import { useCRUDPage, LIST_PAGE_SIZE } from '../../hooks/useCRUDPage';
 import { useSort } from '../../hooks/useSort';
 import { useNotification } from '../../contexts/useNotification';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { usePropertyEditor } from '../../hooks/usePropertyEditor';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import { EdgeTable } from './EdgeTable';
-import { EdgeFormDialog } from './EdgeFormDialog';
+import { EdgeFormDialog, type EdgeFormData } from './EdgeFormDialog';
+import { edgeEnds } from './edgeEnds';
+import { combineLoads } from '../../utils/loadState';
 import { logger } from '../../utils/logger';
 
-type EdgeSortField = 'label' | 'source' | 'target';
-
-const PAGE_SIZE = 50;
+const NO_TEMPLATES: Template[] = [];
 
 export default function EdgesPage() {
   const navigate = useNavigate();
   const { notify } = useNotification();
 
-  // Supplementary data
-  const [nodes, setNodes] = useState<Node[]>([]);
-  const [templates, setTemplates] = useState<Template[]>([]);
-  const [allTemplates, setAllTemplates] = useState<Template[]>([]);
-
-  // Pagination state
-  const [page, setPage] = useState(1);
-  const [total, setTotal] = useState(0);
-
+  // How many entities there are; the dialog's pickers open on the same answer.
+  const nodesQuery = useNodeSearch('');
+  const tooFewNodes = (nodesQuery.data?.total ?? 0) < 2;
+  const edgeTemplatesQuery = useTemplates('edge');
+  const templates = filterNonSystemTemplates(edgeTemplatesQuery.data ?? NO_TEMPLATES);
+  const allTemplatesQuery = useTemplates();
+  const allTemplates = allTemplatesQuery.data ?? NO_TEMPLATES;
 
   // Form state
-  const [formData, setFormData] = useState<Partial<EdgeCreateRequest>>({
+  const [formData, setFormData] = useState<EdgeFormData>({
     template_id: '',
-    source_node_id: '',
-    target_node_id: '',
+    source: null,
+    target: null,
     label: '',
-    properties: {},
   });
-  const propEditor = usePropertyEditor(formData.properties || {});
+  const propEditor = usePropertyEditor();
+  const updateEdge = useUpdateEdge();
   const deleteDialog = useConfirmDialog<string>();
 
-  // Sorting via shared hook
-  const { sortField, sortDirection, toggleSort } = useSort<EdgeSortField>('label');
+  const { sortField, sortDirection, toggleSort } = useSort<EdgeSort>('label');
 
-  // Node lookup map
-  const nodeMap = useMemo(() => new Map(nodes.map(n => [n.id, n])), [nodes]);
-  const getNodeLabel = useCallback((nodeId: string) => nodeMap.get(nodeId)?.label || nodeId, [nodeMap]);
-
-  /** Get the template object + fallback id for a node by its ID. */
-  const getNodeTemplate = useCallback(
-    (nodeId: string): { template: Template | undefined; fallbackId: string } => {
-      const node = nodeMap.get(nodeId);
-      const template = node ? allTemplates.find(t => t.id === node.template_id) : undefined;
-      return { template, fallbackId: node?.template_id || nodeId };
-    },
-    [nodeMap, allTemplates],
-  );
-
-
-  // Fetch edges for current page + supplementary data on first load
-  const supplementaryLoaded = useRef(false);
-
-  const loadDataFn = useCallback(async () => {
-    // Supplementary data loads in parallel on first call only
-    const supplementaryPromise = !supplementaryLoaded.current
-      ? Promise.all([
-          nodeApi.list({ minimal: true }),
-          templateApi.list('edge'),
-          templateApi.list(),
-          settingsApi.get(),
-        ])
-      : null;
-
-    const edgesResponse = await edgeApi.listPaginated(page, PAGE_SIZE, { minimal: true });
-
-    if (supplementaryPromise) {
-      const [nodesData, edgeTemplatesData, allTemplatesData] = await supplementaryPromise;
-      setNodes(nodesData);
-      setTemplates(filterNonSystemTemplates(edgeTemplatesData));
-      setAllTemplates(allTemplatesData);
-      supplementaryLoaded.current = true;
-    }
-
-    setTotal(edgesResponse.pagination.total);
-    return edgesResponse.data;
-  }, [page]);
+  /**
+   * One page of relationships, in the table's order. Full rows, never
+   * `minimal`: the table shows each edge's timestamps, and the edit dialog
+   * opens with the row's properties. Each row names its own two entities, so
+   * no list of entities is loaded.
+   */
+  const loadPage = async (page: number) => {
+    const response = await edgeApi.listPaginated(page, LIST_PAGE_SIZE, {
+      withNodes: true,
+      sortBy: sortField,
+      sortOrder: sortDirection,
+    });
+    return { items: response.data ?? [], total: response.pagination?.total ?? 0 };
+  };
 
   // CRUD hook for shared state management
   const {
-    data: firstPageEdges,
-    loading,
+    data: allEdges,
+    query: edgesQuery,
+    total,
+    page,
+    totalPages,
+    setPage,
     selectedIds: selectedEdges,
     dialogOpen,
     editingEntity: editingEdge,
@@ -120,57 +95,30 @@ export default function EdgesPage() {
     handleCreate: openCreateDialog,
     handleEdit: openEditDialog,
     handleCloseDialog,
-    loadData: reloadData,
-    ProgressDialog,
+    reload: reloadData,
+    progressDialog,
   } = useCRUDPage<Edge>({
     entityName: 'edges',
-    entityDisplayName: 'Relationship',
-    loadDataFn,
+    singular: 'relationship',
+    plural: 'relationships',
+    load: loadPage,
+    sort: { sortField, sortDirection },
   });
 
-  // Current page data
-  const allEdges = firstPageEdges;
-  const totalPages = Math.ceil(total / PAGE_SIZE);
-
-  const handlePageChange = (newPage: number) => {
-    setPage(newPage);
-  };
-
-  // Sorted edges for display
-  const sortedEdges = useMemo(() => {
-    return [...allEdges].sort((a, b) => {
-      let aVal: string;
-      let bVal: string;
-
-      switch (sortField) {
-        case 'label':
-          aVal = (a.label || '').toLowerCase();
-          bVal = (b.label || '').toLowerCase();
-          break;
-        case 'source':
-          aVal = getNodeLabel(a.source_node_id).toLowerCase();
-          bVal = getNodeLabel(b.source_node_id).toLowerCase();
-          break;
-        case 'target':
-          aVal = getNodeLabel(a.target_node_id).toLowerCase();
-          bVal = getNodeLabel(b.target_node_id).toLowerCase();
-          break;
-        default:
-          return 0;
-      }
-
-      return sortDirection === 'asc' ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
-    });
-  }, [allEdges, sortField, sortDirection, getNodeLabel]);
+  const { loading, error, ready, retry } = combineLoads([
+    edgesQuery,
+    nodesQuery,
+    edgeTemplatesQuery,
+    allTemplatesQuery,
+  ]);
 
   // Custom create: initialize form then open dialog
   const handleCreate = () => {
     setFormData({
       template_id: templates[0]?.id || '',
-      source_node_id: '',
-      target_node_id: '',
+      source: null,
+      target: null,
       label: '',
-      properties: {},
     });
     propEditor.setProperties({});
     openCreateDialog();
@@ -180,10 +128,8 @@ export default function EdgesPage() {
   const handleEdit = (edge: Edge) => {
     setFormData({
       template_id: edge.template_id,
-      source_node_id: edge.source_node_id,
-      target_node_id: edge.target_node_id,
-      label: edge.label,
-      properties: edge.properties,
+      ...edgeEnds(edge),
+      label: edge.label ?? '',
     });
     propEditor.setProperties(edge.properties || {});
     openEditDialog(edge);
@@ -197,7 +143,6 @@ export default function EdgesPage() {
     await deleteDialog.confirm(async () => {
       try {
         await edgeApi.delete(deleteDialog.data!);
-        setTotal(prev => prev - 1);
         await reloadData();
       } catch (error) {
         logger.error('Failed to delete edge:', error);
@@ -208,18 +153,28 @@ export default function EdgesPage() {
 
   const handleSave = async () => {
     try {
-      if (!formData.source_node_id || !formData.target_node_id) {
+      const { source, target, template_id, label } = formData;
+      if (!source || !target) {
         notify('Please select both source and target entities', 'warning');
         return;
       }
 
       if (editingEdge) {
-        await edgeApi.update(editingEdge.id, {
-          label: formData.label,
-          properties: propEditor.properties,
+        await updateEdge.mutateAsync({
+          id: editingEdge.id,
+          edits: editsBetween(editingEdge, {
+            label,
+            properties: propEditor.properties,
+          }),
         });
       } else {
-        await edgeApi.create({ ...formData, properties: propEditor.properties } as EdgeCreateRequest);
+        await edgeApi.create({
+          template_id,
+          source_node_id: source.id,
+          target_node_id: target.id,
+          label,
+          properties: propEditor.properties,
+        });
       }
       handleCloseDialog();
       reloadData();
@@ -246,10 +201,12 @@ export default function EdgesPage() {
         }}>
         <Box>
           <Typography variant="h4">Relationships</Typography>
-          <Typography variant="caption" color="textSecondary">
-            Showing {allEdges.length} of {total} relationships
-            {total > PAGE_SIZE && ` (page ${page} of ${totalPages})`}
-          </Typography>
+          {ready && (
+            <Typography variant="caption" color="textSecondary">
+              Showing {allEdges.length} of {total} relationships
+              {totalPages > 1 && ` (page ${page} of ${totalPages})`}
+            </Typography>
+          )}
         </Box>
         <Box
           sx={{
@@ -271,19 +228,20 @@ export default function EdgesPage() {
             variant="outlined"
             startIcon={<AddIcon />}
             onClick={handleCreate}
-            disabled={templates.length === 0 || nodes.length < 2}
+            disabled={templates.length === 0 || tooFewNodes}
           >
             Create Relationship
           </Button>
         </Box>
       </Box>
-      {templates.length === 0 ? (
+      {error != null && <LoadFailed what="relationships" error={error} onRetry={retry} />}
+      {!ready ? null : templates.length === 0 ? (
         <EmptyState
           message="No relationship templates available"
           secondaryMessage="Create a relationship template first before creating relationships."
           icon={<LinkIcon />}
         />
-      ) : nodes.length < 2 ? (
+      ) : tooFewNodes ? (
         <EmptyState
           message="Need at least 2 entities"
           secondaryMessage="You need at least 2 entities to create relationships. Create some entities first."
@@ -299,25 +257,22 @@ export default function EdgesPage() {
         />
       ) : (
         <EdgeTable
-          edges={sortedEdges}
-          allEdges={allEdges}
-          templates={templates}
+          edges={allEdges}
+          templates={allTemplates}
           selectedEdges={selectedEdges}
           sortField={sortField}
           sortDirection={sortDirection}
           page={page}
           totalPages={totalPages}
           total={total}
-          pageSize={PAGE_SIZE}
-          getNodeLabel={getNodeLabel}
-          getNodeTemplate={getNodeTemplate}
+          pageSize={LIST_PAGE_SIZE}
           onToggleSort={toggleSort}
           onSelectAll={handleSelectAll}
           onSelectEdge={handleSelectEdge}
           onEdit={handleEdit}
           onDelete={handleDelete}
           onNavigate={(edgeId) => navigate(`/edges/${edgeId}`)}
-          onPageChange={handlePageChange}
+          onPageChange={setPage}
         />
       )}
       <EdgeFormDialog
@@ -325,7 +280,6 @@ export default function EdgesPage() {
         editing={editingEdge}
         formData={formData}
         templates={templates}
-        nodes={nodes}
         propEditor={propEditor}
         onFormChange={setFormData}
         onSave={handleSave}
@@ -345,7 +299,7 @@ export default function EdgesPage() {
         onConfirm={confirmBulkDelete}
         onCancel={cancelBulkDelete}
       />
-      <ProgressDialog />
+      {progressDialog}
     </Box>
   );
 }

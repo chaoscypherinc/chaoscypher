@@ -38,7 +38,7 @@ PAGES = {
     },
     "protocols": {
         "title": "Protocols",
-        "description": "Port interfaces (Python Protocols) that define contracts for storage, graph, search, and other operations. These are the hexagonal architecture boundaries that adapters must implement.",
+        "description": "Port interfaces (Python Protocols) that define contracts for storage, graph, search, and other operations. These are the hexagonal architecture boundaries that adapters must implement. This page covers the ports most integrations need, not every one; the full set is in `chaoscypher_core.ports`.",
         "modules": [
             "chaoscypher_core.ports.chunk",
             "chaoscypher_core.ports.db",

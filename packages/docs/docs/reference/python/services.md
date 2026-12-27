@@ -124,8 +124,11 @@ Returns:
         - matched_templates: List of templates used
         - suggested_templates: Node template suggestions
         - suggested_edge_templates: Edge template suggestions
-        - metadata: Processing metadata
+        - metadata: Processing metadata, with the `filtering_log` if a filter ran
         - embeddings: Optional embeddings data
+        - quality_counts: What each of the source's counters should grow by
+          (`quality.finalization.record_counts`). The caller records them once
+          the result is stored, so a finalize tried again counts once.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -260,7 +263,7 @@ Responsible for generating embeddings and indexing chunks.
 
 **Methods:**
 
-#### `create_index(source_id: str, progress_callback: Callable[[int, int], None] | None = None, cancellation_check: Callable[[], Any] | None = None) -> dict[str, Any]`
+#### `create_index(source_id: str, progress_callback: Callable[[int, int], None] | None = None, cancellation_check: Callable[[], Any] | None = None, skipped: list[SkippedText] | None = None) -> dict[str, Any]`
 
 Generate embeddings for pre-chunked data and prepare for indexing.
 
@@ -277,6 +280,7 @@ Args:
     source_id: Source ID
     progress_callback: Optional callback(processed, total) called after each batch.
     cancellation_check: Optional async callable returning True if task should stop.
+    skipped: Takes the chunks too long to embed, see `embed_chunks`.
 
 Returns:
     \{
@@ -293,8 +297,9 @@ Raises:
 | `source_id` | `str` |  |
 | `progress_callback` | `Callable[[int, int], None] \| None` |  |
 | `cancellation_check` | `Callable[[], Any] \| None` |  |
+| `skipped` | `list[SkippedText] \| None` |  |
 
-#### `embed_chunks(*, chunks: list[dict[str, Any]], source_id: str, database_name: str, progress_callback: Callable[[int, int], None] | None = None, cancellation_check: Callable[[], Any] | None = None, expected_dimensions: int | None = None, chunk_status: str | None = 'indexed') -> int`
+#### `embed_chunks(*, chunks: list[dict[str, Any]], source_id: str, database_name: str, progress_callback: Callable[[int, int], None] | None = None, cancellation_check: Callable[[], Any] | None = None, expected_dimensions: int | None = None, chunk_status: str | None = 'indexed', stamp: bool = True, skipped: list[SkippedText] | None = None) -> int`
 
 Embed a pre-fetched list of chunks and persist the vectors.
 
@@ -335,10 +340,18 @@ Args:
     chunk_status: Status every embedded chunk takes (`"indexed"`),
         or None to leave each chunk's status as it is (embedding
         chunks of a source that is already committed).
+    stamp: Set each chunk's `embedded_at` with its vector. False
+        for the queue stage, which marks a wave only after the
+        source's dimension is recorded.
+    skipped: Takes the chunks whose text is longer than the model may read. Such a
+        chunk is stored without a vector (an old one, of another model, is
+        cleared) and the others go on. Left out, the person is told here
+        (`chaoscypher_core.services.embedding_skips.tell_skipped`).
 
 Returns:
-    Number of chunks successfully embedded (total minus any
-    NotFound skips encountered during per-chunk persistence).
+    Number of chunks successfully embedded (total minus the ones too
+    long to embed and any NotFound skips encountered during
+    per-chunk persistence).
 
 Raises:
     ValidationError: When `expected_dimensions` is provided and
@@ -356,6 +369,8 @@ Raises:
 | `cancellation_check` | `Callable[[], Any] \| None` |  |
 | `expected_dimensions` | `int \| None` |  |
 | `chunk_status` | `str \| None` |  |
+| `stamp` | `bool` |  |
+| `skipped` | `list[SkippedText] \| None` |  |
 
 #### `from_adapter(adapter: SqliteAdapter, settings: EngineSettings, *, embedding_service: EmbeddingProviderProtocol | None) -> IndexingService`
 
@@ -428,23 +443,26 @@ text; the benchmark's index recipe hashes its output.
 |---|---|---|
 | `chunk` | `dict[str, Any]` |  |
 
-### `index_source_chunk_vectors(adapter: SqliteAdapter, search_repository: SearchRepositoryProtocol, source_id: str, *, page_size: int) -> int`
+### `index_source_chunk_vectors(adapter: SqliteAdapter, search_repository: SearchRepositoryProtocol, source_id: str, *, page_size: int, session: TransactionalSession | None = None) -> int`
 
 Push a source's stored chunk vectors into the chunk vector index; the number pushed.
 
 Streams `(id, embedding)` only, no chunk content (`iter_chunk_embeddings`),
 base64-decodes each float32 vector, prefixes the id with `chunk:` and
-bulk-upserts. The vectors are already persisted on the chunk rows, so a
-failure here leaves an index a rebuild can restore.
+bulk-upserts. A vector of another dimension than the index's is queued for
+re-embedding with its chunk's text. The vectors are already persisted on the
+chunk rows, so a failure here leaves an index a rebuild can restore.
 
 Args:
     adapter: The storage adapter holding the chunks.
     search_repository: The search repository whose chunk index takes the vectors.
     source_id: The source whose chunks are pushed.
     page_size: Rows per read (`batching.chunk_fetch_limit`).
+    session: Optional caller session to share a transaction with (a failed
+        write then raises); see `index_node`.
 
 Returns:
-    How many vectors were pushed.
+    How many stored vectors were read and handed over.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -452,6 +470,7 @@ Returns:
 | `search_repository` | `SearchRepositoryProtocol` |  |
 | `source_id` | `str` |  |
 | `page_size` | `int` |  |
+| `session` | `TransactionalSession \| None` |  |
 
 ## `chaoscypher_core.services.search.engine.search`
 
@@ -587,10 +606,10 @@ Returns:
 
 #### `rebuild_indexes() -> dict[str, Any]`
 
-Rebuild keyword, vector, and chunk search indexes.
+Rebuild keyword, vector, and chunk search indexes from what the database stores.
 
-Rebuilds graph node indexes (FTS + vector) and re-indexes all
-committed document chunk embeddings into the vector search index.
+All or nothing: a failure raises and leaves the old indexes serving
+(`SearchRepositoryProtocol.rebuild_all_indices`).
 
 Returns:
     Dict with rebuild stats for nodes and chunks.
@@ -610,7 +629,10 @@ Args:
 
 Returns:
     Dict with success, sources_regenerated, total_nodes,
-    nodes_with_embeddings, chunks_indexed, message.
+    nodes_with_embeddings, chunks_indexed, message. With vector
+    search off (the service has no provider) nothing is regenerated:
+    the indexes are rebuilt from what is stored, and the reindex flag
+    stays for a rebuild once it is on again.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -674,6 +696,8 @@ Returns:
 
 Raises:
     NotFoundError: If template not found
+    ValidationError: If the template is not a node template
+    EmbeddingLengthError: If the embedding is not as long as the search's vectors
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -681,7 +705,7 @@ Raises:
 
 #### `delete_node(node_id: str) -> None`
 
-Delete node and remove from search index.
+Delete node and remove from search index; a fact it had replaced is current again.
 
 Args:
     node_id: Node ID
@@ -758,13 +782,14 @@ Raises:
 |---|---|---|
 | `node_id` | `str` |  |
 
-#### `list_nodes(template_id: str | None = None, source_ids: list[str] | None = None, page: int = 1, page_size: int = 50, minimal: bool = False, include_embedding: bool = True) -> dict[str, Any]`
+#### `list_nodes(template_id: str | None = None, source_ids: list[str] | None = None, page: int = 1, page_size: int = 50, minimal: bool = False, include_embedding: bool = True, search: str | None = None, *, include_system: bool = True, sort_by: NodeSort | None = None, descending: bool = False) -> dict[str, Any]`
 
 List nodes with pagination.
 
 Args:
     template_id: Filter by template (optional)
     source_ids: Filter by source document IDs (optional)
+    search: Only nodes whose label contains these words (optional)
     page: Page number (1-indexed)
     page_size: Items per page
     minimal: If True, only load essential fields (excludes embedding, properties)
@@ -772,6 +797,10 @@ Args:
     include_embedding: If True (default), include the embedding vector. List
              views that never use embeddings pass False to skip loading and
              serializing them. Ignored when minimal=True.
+    include_system: If False, leave out the nodes ChaosCypher keeps for
+             itself (workflows, lenses, tools), from the total too
+    sort_by: What the whole list is ordered by before it is cut into pages
+    descending: Sort the other way round
 
 Returns:
     Dict with keys:
@@ -786,6 +815,10 @@ Returns:
 | `page_size` | `int` |  |
 | `minimal` | `bool` |  |
 | `include_embedding` | `bool` |  |
+| `search` | `str \| None` |  |
+| `include_system` | `bool` |  |
+| `sort_by` | `NodeSort \| None` |  |
+| `descending` | `bool` |  |
 
 #### `safe_delete_node_index(node_id: str) -> None`
 
@@ -813,7 +846,12 @@ Args:
 
 #### `update_node(node_id: str, node_update: NodeUpdate) -> dict[str, Any]`
 
-Update node and refresh search index.
+Update node and refresh search index, as a person's change.
+
+The interface, the API, the CLI and the SDK change a node here, so the label and
+the properties this changes are kept as the person's: no source deleted or imported
+later undoes them, and an agent's tool cannot. Every other field goes on following
+the sources, and so does a changed one set back to what they say.
 
 Args:
     node_id: Node ID
@@ -824,6 +862,7 @@ Returns:
 
 Raises:
     NotFoundError: If node not found
+    EmbeddingLengthError: If the embedding is not as long as the search's vectors
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -859,6 +898,7 @@ Raises:
 - `graph_repository`
 - `search_repository`
 - `settings`
+- `sources`
 
 ## `chaoscypher_core.services.graph.management.edge`
 
@@ -895,7 +935,7 @@ Raises:
 
 #### `delete_edge(edge_id: str) -> None`
 
-Delete edge by ID.
+Delete edge by ID; a fact it had replaced is current again (`supersession.delete_edge`).
 
 Args:
     edge_id: Edge ID
@@ -924,7 +964,7 @@ Raises:
 |---|---|---|
 | `edge_id` | `str` |  |
 
-#### `list_edges(source_node_id: str | None = None, target_node_id: str | None = None, source_ids: list[str] | None = None, page: int = 1, page_size: int = 50, minimal: bool = False) -> dict[str, Any]`
+#### `list_edges(source_node_id: str | None = None, target_node_id: str | None = None, source_ids: list[str] | None = None, page: int = 1, page_size: int = 50, minimal: bool = False, with_nodes: bool = False, *, sort_by: EdgeSort | None = None, descending: bool = False) -> dict[str, Any]`
 
 List edges with pagination.
 
@@ -936,6 +976,11 @@ Args:
     page_size: Items per page
     minimal: If True, only load essential fields (excludes properties)
              for better performance with large graphs
+    with_nodes: If True, each edge dict also holds `source_node` and
+             `target_node`: the id, label and template of its two nodes
+             (None for one that is gone)
+    sort_by: What the whole list is ordered by before it is cut into pages
+    descending: Sort the other way round
 
 Returns:
     Dict with keys:
@@ -950,10 +995,13 @@ Returns:
 | `page` | `int` |  |
 | `page_size` | `int` |  |
 | `minimal` | `bool` |  |
+| `with_nodes` | `bool` |  |
+| `sort_by` | `EdgeSort \| None` |  |
+| `descending` | `bool` |  |
 
 #### `update_edge(edge_id: str, edge_update: EdgeUpdate) -> dict[str, Any]`
 
-Update existing edge.
+Update existing edge, as a person's change (see `NodeService.update_node`).
 
 Args:
     edge_id: Edge ID
@@ -1012,10 +1060,12 @@ Delete template.
 
 Args:
     template_id: Template ID
-    force: Force delete even if in use
+    force: Delete the nodes and edges using it too, instead of refusing
 
 Raises:
     NotFoundError: If template not found
+    AuthorizationError: If the template is a built-in one, `force` or not
+    ConflictError: If nodes or edges use it and `force` is not set
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -1039,7 +1089,7 @@ Raises:
 |---|---|---|
 | `template_id` | `str` |  |
 
-#### `list_templates(template_type: str | None = None, page: int = 1, page_size: int = 50, source_id: str | None = None) -> dict[str, Any]`
+#### `list_templates(template_type: str | None = None, page: int = 1, page_size: int = 50, source_id: str | None = None, *, include_usage: bool = True) -> dict[str, Any]`
 
 List templates with pagination.
 
@@ -1048,6 +1098,9 @@ Args:
     page: Page number (1-indexed)
     page_size: Items per page
     source_id: Filter by source ID (optional)
+    include_usage: Count each template's nodes and edges
+        (`node_count`, `edge_count`); False leaves both out and
+        skips the two queries
 
 Returns:
     Dict with keys:
@@ -1060,10 +1113,18 @@ Returns:
 | `page` | `int` |  |
 | `page_size` | `int` |  |
 | `source_id` | `str \| None` |  |
+| `include_usage` | `bool` |  |
+
+#### `take_reworded() -> list[str]`
+
+The templates whose words changed since the last call: their vector is gone, embed them.
+
+The caller does it, once for all its updates: through the queue
+(`queue_template_embeddings`) or on the spot (`embed_template`).
 
 #### `update_template(template_id: str, template_update: TemplateUpdate) -> dict[str, Any]`
 
-Update template.
+Update template; one whose words changed waits in `take_reworded`.
 
 Args:
     template_id: Template ID
@@ -1074,6 +1135,7 @@ Returns:
 
 Raises:
     NotFoundError: If template not found
+    AuthorizationError: If the template is a built-in one
     ValidationError: If name uses system prefix
 
 | Parameter | Type | Description |
@@ -1499,7 +1561,7 @@ Raises:
 - `min_chunk_size`
 - `normalize_newlines`
 - `normalize_remove_structural_noise`
-- `quick_mode_max_groups`
+- `quick_sample_size`
 - `repository`
 - `respect_boundaries`
 - `settings`
@@ -1676,7 +1738,7 @@ with Engine(database="demo", provider="openai", api_key="sk-...") as engine:
 
 **Methods:**
 
-#### `add_document(filepath: str | Path, *, source_id: str | None = None, analysis_depth: AnalysisDepth = 'full', on_progress: ProgressCallback | None = None, auto_confirm: bool = True, forced_domain: str | None = None, tags: Sequence[str] | None = None, replace_tags: bool = False, summary: str | None = None, source_fields: Mapping[str, Any] | None = None) -> ProcessingResult`
+#### `add_document(filepath: str | Path, *, source_id: str | None = None, analysis_depth: AnalysisDepth = 'full', on_progress: ProgressCallback | None = None, auto_confirm: bool = True, forced_domain: str | None = None, tags: Sequence[str] | None = None, replace_tags: bool = False, summary: str | None = None, source_fields: Mapping[str, Any] | None = None, create_templates: bool = False) -> ProcessingResult`
 
 Load a file and process it through the full extraction pipeline.
 
@@ -1701,6 +1763,7 @@ Args:
     summary: The document's summary (`""` clears it; `None` keeps it).
     source_fields: Further columns of a new source row (the file's
         `content_hash`, say); forwarded to `process_document`.
+    create_templates: See `extract_and_commit`.
 
 Returns:
     ProcessingResult with source_id and lists of created node,
@@ -1727,6 +1790,7 @@ with Engine("./data/databases/demo") as engine:
 | `replace_tags` | `bool` |  |
 | `summary` | `str \| None` |  |
 | `source_fields` | `Mapping[str, Any] \| None` |  |
+| `create_templates` | `bool` |  |
 
 #### `add_document_sync(filepath: str | Path, *, source_id: str | None = None, analysis_depth: AnalysisDepth = 'full', on_progress: ProgressCallback | None = None) -> ProcessingResult`
 
@@ -2036,7 +2100,7 @@ Disconnect adapters and cleanup resources.
 
 Safe to call multiple times - subsequent calls are no-ops.
 
-#### `commit(source_id: str, *, filename: str = 'document.txt', analysis_depth: AnalysisDepth = 'full') -> ProcessingResult`
+#### `commit(source_id: str, *, filename: str = 'document.txt', analysis_depth: AnalysisDepth = 'full', create_templates: bool = False) -> ProcessingResult`
 
 Extract entities from stored chunks and commit to the knowledge graph.
 
@@ -2051,6 +2115,7 @@ Args:
     source_id: Source identifier (from `chunk_document().source_id`).
     filename: Original filename for domain detection and metadata.
     analysis_depth: Extraction depth — 'full' (default) or 'quick'.
+    create_templates: See `extract_and_commit`.
 
 Returns:
     ProcessingResult with lists of created node, edge, and template IDs.
@@ -2068,6 +2133,7 @@ result = await engine.commit(chunks.source_id)
 | `source_id` | `str` |  |
 | `filename` | `str` |  |
 | `analysis_depth` | `AnalysisDepth` |  |
+| `create_templates` | `bool` |  |
 
 #### `create_edge(edge_create: EdgeCreate) -> Edge`
 
@@ -2204,9 +2270,10 @@ finished before it began (spec 2026-10-24 § 3, G4). Covers the graph
 repository's session and the storage adapter's (which the commit's
 transaction repository shares); the search repository opens a connection per
 call. A session with unflushed changes (a call still running in this process)
-is left alone: expiring would drop them.
+is left alone: expiring would drop them. A session still reading a database
+file that another process has replaced is moved to the new one.
 
-#### `extract_and_commit(source_id: str, *, seed: Sequence[Mapping[str, Any]] = (), offered_nodes: Collection[str] = (), offered_types: Sequence[OfferedType] = (), forced_domain: str | None = None, groups: Sequence[Mapping[str, Any]] | None = None, small_chunks: Sequence[Mapping[str, Any]] | None = None, filename: str | None = None, strict: bool = False, on_progress: ProgressCallback | None = None, instructions: Sequence[str] = (), facts: FactRequest | None = None) -> ProcessingResult`
+#### `extract_and_commit(source_id: str, *, seed: Sequence[Mapping[str, Any]] = (), offered_nodes: Collection[str] = (), offered_types: Sequence[OfferedType] = (), forced_domain: str | None = None, groups: Sequence[Mapping[str, Any]] | None = None, small_chunks: Sequence[Mapping[str, Any]] | None = None, filename: str | None = None, strict: bool = False, on_progress: ProgressCallback | None = None, instructions: Sequence[str] = (), facts: FactRequest | None = None, create_templates: bool = False) -> ProcessingResult`
 
 Extract, finalize and commit a stored source: stages 3 to 5 of `process_document`.
 
@@ -2235,6 +2302,11 @@ Args:
         (`extraction.memory_facts`) instead of the document extractor, its
         records finalized unfiltered and without semantic merging. None (every
         document, and a memory without packs) leaves stage 3 as it is.
+    create_templates: True gives the source its own entity types, made from
+        the types its text suggested and deleted with it, as an import in the
+        app does. False, the default, makes none: an entity whose type no
+        template offers keeps it in `entity_type`, on the built-in item
+        template.
 
 Returns:
     The created node, edge and template ids, `followups_complete`, and the
@@ -2258,6 +2330,7 @@ Raises:
 | `on_progress` | `ProgressCallback \| None` |  |
 | `instructions` | `Sequence[str]` |  |
 | `facts` | `FactRequest \| None` |  |
+| `create_templates` | `bool` |  |
 
 #### `get_edge(edge_id: str) -> Edge`
 
@@ -2398,7 +2471,7 @@ Returns:
 | `page` | `int` |  |
 | `page_size` | `int` |  |
 
-#### `process_document(text: str, *, source_id: str | None = None, filename: str = 'document.txt', analysis_depth: AnalysisDepth = 'full', on_progress: ProgressCallback | None = None, auto_confirm: bool = True, forced_domain: str | None = None, seed: Sequence[Mapping[str, Any]] = (), source_type: str = 'file', source_fields: Mapping[str, Any] | None = None, extract: bool = True, tags: Sequence[str] | None = None, replace_tags: bool = False, summary: str | None = None) -> ProcessingResult`
+#### `process_document(text: str, *, source_id: str | None = None, filename: str = 'document.txt', analysis_depth: AnalysisDepth = 'full', on_progress: ProgressCallback | None = None, auto_confirm: bool = True, forced_domain: str | None = None, seed: Sequence[Mapping[str, Any]] = (), source_type: str = 'file', source_fields: Mapping[str, Any] | None = None, extract: bool = True, tags: Sequence[str] | None = None, replace_tags: bool = False, summary: str | None = None, create_templates: bool = False) -> ProcessingResult`
 
 Process a document through the full extraction pipeline.
 
@@ -2439,6 +2512,11 @@ Args:
     tags: Tags added to the document (`None` leaves them alone).
     replace_tags: Make `tags` the document's whole set.
     summary: The document's summary (`""` clears it; `None` keeps it).
+    create_templates: See `extract_and_commit`.
+
+A failure before the source is indexed is raised, and the source row this
+call wrote is marked failed with the reason (a memory's is left to its
+caller, which stores the text again from it).
 
 Returns:
     ProcessingResult model with `source_id`, `nodes`, `edges`,
@@ -2480,6 +2558,7 @@ with Engine("./data/databases/demo", initialize_db=True) as engine:
 | `tags` | `Sequence[str] \| None` |  |
 | `replace_tags` | `bool` |  |
 | `summary` | `str \| None` |  |
+| `create_templates` | `bool` |  |
 
 #### `process_document_sync(text: str, *, source_id: str | None = None, filename: str = 'document.txt', analysis_depth: AnalysisDepth = 'full', on_progress: ProgressCallback | None = None) -> ProcessingResult`
 

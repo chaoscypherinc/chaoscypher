@@ -47,16 +47,21 @@ class LLMQueueService:
     For direct execution without queue overhead, use LLMProvider directly.
     """
 
-    def __init__(self, provider: LLMProvider, settings: Settings):
+    def __init__(self, provider: LLMProvider, settings: Settings, database_name: str | None = None):
         """Initialize LLM queue service.
 
         Args:
             provider: LLMProvider instance (queue-free core logic)
             settings: Application settings
+            database_name: The database the queued calls are made for: a call
+                then runs, and counts against the daily budget, there. None
+                leaves it to the worker's current database (the API process
+                keeps one service across database switches).
 
         """
         self.provider = provider
         self.settings = settings
+        self.database_name = database_name
 
         # Define operation handlers (delegate to provider)
         self.operation_handlers = {
@@ -108,65 +113,33 @@ class LLMQueueService:
         kwargs = {k: v for k, v in data.items() if k not in ["messages", "tools", "stream"]}
 
         # Spend-cap pre-check (2026-05-21, P0): refuse the chat call when the
-        # per-day token budget is already at/over the cap. Chat is the
-        # interactive (non-source-scoped) hot path so only the daily cap applies
-        # — the per-source cap is skipped (source_id=None) by check_and_raise.
-        # Raises permanent LLMSpendCapExceededError; classify_error routes it
-        # through _execute_handler's permanent branch so the queue does NOT
-        # retry.
-        #
-        # The daily counter is persisted per-database (llm_daily_spend) so it
-        # survives worker restarts. Chat counts against the active database's
-        # budget. The LLM queue worker has no request-scoped adapter (no
-        # AdapterCleanupMiddleware), so open one for the current database and
-        # close it in a finally — chat runs at QUEUE_LLM concurrency 1, so this
-        # is one short-lived session per call (disconnect closes only the
-        # session, not the shared cached engine).
-        from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
-        from chaoscypher_core.services.llm.spend import get_llm_spend_tracker
+        # per-day token budget is already at/over the cap. Chat is not tied to a
+        # source, so only the daily cap applies. LLMSpendCapExceededError is
+        # permanent: the queue does NOT retry. The daily counter is persisted
+        # per-database (llm_daily_spend). Both steps run blocking SQLite that must
+        # not stall the worker's event loop (pub/sub, heartbeats, dispatcher).
+        from chaoscypher_core.services.llm.spend import check_daily_spend, record_daily_spend
 
         db_name = self.settings.current_database
-        spend_adapter = get_sqlite_adapter(db_name)
-        try:
-            # The spend check/record run blocking SQLite that must not stall
-            # the worker's event loop (pub/sub, heartbeats, dispatcher) —
-            # offload like neuron's chat_completion handler does.
-            await asyncio.to_thread(
-                get_llm_spend_tracker().check_and_raise,
-                source_id=None,
-                settings=self.settings,
-                adapter=spend_adapter,
-                database_name=db_name,
+        await asyncio.to_thread(check_daily_spend, self.settings, db_name)
+
+        # Delegate to provider (queue-free core logic)
+        result = await self.provider.chat(messages=messages, tools=tools, stream=stream, **kwargs)
+
+        # Record token usage so the per-day cap observes this call. A provider
+        # response without usage data (streaming, provider quirks) still completes:
+        # we under-count by that amount. ``result.usage`` is the ``TokenUsage``
+        # Pydantic model from chaoscypher_core.models.
+        usage = getattr(result, "usage", None)
+        # An answer the completion cache replayed spent nothing.
+        if usage is not None and getattr(result, "cached", False) is not True:
+            tokens = int(getattr(usage, "input_tokens", 0) or 0) + int(
+                getattr(usage, "output_tokens", 0) or 0
             )
+            await asyncio.to_thread(record_daily_spend, db_name, tokens)
 
-            # Delegate to provider (queue-free core logic)
-            result = await self.provider.chat(
-                messages=messages, tools=tools, stream=stream, **kwargs
-            )
-
-            # Record token usage so the per-day cap observes this call.
-            # Non-source-scoped (chat is interactive). Best-effort: a provider
-            # response without usage data (streaming, provider quirks) still
-            # completes — we just under-count by that amount until the next
-            # call. ``result.usage`` is the ``TokenUsage`` Pydantic model from
-            # chaoscypher_core.models.
-            usage = getattr(result, "usage", None)
-            if usage is not None:
-                input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
-                output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-                if input_tokens or output_tokens:
-                    await asyncio.to_thread(
-                        get_llm_spend_tracker().record,
-                        None,
-                        input_tokens + output_tokens,
-                        adapter=spend_adapter,
-                        database_name=db_name,
-                    )
-
-            logger.info("chat_handler_wrapper_completed", task_id=task_id)
-            return result.model_dump()
-        finally:
-            await asyncio.to_thread(spend_adapter.disconnect)
+        logger.info("chat_handler_wrapper_completed", task_id=task_id)
+        return result.model_dump()
 
     async def _tool_handler_wrapper(
         self,
@@ -254,7 +227,10 @@ class LLMQueueService:
                 **kwargs,
             },
             priority=priority,
-            metadata=metadata or {},
+            metadata={
+                **({"database_name": self.database_name} if self.database_name else {}),
+                **(metadata or {}),
+            },
         )
 
     # ========================================================================
@@ -316,14 +292,8 @@ class LLMQueueService:
 
                 return result
 
-            # Task failed. The hash stores the raw ``str(exc)``, but
-            # ``QueueClient._decode_record`` masks ``task["error"]`` to the
-            # literal "Task failed" on every read (pinned by
-            # test_client_coverage.py), so the message below is always that
-            # generic string today; ``error_type``/``error_code`` pass
-            # through unmasked. Whether to surface the real message at this
-            # boundary is an open decision — see internal/TODO.md
-            # (2026-07-30 queue section-audit).
+            # Task failed. ``task["error"]`` is the stored reason with any
+            # secret in it masked (``QueueClient._decode_record``).
             if status == "failed":
                 # A retryable failure is PUBLISHED as status="failed" before
                 # ``_retry_task`` resets it to "queued" (the worker's

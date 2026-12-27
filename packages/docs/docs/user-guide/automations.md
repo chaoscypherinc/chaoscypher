@@ -31,8 +31,8 @@ Navigate to **Automations** in the sidebar, then open the **Workflows** tab, to 
 # List all workflows
 chaoscypher graph workflow list
 
-# View details of a specific workflow
-chaoscypher graph workflow get entity-extraction
+# View details of a workflow, by name or ID
+chaoscypher graph workflow get "My workflow"
 
 # Verbose view with step counts
 chaoscypher graph workflow list --verbose
@@ -58,7 +58,7 @@ See the [Workflows API Reference](../reference/api/workflows.md) for request/res
 
 ### Workflow Steps
 
-Workflow steps form a dependency graph: each step lists the steps it depends on via `depends_on`. Steps whose dependencies are all met run in parallel; a step with multiple dependencies waits for every one of them, and a failed step stops everything downstream of it. A purely linear workflow (each step depending on the previous one) still runs one step at a time. Steps reference tool plugins for execution logic.
+Workflow steps form a dependency graph: each step lists the steps it depends on via `depends_on`. Steps whose dependencies are all met run in parallel; a step with multiple dependencies waits for every one of them, and a failed step stops the workflow: no further step starts. A purely linear workflow (each step depending on the previous one) still runs one step at a time. Steps reference tool plugins for execution logic.
 
 <Tabs>
 <TabItem value="web-ui" label="Web UI">
@@ -93,7 +93,7 @@ The engine schedules steps from their `depends_on` declarations (each step's lis
 
 - **Fan-out** — steps whose dependencies are all satisfied are scheduled together and run concurrently. Several steps with an empty `depends_on` all start as soon as the workflow begins.
 - **AND-join** — a step that lists multiple dependencies waits until *every* one of them has completed, then runs exactly once with all upstream outputs available.
-- **Fail-stop** — when a step fails hard (retries exhausted and `continue_on_error` is `false`), every step downstream of it is skipped and the execution ends in error. A step with `continue_on_error: true` that fails does not stop its dependents.
+- **Fail-stop** — when a step fails hard (retries exhausted and `continue_on_error` is `false`), no further step starts, on other branches either, and the execution ends in error. Steps already running finish. A step with `continue_on_error: true` that fails does not stop its dependents.
 - **Linear workflows** — a chain where each step depends only on the previous one runs sequentially, one step at a time.
 
 `depends_on` orders steps *within* a single execution. The separate workflow-level `allow_parallel_execution` flag controls something different: whether multiple *executions* of the same workflow may run at the same time.
@@ -116,6 +116,8 @@ Resolution rules:
 - Step outputs are keyed strictly by **step ID** — not step name or number. List a workflow's steps (`GET /api/v1/workflows/{id}/steps`) to find each step's `id`. Step IDs are regenerated when a workflow is imported or duplicated; references between its steps (`depends_on` and `{{steps.*}}`) move to the new IDs with them. An older export file that lists no step `id`s keeps its references as written, so re-check them after importing one.
 
 ### Workflow Execution
+
+An input that the workflow's `input_schema` lists under `required` must be given (and not be `null`): without it the run is refused with a `422` that names the input. An input that is not given (or is `null`) and has a `default` under `properties` takes that value, also when it is required. The run's record shows the inputs as they were given.
 
 <Tabs>
 <TabItem value="web-ui" label="Web UI">
@@ -182,22 +184,14 @@ See the [Workflows API Reference — Import/Export](../reference/api/workflows.m
 
 Triggers connect events to workflow execution. A trigger is not a fixed "type" — it binds a workflow to an `event_source` string (convention `{entity}.{action}`), matched by exact comparison when that event fires.
 
-The workflow builder exposes the following selectable event sources:
+The platform dispatches two events, and the workflow builder offers exactly these:
 
 | Event Source | Fires when |
 |---|---|
-| `manual` | Workflow is run manually by a user or API call |
-| `node.create` | A new node is added to the knowledge graph (dispatched on extraction commit; powers the default Auto-Embed trigger) |
-| `node.update` | An existing node is modified |
-| `node.delete` | A node is removed from the graph |
-| `edge.create` | A new relationship is added (dispatched on extraction commit) |
-| `edge.update` / `edge.delete` | A relationship is modified / removed |
-| `file.upload` | A new file is uploaded for processing |
-| `file.indexed` | A file has been chunked and indexed for RAG |
-| `import.complete` | Document entity extraction has finished |
-| `custom` | A custom/webhook event source |
+| `node.create` | An extraction adds a node to the knowledge graph |
+| `edge.create` | An extraction adds a relationship to the knowledge graph |
 
-Today the platform dispatches exactly two events: `node.create` and `edge.create`, both fired when extracted entities are committed to the graph (the default Auto-Embed trigger rides on `node.create`). The remaining sources are selectable but not yet emitted — in particular, editing a node does not fire `node.update`; manually edited nodes are re-embedded synchronously by the API instead, so no trigger is needed there. See the [Triggers API Reference — Event Sources](../reference/api/triggers.md#event-sources) for details.
+Both carry `entity_type` and `entity_id`, which the workflow receives as inputs. A trigger's `filters` compare these fields with a value, and the trigger fires when all of them are equal. Editing a node fires no event: the API embeds an edited node again itself. An import embeds its nodes itself too, so the shipped **Auto-Embed on Node Create** trigger is off. See the [Triggers API Reference — Event Sources](../reference/api/triggers.md#event-sources) for details.
 
 <Tabs>
 <TabItem value="web-ui" label="Web UI">
@@ -231,7 +225,6 @@ The builder supports:
 
 - Drag-and-drop step placement from the tool palette
 - Visual connections between steps
-- Conditional branching with condition builder
 - Step configuration via properties panel
 - Test execution with live progress
 - Execution history panel

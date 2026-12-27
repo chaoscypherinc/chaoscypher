@@ -2,25 +2,24 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """GET /api/v1/settings/public — operator-tunable config for the SPA.
 
-Also hosts `/api/v1/settings/host` — auth-exempt, returns the
-client's Host header + loopback flag so the setup wizard can pre-tick
-the "Allow external access" checkbox when the user reached /setup over
-a LAN address.
+Also hosts `/api/v1/settings/host` — auth-exempt, tells the setup wizard and
+the Network access settings what is known about how this caller got here, so
+they can warn before it locks itself out.
 """
 
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 
 from chaoscypher_core.app_config import Settings, get_settings
-from chaoscypher_cortex.features.settings_public.models import PublicSettings
+from chaoscypher_core.utils.host_header import request_hostname
+from chaoscypher_core.utils.network_access import Surroundings, is_loopback, read_surroundings
+from chaoscypher_cortex.features.settings_public.models import AccessHint, PublicSettings
 from chaoscypher_cortex.features.settings_public.service import build_public_settings
+from chaoscypher_cortex.shared.network_access import caller_of, would_lose_access
 
 
 router = APIRouter(prefix="/api/v1/settings", tags=["settings-public"])
-
-
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 @router.get(
@@ -43,16 +42,26 @@ async def get_public_settings(
 
 @router.get(
     "/host",
-    summary="Hostname + loopback flag for the wizard's external-access default",
+    response_model=AccessHint,
+    summary="How this caller reached the server",
     description=(
-        "Returns the hostname the client used to reach this server and whether "
-        "it is a loopback address. The setup wizard uses this to default the "
-        "'Allow external access' checkbox to ON for users arriving over a LAN. "
-        "Auth-exempt — the wizard calls this before authentication is set up."
+        "Returns the hostname the client used, whether that is a loopback address, whether "
+        "the server runs in a container and on which side its port is published (as the "
+        "start command states it), and whether this caller would lose access with 'only "
+        "this computer'. Auth-exempt: the setup wizard asks before an account exists."
     ),
 )
-async def get_access_hint(request: Request) -> dict[str, Any]:
-    """Return ``{request_host, is_loopback}`` for the current request."""
-    host = request.headers.get("host", "").lower()
-    hostname = host.split("]", 1)[0].lstrip("[") if host.startswith("[") else host.split(":", 1)[0]
-    return {"request_host": hostname, "is_loopback": hostname in _LOOPBACK_HOSTS}
+async def get_access_hint(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    place: Annotated[Surroundings, Depends(read_surroundings)],
+) -> AccessHint:
+    """Return what is known about how the current request got here."""
+    hostname = request_hostname(request.headers.get("host", ""))
+    return AccessHint(
+        request_host=hostname,
+        is_loopback=is_loopback(hostname),
+        in_container=place.container,
+        published_on=place.published_on,
+        would_lose_access=would_lose_access(caller_of(request.scope, settings), place, settings),
+    )

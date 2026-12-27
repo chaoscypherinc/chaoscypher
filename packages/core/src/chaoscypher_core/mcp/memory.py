@@ -11,6 +11,7 @@ is plain text sized for a small model: what was remembered, what it linked, the 
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from mcp.types import CallToolResult, TextContent
 
 from chaoscypher_core.adapters.sqlite.repos import memory_audit
 from chaoscypher_core.adapters.sqlite.repos.memory_audit import count_forgotten
+from chaoscypher_core.mcp.memory_erase import COPIES_STAY, erase_cached, left_lines
 from chaoscypher_core.mcp.memory_link import (
     LinkOutcome,
     LinkView,
@@ -32,7 +34,11 @@ from chaoscypher_core.mcp.memory_link import (
     new_claim_token,
 )
 from chaoscypher_core.mcp.memory_relink import not_linked_line
-from chaoscypher_core.mcp.memory_seed import all_sources, memory_rows, node_by_label
+from chaoscypher_core.mcp.memory_seed import (
+    memory_rows,
+    node_by_label,
+    readable_rows,
+)
 from chaoscypher_core.mcp.provenance import GraphProvenance
 from chaoscypher_core.mcp.secrets import looks_like_secret
 from chaoscypher_core.models import (
@@ -46,13 +52,13 @@ from chaoscypher_core.policy import (
     MEMORY_INSTRUCTION_LINES_MAX,
 )
 from chaoscypher_core.services.graph.memory.supersession import (
+    edges_at,
     recompute_single_valued,
-    single_valued_labels,
+    single_valued_of_packs,
+    single_valued_pairs,
+    subjects_of,
 )
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import packs_choice
-from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
-    EMPTY_RELATION_VOCABULARY,
-)
 from chaoscypher_core.services.workflows.tools.engine.memory_render import (
     EMPTY_RECALL,
     INDENT,
@@ -67,11 +73,13 @@ from chaoscypher_core.services.workflows.tools.engine.memory_render import (
 )
 from chaoscypher_core.utils.id import generate_hex_id
 from chaoscypher_core.utils.logging.privacy import log_failure, private_text
+from chaoscypher_core.utils.retry import is_sqlite_lock_error
+from chaoscypher_core.utils.tool_failure import discard_failed_work, tool_failure
 
 
 if TYPE_CHECKING:
     from chaoscypher_core.bootstrap import Engine
-    from chaoscypher_core.models import SourceDeletion
+    from chaoscypher_core.models import Edge, SourceDeletion
     from chaoscypher_core.ports.graph import GraphRepositoryProtocol
     from chaoscypher_core.services.workflows.tools.engine.executor import ToolExecutorService
     from chaoscypher_core.settings import EngineSettings
@@ -85,6 +93,8 @@ FAILED_LINE = "Not linked yet: the model failed. Kept as a note; it links later.
 NO_MODEL_LINE = (
     "Not linked yet: no extraction model is set up. Kept as a note; it links once one is."
 )
+UNINDEXED_LINE = "Not indexed yet: storing its text stopped partway. Kept; recall may miss it until it links later."
+"""``remember``'s line when the row was written and its chunks were not, twice over."""
 LATER_LINE = "Not linked yet: linking runs later. Kept as a note."
 """``remember``'s line when ``mcp.memory.link_on_remember`` is off: stored, left pending."""
 NOT_STORED = "Not stored: the database is busy. Try again."
@@ -117,9 +127,9 @@ SCOPE_REFUSED = "scope must be a scope name (a string)"
 
 
 def parse_scopes(args: Mapping[str, Any]) -> frozenset[str] | None | str:
-    """A reading tool's ``scope``: the scopes it reads, None (omitted) for every scope, or the refusal.
+    """A tool's ``scope`` list: the scopes it reads, None (omitted) for every scope, or the refusal.
 
-    The one reading of the argument (``recall``, ``list_memories``, ``digest``, ``facts``):
+    The one reading of the argument (``recall``, ``list_memories``, ``digest``, ``facts``, ``forget``):
     a list of names, each matched exactly, the memories of any of them read together. A
     scope only ever narrows: an empty list, a blank name or a bare string is refused
     (:data:`SCOPES_REFUSED`), never read as every scope.
@@ -148,13 +158,40 @@ def remembered_line(by: str, valid_from: date, text: str, handle: str) -> str:
 BOTH_KEPT = "Both kept."
 
 
+def _read_with(engine: Engine, source_id: str) -> frozenset[str]:
+    """The memories ``remember``'s answer may quote beside the one it stored.
+
+    The enabled ones, and with a scope only that scope's: a caller filing under one scope
+    learns nothing another scope's memories say.
+    """
+    rows = readable_rows(memory_rows(engine))
+    scope = next((r.get("memory_scope") for r in rows if r["id"] == source_id), None)
+    return frozenset(r["id"] for r in rows if scope is None or r.get("memory_scope") == scope)
+
+
+def _shared_end(edge: Edge, other: Edge) -> str | None:
+    """The subject two facts of one label share: the source, or either end of a symmetric label."""
+    if edge.label != other.label:
+        return None
+    ends = subjects_of(other)
+    return next((node_id for node_id in subjects_of(edge) if node_id in ends), None)
+
+
+def _object_of(edge: Edge, subject_id: str) -> str:
+    """The end of ``edge`` that is not ``subject_id``."""
+    return edge.target_node_id if edge.source_node_id == subject_id else edge.source_node_id
+
+
 def changed_lines(engine: Engine, source_id: str) -> list[str]:
     """``Changed:`` per fact the memory closed, ``Noted:`` per fact of its own it closed as older.
 
-    Spec decision 6's exact copy: ``->`` is the one arrow in a memory tool's output.
+    Spec decision 6's exact copy: ``->`` is the one arrow in a memory tool's output. Only
+    facts the memories of :func:`_read_with` state are named, with those memories' ``by``
+    and dates: a fact of another scope, or of a switched-off memory, is closed without a word.
     """
     graph = engine.graph_repository
-    prov = GraphProvenance(engine)
+    read = _read_with(engine, source_id)
+    prov = GraphProvenance(engine, only=read)
     labels: dict[str, str] = {}
 
     def label_of(node_id: str) -> str:
@@ -162,50 +199,50 @@ def changed_lines(engine: Engine, source_id: str) -> list[str]:
             labels[node_id] = _label(graph, node_id)
         return labels[node_id]
 
-    def open_fact(subject: str, label: str, member_ids: list[str]) -> Any | None:
-        """The open fact of the same subject and label among ``member_ids``' edges."""
-        for eid in member_ids:
-            e = graph.get_edge(eid)
-            if (
-                e is not None
-                and e.source_node_id == subject
-                and e.label == label
-                and e.valid_to is None
-            ):
-                return e
-        return None
+    def readable(edge: Edge) -> bool:
+        return not read.isdisjoint(graph.edge_members(edge.id))
 
-    members = graph.member_edge_ids(source_id)
+    def dated(edge: Edge) -> str:
+        """The fact's ``[by DATE]``, without its closing date: the line says what replaced it."""
+        p = prov.for_edge(edge.id)
+        return tag(memory_provenance(by=p.by, valid_from=p.valid_from))
+
     own = graph.memory_source_fields([source_id]).get(source_id, {})
     # this memory's own statement, whatever the fact's earliest date (a restated fact)
     new_tag = tag(memory_provenance(by=own.get("memory_by"), valid_from=own.get("valid_from")))
+    stated = [e for eid in graph.member_edge_ids(source_id) if (e := graph.get_edge(eid))]
     lines: list[str] = []
-    for closed in graph.edges_closed_by(source_id):
-        new = open_fact(closed.source_node_id, closed.label, members)
-        if new is None:
-            continue
-        old_tag = tag(
-            memory_provenance(by=prov.for_edge(closed.id).by, valid_from=closed.valid_from)
+    for closed in filter(readable, graph.edges_closed_by(source_id)):
+        found = next(
+            ((s, e) for e in stated if e.valid_to is None and (s := _shared_end(closed, e))), None
         )
+        if found is None:
+            continue
+        subject, new = found
         lines.append(
-            f"Changed: {label_of(closed.source_node_id)} {closed.label} "
-            f"{label_of(closed.target_node_id)} {old_tag} -> {label_of(new.target_node_id)} "
-            f"{new_tag}. {BOTH_KEPT}"
+            f"Changed: {label_of(subject)} {closed.label} "
+            f"{label_of(_object_of(closed, subject))} {dated(closed)} -> "
+            f"{label_of(_object_of(new, subject))} {new_tag}. {BOTH_KEPT}"
         )
-    for eid in members:
-        edge = graph.get_edge(eid)
-        if edge is None or edge.valid_to is None or edge.closed_by_source_id == source_id:
+    for edge in stated:
+        if edge.valid_to is None or edge.closed_by_source_id == source_id:
             continue
-        newer = next(
-            (e for e in graph.open_edges(edge.source_node_id, edge.label) if e.id != edge.id), None
+        found = next(
+            (
+                (subject, e)
+                for subject in subjects_of(edge)
+                for e in edges_at(graph, subject, edge.label)
+                if e.id != edge.id and e.valid_to is None and readable(e)
+            ),
+            None,
         )
-        if newer is None:
+        if found is None:
             continue
-        mine = tag(memory_provenance(by=prov.for_edge(edge.id).by, valid_from=edge.valid_from))
+        subject, newer = found
         lines.append(
-            f"Noted: {label_of(edge.source_node_id)} {edge.label} {label_of(edge.target_node_id)} "
-            f"{mine} is older than {label_of(newer.target_node_id)} {tag(prov.for_edge(newer.id))}; "
-            "kept as history."
+            f"Noted: {label_of(subject)} {edge.label} {label_of(_object_of(edge, subject))} "
+            f"{dated(edge)} is older than {label_of(_object_of(newer, subject))} "
+            f"{tag(prov.for_edge(newer.id))}; kept as history."
         )
     return lines
 
@@ -311,6 +348,7 @@ def link_status_lines(engine: Engine, source_id: str, outcome: LinkOutcome) -> l
         LinkOutcome.TIMED_OUT: TIMED_OUT_LINE,
         LinkOutcome.ELSEWHERE: TIMED_OUT_LINE,
         LinkOutcome.FAILED: FAILED_LINE,
+        LinkOutcome.UNINDEXED: UNINDEXED_LINE,
         LinkOutcome.NO_MODEL: NO_MODEL_LINE,
         LinkOutcome.GONE: GONE_LINE,
     }
@@ -346,13 +384,18 @@ def link_views(
     return {row.id: (link_view(row, now), row.recovery_attempts) for row in rows}
 
 
-async def _store(engine: Engine, parsed: MemoryArgs, source_id: str, token: str) -> bool:
-    """Store the memory, its row written already claimed by ``token``; False when no row was written.
+async def _store(
+    engine: Engine, parsed: MemoryArgs, source_id: str, token: str
+) -> Exception | None:
+    """Store the memory, its row written already claimed by ``token``.
+
+    Returns what stopped it when no row was written, None when one was.
 
     The claim keeps a relink off the row while it is stored: a relink in that window would
     chunk and index it alongside the store. The row carries the text (``full_text``), so a
     store that fails after the row is written is not lost: the link chunks it again from the
-    kept text. It carries the packs too (``mcp.memory.packs`` now), so every link of it
+    kept text, or, with ``link_on_remember`` off, this does so at once, so recall finds the
+    memory before any relink. It carries the packs too (``mcp.memory.packs`` now), so every link of it
     extracts with the same packs.
     """
     packs = configured_memory_packs(engine)
@@ -383,11 +426,35 @@ async def _store(engine: Engine, parsed: MemoryArgs, source_id: str, token: str)
             extract=False,
         )
     except Exception as error:
+        # what comes next reads and writes on the same session: never on what the failure left
+        discard_failed_work(engine.graph_repository, engine.storage_adapter.session)
         if engine.storage_adapter.get_source(source_id, engine.database_name) is None:
             log_failure(logger, "memory_not_stored", error, source_id=source_id)
-            return False
+            return error
         log_failure(logger, "memory_store_incomplete", error, source_id=source_id)
-    return True
+        if not engine.settings.mcp.memory.link_on_remember:  # else the link chunks it next
+            await _chunk_again(engine, source_id, parsed.text)
+    return None
+
+
+def _not_stored(error: Exception) -> str:
+    """The answer when no row was written: only a busy database is told to try again.
+
+    A fixed sentence either way: the error's own text may quote the memory.
+    """
+    return NOT_STORED if is_sqlite_lock_error(error) else str(tool_failure(error)["error"])
+
+
+async def _chunk_again(engine: Engine, source_id: str, text: str) -> None:
+    """Chunk a memory whose store failed partway once more; a failure is logged, never raised.
+
+    The row keeps the text either way, and the next relink chunks it again.
+    """
+    try:
+        await engine.chunk_and_index(source_id, text)
+    except Exception as error:
+        discard_failed_work(engine.graph_repository, engine.storage_adapter.session)
+        log_failure(logger, "memory_not_searchable_yet", error, source_id=source_id)
 
 
 async def _release_after_store(engine: Engine, source_id: str, token: str) -> None:
@@ -425,12 +492,12 @@ async def _remember(
     link_now = settings.mcp.memory.link_on_remember
     token = new_claim_token()
     try:
-        stored = await _store(engine, parsed, source_id, token)
+        failure = await _store(engine, parsed, source_id, token)
     finally:
         if not link_now:  # stored or not, the row (if any) goes back to pending for a relink
             await _release_after_store(engine, source_id, token)
-    if not stored:
-        return text_answer(NOT_STORED, error=True)
+    if failure is not None:
+        return text_answer(_not_stored(failure), error=True)
     # over every memory of every scope, as forget resolves it: never ambiguous to forget,
     # and long enough to stay so while it is kept (REMEMBERED_HANDLE_MIN)
     ids = [r["id"] for r in memory_rows(engine)]
@@ -467,11 +534,6 @@ def nothing_about(name: str) -> str:
     return f"Nothing remembered about {name}."
 
 
-def _other_sources(engine: Engine) -> list[str]:
-    """Every source that is no memory (documents, packs): always in scope (spec § 8b)."""
-    return [r["id"] for r in all_sources(engine) if not is_memory_source(r)]
-
-
 def _memory_text(engine: Engine, source_id: str) -> str:
     """A memory's text, its first chunk's (else its kept text), cut at :data:`SENTENCE_CHARS` on a word."""
     chunks, _ = engine.storage_adapter.get_chunks_by_source(source_id, page_size=1)
@@ -506,7 +568,7 @@ async def handle_list_memories(
         return text_answer(scopes, error=True)
     about = str(args.get("about") or "").strip()
     limit = max(1, min(50, int(args.get("limit") or 10)))
-    rows = memory_rows(engine, scopes)
+    rows = readable_rows(memory_rows(engine, scopes))
     if about:
         node = node_by_label(engine, about)
         members = set(engine.graph_repository.node_members(node.id)) if node is not None else set()
@@ -538,13 +600,13 @@ def _since(args: dict[str, Any]) -> date | str:
 def digest_lines(engine: Engine, scopes: frozenset[str] | None, since: date) -> list[str]:
     """The digest: the window's memories and facts, what was replaced, what was forgotten.
 
-    With ``scopes``, a fact's ``by``, dates and sentence come from those scopes' memories
-    only (``GraphProvenance(only=...)`` over their union), and a replaced fact no memory of
-    them states is left out: another scope's words never show in their digest.
+    A fact's ``by``, dates and sentence come from the enabled memories of ``scopes`` only
+    (``GraphProvenance(only=...)`` over their union), and a replaced fact no such memory
+    states is left out: neither another scope's words nor a switched-off memory's show.
     """
-    in_scope = memory_rows(engine, scopes)
-    scoped = {r["id"] for r in in_scope} if scopes is not None else None
-    prov = GraphProvenance(engine, only=scoped)
+    in_scope = readable_rows(memory_rows(engine, scopes))
+    read = {r["id"] for r in in_scope}
+    prov = GraphProvenance(engine, only=read)
     graph = engine.graph_repository
     rows = [r for r in in_scope if str(r.get("created_at") or "")[:10] >= since.isoformat()]
     added: dict[str, list[str]] = defaultdict(list)
@@ -575,7 +637,7 @@ def digest_lines(engine: Engine, scopes: frozenset[str] | None, since: date) -> 
     replaced: list[str] = []
     for row in rows:
         for closed in graph.edges_closed_by(row["id"]):
-            if scoped is not None and scoped.isdisjoint(graph.edge_members(closed.id)):
+            if read.isdisjoint(graph.edge_members(closed.id)):
                 continue
             nodes = {
                 n.id: n.label
@@ -597,7 +659,7 @@ def digest_lines(engine: Engine, scopes: frozenset[str] | None, since: date) -> 
         lines.extend(replaced)
     else:
         lines.append("Replaced: none")
-    forgotten = count_forgotten(_session(engine), engine.database_name, since.isoformat())
+    forgotten = count_forgotten(_session(engine), engine.database_name, since.isoformat(), scopes)
     lines.append(f"Forgotten: {forgotten}")
     # every memory of the scope, not only the window's: the line reports a present state
     waiting = not_linked_line(view for view, _ in link_views(engine, scopes=scopes).values())
@@ -669,9 +731,16 @@ async def _recall(
 
     With several ``scopes`` their memories are searched together, under one budget.
     """
-    rows = memory_rows(engine, scopes)
-    memory_ids = [r["id"] for r in rows if _said_by(r, as_of)]
-    other_ids = _other_sources(engine)
+    sources = engine.storage_adapter.list_source_scopes()
+    memory_ids = [
+        r["id"]
+        for r in sources
+        if is_memory_source(r)
+        and (scopes is None or r["memory_scope"] in scopes)
+        and _said_by(r, as_of)
+    ]
+    # what is no memory (documents, packs) is always in scope (spec § 8b)
+    other_ids = [r["id"] for r in sources if not is_memory_source(r)]
     if not memory_ids and not other_ids:
         return text_answer(EMPTY_RECALL)
     search = executor.graphrag_handlers.hybrid_retrieval
@@ -734,26 +803,26 @@ def resolve_handle(handle: str, all_ids: Collection[str]) -> str:
 
 def _single_valued_pairs(engine: Engine, source_id: str) -> list[tuple[str, str]]:
     """The (subject, label) pairs of the memory's single-valued facts, to recompute after it goes."""
+    from chaoscypher_core.services.graph.management.release import graph_packs
+
     graph = engine.graph_repository
-    labels = single_valued_labels(EMPTY_RELATION_VOCABULARY)
-    pairs: list[tuple[str, str]] = []
-    for edge_id in graph.member_edge_ids(source_id):
-        edge = graph.get_edge(edge_id)
-        if (
-            edge is not None
-            and edge.label in labels
-            and (edge.source_node_id, edge.label) not in pairs
-        ):
-            pairs.append((edge.source_node_id, edge.label))
-    return pairs
+    packs = graph_packs(graph, engine.storage_adapter, engine.database_name, include=[source_id])
+    labels = single_valued_of_packs(packs, engine.settings, database_name=engine.database_name)
+    return single_valued_pairs(graph, source_id, labels)
 
 
-def _fact_counts(engine: Engine, source_id: str) -> tuple[int, int]:
-    """``(go, stays)``: the source's member edges with one member, and the rest."""
+def _fact_counts(
+    engine: Engine, source_id: str, unseen: Collection[str] = frozenset()
+) -> tuple[int, int]:
+    """``(go, stays)``: the source's member edges with one member, and the rest.
+
+    A member in ``unseen`` (a memory outside the asked scope) is not counted: "stays" would
+    say that such a memory exists and states the same fact.
+    """
     graph = engine.graph_repository
     go = stays = 0
     for edge_id in graph.member_edge_ids(source_id):
-        if len(graph.edge_members(edge_id)) <= 1:
+        if len(graph.edge_members(edge_id).keys() - set(unseen)) <= 1:
             go += 1
         else:
             stays += 1
@@ -781,14 +850,27 @@ def _matching_memories(
     return matched
 
 
+COUNTS_IN_SCOPE = "Counts are within these scopes only."
+"""Under a scoped preview's matches, always: a fact it says goes may be stated outside them."""
+
+
 def forget_preview(
-    engine: Engine, matched: list[dict[str, Any]], all_ids: Collection[str]
+    engine: Engine,
+    matched: list[dict[str, Any]],
+    all_ids: Collection[str],
+    *,
+    scopes: frozenset[str] | None = None,
+    unseen: Collection[str] = frozenset(),
 ) -> list[str]:
-    """The numbered matches with their handles and counts, and how to confirm one."""
+    """The numbered matches with their handles and counts, and how to confirm one.
+
+    ``all_ids`` are the memories of ``scopes``, ``unseen`` those outside them. The line that
+    says how to confirm repeats the scope, so a caller that copies it keeps its filter.
+    """
     lines: list[str] = []
     for n, row in enumerate(matched[:PREVIEW_MATCHES], start=1):
         handle = memory_handle(row["id"], all_ids)
-        go, stays = _fact_counts(engine, row["id"])
+        go, stays = _fact_counts(engine, row["id"], unseen)
         elsewhere = " (also stated elsewhere)" if stays else ""
         lines.append(
             f'{n}. {handle} {_memory_tag(row)} "{_memory_text(engine, row["id"])}" '
@@ -796,9 +878,14 @@ def forget_preview(
         )
     if len(matched) > PREVIEW_MATCHES:
         lines.append(f"{len(matched) - PREVIEW_MATCHES} more, narrow the query.")
+    if matched and scopes is not None:
+        lines.append(COUNTS_IN_SCOPE)
     if matched:
         first = memory_handle(matched[0]["id"], all_ids)
-        lines.append(f'To forget one: forget(handle="{first}", confirm=true)')
+        scope = (
+            "" if scopes is None else f", scope={json.dumps(sorted(scopes), ensure_ascii=False)}"
+        )
+        lines.append(f'To forget one: forget(handle="{first}", confirm=true{scope})')
     else:
         lines.append("No memory matches.")
     return lines
@@ -809,11 +896,12 @@ async def remove_source(
     source_id: str,
     *,
     commit_with: Callable[[GraphRepositoryProtocol], None] | None = None,
-) -> SourceDeletion:
+) -> tuple[SourceDeletion, tuple[str, ...]]:
     """Delete a source and refresh the graph it released: the one delete path of the server.
 
     ``commit_with`` runs inside the delete's transaction (``SourceService.delete_source``).
-    The refresh after the commit is best-effort: once the delete commits it stands.
+    The refresh after the commit is best-effort: once the delete commits it stands. Also
+    returned: where a deleted memory's words could not be cleared yet.
     """
     from chaoscypher_core.services.graph.management.release import refresh_after_release
     from chaoscypher_core.services.graph.management.source import SourceService
@@ -825,22 +913,32 @@ async def remove_source(
     deleted = sms.delete_source(
         source_id, search_repo=engine.search_repository, commit_with=commit_with
     )
-    await refresh_after_release(
+    left_on_disk = await refresh_after_release(
         engine.storage_adapter,
         database_name,
         deleted.released,
         embedder=engine.embedding_provider,
         search=engine.search_repository,
     )
-    return deleted
+    return deleted, left_on_disk
 
 
 async def handle_forget(
     engine: Engine, args: dict[str, Any], settings: EngineSettings
 ) -> CallToolResult:
-    """Preview what a query matches, or forget one memory by its handle with ``confirm``."""
-    rows = memory_rows(engine)
+    """Preview what a query matches, or forget one memory by its handle with ``confirm``.
+
+    With ``scope`` only those scopes' memories exist for the call: a query matches no other,
+    and another scope's handle is answered as one no memory has. A filter the caller sets on
+    itself, not a limit on the caller: the next call may leave it out.
+    """
+    scopes = parse_scopes(args)
+    if isinstance(scopes, str):
+        return text_answer(scopes, error=True)
+    every = memory_rows(engine)
+    rows = [r for r in every if scopes is None or r.get("memory_scope") in scopes]
     all_ids = [r["id"] for r in rows]
+    unseen = frozenset(r["id"] for r in every) - set(all_ids)
     handle = str(args.get("handle") or "").strip()
     confirm = bool(args.get("confirm"))
     query = str(args.get("query") or "")
@@ -848,28 +946,46 @@ async def handle_forget(
         resolved = resolve_handle(handle, all_ids)
         if resolved not in all_ids:
             return text_answer(resolved, error=True)
-        lines = forget_preview(engine, [next(r for r in rows if r["id"] == resolved)], all_ids)
+        matched = [next(r for r in rows if r["id"] == resolved)]
+        lines = forget_preview(engine, matched, all_ids, scopes=scopes, unseen=unseen)
         return text_answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
     if not handle:
         matched = _matching_memories(engine, query, rows)
-        lines = forget_preview(engine, matched, all_ids)
+        lines = forget_preview(engine, matched, all_ids, scopes=scopes, unseen=unseen)
         if confirm:
             lines.insert(0, NEEDS_HANDLE)
         return text_answer(cut_to_budget(lines, settings.mcp.memory.result_chars))
     with private_text():  # the release and the settle log names the memory states
-        return await _forget_one(engine, handle, rows, all_ids)
+        return await _forget_one(
+            engine, handle, rows, all_ids, unseen=None if scopes is None else unseen
+        )
 
 
 async def _forget_one(
-    engine: Engine, handle: str, rows: list[dict[str, Any]], all_ids: list[str]
+    engine: Engine,
+    handle: str,
+    rows: list[dict[str, Any]],
+    all_ids: list[str],
+    *,
+    unseen: frozenset[str] | None,
 ) -> CallToolResult:
-    """:func:`handle_forget`'s confirmed branch, run inside ``private_text()``."""
+    """:func:`handle_forget`'s confirmed branch, run inside ``private_text()``.
+
+    ``unseen`` are the memories outside the asked scopes, None when none was asked. The
+    audit row keeps the true counts. With a scope the answer says only what is stated in
+    it, in the same words whether or not a memory outside it states a fact too.
+    """
     resolved = resolve_handle(handle, all_ids)
     if resolved not in all_ids:
         return text_answer(resolved, error=True)
     row = next(r for r in rows if r["id"] == resolved)
     go, stays = _fact_counts(engine, resolved)
+    receipt = f"Forgotten {handle}: {go} facts removed, {stays} kept."
+    if unseen is not None:
+        a, b = _fact_counts(engine, resolved, unseen)
+        receipt = f"Forgotten {handle}: {a} facts no longer stated in these scopes, {b} still are."
     pairs = _single_valued_pairs(engine, resolved)
+    link_row = await asyncio.to_thread(link_repository(engine).read_link_row, resolved)
 
     def settle_and_audit(graph: GraphRepositoryProtocol) -> None:
         """In the delete's transaction: settle what the memory had closed, write the audit row."""
@@ -886,7 +1002,9 @@ async def _forget_one(
             facts_kept=stays,
         )
 
-    deleted = await remove_source(engine, resolved, commit_with=settle_and_audit)
+    cached_erased = await erase_cached(engine, link_row)  # before: a stop here loses nothing
+    deleted, left_on_disk = await remove_source(engine, resolved, commit_with=settle_and_audit)
     if not deleted:
         return text_answer(f"No memory has handle {handle}.", error=True)
-    return text_answer(f"Forgotten {handle}: {go} facts removed, {stays} kept.")
+    left = left_lines(cached_erased=cached_erased, left_on_disk=left_on_disk)
+    return text_answer("\n".join([receipt, *left, COPIES_STAY]))

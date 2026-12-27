@@ -121,10 +121,6 @@ class EntityCommitHandler:
         templates_by_id = {t.id: t for t in all_templates}
 
         for entity in entities:
-            # Skip if explicitly marked as not-create
-            if entity.get("action") and entity.get("action") != "create":
-                continue
-
             # Handle both nested and flat entity formats. graph_nodes.entity_type
             # stores the core type (spec 2026-10-07 § 6), placed once
             # (``core_typed``): an old per-type name (``Character``) is its core
@@ -469,7 +465,7 @@ class EntityCommitHandler:
             if entity_name:
                 entity_name_to_node_id[entity_name] = node.id
 
-            logger.debug("node_created", node_id=node.id, node_label=node.label)
+            logger.debug("node_created", node_id=node.id)
 
         logger.info("batch_nodes_created", count=len(batch_created_nodes))
         return (

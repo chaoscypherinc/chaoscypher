@@ -38,4 +38,5 @@ def test_to_dict_for_api_response() -> None:
         "recovered_orphans": 1,
         "recovered_crashed": 2,
         "failed_unrecoverable": 3,
+        "recovered_stranded": 0,
     }

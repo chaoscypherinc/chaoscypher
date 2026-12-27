@@ -15,12 +15,12 @@ import sys
 from typing import TYPE_CHECKING, Any, get_args
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.sources.tag_options import match_option, tag_option
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json
 from chaoscypher_core.adapters.embedding import require_embedding_provider
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.models import SearchMode
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from chaoscypher_cli.context import CLIContext
     from chaoscypher_core.models import TagMatch
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()
@@ -94,13 +94,15 @@ def search(
         tag_names, tag_match = filter_tag_scope(tags, match)
         ctx = get_context(database_name=database)
 
-        console.print(f"[cyan]Searching:[/cyan] {query} [dim]({mode} mode)[/dim]")
+        console.print(f"[cyan]Searching:[/cyan] {escape(query)} [dim]({mode} mode)[/dim]")
 
         # Perform search
         results = _perform_search(ctx, query, mode, limit, tags=tag_names, tag_match=tag_match)
 
         if not results:
             console.print("[yellow]No results found.[/yellow]")
+            if output_format == "json":
+                _display_json([])
             return
 
         # Display results
@@ -297,8 +299,8 @@ def _display_table(results: list[dict[str, Any]]) -> None:
 
         table.add_row(
             str(r["score"]),
-            label,
-            r["template_id"],
+            escape(label),
+            escape(r["template_id"] or ""),
             node_id,
         )
 

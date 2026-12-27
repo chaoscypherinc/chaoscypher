@@ -1,28 +1,21 @@
 # Copyright (C) 2024-2026 Chaos Cypher, Inc.
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""TLSService.enable_custom must not block the event loop on disk I/O.
-
-The previous version of this test joined a fixed ``for _ in range(20)``
-ticker with ``asyncio.gather`` and asserted ``tick_count >= 15`` — but the
-gather waits for the ticker to finish, so the count was always exactly 20
-and the test could not fail even with every ``asyncio.to_thread`` offload
-deleted (hunt queue 2026-08-01). This version asserts the offload mechanism
-itself: each disk operation must reach ``asyncio.to_thread``, which is
-deterministic and fails the moment any write is made synchronous again.
-"""
+"""Switching TLS must not block the event loop, and must tell the settings and the workers."""
 
 from __future__ import annotations
 
-import asyncio
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from chaoscypher_cortex.features.settings import tls_service as tls_module
 from chaoscypher_cortex.features.settings.tls_service import TLSService
+from chaoscypher_cortex.shared import worker_notify
 
 
 def _make_tls_service(tmp_path: Path) -> TLSService:
@@ -38,56 +31,55 @@ def _make_tls_service(tmp_path: Path) -> TLSService:
     tls_settings.nginx_http_conf = str(tmp_path / "http.conf")
     tls_settings.nginx_https_conf = str(tmp_path / "https.conf")
 
+    for name in ("http.conf", "https.conf"):
+        (tmp_path / name).touch()
     return TLSService(tls_settings)
 
 
 @pytest.mark.asyncio
-async def test_enable_custom_offloads_every_disk_op_to_thread(
+async def test_a_switch_does_all_its_work_off_the_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every filesystem call in enable_custom must go through asyncio.to_thread.
+    """The disk writes, the nginx reload and the wait for HTTPS run in a thread.
 
-    Replacing any of the four offloads with a direct synchronous call (the
-    2026-05 event-loop-starvation regression this file pins) removes that
-    entry from the recorded sequence and fails the assertion — no wall-clock
-    thresholds involved.
+    Making any of them synchronous again would stall every other request (the
+    2026-05 event-loop-starvation regression this file pins).
     """
     service = _make_tls_service(tmp_path)
-    # Stub the nginx swap and settings refresh so the test focuses on disk I/O.
-    service._switch_nginx_config = MagicMock()  # type: ignore[method-assign]
-    service._refresh_settings = AsyncMock()  # type: ignore[method-assign]
+    service._tell_workers = AsyncMock()  # type: ignore[method-assign]
+    loop_thread = threading.get_ident()
+    seen: dict[str, int] = {}
 
-    offloaded: list[str] = []
-    real_to_thread = asyncio.to_thread
+    def record(name: str) -> Any:
+        def step(*_args: Any) -> None:
+            seen[name] = threading.get_ident()
 
-    async def recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        offloaded.append(getattr(func, "__qualname__", repr(func)))
-        return await real_to_thread(func, *args, **kwargs)
+        return step
 
-    monkeypatch.setattr(asyncio, "to_thread", recording_to_thread)
+    monkeypatch.setattr(service, "_reload_nginx", record("reload"))
+    monkeypatch.setattr(service, "_wait_until_served", record("wait"))
+    monkeypatch.setattr(tls_module, "reload_settings", record("settings"))
+    real_write = tls_module.write_private_key
+
+    def write_key(*args: Any, **kwargs: Any) -> None:
+        seen["key"] = threading.get_ident()
+        real_write(*args, **kwargs)
+
+    monkeypatch.setattr(tls_module, "write_private_key", write_key)
+    monkeypatch.setattr(tls_module, "check_certificate_pair", lambda _cert, _key: None)
 
     await service.enable_custom(cert_pem=b"-fake-cert-", key_pem=b"-fake-key-")
 
-    assert offloaded == [
-        "Path.mkdir",
-        "Path.write_bytes",
-        "atomic_secret_write",
-    ]
-
-    # And the offloaded calls really performed the writes.
-    cert_path = tmp_path / "certs" / "server.crt"
+    assert set(seen) == {"reload", "wait", "key", "settings"}
+    assert loop_thread not in seen.values()
+    assert (tmp_path / "certs" / "server.crt").read_bytes() == b"-fake-cert-"
     key_path = tmp_path / "certs" / "server.key"
-    assert cert_path.read_bytes() == b"-fake-cert-"
     assert key_path.read_bytes() == b"-fake-key-"
     if sys.platform != "win32":
         # POSIX file modes are unrepresentable on Windows: os.chmod there can
         # only toggle the read-only bit, so the key stats as 0o666 whatever the
-        # code does. Guarding this one line rather than skipping the test keeps
-        # the offload sequence above — the actual subject — asserted on every
-        # platform. Same guard as
-        # packages/core/tests/unit/services/tls/test_service.py::test_key_file_created_with_0600.
+        # code does.
         assert key_path.stat().st_mode & 0o777 == 0o600
-    service._switch_nginx_config.assert_called_once_with(https=True)
 
 
 @pytest.mark.asyncio
@@ -100,11 +92,10 @@ async def test_tls_changes_trigger_settings_reload(
     construction, so a TLS flip that does not invalidate the settings cache
     leaves session cookies with a stale Secure flag until restart.
     """
-    import chaoscypher_cortex.features.settings.tls_service as tls_module
-    from chaoscypher_cortex.shared import worker_notify
-
     service = _make_tls_service(tmp_path)
-    service._switch_nginx_config = MagicMock()  # type: ignore[method-assign]
+    monkeypatch.setattr(service, "_reload_nginx", lambda: None)
+    monkeypatch.setattr(service, "_wait_until_served", lambda: None)
+    monkeypatch.setattr(tls_module, "check_certificate_pair", lambda _cert, _key: None)
 
     reload_calls: list[bool] = []
     monkeypatch.setattr(tls_module, "reload_settings", lambda: reload_calls.append(True))

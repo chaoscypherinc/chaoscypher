@@ -129,6 +129,7 @@ class ToolApprovalRequiredEvent(BaseModel):
     """A tool call is paused waiting for the user's approval decision."""
 
     type: Literal["tool_approval_required"] = "tool_approval_required"
+    approval_id: str
     tool_call_id: str
     tool_name: str
     arguments: dict[str, Any] | None = None
@@ -136,9 +137,16 @@ class ToolApprovalRequiredEvent(BaseModel):
 
 
 class ToolRejectedEvent(BaseModel):
-    """A gated tool call was denied (user rejection or timeout)."""
+    """A tool call was not run: the user said no, or nobody answered in time.
+
+    Or it could not be read (``invalid_arguments``): arguments that are not
+    valid JSON, or no tool name. Or the answer that made it reached its output
+    limit (``cut_off``), so it may be half a call. Both are refused without a
+    question, so with no ``approval_id``.
+    """
 
     type: Literal["tool_rejected"] = "tool_rejected"
+    approval_id: str | None = None
     tool_call_id: str
     tool_name: str
     decision: str | None = None

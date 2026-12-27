@@ -22,6 +22,7 @@ import {
 } from '../../theme/ghostStyles';
 import { glassPanelSx } from '../../theme/cardStyles';
 import { ChaosCypherPalette } from '../../theme/palette';
+import { isJsonObject, useJsonDraft } from '../../hooks/useJsonDraft';
 import { useNodeDetail } from './hooks/useNodeDetail';
 import DetailsTab from './components/tabs/DetailsTab';
 import ConnectionsTab from './components/tabs/ConnectionsTab';
@@ -35,6 +36,11 @@ export default function NodeDetailPage() {
   const { nodeId } = useParams<{ nodeId: string }>();
   const navigate = useNavigate();
   const { state, actions } = useNodeDetail(nodeId);
+  const json = useJsonDraft<Record<string, unknown>>({
+    value: (state.editing ? state.formData : state.entity)?.properties ?? {},
+    onChange: (properties) => actions.setFormData({ ...state.formData, properties }),
+    check: isJsonObject,
+  });
 
   if (state.loading) {
     return <LoadingState message="Loading entity..." fullPage />;
@@ -65,13 +71,14 @@ export default function NodeDetailPage() {
 
   const headerActions = editing ? (
     <>
-      <Button startIcon={<CancelIcon />} onClick={actions.handleCancel} sx={ghostCancelBtnSx}>
+      <Button startIcon={<CancelIcon />} onClick={() => { json.discard(); actions.handleCancel(); }} sx={ghostCancelBtnSx}>
         Cancel
       </Button>
       <Button
         variant="outlined"
         startIcon={<SaveIcon />}
-        onClick={actions.handleSave}
+        onClick={() => { json.leave(); void actions.handleSave(); }}
+        disabled={json.error !== null}
         sx={ghostButtonSx(ChaosCypherPalette.success)}
       >
         Save
@@ -113,7 +120,7 @@ export default function NodeDetailPage() {
       <Box sx={{ borderBottom: '1px solid rgba(255, 255, 255, 0.06)', mb: 2 }}>
         <Tabs
           value={activeTab}
-          onChange={(_, newValue) => actions.setActiveTab(newValue)}
+          onChange={(_, newValue) => { json.leave(); actions.setActiveTab(newValue); }}
           sx={{ ...ghostTabsSx }}
         >
           <Tab label="Details" />
@@ -140,6 +147,8 @@ export default function NodeDetailPage() {
         <ConnectionsTab
           connections={state.connections}
           loading={state.connectionsLoading}
+          error={state.connectionsError}
+          onRetry={() => void actions.loadConnections(true)}
           sortBy={state.connectionsSortBy}
           hasMore={state.connectionsHasMore}
           onSortByChange={actions.setConnectionsSortBy}
@@ -152,16 +161,15 @@ export default function NodeDetailPage() {
           citations={state.citations}
           citationsTotal={state.citationsTotal}
           loading={state.citationsLoading}
+          error={state.citationsError}
+          hasMore={state.citationsHasMore}
+          onLoadMore={actions.loadMoreCitations}
+          onRetry={actions.retryCitations}
         />
       )}
 
       {activeTab === 3 && (
-        <RawJsonTab
-          entity={entity}
-          editing={editing}
-          formData={formData}
-          onFormDataChange={actions.setFormData}
-        />
+        <RawJsonTab editing={editing} json={json} />
       )}
     </Box>
   );

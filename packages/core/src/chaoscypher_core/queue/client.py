@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Generator
+import time
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -39,10 +41,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 import structlog
 from sqlmodel import select
 from valkey.asyncio import Valkey
+from valkey.exceptions import AuthenticationError, NoScriptError
 from valkey.exceptions import ConnectionError as ValkeyConnectionError
-from valkey.exceptions import NoScriptError
+from valkey.exceptions import TimeoutError as ValkeyTimeoutError
 
 from chaoscypher_core.adapters.sqlite.models import ChunkExtractionTask
+from chaoscypher_core.app_config import QueueSettings
 from chaoscypher_core.constants import (
     OP_CHAT_BACKGROUND,
     OP_IMPORT_SITE,
@@ -60,7 +64,12 @@ from chaoscypher_core.queue.handler_spec import (
 from chaoscypher_core.queue.monitor import QueueMonitor
 from chaoscypher_core.queue.utils import decode_bytes as _decode_bytes
 from chaoscypher_core.queue.utils import iso_now as _iso_now
+from chaoscypher_core.queue.worker_timeouts import (
+    reconciler_cutoff_seconds,
+    resolve_effective_worker_timeout,
+)
 from chaoscypher_core.utils.id import generate_id
+from chaoscypher_core.utils.secret_patterns import mask_secrets
 
 
 if TYPE_CHECKING:
@@ -79,6 +88,16 @@ except ImportError:  # pragma: no cover
 
 
 logger = structlog.get_logger(__name__)
+
+# After start-up gave up on Valkey: the shortest time between two further attempts.
+_RECONNECT_INTERVAL_SECONDS = 5.0
+# The same after a refused password, which does not mend itself.
+_RECONNECT_INTERVAL_REFUSED_SECONDS = 60.0
+
+# Set inside ``QueueClient.collect_handlers``: where ``register_handlers`` puts handlers.
+_collected_handlers: ContextVar[dict[str, dict[str, TaskHandler]] | None] = ContextVar(
+    "collected_handlers", default=None
+)
 
 # Payload envelope versioning. Bump when the shape of the `data` dict
 # stored in queue task hashes changes incompatibly (renamed/removed
@@ -168,8 +187,8 @@ SUPPORTED_PAYLOAD_VERSIONS: frozenset[int] = frozenset({1})
 #     ~1.965e11 (0.18 * 2**40). That is deep inside the 2**40
 #     tier-crossing ceiling above, not a multi-year-away edge case, so
 #     it was a real defect, not a documentable one. Actual dispatch
-#     timing is unaffected either way: `_get_retry_after` still gates
-#     whether a popped task is truly due; this score only decides queue
+#     timing is unaffected either way: `claim_due.lua` passes
+#     over a task that is not due yet; this score only decides queue
 #     position among items that already are.
 #   - ``requeue_task_atomic`` (reconciler recovery) is the one
 #     deliberate exception: it passes the raw priority integer
@@ -179,7 +198,23 @@ SUPPORTED_PAYLOAD_VERSIONS: frozenset[int] = frozenset({1})
 #     0 is a fixed floor that no positive fraction (fresh or retried)
 #     can ever cross, rather than a static value being overtaken by a
 #     growing one.
+#   - ``QueueWorker._put_off_task`` (the task's database is not ready, for
+#     hours maybe) scores below every tier: minus the time it is due.
+#     The poller reaches such a task only when no other work is due, the
+#     soonest first.
 _PENDING_SCORE_SEQ_SCALE = 2**40
+
+DEFAULT_TASK_PRIORITY = 50
+"""The priority of a task enqueued without one."""
+
+
+def task_priority(raw: bytes | str | None) -> int:
+    """The priority stored on a task's hash; the default when the field is missing or empty.
+
+    The one reading of the field: every path that puts a task back must put it in the
+    same tier.
+    """
+    return int(raw) if raw else DEFAULT_TASK_PRIORITY
 
 
 def compose_pending_score(priority: float, seq: int) -> float:
@@ -247,6 +282,10 @@ _REQUEUE_ATOMIC_SCRIPT = (Path(__file__).parent / "scripts" / "requeue_atomic.lu
     encoding="utf-8"
 )
 
+_REQUEUE_STRANDED_SCRIPT = (Path(__file__).parent / "scripts" / "requeue_stranded.lua").read_text(
+    encoding="utf-8"
+)
+
 # Plain string compare-and-swap (approval broker et al.). Small enough to
 # inline; ``streaming/chat/approval_broker.py`` duplicates it for raw-client
 # callers — keep the two in sync.
@@ -260,6 +299,16 @@ _STRING_CAS_SCRIPT = (
 # return value is the task's current status (the caller lost the race).
 GUARDED_OK = "__ok__"
 GUARDED_MISSING = "__missing__"
+
+# How long a ``queue:once:{key}`` claim lives until its caller has queued the
+# task (``QueueClient.enqueue_once``).
+_ONCE_CLAIM_SECONDS = 30
+
+# ``queue:task:{id}`` — the task hashes. The same glob also matches the
+# heartbeat STRINGS at ``queue:task:{id}:heartbeat``; ``_iter_task_records``
+# keeps only the keys with exactly this many colons.
+TASK_KEY_PREFIX = "queue:task:"
+_TASK_KEY_COLONS = TASK_KEY_PREFIX.count(":")
 
 
 class TaskHandler(Protocol):
@@ -296,6 +345,11 @@ class QueueClient:
     - Handler registration
     """
 
+    # Batch size for full ``queue:task:*`` sweeps (SCAN COUNT hint and
+    # HGETALLs per pipelined round trip). Class-level so it holds before
+    # ``connect()`` overrides it from ``QueueSettings.task_scan_batch_size``.
+    _task_scan_batch_size: int = QueueSettings.model_fields["task_scan_batch_size"].default
+
     def __init__(self) -> None:
         """Initialize queue client."""
         self.client: Valkey | None = None
@@ -324,11 +378,18 @@ class QueueClient:
         self._guarded_status_write_sha: str | None = None
         self._guarded_delete_sha: str | None = None
         self._requeue_atomic_sha: str | None = None
+        self._requeue_stranded_sha: str | None = None
         self._string_cas_sha: str | None = None
-        # TTL for the Valkey cancel flag.  Set to llm_worker_default + 300 so
-        # the fast-path check outlives the longest possible handler lifetime.
-        # Defaults to 300 (legacy value) until overridden by connect().
-        self._cancel_ttl: int = 300
+        # Queue name -> the settings' time limit for one task, from connect();
+        # the cancel flag outlives it (``_set_cancel_flag``).
+        self._worker_timeouts: dict[str, int] = {}
+        # Set when start-up went on without Valkey; see ``reconnect_soon``.
+        self._reconnect_wanted = False
+        # Why the last ``connect`` failed; None after one that worked.
+        self._connect_error: tuple[type[Exception], str] | None = None
+        self._reconnect_loop: asyncio.AbstractEventLoop | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._reconnect_not_before: float = 0.0
         # Reconciler pass-lock TTL; mirrors TimeoutSettings.reconcile_lock_ttl
         # and is overridden from settings on connect().
         self._reconcile_lock_ttl: int = 120
@@ -346,6 +407,7 @@ class QueueClient:
         self._guarded_status_write_sha = None
         self._guarded_delete_sha = None
         self._requeue_atomic_sha = None
+        self._requeue_stranded_sha = None
         self._string_cas_sha = None
 
         if not settings.llm.enable_llm_queueing:
@@ -366,7 +428,7 @@ class QueueClient:
         ssl = settings.queue.queue_ssl
 
         try:
-            self.client = Valkey(
+            client = Valkey(
                 host=host,
                 port=port,
                 db=db,
@@ -374,10 +436,14 @@ class QueueClient:
                 ssl=ssl,
                 decode_responses=False,  # We handle decoding ourselves
             )
-            # Verify connectivity
-            await self.client.ping()
-        except (OSError, ValkeyConnectionError) as exc:
-            logger.warning(
+            # Verify connectivity; nobody gets the client before it answered.
+            await client.ping()
+        except (OSError, ValkeyConnectionError, ValkeyTimeoutError) as exc:
+            # A warning once per reason: ``reconnect_soon`` may come here again and again.
+            error = (type(exc), str(exc))
+            log = logger.debug if error == self._connect_error else logger.warning
+            self._connect_error = error
+            log(
                 "queue_unavailable",
                 host=host,
                 port=port,
@@ -386,7 +452,6 @@ class QueueClient:
                 error_message=str(exc),
                 action="continuing_without_queue_support",
             )
-            self.client = None
             return False
 
         logger.info(
@@ -395,7 +460,9 @@ class QueueClient:
             port=port,
             database=db,
         )
+        self.client = client
         self._connected = True
+        self._connect_error = None
         self.monitor = QueueMonitor(self.client, self._queues)
 
         # Store TTL settings from config
@@ -403,15 +470,16 @@ class QueueClient:
             self._operations_result_ttl = settings.timeouts.operations_result_ttl
             self._llm_result_ttl = settings.timeouts.llm_result_ttl
             self._failed_result_ttl = settings.timeouts.failed_result_ttl
-            # Extend cancel-flag TTL to cover the worst-case handler lifetime
-            # so a long-running LLM call (up to llm_worker_default seconds) can
-            # still check the flag at its last poll without the key having expired.
-            self._cancel_ttl = settings.timeouts.llm_worker_default + 300
+            self._worker_timeouts = {
+                QUEUE_LLM: settings.timeouts.llm_worker_default,
+                QUEUE_OPERATIONS: settings.timeouts.operations_worker_default,
+            }
             self._reconcile_lock_ttl = settings.timeouts.reconcile_lock_ttl
 
         # Store queue depth limit from config
         if hasattr(settings, "queue"):
             self._max_pending_queue_depth = settings.queue.max_pending_queue_depth
+            self._task_scan_batch_size = settings.queue.task_scan_batch_size
 
         return True
 
@@ -480,10 +548,55 @@ class QueueClient:
             action="continuing_without_queue_support",
             attempts=max_retries,
         )
+        self._reconnect_wanted = True
+        self._reconnect_loop = asyncio.get_running_loop()
         return False
+
+    def reconnect_soon(self) -> None:
+        """Try Valkey again in the background, after start-up went on without it.
+
+        For a caller that needs the queue and finds no connection. It returns at once:
+        this request fails, and one of the next finds the queue. One attempt runs at a
+        time, and at most one every ``_RECONNECT_INTERVAL_SECONDS`` (a minute after a
+        refused password). A connection that
+        was there once needs none of this, the Valkey client renews it by itself.
+        """
+        if not self._reconnect_wanted or self._connected or self._reconnect_task is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        # The connection belongs to the loop it is made in: only the app's own will do.
+        if loop is not self._reconnect_loop or loop.time() < self._reconnect_not_before:
+            return
+        self._reconnect_task = loop.create_task(self._reconnect(), name="queue-reconnect")
+
+    async def _reconnect(self) -> None:
+        """One further attempt, with today's settings: address or password may be corrected."""
+        from chaoscypher_core.app_config import get_settings
+
+        try:
+            if await self.connect(get_settings()):
+                self._reconnect_wanted = False
+        except Exception:
+            logger.exception("queue_reconnect_failed")
+        finally:
+            refused = self._connect_error and issubclass(
+                self._connect_error[0], AuthenticationError
+            )
+            self._reconnect_not_before = asyncio.get_running_loop().time() + (
+                _RECONNECT_INTERVAL_REFUSED_SECONDS if refused else _RECONNECT_INTERVAL_SECONDS
+            )
+            self._reconnect_task = None
 
     async def disconnect(self) -> None:
         """Disconnect from queue server."""
+        self._reconnect_wanted = False
+        if self._reconnect_task is not None:
+            task = self._reconnect_task
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self.client:
             await self.client.aclose()
             self.client = None
@@ -492,6 +605,24 @@ class QueueClient:
     # ------------------------------------------------------------------
     # Handler registration
     # ------------------------------------------------------------------
+    @contextmanager
+    def collect_handlers(self) -> Generator[dict[str, dict[str, TaskHandler]]]:
+        """Collect what ``register_handlers`` is given, instead of registering it.
+
+        For building a second set of handlers (the same operations on another
+        database's file) with the code that registers the worker's own. Only
+        the calling asyncio task collects; the registry itself is untouched.
+
+        Yields:
+            The handlers by queue, then operation, filled as they come in.
+        """
+        collected: dict[str, dict[str, TaskHandler]] = {}
+        token = _collected_handlers.set(collected)
+        try:
+            yield collected
+        finally:
+            _collected_handlers.reset(token)
+
     def register_handlers(self, queue: str, handlers: dict[str, HandlerLike]) -> None:
         """Register task handlers for a specific queue.
 
@@ -540,6 +671,11 @@ class QueueClient:
                 )
                 raise TypeError(msg)
             normalized.append((op, spec, handler_fn))
+
+        collected = _collected_handlers.get()
+        if collected is not None:
+            collected.setdefault(queue, {}).update({op: fn for op, _spec, fn in normalized})
+            return
 
         self._handlers.setdefault(queue, {})
         self._retry_policy.setdefault(queue, {})
@@ -833,6 +969,40 @@ class QueueClient:
         )
         return self._decode_script_result(raw)
 
+    async def requeue_stranded_task(
+        self, queue: str, task_id: str, priority: float, *, now: float, grace_seconds: float
+    ) -> bool:
+        """Put a queued task found in neither set back into pending.
+
+        One Lua step decides and moves: the first sighting only starts a wait
+        of ``grace_seconds`` (a healthy claim passes through the same state),
+        and a task that has a set, a heartbeat or another status by now is
+        left alone. It goes to the end of its priority tier, on a new number of
+        the queue's own sequence like a retried task.
+
+        Returns:
+            True when the task was requeued.
+        """
+        if self.client is None:
+            return False
+        raw = await self._eval_cached_script(
+            "_requeue_stranded_sha",
+            _REQUEUE_STRANDED_SCRIPT,
+            6,  # numkeys
+            f"queue:task:{task_id}",
+            f"queue:{queue}:pending",
+            f"queue:{queue}:running",
+            f"queue:task:{task_id}:heartbeat",
+            f"queue:{queue}:stranded",
+            f"queue:{queue}:seq",
+            task_id,
+            repr(float(priority)),
+            str(now),
+            str(grace_seconds),
+            str(_PENDING_SCORE_SEQ_SCALE),
+        )
+        return self._decode_script_result(raw) == GUARDED_OK
+
     async def compare_and_swap_string(self, key: str, *, expected: str, new: str) -> bool:
         """Swap a plain string key's value only if it still equals ``expected``.
 
@@ -931,15 +1101,19 @@ class QueueClient:
         operation: str,
         data: dict[str, Any],
         *,
-        priority: int = 50,
+        priority: int = DEFAULT_TASK_PRIORITY,
         metadata: dict[str, Any] | None = None,
         result_ttl: int | None = None,
+        delay_seconds: float = 0.0,
     ) -> str:
         """Enqueue a task for background processing.
 
         This is the canonical name used by SourceRecovery and other
         core-layer callers. ``enqueue_task`` is an alias kept for
         backwards compatibility with existing cortex call sites.
+
+        ``delay_seconds`` keeps the task from starting before that time is over
+        (the ``retry_after`` the worker honours for its own retries).
 
         Raises:
             QueueUnavailableError: If the queue server is not connected.
@@ -988,6 +1162,7 @@ class QueueClient:
                 "result_ttl": str(result_ttl),
                 "attempts": "0",
                 "payload_version": str(CURRENT_PAYLOAD_VERSION),
+                **({"retry_after": str(time.time() + delay_seconds)} if delay_seconds > 0 else {}),
             },
         )
 
@@ -1020,6 +1195,104 @@ class QueueClient:
 
     # Alias kept for existing cortex call sites (queue_helpers, etc.)
     enqueue_task = enqueue
+
+    async def enqueue_once(
+        self,
+        key: str,
+        *,
+        queue: str,
+        operation: str,
+        data: dict[str, Any],
+        priority: int = 50,
+        metadata: dict[str, Any] | None = None,
+        retry_after_seconds: int = 600,
+    ) -> str | None:
+        """Enqueue a task unless the last one under ``key`` still stands.
+
+        For work a client asks for again and again (a dashboard that polls)
+        when one run answers all of them. The last task stands while it is
+        queued or running and, when it failed, was cancelled or answered
+        ``success: False``, for ``retry_after_seconds``.
+
+        ``queue:once:{key}`` (the slot) holds its id for that long, renewed on
+        each ask while the task is queued or running. A caller claims the slot
+        for ``_ONCE_CLAIM_SECONDS`` first, so one that dies before its task is
+        queued holds nobody back for long. The claim's owner then looks for the
+        same operation and data in the queue: a task whose slot ran out, or one
+        queued with :meth:`enqueue`, takes the slot instead of a second task.
+
+        Args:
+            key: What the work is, with the database's name in it.
+            queue: Target queue name.
+            operation: Operation name.
+            data: The task's payload.
+            priority: Task priority.
+            metadata: Optional task metadata.
+            retry_after_seconds: How long a task that failed holds the next one back.
+
+        Returns:
+            The new task's id, or None when the last one stands.
+
+        Raises:
+            QueueUnavailableError: If the queue server is not connected.
+            QueueFullError: If the pending queue has reached its depth limit.
+        """
+        self._require_connection()
+        if self.client is None:
+            raise QueueUnavailableError("Queue server is not connected")
+        slot = f"queue:once:{key}"
+        claim = f"claim:{generate_id()}"
+        if not await self.client.set(slot, claim, nx=True, ex=_ONCE_CLAIM_SECONDS):
+            raw = await self.client.get(slot)
+            holder = _decode_bytes(raw) if raw else ""
+            # Lost to another caller (or the slot just ran out): theirs, or the next ask's
+            if (
+                not holder
+                or await self._task_stands(holder, slot, retry_after_seconds)
+                or not await self.compare_and_swap_string(slot, expected=holder, new=claim)
+            ):
+                return None
+            # The swap keeps what was left of the holder's time: maybe a moment
+            await self.client.expire(slot, _ONCE_CLAIM_SECONDS)
+        try:
+            live = await self._live_task_id(operation, data)
+            task_id = live or await self.enqueue(
+                queue, operation, data, priority=priority, metadata=metadata
+            )
+        except BaseException:
+            await self.client.delete(slot)
+            raise
+        await self.client.set(slot, task_id, ex=retry_after_seconds)
+        return None if live else task_id
+
+    async def _live_task_id(self, operation: str, data: dict[str, Any]) -> str | None:
+        """The id of a queued or running task of ``operation`` with this ``data``.
+
+        One sweep over the task records (``_iter_task_records``).
+        """
+        async for task_id, task in self._iter_task_records():
+            if (
+                task.get("status") in ("queued", "running")
+                and task.get("operation") == operation
+                and task.get("data") == data
+            ):
+                return task_id
+        return None
+
+    async def _task_stands(self, holder: str, slot: str, seconds: int) -> bool:
+        """Whether the task a ``queue:once:`` slot names holds the next one back."""
+        if holder.startswith("claim:"):  # its caller is queueing it now
+            return True
+        task = await self.get_task(holder)
+        if task is None:
+            return False
+        if task["status"] in ("queued", "running"):
+            await self.client.expire(slot, seconds)  # type: ignore[union-attr]
+            return True
+        if task["status"] != "completed":
+            return True
+        result = await self.get_result(holder)
+        return isinstance(result, dict) and result.get("success") is False
 
     async def enqueue_tasks_batch(
         self,
@@ -1178,6 +1451,51 @@ class QueueClient:
             return None
         return self._decode_record(record)
 
+    async def _load_task_records(self, task_ids: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        """HGETALL *task_ids* in one pipelined round trip, decoded like ``get_task``.
+
+        Returns ``(task_id, record)`` pairs in input order; ids whose hash is
+        missing (expired or deleted since they were listed) are dropped.
+        """
+        if self.client is None or not task_ids:
+            return []
+        pipeline = self.client.pipeline(transaction=False)
+        for task_id in task_ids:
+            pipeline.hgetall(f"{TASK_KEY_PREFIX}{task_id}")
+        results = await pipeline.execute()
+        return [
+            (task_id, self._decode_record(record))
+            for task_id, record in zip(task_ids, results, strict=True)
+            if record
+        ]
+
+    async def _iter_task_records(self) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Yield ``(task_id, record)`` for every task hash in ``queue:task:*``.
+
+        The one full-keyspace sweep every scan site shares: SCAN with a
+        ``COUNT`` of ``_task_scan_batch_size`` and the hashes loaded by
+        pipelined HGETALL in batches of the same size, instead of one awaited
+        round trip per key. Heartbeat strings (``queue:task:{id}:heartbeat``)
+        are skipped. Records are decoded exactly as ``get_task`` decodes them;
+        hashes that vanish between SCAN and HGETALL are skipped. Errors
+        propagate — each caller decides what an unknown answer means.
+        """
+        if self.client is None:
+            return
+        batch_size = self._task_scan_batch_size
+        batch: list[str] = []
+        async for key in self.client.scan_iter(match=f"{TASK_KEY_PREFIX}*", count=batch_size):
+            key_str = _decode_bytes(key)
+            if key_str.count(":") != _TASK_KEY_COLONS:
+                continue
+            batch.append(key_str.removeprefix(TASK_KEY_PREFIX))
+            if len(batch) >= batch_size:
+                for item in await self._load_task_records(batch):
+                    yield item
+                batch = []
+        for item in await self._load_task_records(batch):
+            yield item
+
     async def get_recent_tasks(
         self,
         *,
@@ -1217,12 +1535,7 @@ class QueueClient:
         if not task_ids:
             return []
 
-        pipeline = self.client.pipeline()
-        for task_id in task_ids:
-            pipeline.hgetall(f"queue:task:{task_id}")
-
-        results = await pipeline.execute()
-        records = [self._decode_record(record) for record in results if record]
+        records = [record for _, record in await self._load_task_records(task_ids)]
 
         if queues:
             records.sort(key=lambda record: record["created_at"], reverse=True)
@@ -1230,17 +1543,23 @@ class QueueClient:
         return records
 
     async def get_recent_tasks_count(self, queues: list[str] | None = None) -> int:
-        """Get total count of recent tasks (for pagination)."""
+        """Get total count of recent tasks (for pagination).
+
+        Ids whose task record has expired are taken off the lists first: the rows
+        leave them out, so a total that counted them promised pages with nothing on them.
+        """
         if not self.client:
             return 0
 
         if queues:
             total = 0
             for queue in queues:
+                await self._cleanup_stale_recent_list(f"queue:{queue}:recent")
                 llen_result = self.client.llen(f"queue:{queue}:recent")
                 count = await llen_result if not isinstance(llen_result, int) else llen_result
                 total += count
             return total
+        await self._cleanup_stale_recent_list("queue:recent")
         llen_result = self.client.llen("queue:recent")
         return await llen_result if not isinstance(llen_result, int) else llen_result
 
@@ -1310,11 +1629,7 @@ class QueueClient:
             # (cancel-vs-complete precedence: cancel loses; decided
             # 2026-07-23). The old orphaned-running SISMEMBER branch is
             # subsumed — SREM of a non-member is a no-op inside the script.
-            await self.client.set(
-                f"queue:cancel:{task_id}",
-                "1",
-                ex=self._cancel_ttl,
-            )
+            await self._set_cancel_flag(task_id, task_queue, {})
             await asyncio.to_thread(self._persist_cancellation_to_db, task_id, task)
             outcome = await self.guarded_status_write(
                 task_id,
@@ -1337,6 +1652,25 @@ class QueueClient:
         if not isinstance(hset_result, int):
             await hset_result
         return True
+
+    async def _set_cancel_flag(self, task_id: str, queue: str, ttls: dict[str, int]) -> None:
+        """Set the flag a running handler polls; it outlives the longest run of a task.
+
+        The worker's limit can come from ``workers.yaml`` instead of the
+        settings, so it is read when the flag is set: a flag that expired first
+        would let the task run on as if nobody had stopped it. ``ttls`` keeps
+        it per queue for the tasks of one bulk cancel.
+        """
+        if self.client is None:
+            raise QueueUnavailableError("Queue server is not connected")
+        if queue not in ttls:
+            limit = 0
+            if queue in self._worker_timeouts:
+                limit = await asyncio.to_thread(
+                    resolve_effective_worker_timeout, queue, default=self._worker_timeouts[queue]
+                )
+            ttls[queue] = reconciler_cutoff_seconds(limit)
+        await self.client.set(f"queue:cancel:{task_id}", "1", ex=ttls[queue])
 
     def _persist_cancellation_to_db(self, task_id: str, task: dict[str, Any]) -> None:
         """Write ChunkExtractionTask.cancelled_at to SQLite for durable cancellation.
@@ -1431,6 +1765,7 @@ class QueueClient:
             raise QueueUnavailableError("Queue server is not connected")
         completed_at = _iso_now()
         cancelled = 0
+        flag_ttls: dict[str, int] = {}
 
         # Per-task guarded writes instead of one pipeline: batch sizes here
         # are UI multi-selects, and the unguarded pipeline HSET could clobber
@@ -1459,7 +1794,7 @@ class QueueClient:
                     continue
                 # raced queued -> running: fall through to the running cancel
 
-            await self.client.set(f"queue:cancel:{task_id}", "1", ex=self._cancel_ttl)
+            await self._set_cancel_flag(task_id, task.get("queue", ""), flag_ttls)
             await asyncio.to_thread(self._persist_cancellation_to_db, task_id, task)
             outcome = await self.guarded_status_write(
                 task_id,
@@ -1564,13 +1899,7 @@ class QueueClient:
         checked = 0
         if self.client is None:
             raise QueueUnavailableError("Queue server is not connected")
-        async for key in self.client.scan_iter(match="queue:task:*"):
-            key_str = _decode_bytes(key)
-            task_id = key_str.split(":")[-1]
-            task = await self.get_task(task_id)
-            if not task:
-                continue
-
+        async for _task_id, task in self._iter_task_records():
             checked += 1
             task_status = task.get("status")
             task_queue = task.get("queue")
@@ -1593,6 +1922,7 @@ class QueueClient:
             return 0
 
         cancelled = 0
+        flag_ttls: dict[str, int] = {}
 
         # Per-task guarded operations instead of one pipeline: the old
         # pipeline.delete could destroy the live hash of a task that went
@@ -1625,7 +1955,7 @@ class QueueClient:
             # Use the same extended TTL as cancel_task() so the flag
             # outlives the handler's worst-case run time. The status write
             # is guarded: completion in the window wins (cancel loses).
-            await self.client.set(f"queue:cancel:{task_id}", "1", ex=self._cancel_ttl)
+            await self._set_cancel_flag(task_id, task.get("queue", ""), flag_ttls)
             await asyncio.to_thread(self._persist_cancellation_to_db, task_id, task)
             outcome = await self.guarded_status_write(
                 task_id,
@@ -1666,16 +1996,9 @@ class QueueClient:
         ``task_exists_for_source``. Acceptable for the ~60s reconcile
         interval at current scale.
 
-        DELIBERATE DIVERGENCE from ``in_flight_vision_page_ids`` (2026-08-15
-        review): that sibling RE-RAISES scan errors instead of swallowing
-        them, because its caller pays a billable LLM call before its CAS
-        can reject a duplicate dispatch. This method keeps swallowing and
-        returning an empty set on error, because the extract_chunk callers'
-        dispatch-all-on-uncertainty fallback is idempotent-safe — chunk
-        extraction has a documented pre-work DB short-circuit, so a
-        redundant dispatch costs a wasted queue hop, not a billable
-        duplicate. Do not change this method's error handling without
-        re-auditing that safety argument.
+        A chunk is asked of the model before the row can reject a second
+        delivery, so an unknown answer must not read as "none in flight": the
+        caller skips the pass.
 
         Args:
             source_id: Source whose chunks to enumerate.
@@ -1683,43 +2006,51 @@ class QueueClient:
 
         Returns:
             Set of chunk_task_id strings drawn from each EXTRACT_CHUNK
-            task's ``data.chunk_task_id`` payload. Returns an empty set if
-            the queue is unavailable or scanning fails — callers must treat
-            an empty set as "no information," not "no tasks in flight."
+            task's ``data.chunk_task_id`` payload.
+
+        Raises:
+            QueueUnavailableError: The queue client is not connected.
+            Exception: Whatever the scan raised (logged first).
+        """
+        return await self._in_flight_ids(
+            "extract_chunk", "chunk_task_id", source_id=source_id, database_name=database_name
+        )
+
+    async def _in_flight_ids(
+        self, operation: str, id_key: str, *, source_id: str, database_name: str
+    ) -> set[str]:
+        """The ``data[id_key]`` of every queued or running task of ``operation`` for a source.
+
+        Raises:
+            QueueUnavailableError: The queue client is not connected.
+            Exception: Whatever the scan raised (logged first): "unknown", not "none".
         """
         if self.client is None:
-            return set()
+            raise QueueUnavailableError("Queue server is not connected")
 
         in_flight: set[str] = set()
         try:
-            async for key in self.client.scan_iter(match="queue:task:*"):
-                key_str = _decode_bytes(key)
-                task_id = key_str.split(":")[-1]
-                task = await self.get_task(task_id)
-                if not task:
-                    continue
-                if task.get("operation") != "extract_chunk":
-                    continue
-                if task.get("status") not in ("queued", "running"):
-                    continue
+            async for _task_id, task in self._iter_task_records():
                 meta = task.get("metadata") or {}
-                if meta.get("source_id") != source_id:
-                    continue
-                if meta.get("database_name") != database_name:
-                    continue
-                data = task.get("data") or {}
-                chunk_task_id = data.get("chunk_task_id")
-                if isinstance(chunk_task_id, str):
-                    in_flight.add(chunk_task_id)
+                if (
+                    task.get("operation") == operation
+                    and task.get("status") in ("queued", "running")
+                    and meta.get("source_id") == source_id
+                    and meta.get("database_name") == database_name
+                ):
+                    item_id = (task.get("data") or {}).get(id_key)
+                    if isinstance(item_id, str):
+                        in_flight.add(item_id)
         except Exception as exc:
-            logger.debug(
-                "in_flight_chunk_task_ids_scan_failed",
+            logger.warning(
+                "in_flight_scan_failed",
+                operation=operation,
                 source_id=source_id,
                 database_name=database_name,
                 error_type=type(exc).__name__,
                 error_message=str(exc),
             )
-            return set()
+            raise
         return in_flight
 
     async def in_flight_vision_page_ids(
@@ -1746,14 +2077,9 @@ class QueueClient:
         ``in_flight_chunk_task_ids`` / ``task_exists_for_source``.
         Acceptable for the ~60s reconcile interval at current scale.
 
-        DELIBERATE DIVERGENCE from ``in_flight_chunk_task_ids`` (2026-08-15
-        review): that sibling swallows scan errors and returns an empty
-        set, because its caller's dispatch-all-on-uncertainty fallback is
-        idempotent-safe (extract_chunk has a documented pre-work DB
-        short-circuit). This method instead RE-RAISES — a vision page pays
-        a billable LLM call BEFORE its CAS rejects a duplicate, so
-        dispatching on uncertainty here would reopen the exact
-        duplicate-billing bug the filter exists to close. The caller,
+        RE-RAISES scan errors: a vision page pays a billable LLM call BEFORE
+        its CAS rejects a duplicate, so dispatching on uncertainty here would
+        reopen the exact duplicate-billing bug the filter exists to close. The caller,
         ``SourceRecovery._classify_vision_pending``, catches this and
         suppresses the WHOLE dispatch on any exception rather than falling
         back to "assume nothing is in flight" — that suppress branch is
@@ -1771,43 +2097,11 @@ class QueueClient:
             QueueUnavailableError: The queue client is not connected.
             Exception: Any error encountered while scanning or decoding
                 task hashes propagates unchanged (logged at warning first)
-                so the caller's suppress-on-uncertainty handler can act on
-                it — see the divergence note above.
+                so the caller's suppress-on-uncertainty handler can act on it.
         """
-        if self.client is None:
-            raise QueueUnavailableError("Queue server is not connected")
-
-        in_flight: set[str] = set()
-        try:
-            async for key in self.client.scan_iter(match="queue:task:*"):
-                key_str = _decode_bytes(key)
-                task_id = key_str.split(":")[-1]
-                task = await self.get_task(task_id)
-                if not task:
-                    continue
-                if task.get("operation") != "vision_page":
-                    continue
-                if task.get("status") not in ("queued", "running"):
-                    continue
-                meta = task.get("metadata") or {}
-                if meta.get("source_id") != source_id:
-                    continue
-                if meta.get("database_name") != database_name:
-                    continue
-                data = task.get("data") or {}
-                page_id = data.get("page_id")
-                if isinstance(page_id, str):
-                    in_flight.add(page_id)
-        except Exception as exc:
-            logger.warning(
-                "in_flight_vision_page_ids_scan_failed",
-                source_id=source_id,
-                database_name=database_name,
-                error_type=type(exc).__name__,
-                error_message=str(exc),
-            )
-            raise
-        return in_flight
+        return await self._in_flight_ids(
+            "vision_page", "page_id", source_id=source_id, database_name=database_name
+        )
 
     async def task_exists_for_source(
         self,
@@ -1815,6 +2109,7 @@ class QueueClient:
         source_id: str,
         database_name: str,
         operations: list[str],
+        except_task_id: str | None = None,
     ) -> bool:
         """Check whether any task for this source is currently queued or running.
 
@@ -1836,6 +2131,7 @@ class QueueClient:
             operations: Operation names that count as "this source is
                 in flight" (typically one or two specific operations
                 relevant to the source's current status).
+            except_task_id: A task that does not count (the one that asks).
 
         Returns:
             True if a matching queued-or-running task exists, False
@@ -1856,6 +2152,7 @@ class QueueClient:
             # so a missing value indicates a foreign/legacy task.
             return (
                 task.get("operation") in allowed_ops
+                and (except_task_id is None or task.get("task_id") != except_task_id)
                 and meta.get("source_id") == source_id
                 and meta.get("database_name") == database_name
             )
@@ -1881,14 +2178,13 @@ class QueueClient:
         """Whether a queued or running task in the ``queue:task:*`` keyspace *matches*.
 
         The one scan the ``task_exists_for_*`` checks share: O(n) over every
-        task hash, each loaded via ``get_task``. Errors propagate; each caller
+        task hash via ``_iter_task_records``. Errors propagate; each caller
         decides what an unknown answer means.
         """
         if self.client is None:  # each caller says what "not connected" means first
             return False
-        async for key in self.client.scan_iter(match="queue:task:*"):
-            task = await self.get_task(_decode_bytes(key).split(":")[-1])
-            if task and task.get("status") in ("queued", "running") and matches(task):
+        async for _task_id, task in self._iter_task_records():
+            if task.get("status") in ("queued", "running") and matches(task):
                 return True
         return False
 
@@ -2017,12 +2313,7 @@ class QueueClient:
         task_ids: list[str] = []
         if self.client is None:
             raise QueueUnavailableError("Queue server is not connected")
-        async for key in self.client.scan_iter(match="queue:task:*"):
-            key_str = _decode_bytes(key)
-            task_id = key_str.split(":")[-1]
-            task = await self.get_task(task_id)
-            if not task:
-                continue
+        async for task_id, task in self._iter_task_records():
             if queue and task["queue"] != queue:
                 continue
             if task.get("status") in {"completed", "failed", "cancelled"}:
@@ -2058,23 +2349,14 @@ class QueueClient:
         if older_than_hours > 0:
             threshold = datetime.now(UTC) - timedelta(hours=older_than_hours)
 
-        removed = 0
         if self.client is None:
             raise QueueUnavailableError("Queue server is not connected")
-        async for key in self.client.scan_iter(match="queue:task:*"):
-            # The glob also matches the heartbeat STRINGS at
-            # ``queue:task:{id}:heartbeat``; HGETALL on one raises WRONGTYPE
-            # mid-sweep (partial deletes, no recent-list cleanup). Only the
-            # two-segment ``queue:task:{id}`` keys are task hashes.
-            if _decode_bytes(key).count(":") != 2:
-                continue
-            hgetall_result = self.client.hgetall(key)
-            record = (
-                await hgetall_result if not isinstance(hgetall_result, dict) else hgetall_result
-            )
-            if not record:
-                continue
-            decoded = self._decode_record(record)
+        # ``_iter_task_records`` skips the heartbeat STRINGS the glob also
+        # matches (HGETALL on one raises WRONGTYPE mid-sweep). Deletes run
+        # after the sweep so the SCAN never iterates a keyspace it is mutating.
+        # SCAN may return a key twice; the dict counts it once.
+        doomed: dict[str, str] = {}
+        async for task_id, decoded in self._iter_task_records():
             if queue and decoded.get("queue") != queue:
                 continue
             status = decoded.get("status")
@@ -2084,9 +2366,12 @@ class QueueClient:
                 completed = datetime.fromisoformat(decoded["completed_at"])
                 if completed >= threshold:
                     continue
-            await self.client.delete(key)
-            await self.client.delete(f"queue:result:{decoded['task_id']}")
-            removed += 1
+            doomed[task_id] = decoded["task_id"]
+
+        for task_id, record_task_id in doomed.items():
+            await self.client.delete(f"{TASK_KEY_PREFIX}{task_id}")
+            await self.client.delete(f"queue:result:{record_task_id}")
+        removed = len(doomed)
 
         # Clean up stale task IDs from recent lists
         await self._cleanup_stale_recent_list("queue:recent")
@@ -2200,7 +2485,7 @@ class QueueClient:
             "queue": get_field("queue"),
             "operation": get_field("operation"),
             "status": get_field("status"),
-            "priority": int(get_field("priority", "0")),
+            "priority": task_priority(get_field("priority")),
             "created_at": get_field("created_at"),
             "metadata": json.loads(get_field("metadata", "{}")),
             "data": json.loads(get_field("data", "{}")),
@@ -2218,11 +2503,15 @@ class QueueClient:
 
         error = get_field("error")
         if error:
-            data["error"] = "Task failed"
+            data["error"] = mask_secrets(error)
 
         error_type = get_field("error_type")
         if error_type:
             data["error_type"] = error_type
+
+        waiting_reason = get_field("waiting_reason")
+        if waiting_reason and data["status"] == "queued":
+            data["waiting_reason"] = mask_secrets(waiting_reason)
 
         return data
 
@@ -2282,6 +2571,7 @@ class QueueClient:
     def _require_connection(self) -> None:
         """Verify queue connection is available."""
         if not self.client or not self._connected:
+            self.reconnect_soon()
             msg = "Queue client unavailable - ensure Valkey is running or disable queueing in settings."
             raise QueueUnavailableError(msg)
 

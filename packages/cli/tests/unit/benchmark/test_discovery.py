@@ -65,7 +65,7 @@ def test_user_overrides_builtin_on_id_collision(tmp_path: Path):
     assert out[0].id == "shared"
     assert out[0].source == "user"
     assert isinstance(out[0], ExtractionDataset)
-    assert out[0].domain == "technical"  # user version's domain
+    assert out[0].packs == ("technical",)  # the user version's
 
 
 def test_discover_corpus_path_resolves_sibling_relative(tmp_path: Path):
@@ -245,9 +245,7 @@ def test_a_domain_is_one_pack_and_generic_is_the_floor_alone(
     bundle = load_dataset_bundle("one", builtin_root=tmp_path, user_root=tmp_path / "none")
     assert bundle.packs == packs
     assert bundle.extraction_domain == label
-    # the one-domain shim callers read the first pack, or the floor
-    assert bundle.domain == (packs[0] if packs else "generic")
-    assert bundle.extraction_dataset.domain == bundle.domain
+    assert bundle.extraction_dataset.packs == packs
 
 
 def test_a_user_overlay_with_no_packs_runs_the_floor_alone(tmp_path: Path) -> None:

@@ -11,6 +11,8 @@ so the tests only assert default values and the new validator.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 
 def test_timeout_settings_nginx_proxy_defaults() -> None:
     from chaoscypher_core.app_config import Settings
@@ -56,46 +58,33 @@ def test_shutdown_settings_orchestration_defaults() -> None:
     assert s.shutdown.supervisor_startsecs_neuron == 15
 
 
-def test_shutdown_settings_compose_grace_validator_accepts_when_gte() -> None:
+def test_the_default_shutdown_times_fit_the_stop_window() -> None:
     from chaoscypher_core.app_config import ShutdownSettings
 
-    # Defaults satisfy the invariant (60 >= max(30, 30))
     s = ShutdownSettings()
-    assert s.docker_compose_grace_seconds >= max(
-        s.cortex_shutdown_grace_seconds, s.worker_shutdown_grace_seconds
-    )
+    assert s.longest_stop_seconds == 30 + 10 + 10 + 5
+    assert s.stop_window_problem() is None
 
 
-def test_shutdown_settings_compose_grace_validator_rejects_when_lt() -> None:
-    import pytest
-    from pydantic import ValidationError
-
+def test_shutdown_times_that_do_not_fit_are_named_not_refused() -> None:
+    """A settings.yaml from before the check must not keep the server from starting."""
     from chaoscypher_core.app_config import ShutdownSettings
 
-    with pytest.raises(ValidationError) as exc:
-        ShutdownSettings(
-            cortex_shutdown_grace_seconds=120,
-            worker_shutdown_grace_seconds=120,
-            docker_compose_grace_seconds=60,
-        )
-    assert "must be >=" in str(exc.value)
-    assert "SIGKILL" in str(exc.value)
+    s = ShutdownSettings(cortex_shutdown_grace_seconds=45, docker_compose_grace_seconds=69)
+    problem = s.stop_window_problem()
+    assert problem is not None
+    for part in (
+        "shutdown.docker_compose_grace_seconds (69)",
+        "at least 70",
+        "shutdown.cortex_shutdown_grace_seconds (45)",
+        "shutdown.worker_shutdown_grace_seconds (30)",
+        "shutdown.valkey_shutdown_grace_seconds (10)",
+        "CHAOSCYPHER_STOP_GRACE_PERIOD",
+    ):
+        assert part in problem
 
-
-def test_shutdown_settings_compose_grace_validator_accepts_equality() -> None:
-    """Equal grace values satisfy the >= invariant (boundary case).
-
-    An ops team setting all three graces to the same value (aggressive
-    shutdown) should not be rejected.
-    """
-    from chaoscypher_core.app_config import ShutdownSettings
-
-    s = ShutdownSettings(
-        cortex_shutdown_grace_seconds=45,
-        worker_shutdown_grace_seconds=45,
-        docker_compose_grace_seconds=45,
-    )
-    assert s.docker_compose_grace_seconds == 45
+    s = ShutdownSettings(cortex_shutdown_grace_seconds=45, docker_compose_grace_seconds=70)
+    assert s.stop_window_problem() is None
 
 
 def test_orchestration_int_fields_reject_zero() -> None:
@@ -206,7 +195,6 @@ def test_quality_settings_defaults() -> None:
     s = Settings()
     assert s.quality.top_sources_count == 5
     assert s.quality.top_cited_entities_limit == 10
-    assert s.quality.llm_outlier_std_dev_threshold == 2.0
 
 
 def test_pr2b_extended_settings_defaults() -> None:
@@ -225,7 +213,6 @@ def test_pr2b_extended_settings_defaults() -> None:
     assert s.retries.embedding_max_retries == 3
     assert s.retries.embedding_initial_backoff_seconds == 0.5
     assert s.retries.workflow_rename_max_attempts == 10
-    assert s.retries.ollama_drain_max_iterations == 10
 
     # Batching
     assert s.batching.search_index_pending_batch_size == 500
@@ -249,7 +236,6 @@ def test_pr2b_extended_settings_defaults() -> None:
     assert s.intervals.upgrade_poll_seconds == 5
 
     # Chat
-    assert s.chat.log_message_preview_chars == 200
     assert s.chat.citation_search_key_chars == 60
     assert s.chat.citation_min_quote_chars == 40
     assert s.chat.citation_min_match_chars == 12
@@ -257,9 +243,6 @@ def test_pr2b_extended_settings_defaults() -> None:
     # Search
     assert s.search.result_preview_chars == 100
     assert s.search.min_similarity_threshold == 0.55
-
-    # Embedding
-    assert s.embedding.default_ollama_model == "qwen3-embedding:4b"
 
     # Paths
     assert s.paths.max_filename_length == 80
@@ -323,7 +306,6 @@ def test_cli_settings_defaults() -> None:
     assert s.cli.list_page_size == 50
     assert s.cli.search_default_limit == 20
     assert s.cli.edge_batch_size == 100
-    assert s.cli.download_chunk_size_bytes == 8_192
     assert s.cli.serve_default_page_size == 50
 
 
@@ -373,13 +355,16 @@ def test_cors_credentials_without_wildcard_accepted() -> None:
     assert s.cors.allowed_origins == ["*"]
 
 
-def test_removed_detection_sample_keys_still_parse() -> None:
+def test_removed_detection_sample_keys_still_parse(tmp_path: Path) -> None:
     """A settings file that still carries the retired detection-sample knobs loads, minus them."""
-    from chaoscypher_core.settings import ExtractionSettings
+    from chaoscypher_core.app_config import Settings
 
-    s = ExtractionSettings.model_validate(
-        {"domain_detection_sample_count": 9, "domain_detection_sample_chars": 300}
+    path = tmp_path / "settings.yaml"
+    path.write_text(
+        "extraction: {domain_detection_sample_count: 9, domain_detection_sample_chars: 300}\n",
+        encoding="utf-8",
     )
+    s = Settings.load_from_yaml(path).extraction
     assert not hasattr(s, "domain_detection_sample_count")
     assert "domain_detection_sample_chars" not in s.model_dump()
 

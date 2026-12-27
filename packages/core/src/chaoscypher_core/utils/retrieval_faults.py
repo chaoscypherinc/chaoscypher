@@ -59,6 +59,11 @@ def record_retrieval_fault(stage: str) -> None:
         faults.append(stage)
 
 
+def retrieval_fault_recorded(stage: str) -> bool:
+    """Whether ``stage`` is already a fault of the current retrieval (the innermost collector's)."""
+    return stage in (_FAULTS.get() or ())
+
+
 @contextmanager
 def collect_retrieval_faults() -> Iterator[list[str]]:
     """Collect the faults recorded inside the block; the yielded list fills as they happen.
@@ -82,4 +87,5 @@ __all__ = [
     "SCOPE_SHORT",
     "collect_retrieval_faults",
     "record_retrieval_fault",
+    "retrieval_fault_recorded",
 ]

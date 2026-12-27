@@ -123,7 +123,7 @@ class CanvasNode(BaseModel):
     source_id: str | None = None
     properties: dict[str, bool] | None = None
     """The pipeline flags the node carries (``name_identity.PIPELINE_FLAG_KEYS``: each ``True``),
-    for the canvas's "Unresolved" region; absent for a node with none. The minimal
+    for the canvas's "Unresolved" hub; absent for a node with none. The minimal
     projection loads no other property."""
 
 
@@ -157,15 +157,15 @@ class CanvasResponse(BaseModel):
     """Bulk canvas payload returned by GET /api/v1/graph/canvas.
 
     Designed to let the frontend render the whole graph in a single
-    request. ``truncated`` is True when the node or edge count hit the
-    configured ``pagination.canvas_max_nodes`` / ``canvas_max_edges``
-    limits and the payload was clamped to prevent browser OOM.
+    request. ``truncated`` is True when the view holds more nodes or edges
+    than the configured ``pagination.canvas_max_nodes`` / ``canvas_max_edges``
+    limits, so some were left out to prevent browser OOM.
     """
 
     truncated: bool = Field(
         description=(
-            "True when node or edge counts hit the canvas pagination cap and the "
-            "payload was clamped."
+            "True when the view holds more nodes or edges than the canvas limits, "
+            "so some were left out."
         ),
     )
     nodes: list[CanvasNode] = Field(description="Minimal node projections for rendering.")

@@ -58,11 +58,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -83,7 +85,9 @@ _FALLBACK_EXCLUDE = (
     r"^packages/cli/src/chaoscypher_cli/benchmark/data/datasets/[^/]+/[^/]+\.txt$",
 )
 
-_CHUNK = 400
+# Files a hook is handed at once: enough that its start is little beside its work, few enough that
+# one slow chunk (generated JSON) does not leave the other processors idle at the end.
+_CHUNK = 100
 
 
 def _run_gitleaks() -> int:
@@ -118,42 +122,64 @@ def _tracked_files() -> list[str]:
     return [f for f in files if not any(p.search(f) for p in patterns)]
 
 
-def _scan_against(hook: str, baseline_path: Path, files: list[str]) -> tuple[bool, bool, int]:
-    """Run the hook over ``files``, comparing against ``baseline_path``.
+def _scan_against(
+    hook: str, baseline_path: Path, files: list[str], *, scratch: Path | None = None
+) -> tuple[bool, bool, int]:
+    """Run the hook over ``files`` in chunks, comparing against ``baseline_path``.
+
+    The hook reads one file after another on one processor. With ``scratch`` the
+    chunks run side by side, one per processor, each against its own copy of the
+    baseline: a chunk only ever compares and re-stamps the records of its own files,
+    so what one says does not depend on the others.
 
     Args:
         hook: Path to the ``detect-secrets-hook`` executable.
-        baseline_path: Baseline the scan compares against. The hook may
-            rewrite it, so callers pass a copy unless they want it updated.
+        baseline_path: Baseline the scan compares against.
         files: Tracked files to scan, already filtered by the exclusions.
+        scratch: A folder for the chunks' copies. None: the chunks run one after
+            another on ``baseline_path`` itself, which the hook may rewrite.
 
     Returns:
         ``(found, drifted, tooling_exit)`` — whether any chunk reported an
-        uncovered secret, whether any chunk rewrote the baseline for
+        uncovered secret, whether any chunk rewrote its baseline for
         bookkeeping, and a non-zero exit code if the hook itself failed
         (0 when it did not).
 
     """
-    found = False
-    drifted = False
-    for i in range(0, len(files), _CHUNK):
-        result = subprocess.run(
-            [hook, "--baseline", str(baseline_path), *files[i : i + _CHUNK]],
+    count = -(-len(files) // _CHUNK)
+
+    def _run(number: int) -> subprocess.CompletedProcess[bytes]:
+        baseline = baseline_path
+        if scratch is not None:
+            baseline = scratch / f"{number}{baseline_path.name}"
+            shutil.copy2(baseline_path, baseline)
+        # every count-th file, so a folder of large files is spread over the chunks
+        return subprocess.run(
+            [hook, "--baseline", str(baseline), *files[number::count]],
             cwd=REPO_ROOT,
             check=False,
+            capture_output=True,
         )
-        if result.returncode == _EXIT_SECRETS_FOUND:
-            found = True
-        elif result.returncode == _EXIT_BASELINE_REWRITTEN:
-            drifted = True
-        elif result.returncode != 0:
-            print(
-                f"secrets_scan: detect-secrets-hook exited {result.returncode} "
-                "— unrecognized status, treating as a tooling failure",
-                file=sys.stderr,
-            )
-            return found, drifted, 2
-    return found, drifted, 0
+
+    found = False
+    drifted = False
+    tooling = 0
+    with ThreadPoolExecutor(max_workers=(os.cpu_count() or 1) if scratch else 1) as pool:
+        for result in pool.map(_run, range(count)):
+            sys.stdout.write(result.stdout.decode(errors="replace"))
+            sys.stderr.write(result.stderr.decode(errors="replace"))
+            if result.returncode == _EXIT_SECRETS_FOUND:
+                found = True
+            elif result.returncode == _EXIT_BASELINE_REWRITTEN:
+                drifted = True
+            elif result.returncode != 0:
+                print(
+                    f"secrets_scan: detect-secrets-hook exited {result.returncode} "
+                    "— unrecognized status, treating as a tooling failure",
+                    file=sys.stderr,
+                )
+                tooling = 2
+    return found, drifted, tooling
 
 
 def _normalize_baseline() -> None:
@@ -220,9 +246,7 @@ def _run_detect_secrets(refresh: bool = False) -> int:
         found, drifted, tooling = _scan_against(hook, BASELINE, files)
     else:
         with tempfile.TemporaryDirectory() as tmpdir:
-            scratch = Path(tmpdir) / BASELINE.name
-            shutil.copy2(BASELINE, scratch)
-            found, drifted, tooling = _scan_against(hook, scratch, files)
+            found, drifted, tooling = _scan_against(hook, BASELINE, files, scratch=Path(tmpdir))
 
     if tooling:
         return tooling

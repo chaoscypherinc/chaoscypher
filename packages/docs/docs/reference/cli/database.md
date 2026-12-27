@@ -171,6 +171,25 @@ Database already exists: default
 
 ---
 
+## Compact Database
+
+Rewrite the database file without its free space:
+
+```bash
+chaoscypher db compact [name]
+```
+
+It erases what older versions left in the file after a delete, and makes the file smaller. Without a name it compacts the current database. It needs about 2.4 times the file's size free on the disk, and other processes cannot write while it runs. Stopping it part way is safe: run it again.
+
+### Sample Output
+
+```
+Compacting default (1.2 GB)...
+Done. 1.2 GB -> 940.5 MB
+```
+
+---
+
 ## Switch Database
 
 Set the default database for all subsequent CLI commands:
@@ -441,7 +460,10 @@ Each database directory contains:
 
 ```
 {db_name}/
-└── app.db       # All data: sources, graph, chat, workflows, search indexes (FTS5 + sqlite-vec)
+├── app.db       # Sources, graph, chat, workflows, search indexes (FTS5 + sqlite-vec)
+├── sources/     # Uploaded files
+├── images/      # Page images made from them
+└── backups/     # Copies made before an upgrade
 ```
 
 You can override the data directory with the `CHAOSCYPHER_DATA_DIR` environment variable:

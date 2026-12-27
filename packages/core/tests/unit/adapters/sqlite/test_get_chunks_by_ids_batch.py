@@ -121,3 +121,18 @@ def test_source_filenames_by_ids_matches_get_source(adapter: SqliteAdapter) -> N
     }
     assert adapter.get_source_filenames_by_ids(["src-1"], "other") == {}
     assert adapter.get_source_filenames_by_ids([], "default") == {}
+
+
+def test_source_pack_rows_name_the_packs_the_source_row_does(adapter: SqliteAdapter) -> None:
+    """``source_packs`` reads the narrow row as it reads ``get_source``'s, past one ``IN`` batch."""
+    from chaoscypher_core.services.sources.engine.extraction.domains.packs import source_packs
+
+    _seed_source(adapter)
+    adapter.update_source("src-1", {"extraction_domain": "literary"})
+    source = adapter.get_source("src-1", "default")
+    ids = [f"missing-{i}" for i in range(1200)] + ["src-1"]
+    (row,) = adapter.get_source_pack_rows(ids, "default")
+    assert row["id"] == "src-1"
+    assert source_packs(row) == source_packs(source) == ("literary",)
+    assert adapter.get_source_pack_rows(["src-1"], "other") == []
+    assert adapter.get_source_pack_rows([], "default") == []

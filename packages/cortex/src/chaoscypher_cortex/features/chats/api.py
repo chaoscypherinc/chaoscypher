@@ -40,6 +40,7 @@ from sse_starlette.sse import EventSourceResponse
 from chaoscypher_core.app_config import Settings, get_settings
 from chaoscypher_core.constants import OP_CHAT_BACKGROUND, QUEUE_LLM
 from chaoscypher_core.database import get_sqlite_adapter
+from chaoscypher_core.exceptions import QueueFullError
 from chaoscypher_core.queue import queue_client, subscribe_chat_events
 from chaoscypher_core.services.chat import ChatService
 from chaoscypher_core.streaming.chat import (
@@ -74,6 +75,9 @@ from chaoscypher_cortex.shared.api.responses import (
     COMMON_ERROR_RESPONSES,
     NOT_FOUND_RESPONSE,
     RATE_LIMIT_RESPONSE,
+    SERVICE_UNAVAILABLE_RESPONSE,
+    ErrorCode,
+    ErrorDetail,
 )
 from chaoscypher_cortex.shared.auth.dependencies import CurrentUsername
 
@@ -98,6 +102,59 @@ def get_chat_service(
 
     # Return engine service directly (no wrapper)
     return ChatService(storage=adapter, database_name=settings.current_database)
+
+
+async def _enqueue_claimed_turn(
+    chat_id: str,
+    chat_service: ChatService,
+    settings: Settings,
+    **task_data: Any,
+) -> str:
+    """Enqueue the turn of a chat that this request moved to ``processing``.
+
+    When the queue does not take the task, no worker will ever end the turn,
+    so the chat is given the status of a failed one (``error``). The user
+    message stays stored and unanswered, which is what ``/retry`` runs.
+
+    Args:
+        chat_id: Chat claimed with ``try_begin_processing``.
+        chat_service: Service that writes the chat's status.
+        settings: Application settings (database, priority).
+        **task_data: Further fields for the task's data.
+
+    Returns:
+        The id of the queued task.
+
+    Raises:
+        QueueFullError: The queue is at its limit (429).
+        CancelledError: The request was cancelled (its client left, or a shutdown).
+        HTTPException: 503 ``CHAT_NOT_QUEUED`` for any other queue failure.
+
+    """
+    try:
+        return await queue_client.enqueue_task(
+            queue=QUEUE_LLM,
+            operation=OP_CHAT_BACKGROUND,
+            data={"chat_id": chat_id, "database_name": settings.current_database, **task_data},
+            priority=settings.priorities.interactive,
+            metadata={"chat_id": chat_id},
+        )
+    except (Exception, asyncio.CancelledError) as exc:
+        logger.exception("chat_turn_enqueue_failed", chat_id=chat_id, error_type=type(exc).__name__)
+        try:
+            chat_service.update_chat_status(chat_id, ChatStatus.ERROR.value)
+        except Exception:
+            # The stuck-chat sweep ends it later; report the queue failure.
+            logger.exception("chat_turn_status_reset_failed", chat_id=chat_id)
+        if isinstance(exc, (QueueFullError, asyncio.CancelledError)):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=ErrorDetail(
+                code=ErrorCode.CHAT_NOT_QUEUED,
+                message="Your message is saved, but the answer could not be started. Try again.",
+            ).model_dump(),
+        ) from exc
 
 
 def get_chat_feature_service(
@@ -155,17 +212,9 @@ async def list_chats(
         search=q,
     )
     total = chat_service.count_chats(scoped=scoped, search=q)
-    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
     return PaginatedChatsResponse(
         data=cast("list[ChatListResponse]", chats),
-        pagination=PaginationMetadata(
-            total=total,
-            page=page,
-            page_size=page_size,
-            total_pages=total_pages,
-            has_next=page < total_pages,
-            has_prev=page > 1,
-        ),
+        pagination=PaginationMetadata.for_page(total=total, page=page, page_size=page_size),
     )
 
 
@@ -418,8 +467,8 @@ class ToolDecisionRequest(BaseModel):
     tool-approval dialog raised by the ``tool_approval_required`` SSE event.
     """
 
-    tool_call_id: str = Field(
-        description="LLM-assigned tool_call_id matching the pending approval."
+    approval_id: str = Field(
+        description="The approval_id of the tool_approval_required event being answered."
     )
     decision: Literal["approve", "reject"] = Field(
         description="User's decision for the pending tool call."
@@ -440,7 +489,7 @@ async def decide_tool_call(
     """
     from chaoscypher_core.streaming.chat.approval_broker import resolve_tool_approval
 
-    resolved = await resolve_tool_approval(chat_id, body.tool_call_id, body.decision)
+    resolved = await resolve_tool_approval(chat_id, body.approval_id, body.decision)
     if not resolved:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -505,6 +554,8 @@ async def cancel_chat_turn(
         **COMMON_ERROR_RESPONSES,
         **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
+        **RATE_LIMIT_RESPONSE,
+        **SERVICE_UNAVAILABLE_RESPONSE,
     },
 )
 async def retry_chat_turn(
@@ -521,18 +572,25 @@ async def retry_chat_turn(
     calls; re-POSTing through ``/send`` would duplicate the user message.
 
     Returns ``202`` with the new task id, ``404`` for an unknown chat, and
-    ``409`` when a turn is already processing or the history has no user
-    message to answer.
+    ``409`` when a turn is already processing, the history has no user
+    message, or its last question already has an answer.
 
     - Single-user mode: the local operator owns everything.
     """
     from chaoscypher_core.services.llm import require_extraction_ready
 
     chat = raise_if_not_found(chat_service.get_chat(chat_id), f"Chat {chat_id} not found")
-    if not any(m.get("role") == "user" for m in chat.get("messages") or []):
+    # A scope change writes a system row, which answers nothing.
+    roles = [m.get("role") for m in chat.get("messages") or [] if m.get("role") != "system"]
+    if "user" not in roles:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="No user message to retry",
+        )
+    if roles[-1] != "user":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The last question already has an answer. Use Regenerate for a new one.",
         )
     await require_extraction_ready(settings)
 
@@ -543,13 +601,7 @@ async def retry_chat_turn(
             status_code=status.HTTP_409_CONFLICT,
             detail="A turn is already in progress",
         )
-    task_id = await queue_client.enqueue_task(
-        queue=QUEUE_LLM,
-        operation=OP_CHAT_BACKGROUND,
-        data={"chat_id": chat_id, "database_name": settings.current_database},
-        priority=settings.priorities.interactive,
-        metadata={"chat_id": chat_id},
-    )
+    task_id = await _enqueue_claimed_turn(chat_id, chat_service, settings)
     logger.info("chat_retry_enqueued", chat_id=chat_id, task_id=task_id)
     return ChatSendResponse(task_id=task_id, status="processing")
 
@@ -562,6 +614,8 @@ async def retry_chat_turn(
         **COMMON_ERROR_RESPONSES,
         **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
+        **RATE_LIMIT_RESPONSE,
+        **SERVICE_UNAVAILABLE_RESPONSE,
     },
 )
 async def regenerate_chat_turn(
@@ -606,17 +660,7 @@ async def regenerate_chat_turn(
     # attempt the dropped answer recorded.
     attempt = next_regeneration_attempt(chat.get("messages") or [], last_user["id"])
     chat_service.truncate_from_message(chat_id, last_user["id"], inclusive=False)
-    task_id = await queue_client.enqueue_task(
-        queue=QUEUE_LLM,
-        operation=OP_CHAT_BACKGROUND,
-        data={
-            "chat_id": chat_id,
-            "database_name": settings.current_database,
-            "decoding_attempt": attempt,
-        },
-        priority=settings.priorities.interactive,
-        metadata={"chat_id": chat_id},
-    )
+    task_id = await _enqueue_claimed_turn(chat_id, chat_service, settings, decoding_attempt=attempt)
     logger.info(
         "chat_regenerate_enqueued", chat_id=chat_id, task_id=task_id, decoding_attempt=attempt
     )
@@ -652,13 +696,14 @@ async def export_chat(
     consumes). Markdown returns a ``text/markdown`` attachment with role
     headings, entity markers reduced to bold labels, and citations rendered
     as footnotes carrying the source filename and sentence text where the
-    persisted metadata has them. Both formats carry the chat's most recent
-    messages window (the storage tail, currently 500) — not unbounded
-    history.
+    persisted metadata has them. Both formats carry the whole conversation,
+    not only the most recent messages ``GET /chats/{id}`` returns.
 
     - Single-user mode: the local operator owns everything.
     """
-    chat = raise_if_not_found(chat_service.get_chat(chat_id), f"Chat {chat_id} not found")
+    chat = raise_if_not_found(
+        chat_service.get_chat(chat_id, full_history=True), f"Chat {chat_id} not found"
+    )
     if export_format == "markdown":
         from chaoscypher_cortex.features.chats.export import render_chat_markdown
 
@@ -684,6 +729,7 @@ async def export_chat(
         **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
         **RATE_LIMIT_RESPONSE,
+        **SERVICE_UNAVAILABLE_RESPONSE,
     },
 )
 async def send_message(
@@ -757,13 +803,7 @@ async def send_message(
 
     chat_service.add_message(chat_id, role="user", content=message.content)
 
-    task_id = await queue_client.enqueue_task(
-        queue=QUEUE_LLM,
-        operation=OP_CHAT_BACKGROUND,
-        data={"chat_id": chat_id, "database_name": settings.current_database},
-        priority=settings.priorities.interactive,
-        metadata={"chat_id": chat_id},
-    )
+    task_id = await _enqueue_claimed_turn(chat_id, chat_service, settings)
 
     logger.info("chat_send_enqueued", chat_id=chat_id, task_id=task_id)
 
@@ -984,10 +1024,11 @@ async def generate_title(
         if len(title.split()) > settings.chat_context.auto_generated_title_max_words:
             title = ""
 
-        if not title:
-            title = "Untitled Chat"
-
-        chat_service.update_chat(chat_id=chat_id, updates={"title": title})
+        if title:
+            chat_service.update_chat(chat_id=chat_id, updates={"title": title})
+        else:
+            # Same outcome as a failed call: the chat keeps its title.
+            logger.info("title_generation_unusable_reply", chat_id=chat_id)
     except Exception:
         logger.warning("title_generation_failed", chat_id=chat_id, exc_info=True)
         # Silently fall through — chat keeps its existing title

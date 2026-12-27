@@ -55,6 +55,8 @@ The sections below document both the Engine convenience methods (recommended for
 | Process text in memory | `await engine.process_document(text)` | `ProcessingResult` |
 | Chunk text for RAG | `await engine.chunk_document(text)` | `ChunkingResult` |
 | Extract + commit chunks | `await engine.commit(source_id)` | `ProcessingResult` |
+| Store and index text under an existing source | `await engine.chunk_and_index(source_id, text)` | `tuple[ChunksResult, dict]` |
+| Extract + commit an indexed source | `await engine.extract_and_commit(source_id)` | `ProcessingResult` |
 | Search the graph | `await engine.search("quantum")` | `list[EngineSearchResult]` |
 | Index a source for RAG | `await engine.index_source("src_001")` | `IndexingResult` |
 | Rebuild all indexes | `engine.rebuild_indexes()` | `RebuildResult` |
@@ -67,7 +69,7 @@ The sections below document both the Engine convenience methods (recommended for
 | Single embedding | `await engine.embed(text)` | `EmbedResult` |
 | Batch embeddings | `await engine.batch_embed(texts)` | `BatchEmbedResult` |
 
-All return values are Pydantic models with attribute access and `.model_dump()` / `.model_dump_json()`.
+Except for `chunk_and_index`, return values are Pydantic models (or lists of them) with attribute access and `.model_dump()` / `.model_dump_json()`.
 
 ## Document Loading
 
@@ -385,7 +387,7 @@ NodeService(
 | `list_nodes` | `(template_id=None, source_ids=None, page=1, page_size=50, minimal=False) -> dict` | Paginated node listing |
 | `get_node` | `(node_id) -> dict` | Get node by ID |
 | `create_node` | `(node_create: NodeCreate) -> dict` | Create node (validates template, auto-indexes) |
-| `update_node` | `(node_id, node_update: NodeUpdate) -> dict` | Update node (re-indexes) |
+| `update_node` | `(node_id, node_update: NodeUpdate) -> dict` | Update node as a person's change, which wins over the sources (re-indexes) |
 | `delete_node` | `(node_id) -> None` | Delete node (removes from index) |
 
 </details>
@@ -438,7 +440,7 @@ EdgeService(
 | `list_edges` | `(source_node_id=None, target_node_id=None, source_ids=None, page=1, page_size=50, minimal=False) -> dict` | Paginated edge listing |
 | `get_edge` | `(edge_id) -> dict` | Get edge by ID |
 | `create_edge` | `(edge_create: EdgeCreate) -> dict` | Create edge (validates nodes and template) |
-| `update_edge` | `(edge_id, edge_update: EdgeUpdate) -> dict` | Update edge |
+| `update_edge` | `(edge_id, edge_update: EdgeUpdate) -> dict` | Update edge as a person's change, which wins over the sources |
 | `delete_edge` | `(edge_id) -> None` | Delete edge |
 
 </details>
@@ -585,6 +587,21 @@ response = await engine.llm_provider.chat("Explain knowledge graphs")
 
 # Direct embedding access
 embedding = await engine.embedding_service.embed("sample text")
+```
+
+## Threads
+
+`import chaoscypher_core` is quick because the package loads its modules when you first use them. Two threads that load overlapping modules for the first time at the same moment can fail with `_DeadlockError`. Creating an `Engine`, a `ChunkingService` or an `LLMProvider` loads them all, and so does the first name you import from `chaoscypher_core` itself. If your program starts threads and imports only from submodules, load them yourself before the first thread:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+from chaoscypher_core import load_own_modules
+
+load_own_modules()  # under half a second, once
+
+with ThreadPoolExecutor() as pool:
+    ...
 ```
 
 ## Protocol Summary

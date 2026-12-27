@@ -98,9 +98,9 @@ class BulkPauseActionResponse(BaseModel):
 
     ``count`` is the number of source rows the repository matched by id
     in the current database — not the length of ``source_ids`` in the
-    request (unknown ids are excluded). Rows already in the requested
-    state are counted too: ``bulk_set_sources_paused`` filters only on
-    id + database, not on the current ``is_paused`` value.
+    request: unknown ids are excluded, and so are, when pausing, sources
+    an MCP client is extracting. Rows already in the requested state are
+    counted too.
     """
 
     count: int = Field(description="Number of source rows updated by the bulk action.")

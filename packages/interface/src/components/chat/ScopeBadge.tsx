@@ -1,11 +1,9 @@
 // Copyright (C) 2024-2026 Chaos Cypher, Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { useState, useEffect } from 'react';
 import { Chip, Tooltip, Typography, Box } from '@mui/material';
 import FilterIcon from '@mui/icons-material/FilterList';
-import { sourcesApi } from '../../services/api/sources';
-import type { Source } from '../../types';
+import { useSourcesByIds } from '../../services/api/useSources';
 
 interface ScopeBadgeProps {
   sourceIds: string[];
@@ -20,25 +18,8 @@ interface ScopeBadgeProps {
  * - 4+: shows count with tooltip listing all
  */
 export default function ScopeBadge({ sourceIds, onClick }: ScopeBadgeProps) {
-  const [sources, setSources] = useState<Source[]>([]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      const results: Source[] = [];
-      for (const id of sourceIds) {
-        try {
-          const source = await sourcesApi.get(id);
-          if (!cancelled) results.push(source);
-        } catch {
-          // Skip sources that can't be loaded
-        }
-      }
-      if (!cancelled) setSources(results);
-    };
-    load();
-    return () => { cancelled = true; };
-  }, [sourceIds]);
+  // Parallel, through the shared ['source', id] cache; unloadable ids are left out.
+  const { sources } = useSourcesByIds(sourceIds);
 
   const names = sources.map((s) => s.title || s.filename);
   const count = sourceIds.length;

@@ -212,7 +212,7 @@ class ComposeConfig(BaseModel):
 
         Raises:
             FileNotFoundError: If the config file doesn't exist.
-            ValueError: If the YAML is invalid.
+            ValueError: If the YAML is invalid, or the file is not UTF-8 text.
         """
         import yaml
 
@@ -221,8 +221,12 @@ class ComposeConfig(BaseModel):
             msg = f"Config file not found: {path}"
             raise FileNotFoundError(msg)
 
-        with open(path) as f:
-            data = yaml.safe_load(f) or {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+        except UnicodeDecodeError as exc:
+            msg = f"Config file {path} is not UTF-8 text"
+            raise ValueError(msg) from exc
 
         config = cls.model_validate(data)
         config._config_path = path.resolve()
@@ -285,7 +289,7 @@ class ComposeConfig(BaseModel):
         # Convert Path to string for YAML
         data["settings"]["output_dir"] = str(data["settings"]["output_dir"])
 
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             yaml.dump(data, f, default_flow_style=False, sort_keys=False)
 
 

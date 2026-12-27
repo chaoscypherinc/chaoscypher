@@ -11,7 +11,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from chaoscypher_core.models import ReleasedRows
-from chaoscypher_cortex.features.sources.extraction_api import ReclassifyRequest
+from chaoscypher_cortex.features.sources.extraction_api import (
+    ReclassifyRequest,
+    reclassify_source,
+)
 from chaoscypher_cortex.features.sources.service import SourceService
 
 
@@ -29,11 +32,23 @@ def test_reclassify_request_rejects_missing_domain() -> None:
         ReclassifyRequest()  # type: ignore[call-arg]
 
 
+@pytest.mark.parametrize(
+    ("body", "forced_packs", "forced_domain"),
+    [
+        ({"domain": "medical"}, ["medical"], "medical"),
+        ({"packs": ["historical", "literary"]}, ["historical", "literary"], "historical"),
+        ({"packs": []}, [], "generic"),  # the floor alone
+        ({"domain": "__auto__"}, None, None),  # detection decides
+    ],
+)
 @pytest.mark.asyncio
 async def test_reclassify_indexed_source_queues_extraction(
     monkeypatch: pytest.MonkeyPatch,
+    body: dict[str, Any],
+    forced_packs: list[str] | None,
+    forced_domain: str | None,
 ) -> None:
-    """Reclassify on an indexed source queues extraction with the new domain."""
+    """The route on an indexed source queues extraction with the packs of the request."""
     enqueued: list[dict[str, Any]] = []
 
     async def fake_queue_import_analysis(**kwargs: Any) -> str:
@@ -72,16 +87,13 @@ async def test_reclassify_indexed_source_queues_extraction(
     service.graph_repository = graph_repository
     service.search_repository = None
 
-    result = await service.reclassify_source(
-        source_id="src_rc",
-        domain="medical",
-    )
+    result = await reclassify_source("user", "src_rc", ReclassifyRequest(**body), service)
 
     assert len(enqueued) == 1
     assert result["source_id"] == "src_rc"
-    # The domain must be passed through to the queue payload
     queued_file_info = enqueued[0]["file_info"]
-    assert queued_file_info["forced_domain"] == "medical"
+    assert queued_file_info["forced_packs"] == forced_packs
+    assert queued_file_info["forced_domain"] == forced_domain
 
 
 @pytest.mark.asyncio

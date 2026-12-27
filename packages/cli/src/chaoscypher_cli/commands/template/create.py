@@ -4,10 +4,11 @@
 """Create command - Define a new template."""
 
 import sys
-from typing import get_args
+from typing import cast, get_args
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm, Prompt
 
 from chaoscypher_cli.commands.template.utils import PROPERTY_TYPES, parse_property
@@ -35,7 +36,7 @@ console = Console()
 @click.option("--interactive", "-i", is_flag=True, help="Use interactive wizard")
 def create(
     name: str | None,
-    template_type: str,
+    template_type: ElementKind,
     description: str | None,
     property: tuple[str, ...],
     database: str,
@@ -65,7 +66,10 @@ def create(
             console.print("[cyan]Interactive Template Wizard[/cyan]\n")
 
             name = Prompt.ask("Template name")
-            template_type = Prompt.ask("Template type", choices=["node", "edge"], default="node")
+            template_type = cast(
+                "ElementKind",
+                Prompt.ask("Template type", choices=list(get_args(ElementKind)), default="node"),
+            )
             description = Prompt.ask("Description (optional)", default="")
 
             # Add properties interactively
@@ -94,10 +98,10 @@ def create(
                 )
 
             console.print("\n[cyan]Template summary:[/cyan]")
-            console.print(f"  Name: {name}")
+            console.print(f"  Name: {escape(name)}")
             console.print(f"  Type: {template_type}")
             if description:
-                console.print(f"  Description: {description}")
+                console.print(f"  Description: {escape(description)}")
             console.print(f"  Properties: {len(properties)}")
 
             if not Confirm.ask("\nCreate this template?", default=True):
@@ -123,7 +127,7 @@ def create(
         # Create the template - import models here to avoid slow startup
         from chaoscypher_core.models import PropertyDefinition, PropertyType, TemplateCreate
 
-        console.print(f"\n[cyan]Creating template:[/cyan] {name}")
+        console.print(f"\n[cyan]Creating template:[/cyan] {escape(name)}")
 
         # Convert property dicts to PropertyDefinition models
         property_defs = [
@@ -146,14 +150,14 @@ def create(
 
         console.print("[green]✓ Template created successfully![/green]")
         console.print(f"  [dim]ID:[/dim] {result.get('id')}")
-        console.print(f"  [dim]Name:[/dim] {result.get('name')}")
+        console.print(f"  [dim]Name:[/dim] {escape(str(result.get('name')))}")
         console.print(f"  [dim]Type:[/dim] {result.get('template_type')}")
 
         if properties:
             console.print("  [dim]Properties:[/dim]")
             for prop in properties:
                 req = " (required)" if prop.get("required") else ""
-                console.print(f"    • {prop['name']}: {prop['property_type']}{req}")
+                console.print(f"    • {escape(str(prop['name']))}: {prop['property_type']}{req}")
 
     except Exception as e:
         print_caught_error(e, console=console)

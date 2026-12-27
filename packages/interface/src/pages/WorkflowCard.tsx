@@ -25,6 +25,7 @@ import HistoryIcon from '@mui/icons-material/History';
 import ViewIcon from '@mui/icons-material/Visibility';
 import { getCardStyle, CardColors } from '../theme/cardStyles';
 import { ghostSwitchSx } from '../theme/ghostStyles';
+import { parseServerTime } from '../utils/formatters';
 
 interface Workflow {
   id: string;
@@ -99,7 +100,7 @@ const WorkflowCard: React.FC<WorkflowCardProps> = ({
               display: "block"
             }}>
             Last run: {workflow.last_executed_at
-              ? new Date(workflow.last_executed_at).toLocaleString()
+              ? parseServerTime(workflow.last_executed_at).toLocaleString()
               : 'Never'}
           </Typography>
         </Box>

@@ -5,7 +5,7 @@
 
 GET  /api/v1/graph/canvas - Bulk fetch all graph data for canvas rendering.
 POST /api/v1/graph/cleanup - Remove corrupt nodes from graph.
-GET  /api/v1/graph/sourcegroups - Get image source groups for graph visualization.
+GET  /api/v1/graph/source_groups - Get source groups for graph visualization.
 """
 
 import asyncio
@@ -103,11 +103,11 @@ async def get_source_groups(
     graph_service: Annotated[GraphService, Depends(get_graph_service)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> SourceGroupListResponse:
-    """Get image source groups for graph visualization.
+    """Get source groups for graph visualization.
 
-    Returns image-type sources with their extracted entity node IDs,
-    used by the graph canvas to create virtual source group nodes.
-    Only includes committed image sources that have extracted entities.
+    Returns committed sources of every type with their extracted entity node
+    IDs, used by the graph canvas to create virtual source group nodes.
+    Only includes committed sources that have extracted entities.
     Each group includes the extraction domain icon for visual display.
     """
     # Offloaded like the canvas sibling above: the service body is

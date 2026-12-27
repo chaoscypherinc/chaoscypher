@@ -3,7 +3,7 @@
 
 r"""Line-based parser for LLM extraction output.
 
-Parses pipe-delimited line format for entities, relationships, properties, and renames.
+Parses pipe-delimited line format for entities, relationships and properties.
 Uses greedy parsing (volatile fields LAST) to handle unescaped pipes in prose text.
 
 Format specifications (evidence-gated; the earlier sent_ref-less format
@@ -11,8 +11,6 @@ is not supported):
 - Entity: E|name|type|aliases|confidence|sent_ref|description
 - Relationship: R|source|target|type|confidence|sent_ref|justification
 - Property: P|entity_index|key|value  (index is 0-based int)
-- Rename: A|old_name|new_name|confidence|sent_ref|reasoning (no prompt asks
-  for one; the path is dormant)
 
 Entity fields are located by anchoring on confidence + sent_ref rather than
 by position, so a missing or doubled aliases field still parses.
@@ -21,7 +19,6 @@ Example:
     E|Prince Andrei|Character|Andrei; Prince Andrew|0.9|S1-S3|The eldest son of Prince Bolkonsky
     R|0|1|spouse_of|0.9|S2|They are married in the novel
     P|0|title|Prince
-    A|The System|Linux Kernel|0.9|S5|Context makes clear this refers to the Linux kernel
 """
 
 import re
@@ -30,13 +27,18 @@ from typing import Any
 import structlog
 
 from chaoscypher_core.services.sources.engine.extraction.utils.constants import (
-    LOOP_MAX_OUT_OF_BOUNDS,
+    LOOP_MAX_SAME_PAIR,
     LOOP_MAX_SOURCE_TYPE_REPEAT,
     UNKNOWN_ENTITY_TYPE,
 )
+from chaoscypher_core.services.sources.engine.extraction.utils.repetition import (
+    RelationshipRepeatGuard,
+)
+from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter import is_sent_ref
 
 
 logger = structlog.get_logger(__name__)
+
 
 # Minimum character length for an alias to be accepted
 _DEFAULT_MIN_ALIAS_LENGTH = 2
@@ -56,31 +58,6 @@ _BULLET_PREFIX_PATTERN = re.compile(r"^(?:[-*+]|\d+[.)])?\s*")
 # ``**``/``__`` alternatives come first so they're preferred over single
 # ``*``/``_`` matches when both are present.
 _MARKDOWN_WRAPPER_PATTERN = re.compile(r"^(\*\*|__|\*|_|`)(.+?)\1$")
-
-# Pattern to detect sentence references: S3, S2-S4, S1,S2,S3, "S1, S3",
-# "S4-S7", "S4 - S7", etc. Tolerates arbitrary whitespace around the comma
-# and dash separators so LLM outputs like ``S4, S11`` (space after comma)
-# aren't rejected as malformed — mirrors the tolerance of the authoritative
-# parse_sent_ref() parser downstream.
-#
-# ``;`` is accepted as an alternative to ``,`` because the prompt teaches
-# ``;`` as the alias delimiter, and the model generalizes that convention
-# to sent_ref lists (e.g. ``S1;S15``). ``;`` has no other valid meaning
-# inside a sent_ref so accepting it is unambiguous.
-_SENT_REF_PATTERN = re.compile(r"^S\d+(?:\s*[-,;]\s*S?\d+)*$")
-
-
-def _looks_like_sent_ref(value: str) -> bool:
-    """Check if value looks like a sentence reference (S3 or S2-S4).
-
-    Args:
-        value: String to check.
-
-    Returns:
-        True if value matches the sentence reference pattern.
-
-    """
-    return bool(_SENT_REF_PATTERN.match(value.strip()))
 
 
 def _strip_bullet_prefix(line: str) -> str:
@@ -259,7 +236,7 @@ def sanitize_justification(
         logger.warning(
             "relationship_justification_rejected",
             reason="reasoning_markers",
-            justification=cleaned[:100],
+            justification_length=len(cleaned),
         )
         return ""
     kept = " ".join(_SENTENCE_END.split(cleaned)[:max_sentences])
@@ -376,11 +353,11 @@ def _find_entity_anchor(parts: list[str]) -> int | None:
     for i in range(2, len(parts) - 2):
         if (
             _looks_like_confidence(parts[i])
-            and _looks_like_sent_ref(parts[i + 1])
+            and is_sent_ref(parts[i + 1])
             and all(not p.strip() for p in parts[3:i])
         ):
             return i
-    if len(parts) >= 6 and _looks_like_sent_ref(parts[4]):
+    if len(parts) >= 6 and is_sent_ref(parts[4]):
         return 3
     return None
 
@@ -424,7 +401,7 @@ def parse_entity_line(
         logger.warning(
             "entity_line_malformed",
             reason="part_count",
-            line=line[:100],
+            line_length=len(line),
             parts_found=len(parts),
             expected=6,
         )
@@ -439,17 +416,16 @@ def parse_entity_line(
         logger.warning(
             "entity_line_malformed",
             reason="unescaped_pipe_in_name",
-            line=line[:100],
+            line_length=len(line),
         )
         return None
     anchor = _find_entity_anchor(parts)
     if anchor is None:
-        has_sent_ref = any(_looks_like_sent_ref(p) for p in parts[2:])
+        has_sent_ref = any(is_sent_ref(p) for p in parts[2:])
         logger.warning(
             "entity_line_malformed",
             reason="no_confidence_anchor" if has_sent_ref else "bad_sent_ref",
-            line=line[:100],
-            sent_ref=parts[4][:40] if len(parts) > 4 else "",
+            line_length=len(line),
         )
         return None
 
@@ -469,7 +445,7 @@ def parse_entity_line(
     entity_type = unescape_field(type_raw.strip())
 
     if not name:
-        logger.warning("entity_line_missing_name", line=line[:100])
+        logger.warning("entity_line_missing_name", line_length=len(line))
         return None
 
     if not entity_type:
@@ -492,7 +468,7 @@ def parse_entity_line(
         entity["descriptors"] = descriptors
     if rejected:
         entity["rejected_aliases"] = rejected
-        logger.debug("aliases_rejected", entity_name=name, rejected=rejected)
+        logger.debug("aliases_rejected", rejected_count=len(rejected))
     return entity
 
 
@@ -655,17 +631,16 @@ def parse_relationship_line(line: str) -> dict[str, Any] | None:
         logger.warning(
             "relationship_line_malformed",
             reason="part_count",
-            line=line[:100],
+            line_length=len(line),
             parts_found=len(parts),
             expected=6,
         )
         return None
-    if not _looks_like_sent_ref(parts[4]):
+    if not is_sent_ref(parts[4]):
         logger.warning(
             "relationship_line_malformed",
             reason="bad_sent_ref",
-            line=line[:100],
-            sent_ref=parts[4][:40],
+            line_length=len(line),
         )
         return None
 
@@ -679,13 +654,13 @@ def parse_relationship_line(line: str) -> dict[str, Any] | None:
     if source is None or target is None:
         logger.warning(
             "relationship_line_invalid_indices",
-            line=line[:100],
+            line_length=len(line),
         )
         return None
 
     if not rel_type:
         # A line that names no relationship states none: never a guessed related_to.
-        logger.warning("relationship_line_malformed", reason="empty_type", line=line[:100])
+        logger.warning("relationship_line_malformed", reason="empty_type", line_length=len(line))
         return None
 
     return {
@@ -724,7 +699,7 @@ def parse_property_line(line: str) -> dict[str, Any] | None:
     if len(parts) < 3:
         logger.warning(
             "property_line_incomplete",
-            line=line[:100],
+            line_length=len(line),
             parts_found=len(parts),
             expected=3,
         )
@@ -739,7 +714,7 @@ def parse_property_line(line: str) -> dict[str, Any] | None:
     if not entity_ref or not key:
         logger.warning(
             "property_line_missing_entity_or_key",
-            line=line[:100],
+            line_length=len(line),
         )
         return None
 
@@ -748,8 +723,7 @@ def parse_property_line(line: str) -> dict[str, Any] | None:
     except ValueError:
         logger.warning(
             "property_line_invalid_entity_index",
-            line=line[:100],
-            entity_ref=entity_ref,
+            line_length=len(line),
         )
         return None
 
@@ -760,113 +734,65 @@ def parse_property_line(line: str) -> dict[str, Any] | None:
     }
 
 
-def parse_rename_line(line: str) -> dict[str, Any] | None:
-    """Parse a rename/alias line into a dictionary.
+def relationship_evidence(line: str) -> str:
+    """What an ``R|`` line gives as evidence (its last field), ``""`` when it has too few fields."""
+    parts = split_fields(line[2:], 5)
+    return parts[5] if len(parts) == 6 else ""
 
-    Format: ``A|old_name|new_name|confidence|sent_ref|reasoning``
 
-    The sent_ref must be a sentence reference like ``S3`` or ``S2-S5``.
-    Lines without a valid sent_ref are rejected as malformed.
+def _normalized_line(line: str) -> str:
+    """The line without what a model adds around it.
 
-    Uses maxsplit to ensure reasoning (last field) can contain unescaped pipes.
-
-    Args:
-        line: Line starting with "A|"
-
-    Returns:
-        Rename dictionary with old_name, new_name, confidence, reasoning,
-        and sent_ref; or None if parsing fails
-
+    A markdown bullet prefix (``- E|...``, ``1. E|...``), and a trailing pipe
+    written as a line terminator, but not one that closes an empty last field
+    (:func:`_strip_terminator_pipe`).
     """
-    if not line.startswith("A|"):
-        return None
-
-    parts = split_fields(line[2:], 4)
-
-    if len(parts) != 5:
-        logger.warning(
-            "rename_line_malformed",
-            reason="part_count",
-            line=line[:100],
-            parts_found=len(parts),
-            expected=5,
-        )
-        return None
-    if not _looks_like_sent_ref(parts[3]):
-        logger.warning(
-            "rename_line_malformed",
-            reason="bad_sent_ref",
-            line=line[:100],
-            sent_ref=parts[3][:40],
-        )
-        return None
-
-    old_name = unescape_field(parts[0].strip())
-    new_name = unescape_field(parts[1].strip())
-    confidence = safe_float(parts[2])
-    sent_ref = parts[3].strip()
-    reasoning = unescape_field(parts[4].strip())
-
-    if not old_name or not new_name:
-        logger.warning("rename_line_missing_names", line=line[:100])
-        return None
-
-    return {
-        "old_name": old_name,
-        "new_name": new_name,
-        "confidence": confidence,
-        "reasoning": reasoning,
-        "sent_ref": sent_ref,
-    }
+    return _strip_terminator_pipe(_strip_bullet_prefix(line.strip()))
 
 
-def _parse_mixed_lines(  # noqa: C901, PLR0912, PLR0915 - line dispatcher: each branch handles a distinct LLM-output row format
+def _parse_mixed_lines(  # noqa: C901, PLR0912 - line dispatcher: each branch handles a distinct LLM-output row format
     content: str,
     entities: list[dict[str, Any]],
     relationships: list[dict[str, Any]],
     properties: list[dict[str, Any]],
-    renames: list[dict[str, Any]] | None = None,
     *,
-    max_out_of_bounds: int | None = None,
     max_source_type_repeat: int | None = None,
+    max_same_pair: int | None = None,
     skip_loop_detection: bool = False,
     minimum_alias_length: int = _DEFAULT_MIN_ALIAS_LENGTH,
     stats: dict[str, int] | None = None,
 ) -> None:
-    """Parse lines that may contain entities, relationships, properties, or renames.
+    """Parse lines that may contain entities, relationships or properties.
 
-    Includes repetition detection to handle degenerate LLM output where the
-    model gets stuck in a loop generating the same pattern repeatedly.
+    Skips the lines of an answer that repeats itself, by the rules the stream
+    stops one with (``repetition``), and lines that point at an entity number
+    that does not exist. Neither ends the reading: the lines after them count.
 
     Args:
         content: Multi-line string to parse
         entities: List to append parsed entities to
         relationships: List to append parsed relationships to
         properties: List to append parsed properties to
-        renames: Optional list to append parsed renames to
-        max_out_of_bounds: Override for out-of-bounds threshold (default from settings).
-        max_source_type_repeat: Override for source-type repeat threshold (default from settings).
-        skip_loop_detection: Skip OOB streak and source-type-repeat checks.
-            Set True when the caller (streaming) already performed loop detection.
+        max_source_type_repeat: Override for the identical-line limit
+            (:class:`RelationshipRepeatGuard`; default from settings).
+        max_same_pair: Override for the same-pair limit
+            (:class:`RelationshipRepeatGuard`; default from settings).
+        skip_loop_detection: Skip the range check and the repeat rules.
+            Set True when the caller (streaming) already looked for repetition; it
+            checks the range itself (``validate_relationships``).
         minimum_alias_length: Minimum character length for an alias to be accepted.
         stats: Optional dict for counting per-line outcomes (parsed/skipped/dropped).
 
     """
-    # Repetition / hallucination detection for degenerate LLM output.
-    # Two signals:
-    # 1. Same (source, type) repeating — target may increment
-    # 2. Either source or target index exceeds entity count (hallucinated refs)
-    max_same_source_type = (
-        max_source_type_repeat
-        if max_source_type_repeat is not None
-        else LOOP_MAX_SOURCE_TYPE_REPEAT
+    repeat_guard = RelationshipRepeatGuard(
+        max_identical=(
+            max_source_type_repeat
+            if max_source_type_repeat is not None
+            else LOOP_MAX_SOURCE_TYPE_REPEAT
+        ),
+        max_same_pair=max_same_pair if max_same_pair is not None else LOOP_MAX_SAME_PAIR,
     )
-    _max_out_of_bounds = (
-        max_out_of_bounds if max_out_of_bounds is not None else LOOP_MAX_OUT_OF_BOUNDS
-    )
-    last_source_type: tuple[str, str] | None = None
-    source_type_streak = 0
-    out_of_bounds_streak = 0
+    skips_logged: set[str] = set()
 
     # Track the index of the most recently parsed entity so P| lines
     # can be annotated with their proximity parent (the E| they follow).
@@ -881,13 +807,7 @@ def _parse_mixed_lines(  # noqa: C901, PLR0912, PLR0915 - line dispatcher: each 
         if not stripped:
             continue
 
-        # Strip common markdown bullet prefixes that models sometimes add
-        # Handles: "- E|...", "* E|...", "1. E|...", etc.
-        normalized = _strip_bullet_prefix(stripped)
-
-        # Strip a trailing pipe the model wrote as a line terminator — but
-        # not one that closes an empty last field (see _strip_terminator_pipe).
-        normalized = _strip_terminator_pipe(normalized)
+        normalized = _normalized_line(stripped)
 
         if normalized.startswith("E|"):
             entity = parse_entity_line(normalized, minimum_alias_length=minimum_alias_length)
@@ -899,10 +819,6 @@ def _parse_mixed_lines(  # noqa: C901, PLR0912, PLR0915 - line dispatcher: each 
                 parent_entity_dropped = True
                 if stats is not None:
                     stats["dropped_lines"] = stats.get("dropped_lines", 0) + 1
-            # Reset tracking on entity lines
-            last_source_type = None
-            source_type_streak = 0
-            out_of_bounds_streak = 0
         elif normalized.startswith("R|"):
             rel = parse_relationship_line(normalized)
             if rel:
@@ -910,45 +826,38 @@ def _parse_mixed_lines(  # noqa: C901, PLR0912, PLR0915 - line dispatcher: each 
                 target_idx = rel.get("target")
 
                 if not skip_loop_detection:
-                    # Check 1: either index references a non-existent entity
+                    # The stream counts every line, out of range or not: so does this,
+                    # and both flag the same ones.
                     entity_count = len(entities)
-                    if entity_count > 0 and (
-                        (isinstance(source_idx, int) and source_idx >= entity_count)
-                        or (isinstance(target_idx, int) and target_idx >= entity_count)
-                    ):
-                        out_of_bounds_streak += 1
+                    rel_type = str(rel.get("type", ""))
+                    reason = repeat_guard.check(
+                        source_idx,
+                        rel_type,
+                        target_idx,
+                        entity_count,
+                        relationship_evidence(normalized),
+                    )
+                    out_of_range = entity_count > 0 and any(
+                        isinstance(index, int) and index >= entity_count
+                        for index in (source_idx, target_idx)
+                    )
+                    if out_of_range or reason is not None:
+                        # The answer is already written: only this line goes.
                         if stats is not None:
                             stats["dropped_lines"] = stats.get("dropped_lines", 0) + 1
-                        if out_of_bounds_streak >= _max_out_of_bounds:
+                        kind = "index_out_of_range" if out_of_range else str(reason)
+                        if kind not in skips_logged:
+                            skips_logged.add(kind)
                             logger.warning(
-                                "out_of_bounds_loop_detected_truncating",
+                                "relationship_line_skipped",
+                                reason=kind,
                                 source_index=source_idx,
                                 target_index=target_idx,
                                 entity_count=entity_count,
+                                relation_chars=len(rel_type),  # the model wrote it: never logged
                                 relationships_so_far=len(relationships),
                             )
-                            break
-                        continue  # Skip this invalid relationship but keep parsing
-                    out_of_bounds_streak = 0
-
-                    # Check 2: same (source, type) repeating — catches loops where
-                    # source stays the same and target increments
-                    source_type = (
-                        str(source_idx),
-                        rel.get("type", ""),
-                    )
-                    if source_type == last_source_type:
-                        source_type_streak += 1
-                        if source_type_streak >= max_same_source_type:
-                            logger.warning(
-                                "repetition_loop_detected_truncating",
-                                pattern=f"{source_type[0]}|*|{source_type[1]}",
-                                relationships_so_far=len(relationships),
-                            )
-                            break
-                    else:
-                        last_source_type = source_type
-                        source_type_streak = 1
+                        continue
 
                 relationships.append(rel)
             elif stats is not None:
@@ -958,7 +867,7 @@ def _parse_mixed_lines(  # noqa: C901, PLR0912, PLR0915 - line dispatcher: each 
             if prop and parent_entity_dropped:
                 # The parent E| line was dropped: this property describes an
                 # entity that does not exist, not the one parsed before it.
-                logger.debug("property_line_of_dropped_entity", line=stripped[:80])
+                logger.debug("property_line_of_dropped_entity", line_length=len(stripped))
                 if stats is not None:
                     stats["dropped_lines"] = stats.get("dropped_lines", 0) + 1
             elif prop:
@@ -970,14 +879,8 @@ def _parse_mixed_lines(  # noqa: C901, PLR0912, PLR0915 - line dispatcher: each 
                 properties.append(prop)
             elif stats is not None:
                 stats["dropped_lines"] = stats.get("dropped_lines", 0) + 1
-        elif normalized.startswith("A|"):
-            rename = parse_rename_line(normalized)
-            if rename and renames is not None:
-                renames.append(rename)
-            elif stats is not None and rename is None:
-                stats["dropped_lines"] = stats.get("dropped_lines", 0) + 1
         elif not _is_preamble_line(stripped):
-            logger.debug("skipping_unknown_line_format", line=stripped[:80])
+            logger.debug("skipping_unknown_line_format", line_length=len(stripped))
 
 
 def parse_extraction_output(
@@ -985,8 +888,8 @@ def parse_extraction_output(
     relationships_str: str = "",
     properties_str: str = "",
     *,
-    max_out_of_bounds: int | None = None,
     max_source_type_repeat: int | None = None,
+    max_same_pair: int | None = None,
     skip_loop_detection: bool = False,
     minimum_alias_length: int = _DEFAULT_MIN_ALIAS_LENGTH,
     stats: dict[str, int] | None = None,
@@ -1003,18 +906,19 @@ def parse_extraction_output(
         entities_str: String containing E| and optionally P| lines
         relationships_str: String containing R| lines (optional)
         properties_str: String containing P| lines (optional)
-        max_out_of_bounds: Override for out-of-bounds loop threshold.
-        max_source_type_repeat: Override for source-type repeat loop threshold.
-        skip_loop_detection: Skip OOB and source-type-repeat checks in the parser.
-            Set True when the caller (streaming) already performed loop detection.
+        max_source_type_repeat: Override for the identical-line limit
+            (:class:`RelationshipRepeatGuard`).
+        max_same_pair: Override for the same-pair limit (:class:`RelationshipRepeatGuard`).
+        skip_loop_detection: Skip the range and repetition checks in the parser.
+            Set True when the caller (streaming) already looked for repetition.
         minimum_alias_length: Minimum character length for an alias to be accepted.
             Defaults to ``_DEFAULT_MIN_ALIAS_LENGTH`` (2). Mirrors the
             FilteringConfig field of the same name; production callers
             thread the resolved value from ``FilteringConfig`` through.
         stats: Optional mutable dict that the parser populates with
             ``dropped_lines`` (count of structured-prefix lines that
-            failed to parse: malformed entity / relationship / property /
-            rename, plus relationships skipped by loop detection) and
+            failed to parse: malformed entity / relationship / property,
+            plus lines the range and repetition checks skipped) and
             ``parsed_lines`` (the entity, relationship and property lines
             it read). Lets the indexing pipeline surface the parser-drop
             count as a quality counter on the source row, and tell an
@@ -1038,8 +942,8 @@ def parse_extraction_output(
             entities,
             relationships,
             properties,
-            max_out_of_bounds=max_out_of_bounds,
             max_source_type_repeat=max_source_type_repeat,
+            max_same_pair=max_same_pair,
             skip_loop_detection=skip_loop_detection,
             minimum_alias_length=minimum_alias_length,
             stats=local_stats,
@@ -1051,8 +955,8 @@ def parse_extraction_output(
             entities,
             relationships,
             properties,
-            max_out_of_bounds=max_out_of_bounds,
             max_source_type_repeat=max_source_type_repeat,
+            max_same_pair=max_same_pair,
             skip_loop_detection=skip_loop_detection,
             minimum_alias_length=minimum_alias_length,
             stats=local_stats,
@@ -1064,8 +968,8 @@ def parse_extraction_output(
             entities,
             relationships,
             properties,
-            max_out_of_bounds=max_out_of_bounds,
             max_source_type_repeat=max_source_type_repeat,
+            max_same_pair=max_same_pair,
             skip_loop_detection=skip_loop_detection,
             minimum_alias_length=minimum_alias_length,
             stats=local_stats,

@@ -22,7 +22,7 @@ from chaoscypher_core.app_config import get_settings
 
 @pytest.fixture
 def client() -> TestClient:
-    return TestClient(serve._build_fallback_app("default"))
+    return TestClient(serve._build_fallback_app("default"), client=("127.0.0.1", 50000))
 
 
 @pytest.mark.parametrize("host", ["evil.example:8000", "localhost.evil.example"])
@@ -58,6 +58,6 @@ def test_every_http_app_the_repo_builds_checks_the_host_header() -> None:
     unchecked = [
         str(path.relative_to(packages))
         for path in builders
-        if not re.search(r"\b(?:host_allowed|HostHeaderCheckMiddleware)\b", path.read_text())
+        if not re.search(r"\b(?:refusal|NetworkAccessMiddleware)\b", path.read_text())
     ]
     assert not unchecked, unchecked

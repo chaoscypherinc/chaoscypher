@@ -73,6 +73,8 @@ vi.mock('../../hooks/useEmbeddingModels', () => ({
 
 interface OllamaHookShape {
   installedModels: Set<string>;
+  error: string | null;
+  isMissing: (model: string) => boolean;
   pullProgress: Record<string, unknown>;
   pullModel: ReturnType<typeof vi.fn>;
   removeModel: ReturnType<typeof vi.fn>;
@@ -173,6 +175,8 @@ function makeCloud(): Record<string, CloudEmbeddingModel[]> {
 function freshOllamaHook(overrides: Partial<OllamaHookShape> = {}): OllamaHookShape {
   return {
     installedModels: new Set<string>(),
+    error: null,
+    isMissing: () => false,
     pullProgress: {},
     pullModel: vi.fn(),
     removeModel: vi.fn(),
@@ -422,8 +426,7 @@ describe('EmbeddingModelSelector — LocalOllamaSelector (ollama)', () => {
   });
 
   it('flags a not-installed selected model with an error helper text', () => {
-    // installedModels is non-empty but does NOT contain the active model.
-    ollamaHook = freshOllamaHook({ installedModels: new Set(['mxbai-embed-large']) });
+    ollamaHook = freshOllamaHook({ isMissing: (model) => model === 'nomic-embed-text' });
     render(
       <EmbeddingModelSelector
         provider="ollama"
@@ -434,8 +437,8 @@ describe('EmbeddingModelSelector — LocalOllamaSelector (ollama)', () => {
     expect(screen.getByText('nomic-embed-text is not installed')).toBeInTheDocument();
   });
 
-  it('does NOT flag missing-model error when installedModels is empty', () => {
-    ollamaHook = freshOllamaHook({ installedModels: new Set<string>() });
+  it('says why the installed models are unknown, and flags no model', () => {
+    ollamaHook = freshOllamaHook({ error: 'Cannot reach Ollama at http://gpu:11434.' });
     render(
       <EmbeddingModelSelector
         provider="ollama"
@@ -443,6 +446,7 @@ describe('EmbeddingModelSelector — LocalOllamaSelector (ollama)', () => {
         onModelChange={vi.fn()}
       />,
     );
+    expect(screen.getByText('Cannot reach Ollama at http://gpu:11434.')).toBeInTheDocument();
     expect(screen.queryByText(/is not installed/)).not.toBeInTheDocument();
   });
 

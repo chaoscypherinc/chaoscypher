@@ -37,6 +37,14 @@ all). A chunk interrupted by a worker restart is requeued at the rung it was
 on (the neuron recovery records ``error_type="interrupted"``). The rung a
 group is on is :func:`ladder_step`; the next one after a failure,
 :func:`next_ladder_step`.
+
+A try that ran until the worker's own deadline is a third case. The same
+request would run as long again, so without a change the group would be lost
+after its last try, where an answer that merely took long has plenty to keep.
+Its next try therefore asks with a smaller output-token limit
+(:func:`token_limit`), which ends as an ordinary answer cut at its limit: its
+lines are kept and ``LLM_CHUNKS_TRUNCATED`` counts it. The queue path only: the
+CLI has no deadline.
 """
 
 from __future__ import annotations
@@ -375,6 +383,41 @@ def ladder_step(record: dict[str, Any] | None) -> int:
     return step if isinstance(step, int) and not isinstance(step, bool) and step >= 0 else 1
 
 
+MAX_TIMEOUTS = 2
+"""Tries that may end at the worker's deadline and still be asked again with a smaller limit."""
+
+_LIMIT_PER_TIMEOUT = 4
+
+
+def timeouts_of(record: dict[str, Any] | None) -> int:
+    """How many of the group's tries ran into the worker's deadline (0 for none recorded)."""
+    count = record.get("timeouts") if isinstance(record, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+
+
+def token_limit(limit: int, record: dict[str, Any] | None) -> int:
+    """The output tokens the group's next try may write: a quarter for every timeout before it.
+
+    From the default 32,768 that is 8,192 and then 2,048 a pass: two passes fit
+    into an hour at 5 and at 1.2 tokens a second.
+    """
+    return int(max(1, limit // _LIMIT_PER_TIMEOUT ** timeouts_of(record)))
+
+
+def next_try_record(
+    record: dict[str, Any] | None,
+    *,
+    failure: BaseException | None = None,
+    timed_out: bool = False,
+) -> dict[str, Any] | None:
+    """What the task row keeps for the group's next try (None: ask as the first time)."""
+    step = next_ladder_step(ladder_step(record), failure)
+    timeouts = timeouts_of(record) + int(timed_out)
+    if timeouts:
+        return {"step": step, "timeouts": timeouts}
+    return {"step": step} if step else None
+
+
 def next_ladder_step(step: int, failure: BaseException | None) -> int:
     """The rung after a try at ``step`` that failed with ``failure``: up only on degenerate output."""
     return step + 1 if failure is not None and is_degenerate_failure(failure) else step
@@ -467,6 +510,7 @@ __all__ = [
     "DECODE_FALLBACK_KEY",
     "DEGENERATE_KINDS",
     "FALLBACK_TEMPERATURE",
+    "MAX_TIMEOUTS",
     "REPEAT_PENALTY",
     "DecodeFallback",
     "DegenerateOutputError",
@@ -481,8 +525,11 @@ __all__ = [
     "ladder_step",
     "max_chunk_retries",
     "next_ladder_step",
+    "next_try_record",
     "nothing_parsed",
     "provider_seed_honoured",
     "record_decode_fallback",
+    "timeouts_of",
+    "token_limit",
     "zero_yield",
 ]

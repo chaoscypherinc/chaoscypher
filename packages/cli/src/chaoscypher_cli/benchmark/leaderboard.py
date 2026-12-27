@@ -14,7 +14,13 @@ from chaoscypher_cli.benchmark.composite import (
     CompositeWeights,
     compute_extractor_composites,
 )
+from chaoscypher_cli.benchmark.embedder_build import INDEX_BUILD
 from chaoscypher_cli.benchmark.results import format_harness_settings
+from chaoscypher_core.benchmark.results import (
+    is_probe_row,
+    probe_comparability,
+    probe_comparability_findings,
+)
 
 
 if TYPE_CHECKING:
@@ -174,6 +180,11 @@ def _is_probe_scored_chat(row: BenchmarkResult) -> bool:
     return "verdicts" in (row.metrics or {})
 
 
+def _cell(value: float | None, spec: str) -> str:
+    """A table's number, or ``-`` for one that was not measured."""
+    return "-" if value is None else format(value, spec)
+
+
 def _render_overall_section(
     rows: list[BenchmarkResult],
     *,
@@ -195,15 +206,12 @@ def _render_overall_section(
         "|------|-------|--------:|-----------:|----------:|-----:|------:|-----:|",
     ]
 
-    def _cell(v: float | None) -> str:
-        return f"{v:.1f}" if v is not None else "-"
-
     for rank, c in enumerate(comps, start=1):
         d = c.dims
         lines.append(
             f"| {rank} | {c.model_label} | {c.overall:.1f} | "
-            f"{_cell(d.extraction)} | {_cell(d.retrieval)} | {_cell(d.chat)} | "
-            f"{_cell(d.speed)} | {_cell(d.cost)} |"
+            f"{_cell(d.extraction, '.1f')} | {_cell(d.retrieval, '.1f')} | "
+            f"{_cell(d.chat, '.1f')} | {_cell(d.speed, '.1f')} | {_cell(d.cost, '.1f')} |"
         )
     bases = {tuple(c.basis) for c in comps}
     all_dims = {"extraction", "retrieval", "chat", "speed", "cost"}
@@ -280,6 +288,13 @@ def _build_header_section(
     if len(scorer_versions) > 1:
         lines.append(f"> WARNING heterogeneous run: scorer_version mismatch ({scorer_versions})")
         lines.append("")
+    probe_mismatch = probe_comparability_findings(rows)
+    if probe_mismatch:
+        lines.append(
+            "> WARNING the instruction-probe rows are not one measurement, do not rank them "
+            "against each other: " + " / ".join(probe_mismatch)
+        )
+        lines.append("")
     for warning in _integrity_warnings(rows):
         lines.append(warning)
         lines.append("")
@@ -293,7 +308,7 @@ def _build_header_section(
 
 
 def _integrity_warnings(rows: list[BenchmarkResult]) -> list[str]:
-    """Warn about rows whose extraction did not run to completion.
+    """Warn about rows that did not run to completion, or whose stages do not belong together.
 
     A chunk that ends on ``finish_reason == "length"`` was cut off mid-answer,
     and a truncated graph can outscore a complete one - measured 2026-09-22,
@@ -311,7 +326,32 @@ def _integrity_warnings(rows: list[BenchmarkResult]) -> list[str]:
         )
     if aborted:
         warnings.append(
-            "> WARNING stream aborted by loop detector - partial graph: " + ", ".join(aborted)
+            "> WARNING answers stopped by the output guard - partial graph: " + ", ".join(aborted)
+        )
+    unserved = sorted(
+        {
+            r.model_label
+            for r in rows
+            if ((r.extras or {}).get("served_graph") or {}).get("own") is False
+        }
+    )
+    if unserved:
+        warnings.append(
+            "> WARNING extraction scored on one graph, retrieval and chat run over another the "
+            "cache already held (--rebuild-graphs serves the new one): " + ", ".join(unserved)
+        )
+    builds: dict[str, set[str]] = {}
+    for r in rows:
+        embedder = (
+            r.model_id if r.dataset_kind == "embedding" else (r.metrics or {}).get("embedder_id")
+        )
+        if embedder and (build := (r.extras or {}).get(INDEX_BUILD)):
+            builds.setdefault(embedder, set()).add(str(build).removeprefix("sha256:")[:12])
+    mixed = [f"{e} ({', '.join(sorted(b))})" for e, b in sorted(builds.items()) if len(b) > 1]
+    if mixed:
+        warnings.append(
+            "> WARNING rows of one embedder searched indexes of different builds of it, or of an "
+            "unrecorded one: " + "; ".join(mixed)
         )
     return warnings
 
@@ -473,6 +513,20 @@ def _render_probes_section(
             "(easy 1, medium 2, hard 3)."
         )
     )
+    stamps = [probe_comparability(r) for r in rows if is_probe_row(r)]
+    if stamps:
+        lines.append("")
+        lines.append(
+            "Probe scorer "
+            + ", ".join(sorted({s["scorer_version"] for s in stamps}))
+            + "; prompt "
+            + ", ".join(sorted({s["probe_prompt"] for s in stamps}))
+            + "; output guard "
+            + ", ".join(sorted({s["probe_guard"] for s in stamps}))
+            + "; passages "
+            + ", ".join(sorted({s["fixture"] for s in stamps}))
+            + ". Rows compare only when all four are the same."
+        )
     lines.append("")
 
     # Discover the (section, tier) columns present across rows, in stable order.
@@ -488,12 +542,13 @@ def _render_probes_section(
     header = ["Rank", "Model", "Pass rate", "Probes"] + [f"{s} {t}" for s, t in columns]
     lines.append("| " + " | ".join(header) + " |")
     lines.append("|" + "|".join(["-----:", "-----"] + ["-----:"] * (len(header) - 2)) + "|")
+    labels = _labels_with_their_graph(rows)
     for i, r in enumerate(ok, 1):
         m = r.metrics or {}
         rates = m.get("section_rates") or {}
         cells = [
             str(i),
-            _display_label(r),
+            labels[id(r)],
             f"{r.headline_score:.1f}%",
             f"{m.get('probes_passed', 0)}/{m.get('probes_total', 0)}",
         ]
@@ -502,39 +557,67 @@ def _render_probes_section(
             cells.append("-" if v is None else f"{v:.0f}%")
         lines.append("| " + " | ".join(cells) + " |")
 
-    failed = [r for r in rows if not r.success]
-    if failed:
-        lines.append("")
-        lines.append(
-            "Did not complete: " + ", ".join(f"{_display_label(r)} ({r.error})" for r in failed)
-        )
+    lines.extend(_did_not_complete(rows))
     return "\n".join(lines)
+
+
+def _did_not_complete(rows: list[BenchmarkResult]) -> list[str]:
+    """The line under a table naming the runs that failed: never ranked, a 0 there is no score."""
+    failed = [r for r in rows if not r.success]
+    if not failed:
+        return []
+    labels = _labels_with_their_graph(rows)
+    return [
+        "",
+        "Did not complete: " + ", ".join(f"{labels[id(r)]} ({r.error})" for r in failed),
+    ]
+
+
+def _labels_with_their_graph(rows: list[BenchmarkResult]) -> dict[int, str]:
+    """Each row's label by the row's ``id()``, with its extractor and embedder when one model has rows over several."""
+    over = [
+        tuple(str(v) for k in ("extractor_id", "embedder_id") if (v := (r.metrics or {}).get(k)))
+        for r in rows
+    ]
+    labels = [_display_label(r) for r in rows]
+    several = {
+        label
+        for label in labels
+        if len({o for x, o in zip(labels, over, strict=True) if x == label}) > 1
+    }
+    return {
+        id(r): f"{label} (over {', '.join(o)})" if label in several and o else label
+        for r, label, o in zip(rows, labels, over, strict=True)
+    }
 
 
 def _render_embedding_section(rows: list[BenchmarkResult]) -> str:
     """Render the embedding leaderboard section as Markdown."""
-    rows = sorted(rows, key=lambda r: -r.headline_score)
+    labels = _labels_with_their_graph(rows)
+    ok = sorted((r for r in rows if r.success), key=lambda r: -r.headline_score)
     lines = [
         "## Embedding Leaderboard",
         "",
         "| Rank | Model | MRR | R@1 | R@3 | Skipped | Cost (USD) |",
         "|---|---|---|---|---|---|---|",
     ]
-    for i, r in enumerate(rows, start=1):
+    for i, r in enumerate(ok, start=1):
         m = r.metrics
         total_queries = m.get("queries_scored", 0) + m.get("queries_unresolved", 0)
         lines.append(
-            f"| {i} | {r.model_label} | {m.get('mrr', 0):.3f} | "
+            f"| {i} | {labels[id(r)]} | {m.get('mrr', 0):.3f} | "
             f"{m.get('recall_at_1', 0):.2f} | {m.get('recall_at_3', 0):.2f} | "
             f"{m.get('queries_unresolved', 0)} / {total_queries} | "
             f"{r.cost_usd:.4f} |"
         )
+    lines.extend(_did_not_complete(rows))
     return "\n".join(lines)
 
 
 def _render_chat_section(rows: list[BenchmarkResult]) -> str:
-    """Render the chat leaderboard section as Markdown."""
-    rows = sorted(rows, key=lambda r: -r.headline_score)
+    """Render the chat leaderboard section as Markdown; a score the row does not hold is ``-``."""
+    labels = _labels_with_their_graph(rows)
+    ok = sorted((r for r in rows if r.success), key=lambda r: -r.headline_score)
     lines = [
         "## Chat Leaderboard",
         "",
@@ -542,16 +625,17 @@ def _render_chat_section(rows: list[BenchmarkResult]) -> str:
         "|---|---|---|---|---|---|",
     ]
     judge_id = ""
-    for i, r in enumerate(rows, start=1):
+    for i, r in enumerate(ok, start=1):
         m = r.metrics
         if not judge_id and m.get("judge_model"):
             judge_id = f"{m.get('judge_provider')}/{m.get('judge_model')}"
         lines.append(
-            f"| {i} | {r.model_label} | {m.get('faithfulness_avg') or 0:.2f} | "
-            f"{m.get('correctness_avg') or 0:.2f} | "
-            f"{(m.get('refusal_correct_rate') or 0) * 100:.0f}% | "
+            f"| {i} | {labels[id(r)]} | {_cell(m.get('faithfulness_avg'), '.2f')} | "
+            f"{_cell(m.get('correctness_avg'), '.2f')} | "
+            f"{_cell(m.get('refusal_correct_rate'), '.0%')} | "
             f"{r.cost_usd:.4f} |"
         )
+    lines.extend(_did_not_complete(rows))
     if judge_id:
         lines.append("")
         lines.append(f"**Judge:** {judge_id}")

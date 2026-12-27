@@ -24,9 +24,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from docutils.core import publish_string
 
 from chaoscypher_core.plugins import PluginMetadata
+from chaoscypher_core.utils.first_use import FirstUse
 
 
 if TYPE_CHECKING:
@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 
 logger = structlog.get_logger(__name__)
+
+publish_string = FirstUse("docutils.core", "publish_string")
 
 
 class RSTLoader:

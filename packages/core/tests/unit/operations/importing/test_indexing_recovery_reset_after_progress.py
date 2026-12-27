@@ -46,10 +46,9 @@ def _make_settings() -> MagicMock:
 def _make_engine_settings(tmp_path: Path) -> MagicMock:
     """MagicMock engine_settings with a real data_dir.
 
-    _run_indexing computes ``Path(engine_settings.paths.data_dir) / "sources"
-    / <id> / "original.txt"``; an unpinned MagicMock stringifies into a
-    literal ``<MagicMock name='mock.paths.data_dir' ...>`` directory at the
-    repo root (issue #249).
+    In a path, an unpinned MagicMock stringifies into a literal
+    ``<MagicMock name='mock.paths.data_dir' ...>`` directory at the repo root
+    (issue #249).
     """
     engine_settings = MagicMock()
     engine_settings.paths.data_dir = str(tmp_path)

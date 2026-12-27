@@ -7,19 +7,20 @@ import json
 import sys
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
+from chaoscypher_cli.utils.templates import find_template
 from chaoscypher_core.app_config import get_settings
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command("list")
-@click.option("--template", "-t", help="Filter by template ID")
+@click.option("--template", "-t", help="Filter by template: its ID or exact name")
 @click.option(
     "--format",
     "-f",
@@ -28,11 +29,11 @@ console = Console()
     type=click.Choice(["table", "json", "yaml"]),
     help="Output format",
 )
-@click.option("--page", "-p", default=1, type=int, help="Page number")
+@click.option("--page", "-p", default=1, type=click.IntRange(min=1), help="Page number")
 @click.option(
     "--limit",
     "-l",
-    type=int,
+    type=click.IntRange(min=1),
     default=lambda: get_settings().cli.list_page_size,
     show_default="from settings.cli.list_page_size",
     help="Items per page",
@@ -52,18 +53,21 @@ def list_nodes(
 
     Example:
         chaoscypher graph node list
-        chaoscypher graph node list --template Person
+        chaoscypher graph node list --template system_template_person
         chaoscypher graph node list --format json
         chaoscypher graph node list --page 2 --limit 100
     """
     try:
         ctx = get_context(database_name=database)
+        if template is not None:
+            template, _ = find_template(ctx.template_service, template, "node")
 
         # Get nodes with pagination
         result = ctx.node_service.list_nodes(
             template_id=template,
             page=page,
             page_size=limit,
+            include_embedding=False,
         )
 
         nodes = result.get("data", [])
@@ -73,19 +77,13 @@ def list_nodes(
             print_json(json.dumps(result, indent=2, default=str))
 
         elif output_format == "yaml":
-            try:
-                import yaml
-
-                console.print(yaml.dump(result, default_flow_style=False))
-            except ImportError:
-                console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
-                print_json(json.dumps(result, indent=2, default=str))
+            print_yaml(result)
 
         else:  # table format
             if not nodes:
                 console.print("[dim]No nodes found.[/dim]")
                 if template:
-                    console.print(f"[dim]Filter: template={template}[/dim]")
+                    console.print(f"[dim]Filter: template={escape(template)}[/dim]")
                 console.print("\nCreate one with: chaoscypher graph node create")
                 return
 
@@ -120,8 +118,8 @@ def list_nodes(
 
                 table.add_row(
                     node.get("id", ""),
-                    label,
-                    node.get("template_id", "(none)"),
+                    escape(label),
+                    escape(node.get("template_id") or "(none)"),
                     str(prop_count),
                     str(created) if created else "",
                 )

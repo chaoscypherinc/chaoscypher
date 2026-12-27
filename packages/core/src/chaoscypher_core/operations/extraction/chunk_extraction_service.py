@@ -38,6 +38,8 @@ from chaoscypher_core.operations.extraction.schemas import (
 )
 from chaoscypher_core.queue import queue_client
 from chaoscypher_core.queue.handler_spec import HandlerSpec
+from chaoscypher_core.queue.service import provider_wait_seconds
+from chaoscypher_core.queue.worker_timeouts import ran_to_deadline
 
 
 if TYPE_CHECKING:
@@ -47,8 +49,11 @@ if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite.repos import GraphRepository
     from chaoscypher_core.app_config import Settings
 
+from chaoscypher_core.services.embedding_skips import embed_readable
+from chaoscypher_core.services.quality.counters import CounterTally
 from chaoscypher_core.services.sources.engine.extraction.chunk_failures import (
     DECODE_FALLBACK_KEY,
+    MAX_TIMEOUTS,
     completion_counters,
     decode_fallback,
     decoding_applied,
@@ -56,9 +61,11 @@ from chaoscypher_core.services.sources.engine.extraction.chunk_failures import (
     degenerate_output_check,
     is_retryable_chunk_failure,
     ladder_step,
-    next_ladder_step,
+    next_try_record,
     provider_seed_honoured,
     record_decode_fallback,
+    timeouts_of,
+    token_limit,
 )
 from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
     chunk_kwargs_from_config,
@@ -76,11 +83,8 @@ logger = structlog.get_logger(__name__)
 # Keys mirrored 1:1 from the snapshot to ``EngineSettings.extraction`` and
 # ``EngineSettings.llm`` when present in the job's extraction_config.
 _SNAPSHOT_TO_EXTRACTION_KEYS: tuple[str, ...] = (
-    "loop_max_out_of_bounds",
     "loop_max_source_type_repeat",
     "loop_max_property_repeat",
-    "loop_invalid_relationship_rate_warmup",
-    "loop_invalid_relationship_rate_threshold",
     # The KNOWN ENTITIES block's size: one limit for every chunk task of a job.
     "known_entities_limit",
 )
@@ -135,7 +139,7 @@ def _apply_snapshot_overrides(engine_settings: Any, snapshot: dict[str, Any]) ->
     """Return a copy of ``engine_settings`` with snapshot overrides applied.
 
     Snapshot version 2 snapshots extraction-time LLM tuning +
-    loop-detector thresholds at job creation. The chunk handler reads
+    repetition-check limits at job creation. The chunk handler reads
     them here so a mid-job edit to ``settings.yaml`` cannot bleed into
     in-flight chunks. Older snapshots (``snapshot_version`` absent or
     <2) are missing the keys; each ``snapshot.get(key)`` simply
@@ -245,6 +249,7 @@ class ChunkExtractionOperationsService:
         hierarchical_group_id: str | None = None,
         small_chunk_ids: list[str] | None = None,
         priority: int = 50,
+        delay_seconds: float = 0.0,
     ) -> str:
         """Queue a single chunk for extraction.
 
@@ -278,6 +283,7 @@ class ChunkExtractionOperationsService:
                 handler fetches chunk text for these IDs at dispatch
                 time.
             priority: Task priority (0-100).
+            delay_seconds: The chunk starts no earlier than this.
 
         Returns:
             Queue task ID.
@@ -303,6 +309,7 @@ class ChunkExtractionOperationsService:
                 "source_id": source_id,
                 "database_name": database_name,
             },
+            delay_seconds=delay_seconds,
         )
 
     async def queue_finalize_extraction(
@@ -382,6 +389,7 @@ class ChunkExtractionOperationsService:
             known_entities_from_rows,
         )
 
+        handler_started = time.monotonic()  # about when the worker's deadline began to run
         chunk_task_id = data["chunk_task_id"]
         job_id = data["job_id"]
         database_name = data["database_name"]
@@ -522,6 +530,13 @@ class ChunkExtractionOperationsService:
         )
         if _decode_fallback is not None:
             _temperature_override = _decode_fallback.temperature
+        # A try before this one ran into the worker's deadline: this one may
+        # write less, so that it ends in time and its lines are kept.
+        _next_try = _task_row.get("decode_fallback") if isinstance(_task_row, dict) else None
+        if timeouts_of(_next_try):
+            _max_tokens_override = token_limit(
+                _max_tokens_override or settings.llm.extraction_max_tokens, _next_try
+            )
 
         logger.info(
             "extract_chunk_started",
@@ -598,10 +613,26 @@ class ChunkExtractionOperationsService:
             # At limit 0 the list is off: no lower row's JSON is loaded.
             known = KnownEntities.for_plan(_chunk_kwargs, engine_settings)
             if known.enabled:
-                known_entities_from_rows(
-                    adapter.get_completed_chunk_entities(job_id, before_chunk_index=chunk_index),
-                    known=known,
-                )
+
+                def _build_known() -> None:
+                    """Read and fold the completed lower chunks."""
+                    known_entities_from_rows(
+                        adapter.get_completed_chunk_entities(
+                            job_id, before_chunk_index=chunk_index
+                        ),
+                        known=known,
+                    )
+
+                # In a thread: the work grows with every lower chunk (about 0.4 s
+                # at chunk 1,000), and on the loop it held up every other slot.
+                # Rebuilt each time rather than kept: next to the model call it
+                # is small, and a kept list would have to follow re-runs and
+                # lower chunks that finish late. Run to its end even when this
+                # task is cancelled: the thread uses this handler's session,
+                # which the cancel path needs next.
+                _, _build_cancelled = await _run_uncancellable(asyncio.to_thread(_build_known))
+                if _build_cancelled is not None:
+                    raise _build_cancelled
             logger.info(
                 "chunk_known_entities_built",
                 chunk_task_id=chunk_task_id,
@@ -657,6 +688,9 @@ class ChunkExtractionOperationsService:
                         error_message=str(hb_exc),
                     )
 
+            # What this attempt drops and flags, written once its output is stored:
+            # a degenerate answer climbs the ladder and must leave no counts behind.
+            tally = CounterTally()
             llm_start = time.perf_counter()
             with decoding_applied(_decode_fallback):
                 (
@@ -675,7 +709,7 @@ class ChunkExtractionOperationsService:
                     on_stream_progress=_on_stream_progress,
                     temperature_override=_temperature_override,
                     max_tokens_override=_max_tokens_override,
-                    adapter=adapter,
+                    adapter=tally,
                     source_id=source_id if isinstance(source_id, str) else None,
                     database_name=database_name,
                     known=known,
@@ -809,6 +843,7 @@ class ChunkExtractionOperationsService:
                     # handler increments the source-level counters below).
                     _finish_reason = extraction_metrics.pop("finish_reason", "unknown")
                     _aborted_by_loop = bool(extraction_metrics.pop("aborted_by_loop", False))
+                    extraction_metrics.pop("abort_reason", None)  # logged; the probes record it
                     # Workstream 2 (2026-05-08): pop the parser-drop count so
                     # it gets incremented on the source row below alongside
                     # the other LLM-stage observability counters.
@@ -841,154 +876,184 @@ class ChunkExtractionOperationsService:
                         _completed_rows,
                     )
 
+            # Not cancellable from here to the counted chunk: the commit lands
+            # whether or not we wait for it, and a completed row nobody counted
+            # keeps the job one short of its finalize.
             (
-                _chunk_finish_reason,
-                _chunk_aborted_by_loop,
-                _chunk_parser_lines_dropped,
-                _chunk_completed_rows,
-            ) = await asyncio.to_thread(_run_chunk_persist_txn)
+                (
+                    _chunk_finish_reason,
+                    _chunk_aborted_by_loop,
+                    _chunk_parser_lines_dropped,
+                    _chunk_completed_rows,
+                ),
+                _cancellation,
+            ) = await _run_uncancellable(asyncio.to_thread(_run_chunk_persist_txn))
 
             # Everything below runs AFTER the chunk's output is durably
-            # committed. A failure here must not route to the outer except —
-            # _handle_chunk_failure would fail_chunk_task() the committed row
-            # (no status precondition), and the finalizer aggregates only
-            # status == "completed", silently dropping the chunk's entities.
+            # committed. A failure here must not route to the outer except: the
+            # chunk did not fail.
             # Log and return success instead; a missed progress bump or
             # activity checkpoint is reconciled by SourceRecovery. Mirrors the
             # import-commit guard ("Never let a snapshot-refresh failure undo
             # the commit success", import_service.py).
-            try:
-                # Track tokens AFTER successful SQLite commit so a rollback does not
-                # leave a phantom Valkey bump that double-counts on retry.
-                if input_tokens > 0 or output_tokens > 0:
-                    from chaoscypher_core.queue import queue_client as _qc
+            async def _count_the_chunk() -> dict[str, Any] | None:
+                """The bookkeeping of the committed row; the skip result of a lost race."""
+                try:
+                    # Track tokens AFTER successful SQLite commit so a rollback does not
+                    # leave a phantom Valkey bump that double-counts on retry.
+                    if input_tokens > 0 or output_tokens > 0:
+                        from chaoscypher_core.queue import queue_client as _qc
 
-                    await _qc.track_tokens(QUEUE_LLM, input_tokens, output_tokens)
+                        await _qc.track_tokens(QUEUE_LLM, input_tokens, output_tokens)
 
-                    # Feed the spend tracker so the per-source / per-day cap
-                    # observes this chunk's consumption. Same post-commit
-                    # placement as the queue counter to avoid double-counting.
-                    spend_tracker.record(
-                        source_id if isinstance(source_id, str) else None,
-                        input_tokens + output_tokens,
+                        # Feed the spend tracker so the per-source / per-day cap
+                        # observes this chunk's consumption. Same post-commit
+                        # placement as the queue counter to avoid double-counting.
+                        spend_tracker.record(
+                            source_id if isinstance(source_id, str) else None,
+                            input_tokens + output_tokens,
+                            adapter=adapter,
+                            database_name=database_name,
+                        )
+
+                    # Lost the completion race: another delivery of this same
+                    # chunk_task_id already wrote the terminal row, so THIS run's
+                    # output was never persisted. The token spend above is still
+                    # recorded — those tokens were really burned and the spend cap
+                    # must see them — but everything below is per-chunk
+                    # bookkeeping that the winning delivery already did. Bumping
+                    # the job counter here is precisely the defect the guard
+                    # exists to close: two increments for one chunk satisfy the
+                    # finalize predicate (completed_chunks + failed_chunks >=
+                    # total_chunks) one chunk early, and leave completed_chunks
+                    # permanently wrong for the progress UI.
+                    if _chunk_completed_rows == 0:
+                        logger.warning(
+                            "extract_chunk_completion_lost_race",
+                            chunk_task_id=chunk_task_id,
+                            job_id=job_id,
+                            chunk_index=chunk_index,
+                            reason="chunk_task_no_longer_running",
+                        )
+                        return {
+                            "success": False,
+                            "skipped": True,
+                            "reason": "task_completed_by_other_delivery",
+                            "chunk_task_id": chunk_task_id,
+                        }
+
+                    # Bump source-level observability counters. Done after the
+                    # transaction so a rollback (which would have raised before
+                    # this point) cannot double-count. Both increments are
+                    # best-effort — ``increment_quality_counter`` already
+                    # logs+swallows any failure.
+                    if isinstance(source_id, str):
+                        from chaoscypher_core.services.quality.counters import (
+                            QualityCounter,
+                            increment_quality_counter,
+                        )
+                        from chaoscypher_core.services.quality.finalization import (
+                            record_counts,
+                        )
+
+                        await record_counts(
+                            tally.counts,
+                            adapter=adapter,
+                            source_id=source_id,
+                            database_name=database_name,
+                        )
+                        if _chunk_finish_reason == "length":
+                            await increment_quality_counter(
+                                adapter=adapter,
+                                source_id=source_id,
+                                database_name=database_name,
+                                counter=QualityCounter.LLM_CHUNKS_TRUNCATED,
+                                n=1,
+                            )
+                        if _chunk_aborted_by_loop:
+                            await increment_quality_counter(
+                                adapter=adapter,
+                                source_id=source_id,
+                                database_name=database_name,
+                                counter=QualityCounter.LLM_CHUNKS_ABORTED_BY_LOOP,
+                                n=1,
+                            )
+                        if _chunk_parser_lines_dropped > 0:
+                            await increment_quality_counter(
+                                adapter=adapter,
+                                source_id=source_id,
+                                database_name=database_name,
+                                counter=QualityCounter.PARSER_LINES_DROPPED,
+                                n=_chunk_parser_lines_dropped,
+                            )
+                        # Zero yield and a rescue on the ladder: the rule the CLI
+                        # path shares (``chunk_failures.completion_counters``).
+                        for _completion_counter in completion_counters(
+                            output_tokens=output_tokens,
+                            entities=chunk_entities,
+                            relationships=chunk_relationships,
+                            chunk_metrics=extraction_metrics,
+                            degenerate=_kept_degenerate,
+                        ):
+                            await increment_quality_counter(
+                                adapter=adapter,
+                                source_id=source_id,
+                                database_name=database_name,
+                                counter=_completion_counter,
+                                n=1,
+                            )
+
+                    # Update progress and maybe trigger finalization
+                    await self._update_chunk_progress(
                         adapter=adapter,
+                        job_id=job_id,
+                        source_id=source_id,
                         database_name=database_name,
+                        chunk_task_id=chunk_task_id,
+                        chunk_index=chunk_index,
+                        task_outcome="completed",
+                        settings=settings,
                     )
 
-                # Lost the completion race: another delivery of this same
-                # chunk_task_id already wrote the terminal row, so THIS run's
-                # output was never persisted. The token spend above is still
-                # recorded — those tokens were really burned and the spend cap
-                # must see them — but everything below is per-chunk
-                # bookkeeping that the winning delivery already did. Bumping
-                # the job counter here is precisely the defect the guard
-                # exists to close: two increments for one chunk satisfy the
-                # finalize predicate (completed_chunks + failed_chunks >=
-                # total_chunks) one chunk early, and leave completed_chunks
-                # permanently wrong for the progress UI.
-                if _chunk_completed_rows == 0:
-                    logger.warning(
-                        "extract_chunk_completion_lost_race",
+                    # Checkpoint last_activity_at so the source-reconciler can
+                    # distinguish real progress from a stall. This runs on the
+                    # per-chunk hot path so the checkpoint is fine-grained.
+                    # Guard source_id like every other source-scoped call in this
+                    # handler (heartbeat / spend tracker / progress) — job.get(
+                    # "source_id") may be None, and an UPDATE against a null id is a
+                    # silent no-op at best.
+                    if isinstance(source_id, str):
+                        # Offloaded like the sibling writes in
+                        # ``_update_chunk_progress`` — an UPDATE + COMMIT that
+                        # loses the writer lock must not park the event loop.
+                        await asyncio.to_thread(
+                            adapter.update_source_last_activity,
+                            source_id=source_id,
+                            database_name=database_name,
+                            at_time=datetime.now(UTC),
+                        )
+                except Exception:
+                    logger.exception(
+                        "chunk_post_commit_tail_failed",
                         chunk_task_id=chunk_task_id,
                         job_id=job_id,
                         chunk_index=chunk_index,
-                        reason="chunk_task_no_longer_running",
                     )
-                    return {
-                        "success": False,
-                        "skipped": True,
-                        "reason": "task_completed_by_other_delivery",
-                        "chunk_task_id": chunk_task_id,
-                    }
+                return None
 
-                # Bump source-level observability counters. Done after the
-                # transaction so a rollback (which would have raised before
-                # this point) cannot double-count. Both increments are
-                # best-effort — ``increment_quality_counter`` already
-                # logs+swallows any failure.
-                if isinstance(source_id, str):
-                    from chaoscypher_core.services.quality.counters import (
-                        QualityCounter,
-                        increment_quality_counter,
-                    )
-
-                    if _chunk_finish_reason == "length":
-                        await increment_quality_counter(
-                            adapter=adapter,
-                            source_id=source_id,
-                            database_name=database_name,
-                            counter=QualityCounter.LLM_CHUNKS_TRUNCATED,
-                            n=1,
-                        )
-                    if _chunk_aborted_by_loop:
-                        await increment_quality_counter(
-                            adapter=adapter,
-                            source_id=source_id,
-                            database_name=database_name,
-                            counter=QualityCounter.LLM_CHUNKS_ABORTED_BY_LOOP,
-                            n=1,
-                        )
-                    if _chunk_parser_lines_dropped > 0:
-                        await increment_quality_counter(
-                            adapter=adapter,
-                            source_id=source_id,
-                            database_name=database_name,
-                            counter=QualityCounter.PARSER_LINES_DROPPED,
-                            n=_chunk_parser_lines_dropped,
-                        )
-                    # Zero yield and a rescue on the ladder: the rule the CLI
-                    # path shares (``chunk_failures.completion_counters``).
-                    for _completion_counter in completion_counters(
-                        output_tokens=output_tokens,
-                        entities=chunk_entities,
-                        relationships=chunk_relationships,
-                        chunk_metrics=extraction_metrics,
-                        degenerate=_kept_degenerate,
-                    ):
-                        await increment_quality_counter(
-                            adapter=adapter,
-                            source_id=source_id,
-                            database_name=database_name,
-                            counter=_completion_counter,
-                            n=1,
-                        )
-
-                # Update progress and maybe trigger finalization
-                await self._update_chunk_progress(
-                    adapter=adapter,
-                    job_id=job_id,
-                    source_id=source_id,
-                    database_name=database_name,
-                    chunk_task_id=chunk_task_id,
-                    chunk_index=chunk_index,
-                    task_outcome="completed",
-                    settings=settings,
-                )
-
-                # Checkpoint last_activity_at so the source-reconciler can
-                # distinguish real progress from a stall. This runs on the
-                # per-chunk hot path so the checkpoint is fine-grained.
-                # Guard source_id like every other source-scoped call in this
-                # handler (heartbeat / spend tracker / progress) — job.get(
-                # "source_id") may be None, and an UPDATE against a null id is a
-                # silent no-op at best.
-                if isinstance(source_id, str):
-                    # Offloaded like the sibling writes in
-                    # ``_update_chunk_progress`` — an UPDATE + COMMIT that
-                    # loses the writer lock must not park the event loop.
-                    await asyncio.to_thread(
-                        adapter.update_source_last_activity,
-                        source_id=source_id,
-                        database_name=database_name,
-                        at_time=datetime.now(UTC),
-                    )
-            except Exception:
-                logger.exception(
-                    "chunk_post_commit_tail_failed",
+            lost_race, _cancellation = await _run_uncancellable(
+                _count_the_chunk(), cancellation=_cancellation
+            )
+            if _cancellation is not None:
+                # The chunk is stored and counted, so there is nothing to requeue.
+                logger.info(
+                    "extract_chunk_cancelled_after_completion",
                     chunk_task_id=chunk_task_id,
                     job_id=job_id,
                     chunk_index=chunk_index,
                 )
+            if lost_race is not None:
+                return lost_race
 
             return {
                 "success": True,
@@ -1008,6 +1073,11 @@ class ChunkExtractionOperationsService:
                 settings,
                 source_id=source_id,
                 expected_retries=_delivery_token,
+                timed_out=ran_to_deadline(
+                    QUEUE_LLM,
+                    time.monotonic() - handler_started,
+                    default=settings.timeouts.llm_worker_default,
+                ),
             )
 
         except Exception as exc:
@@ -1196,21 +1266,10 @@ class ChunkExtractionOperationsService:
             )
 
         if cancellation is not None:
-            # Everything the claim had to buy is now durable — the counter
-            # committed, and for a terminal chunk the finalize is queued — so
-            # honour the cancellation the worker asked for: the caller's
-            # ``except asyncio.CancelledError`` requeues or fails this chunk
-            # exactly as it did before the shields. Protected: the counter's
-            # commit and the finalize enqueue. Not protected: the cosmetic
-            # step-progress write just above, and a cancel that arrives
-            # before this method starts (nothing claimed yet, nothing lost).
-            #
-            # The requeue here is the pre-existing behaviour, not a desired
-            # outcome: reaching this point means the increment has committed,
-            # so the re-delivery re-runs the LLM call and bumps ``completed``
-            # past ``total``. See the #564 entry in ``internal/TODO.md``
-            # (2026-09-17 note) — the fix has to know whether the increment
-            # landed, which this arm currently cannot tell.
+            # Everything the claim had to buy is now durable: the counter
+            # committed and, for a terminal chunk, the finalize is queued.
+            # ``_extract_chunk_handler`` runs this shielded, so a cancel
+            # reaches here only from a caller that did not.
             raise cancellation
 
     async def _handle_chunk_cancellation(
@@ -1224,6 +1283,7 @@ class ChunkExtractionOperationsService:
         settings: Settings,
         source_id: str | None = None,
         expected_retries: int | None = None,
+        timed_out: bool = False,
     ) -> dict[str, Any]:
         """Handle CancelledError for chunk extraction (retry or fail permanently).
 
@@ -1244,6 +1304,10 @@ class ChunkExtractionOperationsService:
             expected_retries: The row's ``retry_count`` when this delivery
                 started (the delivery token, :func:`_superseded_delivery`);
                 None checks nothing.
+            timed_out: The worker's deadline ended the try, not a shutdown:
+                the next try gets a smaller output-token limit
+                (``chunk_failures.token_limit``), and one such try is granted
+                even when the retries are spent, or the chunk would be lost.
 
         Returns:
             Result dictionary.
@@ -1261,7 +1325,9 @@ class ChunkExtractionOperationsService:
             return superseded
         current_retries = current_task.get("retry_count", 0) if current_task else 0
 
-        if current_retries < settings.retries.extraction_chunk_max:
+        next_try = current_task.get("decode_fallback") if current_task else None
+        shorter_try_left = timed_out and timeouts_of(next_try) < MAX_TIMEOUTS
+        if current_retries < settings.retries.extraction_chunk_max or shorter_try_left:
             logger.warning(
                 "extract_chunk_cancelled_requeuing",
                 chunk_task_id=chunk_task_id,
@@ -1273,14 +1339,15 @@ class ChunkExtractionOperationsService:
             )
 
             try:
-                adapter.update_chunk_task(
+                requeued_rows = adapter.requeue_chunk_task(
                     chunk_task_id,
-                    {
-                        "status": "queued",
-                        "queue_task_id": None,
-                        "retry_count": current_retries + 1,
-                        "error_message": f"Retry {current_retries + 1}: timeout/cancellation",
-                    },
+                    attempt=current_retries,
+                    error_message=f"Retry {current_retries + 1}: timeout/cancellation",
+                    updates=(
+                        {"decode_fallback": next_try_record(next_try, timed_out=True)}
+                        if timed_out
+                        else None
+                    ),
                 )
             except Exception as fail_exc:
                 logger.warning(
@@ -1295,6 +1362,8 @@ class ChunkExtractionOperationsService:
                     fail_exception_message=str(fail_exc),
                 )
                 raise
+            if requeued_rows == 0:
+                return _handled_by_other_delivery(chunk_task_id)
             try:
                 new_queue_task_id = await self.queue_extract_chunk(
                     chunk_task_id=chunk_task_id,
@@ -1356,10 +1425,11 @@ class ChunkExtractionOperationsService:
         )
 
         try:
-            adapter.fail_chunk_task(
+            failed_rows = adapter.fail_chunk_task(
                 task_id=chunk_task_id,
                 error_message=f"Task cancelled after {current_retries + 1} attempts (timeout)",
                 error_type="CancelledError",
+                attempt=current_retries,
             )
         except Exception as fail_exc:
             logger.warning(
@@ -1374,6 +1444,8 @@ class ChunkExtractionOperationsService:
                 fail_exception_message=str(fail_exc),
             )
             raise
+        if failed_rows == 0:
+            return _handled_by_other_delivery(chunk_task_id)
         # Route through the shared counter + auto-finalize helper so
         # a terminal-on-failure job still gets its finalization
         # transaction. source_id is looked up from the job record.
@@ -1410,7 +1482,9 @@ class ChunkExtractionOperationsService:
             "max_retries_exceeded": True,
         }
 
-    async def _handle_chunk_failure(
+    # Suppression rationale: each guarded write that another delivery beat
+    # returns the skip result at once.
+    async def _handle_chunk_failure(  # noqa: PLR0911
         self,
         adapter: SqliteAdapter,
         exc: Exception,
@@ -1452,9 +1526,11 @@ class ChunkExtractionOperationsService:
         """
         from chaoscypher_core.exceptions import LLMModelError, ModelCapabilityError
 
+        # Read once: the writes below are guarded by the attempt checked here.
+        current_task = adapter.get_chunk_task(chunk_task_id)
         if expected_retries is not None:
             superseded = _superseded_delivery(
-                adapter.get_chunk_task(chunk_task_id),
+                current_task,
                 expected_retries,
                 chunk_task_id=chunk_task_id,
                 job_id=job_id,
@@ -1494,9 +1570,8 @@ class ChunkExtractionOperationsService:
         # permanently. Fatal LLM errors and generic exceptions keep
         # the original fail-once behavior.
         is_retryable = is_retryable_chunk_failure(exc)
+        current_retries = current_task.get("retry_count", 0) if current_task else 0
         if is_retryable:
-            current_task = adapter.get_chunk_task(chunk_task_id)
-            current_retries = current_task.get("retry_count", 0) if current_task else 0
             if current_retries < settings.retries.extraction_chunk_max:
                 logger.warning(
                     "extract_chunk_retryable_error_requeuing",
@@ -1509,23 +1584,19 @@ class ChunkExtractionOperationsService:
                     error_message=error_message,
                 )
                 try:
-                    _next_rung = next_ladder_step(
-                        ladder_step(current_task.get("decode_fallback") if current_task else None),
-                        exc,
-                    )
-                    adapter.update_chunk_task(
+                    requeued_rows = adapter.requeue_chunk_task(
                         chunk_task_id,
-                        {
-                            "status": "queued",
-                            "queue_task_id": None,
-                            "retry_count": current_retries + 1,
-                            # the rung the next delivery asks at (it computes the decoding
-                            # from its own settings): up on degenerate output only
-                            "decode_fallback": {"step": _next_rung} if _next_rung else None,
-                            "error_message": (
-                                f"Retry {current_retries + 1}: "
-                                f"{type(exc).__name__}: {error_message}"
-                            ),
+                        attempt=current_retries,
+                        error_message=(
+                            f"Retry {current_retries + 1}: {type(exc).__name__}: {error_message}"
+                        ),
+                        # the rung the next delivery asks at (it computes the decoding
+                        # from its own settings): up on degenerate output only
+                        updates={
+                            "decode_fallback": next_try_record(
+                                current_task.get("decode_fallback") if current_task else None,
+                                failure=exc,
+                            )
                         },
                     )
                 except Exception as fail_exc:
@@ -1541,6 +1612,8 @@ class ChunkExtractionOperationsService:
                         fail_exception_message=str(fail_exc),
                     )
                     raise
+                if requeued_rows == 0:
+                    return _handled_by_other_delivery(chunk_task_id)
                 _data = data or {}
                 try:
                     new_queue_task_id = await self.queue_extract_chunk(
@@ -1552,6 +1625,7 @@ class ChunkExtractionOperationsService:
                         hierarchical_group_id=_data.get("hierarchical_group_id"),
                         small_chunk_ids=_data.get("small_chunk_ids"),
                         priority=settings.priorities.background,
+                        delay_seconds=provider_wait_seconds(exc),
                     )
                     _repoint_chunk_task_queue_id(adapter, chunk_task_id, new_queue_task_id)
                 except Exception:
@@ -1586,13 +1660,14 @@ class ChunkExtractionOperationsService:
             # fall through to the existing fail_chunk_task path; mark
             # max_retries_exceeded in the return dict for observability
             try:
-                adapter.fail_chunk_task(
+                failed_rows = adapter.fail_chunk_task(
                     task_id=chunk_task_id,
                     error_message=(
                         f"{type(exc).__name__} after {current_retries + 1} attempts: "
                         f"{error_message}"
                     ),
                     error_type=type(exc).__name__,
+                    attempt=current_retries,
                 )
             except Exception as fail_exc:
                 logger.warning(
@@ -1607,6 +1682,8 @@ class ChunkExtractionOperationsService:
                     fail_exception_message=str(fail_exc),
                 )
                 raise
+            if failed_rows == 0:
+                return _handled_by_other_delivery(chunk_task_id)
             with suppress(Exception):
                 job = adapter.get_extraction_job(job_id)
                 source_id = job.get("source_id") if job else None
@@ -1640,10 +1717,11 @@ class ChunkExtractionOperationsService:
             }
 
         try:
-            adapter.fail_chunk_task(
+            failed_rows = adapter.fail_chunk_task(
                 task_id=chunk_task_id,
                 error_message=error_message,
                 error_type=type(exc).__name__,
+                attempt=current_retries,
             )
         except Exception as fail_exc:
             logger.warning(
@@ -1658,10 +1736,12 @@ class ChunkExtractionOperationsService:
                 fail_exception_message=str(fail_exc),
             )
             raise
+        if failed_rows == 0:
+            return _handled_by_other_delivery(chunk_task_id)
 
         if is_fatal_error:
             try:
-                adapter.fail_extraction_job(job_id, error_message)
+                settled_here = adapter.fail_extraction_job(job_id, error_message)
             except Exception as fail_exc:
                 logger.warning(
                     "fail_handler_raised",
@@ -1675,7 +1755,10 @@ class ChunkExtractionOperationsService:
                     fail_exception_message=str(fail_exc),
                 )
                 raise
-            job = adapter.get_extraction_job(job_id)
+            # A job the user cancelled, or another chunk failed, while this one
+            # was at the model: whoever settled it set the source's status and
+            # gave its slot away. The chunk failed; the source did not.
+            job = adapter.get_extraction_job(job_id) if settled_here else None
             if job:
                 try:
                     adapter.fail_extraction(job["source_id"], f"Extraction failed: {error_message}")
@@ -1772,7 +1855,8 @@ async def _compute_chunk_entity_embeddings(
 
     Returns ``None`` when the embedding service is unavailable, the
     entity list is empty, or the call raises — callers store ``None``
-    in that case and the finalize-time backfill picks it up.
+    in that case and the finalize-time backfill picks it up. An entity whose
+    text is longer than the model may read gets ``[]``.
     """
     if not embedding_service or not entities:
         return None
@@ -1782,8 +1866,8 @@ async def _compute_chunk_entity_embeddings(
 
     texts = [entity_to_embedding_text(e) for e in entities]
     try:
-        result = await embedding_service.batch_embed(texts)
-        return list(result.embeddings)
+        embeddings, _too_long = await embed_readable(embedding_service, texts)
+        return list(embeddings)
     except Exception as exc:
         logger.warning(
             "chunk_entity_embedding_failed",
@@ -1854,7 +1938,6 @@ def _job_content_matchers(
         job_packs,
         packs_label,
     )
-    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 
     if not (job.get("forced_domain") or job.get("detected_domain") or job.get("detected_packs")):
         return []
@@ -1864,13 +1947,11 @@ def _job_content_matchers(
         from chaoscypher_core.operations.importing.import_service import (
             resolve_source_content_matchers,
         )
-        from chaoscypher_core.services.sources.engine.extraction.domains import (
-            get_domain_registry,
+        from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
+            stored_stack,
         )
 
-        domain = DomainStack.from_stored(
-            get_domain_registry(engine_settings, database_name=database_name), packs
-        )
+        domain = stored_stack(packs, engine_settings, database_name=database_name)
         source_id = job.get("source_id")
         source_row = (
             adapter.get_source(source_id, database_name) if isinstance(source_id, str) else None
@@ -1911,11 +1992,9 @@ def _superseded_delivery(
     deliveries at rung 0 that both failed each read the row and wrote the
     next rung, so the second wrote rung 2 and the chunk was queued twice.
 
-    A residual window remains across processes: the read here and the
-    handler's write are two statements (the adapters offer no
-    compare-and-set update), so two workers failing within the same few
-    milliseconds can both pass. In process, the read and the write run with
-    no ``await`` between them, so interleaved deliveries cannot.
+    The read here and the handler's write are two statements, so two workers
+    can both pass it. The writes (``requeue_chunk_task``, ``fail_chunk_task``)
+    repeat the condition in their UPDATE and report 0 rows to the loser.
 
     Args:
         current_task: The row as read now.
@@ -1945,6 +2024,11 @@ def _superseded_delivery(
         retry_count=current,
         status=current_task.get("status"),
     )
+    return _handled_by_other_delivery(chunk_task_id)
+
+
+def _handled_by_other_delivery(chunk_task_id: str) -> dict[str, Any]:
+    """The result of a delivery that wrote nothing: another one handled this attempt."""
     return {
         "success": False,
         "skipped": True,

@@ -66,7 +66,7 @@ def _mock_service() -> MagicMock:
     service.clear_task_history = AsyncMock()
     service.get_all_stats = AsyncMock()
     service.get_queue_stats = AsyncMock()
-    service.get_health = MagicMock()
+    service.get_health = AsyncMock()
     return service
 
 
@@ -356,14 +356,14 @@ class TestStatsAndHealthHandlers:
         """get_all_stats returns the service's QueueStatsResponse."""
         service = _mock_service()
         service.get_all_stats.return_value = QueueStatsResponse(
-            queues=[{"queue": "llm", "queued": 1}],
+            queues=[{"queue": "llm", "queued": 1, "running": 0}],
             note="ok",
         )
 
         result = await get_all_stats(_="test-user", queue_service=service)
 
         service.get_all_stats.assert_awaited_once_with()
-        assert result.queues[0]["queue"] == "llm"
+        assert result.queues[0].queue == "llm"
 
     @pytest.mark.asyncio
     async def test_get_queue_stats_forwards_name(self) -> None:
@@ -384,7 +384,7 @@ class TestStatsAndHealthHandlers:
 
     @pytest.mark.asyncio
     async def test_get_health_delegates(self) -> None:
-        """get_health delegates to the synchronous service.get_health method."""
+        """get_health delegates to the service.get_health method."""
         service = _mock_service()
         service.get_health.return_value = QueueHealthResponse(
             status="healthy",
@@ -395,5 +395,5 @@ class TestStatsAndHealthHandlers:
 
         result = await get_health(_="test-user", queue_service=service)
 
-        service.get_health.assert_called_once_with()
+        service.get_health.assert_awaited_once_with()
         assert result.status == "healthy"

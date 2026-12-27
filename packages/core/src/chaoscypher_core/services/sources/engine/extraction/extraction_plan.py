@@ -97,7 +97,8 @@ PROMPT_KWARG_NAMES: frozenset[str] = frozenset({
     "strict_entity_types",
 })  # fmt: skip
 """The chunk kwargs that shape the two prompts: :func:`prompt_inputs` builds exactly these and
-``ai_entities.render_plan_prompts`` renders exactly these (it fails on one it does not consume)."""
+``ai_entities.render_entity_pass`` and ``render_relationship_pass`` render them between them (each
+fails on one neither renders)."""
 
 
 @dataclass(frozen=True)
@@ -125,25 +126,6 @@ class ExtractionPlan:
     def filtering_mode(self) -> str:
         """The preset selector this plan resolved."""
         return str(self.chunk_kwargs["filtering_mode"])
-
-
-def _call(domain: Any, method: str, default: Any) -> Any:
-    """``domain.method()`` when the domain has it, else ``default``."""
-    if domain is None or not hasattr(domain, method):
-        return default
-    return getattr(domain, method)()
-
-
-def domain_guidance(domain: Any) -> tuple[str, str]:
-    """``(entity_guidance, relationship_guidance)`` for a domain (empty strings without one)."""
-    if domain is None:
-        return "", ""
-    if hasattr(domain, "get_entity_guidance"):
-        entity = domain.get_entity_guidance() or ""
-    else:
-        entity = domain.get_guidance() or ""
-    relationship = _call(domain, "get_relationship_guidance", "") or ""
-    return str(entity), str(relationship)
 
 
 def filtering_mode_choice(
@@ -292,6 +274,30 @@ def prompt_inputs(stack: DomainStack, engine_settings: Any) -> dict[str, Any]:
     return inputs
 
 
+def vocabulary_inputs(stack: DomainStack) -> dict[str, Any]:
+    """The chunk kwargs the per-chunk checks read, from the stack the prompt is built from.
+
+    The type rescue places a ``Core/subtype`` the prompt offered by
+    ``type_vocabulary`` (the packs, their subtypes and aliases); without it
+    the rescue reads the core types alone and flags every offered subtype
+    ``unplaced_type``. The pass-2 evidence filter reads
+    ``relation_vocabulary``, both evidence filters ``name_conventions``
+    (the tables the deduplication reads for this stack); the plan carries
+    them with the prompt inputs, so every caller taking the plan's chunk
+    kwargs (the benchmark probes too: ``benchmark.probes.probe_stack_inputs``)
+    checks against the stack its prompt is built from.
+    """
+    from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import (
+        TypeVocabulary,
+    )
+
+    return {
+        "type_vocabulary": TypeVocabulary.from_stack(stack).as_config(),
+        "relation_vocabulary": stack.relation_vocabulary().as_config() or None,
+        "name_conventions": stack.conventions().as_dict(),
+    }
+
+
 def build_extraction_plan(
     stack: DomainStack,
     engine_settings: Any,
@@ -326,9 +332,6 @@ def build_extraction_plan(
         stack, engine_settings, override=filtering_mode_override, source_row=source_row
     )
     from chaoscypher_core.services.sources.engine.extraction.domains.core_types import CORE_TYPES
-    from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import (
-        TypeVocabulary,
-    )
 
     limits = build_extraction_limits(stack, engine_settings, source_row=source_row)
     if mode_chosen:
@@ -353,13 +356,10 @@ def build_extraction_plan(
         "named_referent_types": stack.named_referent_types() or None,
         "normalization_rules": stack.normalization_rules() or None,
         "property_type_mapping": stack.property_type_mapping() or None,
-        # What the type rescue reads besides the type list and the keywords above:
-        # the packs (the mapping table's pack-qualified rows), their subtypes and aliases.
-        "type_vocabulary": TypeVocabulary.from_stack(stack).as_config(),
-        "relation_vocabulary": stack.relation_vocabulary().as_config() or None,
-        # The tables the evidence filters name endpoints by (titles, surname forms):
-        # the ones the deduplication reads for this stack (audit wave 6).
-        "name_conventions": stack.conventions().as_dict(),
+        # What the type rescue reads besides the type list and the keywords above
+        # (the packs, their subtypes and aliases), and the tables the evidence
+        # filters name endpoints by: from the stack the prompt is built from.
+        **vocabulary_inputs(stack),
     }
     return ExtractionPlan(
         chunk_kwargs=chunk_kwargs,
@@ -449,11 +449,11 @@ __all__ = [
     "build_extraction_plan",
     "chunk_kwargs_from_config",
     "chunk_kwargs_to_config",
-    "domain_guidance",
     "filtering_mode_choice",
     "plan_filtering_config",
     "plan_filtering_config_from_config",
     "prompt_inputs",
     "resolve_filtering_mode",
     "stored_source_row",
+    "vocabulary_inputs",
 ]

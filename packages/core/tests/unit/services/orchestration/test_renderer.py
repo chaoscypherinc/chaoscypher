@@ -24,6 +24,7 @@ def test_list_templates_returns_known_set() -> None:
         "proxy-common.conf",
         "multi-interface-nginx.conf",
         "supervisord.conf",
+        "cortex-port.txt",
         "valkey-args.txt",
     }.issubset(names)
 
@@ -142,7 +143,8 @@ def test_rate_limit_enabled_emits_zones() -> None:
     # rendering it as r/s was the 60x-policy-gap regression. Per-second
     # zones (api_general, window=1s) still render r/s.
     assert "zone=auth:10m rate=7r/m" in out
-    assert "zone=setup:10m rate=3r/m" in out
+    # Cortex limits the setup: nginx cannot tell the right setup code from a wrong one.
+    assert "zone=setup" not in out
     assert "rate=200r/s" in out
     assert "rate=7r/s" not in out
 
@@ -245,16 +247,15 @@ def test_render_https_template_uses_tls_cert_paths() -> None:
 
 def test_render_supervisord_uses_shutdown_settings() -> None:
     settings = Settings()
-    # Adjust ALL three (cortex/worker/compose) to satisfy the
-    # docker_compose_grace >= max(cortex, worker) validator.
+    # Docker's window must cover the whole stop, or the graces are cut to fit.
     settings.shutdown.cortex_shutdown_grace_seconds = 45
     settings.shutdown.worker_shutdown_grace_seconds = 50
-    settings.shutdown.docker_compose_grace_seconds = 60
+    settings.shutdown.docker_compose_grace_seconds = 75
     settings.shutdown.supervisor_startsecs_cortex = 7
     settings.shutdown.supervisor_startsecs_neuron = 8
     out = render_template("supervisord.conf", settings)
-    assert "stopwaitsecs=45" in out
-    assert "stopwaitsecs=50" in out
+    assert "stopwaitsecs=55" in out  # the drain, and 10 seconds to close down
+    assert "stopwaitsecs=60" in out
     assert "startsecs=7" in out
     assert "startsecs=8" in out
 

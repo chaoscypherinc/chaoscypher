@@ -56,7 +56,7 @@ def _ensure_stats() -> dict[str, int]:
     # mutmut writes the file directly to the cwd-relative path.
     try:
         subprocess.run(
-            ["uv", "run", "mutmut", "export-cicd-stats"],  # noqa: S607 - PATH-resolved uv is intentional for tooling
+            ["uv", "run", "mutmut", "export-cicd-stats"],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -87,10 +87,10 @@ def main() -> int:
 
     if total == 0:
         sys.stderr.write(
-            "WARNING: mutmut reports 0 total mutants. Did mutmut run "
-            "actually generate any?\n"
+            "ERROR: mutmut reports 0 mutants, so nothing was measured. Check the "
+            "scope in packages/core/pyproject.toml [tool.mutmut].\n"
         )
-        return 0  # don't fail an empty run; let the user investigate.
+        return 2
 
     pct = (killed / total) * 100.0
 

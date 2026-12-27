@@ -14,6 +14,8 @@ import httpx
 import structlog
 
 from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.exceptions import MaxBytesExceeded
+from chaoscypher_core.utils.http_body import read_capped
 from chaoscypher_core.utils.url_safety import resolve_pinned_ip
 
 
@@ -21,6 +23,14 @@ if TYPE_CHECKING:
     from chaoscypher_core.services.workflows.tools.plugins import ToolExecutionContext
 
 logger = structlog.get_logger(__name__)
+
+
+def _json_or_text(response: httpx.Response) -> Any:
+    """The body as JSON when it is JSON, else as text."""
+    try:
+        return response.json()
+    except ValueError:
+        return response.text
 
 
 class RequestPlugin:
@@ -119,7 +129,8 @@ class RequestPlugin:
                 },
                 "success": {
                     "type": "boolean",
-                    "description": "Whether the request was successful (2xx status)",
+                    "description": "Whether the request was successful (2xx status); "
+                    "a request that was not fails the step",
                 },
             },
             "required": ["status", "headers", "body", "success"],
@@ -135,7 +146,7 @@ class RequestPlugin:
             context: Execution context
 
         Returns:
-            Dictionary with status, headers, body, success
+            Dictionary with status, headers, body, success; ``error`` when it is false
 
         """
         url = inputs["url"]
@@ -150,12 +161,9 @@ class RequestPlugin:
         pinned_ip = resolve_pinned_ip(url, strict=True)
         if pinned_ip is None:
             logger.warning("ssrf_attempt_blocked", url=url)
-            return {
-                "status": 0,
-                "headers": {},
-                "body": "Security error: URL is not allowed (blocked scheme or restricted endpoint)",
-                "success": False,
-            }
+            return _not_sent(
+                "Security error: URL is not allowed (blocked scheme or restricted endpoint)"
+            )
 
         method = inputs.get("method", "GET")
         headers = dict(inputs.get("headers", {}))
@@ -172,16 +180,11 @@ class RequestPlugin:
         headers = {k: v for k, v in headers.items() if k.lower() != "host"}
         headers["Host"] = original.netloc.decode("ascii")
 
-        # Get timeout: use input value, fall back to settings, then 60s default
+        # Get timeout: use input value, fall back to the workflow setting (60 s)
         _hard_cap = 300
         raw_timeout = inputs.get("timeout")
         if raw_timeout is None:
-            # Fall back to settings-based default
             default_timeout = get_settings().web.workflow_http_default_timeout_seconds
-            if context.llm_service and hasattr(context.llm_service, "settings"):
-                settings = context.llm_service.settings
-                if hasattr(settings, "timeouts") and hasattr(settings.timeouts, "http_request"):
-                    default_timeout = float(settings.timeouts.http_request)
             effective_timeout = default_timeout
         else:
             effective_timeout = float(raw_timeout)
@@ -207,50 +210,61 @@ class RequestPlugin:
                 request_kwargs["headers"]["Authorization"] = f"Bearer {credentials}"
             elif auth_type == "basic":
                 if ":" not in credentials:
-                    return {
-                        "status": 0,
-                        "headers": {},
-                        "body": "Invalid credentials format, expected 'username:password'",
-                        "success": False,
-                    }
+                    return _not_sent("Invalid credentials format, expected 'username:password'")
                 username, password = credentials.split(":", 1)
                 request_kwargs["auth"] = httpx.BasicAuth(username, password)
 
         # Add body
-        if body:
-            if isinstance(body, dict):
+        if body is not None:
+            if not isinstance(body, str):
                 request_kwargs["json"] = body
             else:
                 request_kwargs["content"] = body
 
         # Make async request. follow_redirects stays off: a 3xx Location would
         # bypass the pinned IP (and re-introduce SSRF via a redirected host).
+        max_bytes = get_settings().web.workflow_http_max_response_bytes
         try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(effective_timeout),
-                follow_redirects=False,
-            ) as client:
-                response = await client.request(**request_kwargs)
-
-                # Try to parse JSON response
+            async with (
+                httpx.AsyncClient(
+                    timeout=httpx.Timeout(effective_timeout),
+                    follow_redirects=False,
+                ) as client,
+                client.stream(**request_kwargs) as response,
+            ):
                 try:
-                    response_body = response.json()
-                except ValueError:
-                    response_body = response.text
-
-                return {
-                    "status": response.status_code,
-                    "headers": dict(response.headers),
-                    "body": response_body,
-                    "success": response.is_success,
-                }
+                    await read_capped(response, max_bytes)
+                except MaxBytesExceeded:
+                    logger.warning("http_response_too_large", max_bytes=max_bytes)
+                    reason = f"The response is larger than {max_bytes} bytes and was not read"
+                    return {**_answer(response, body=reason), "success": False, "error": reason}
 
         except httpx.RequestError as e:
             logger.exception(
                 "http_request_failed",
                 error_type=type(e).__name__,
             )
-            return {"status": 0, "headers": {}, "body": str(e), "success": False}
+            return _not_sent(str(e) or type(e).__name__)
+
+        answer = _answer(response, body=_json_or_text(response))
+        if not response.is_success:
+            answer["error"] = f"The server answered with status {response.status_code}"
+        return answer
+
+
+def _answer(response: httpx.Response, *, body: Any) -> dict[str, Any]:
+    """What a step gets of a response."""
+    return {
+        "status": response.status_code,
+        "headers": dict(response.headers),
+        "body": body,
+        "success": response.is_success,
+    }
+
+
+def _not_sent(reason: str) -> dict[str, Any]:
+    """The answer when there is no response."""
+    return {"status": 0, "headers": {}, "body": reason, "success": False, "error": reason}
 
 
 __all__ = ["RequestPlugin"]

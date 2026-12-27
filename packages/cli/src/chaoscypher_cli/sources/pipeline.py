@@ -18,12 +18,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeRemainingColumn
 from rich.table import Table
 
 from chaoscypher_cli.utils.display import get_quality_color
 from chaoscypher_core.models import SourceStatus
+from chaoscypher_core.services.sources.engine.extraction.domain_resolver import registered_packs
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     forced_packs_of,
     packs_choice,
@@ -109,7 +111,7 @@ class _WarningCapture(logging.Handler):
         "group_extraction_failed": "Entity extraction failed for a chunk group",
         "extraction_failed": "Entity extraction failed for a chunk",
         "llm_extraction_stream_error": "Error during LLM extraction streaming",
-        "stream_loop_detected_aborting": "Repetition loop detected in extraction output",
+        "stream_loop_detected_aborting": "The model began to repeat itself, so its answer was stopped there",
         "domain_analysis_failed": "Domain auto-detection failed, using generic domain",
         "no_domains_available": "No extraction domains available",
         # -- Template warnings --
@@ -130,6 +132,11 @@ class _WarningCapture(logging.Handler):
         "embeddings_load_failed": "Failed to load existing embeddings",
         "batch_embed_not_supported_fallback_sequential": (
             "Batch embedding not supported, falling back to sequential"
+        ),
+        "texts_too_long_to_embed": (
+            "Some texts are longer than the embedding model may read. Search finds them by "
+            "their words, not by meaning. To see which and why, run: "
+            "chaoscypher source rebuild-search --embed-missing"
         ),
         "chunks_missing_embeddings_skipped": "Some chunks skipped due to missing embeddings",
         # -- LLM / provider warnings --
@@ -164,6 +171,10 @@ class _WarningCapture(logging.Handler):
         # -- Commit warnings --
         "no_chunks_found_for_file": "No chunks found for file during commit",
         "no_source_citations_created": "No source citations were created",
+        "identity_resolution_failed_non_fatal": (
+            "Different names of the same person or thing may not be merged: that step failed "
+            "(the log says why); the document itself was added"
+        ),
     }
 
     def __init__(self) -> None:
@@ -398,23 +409,18 @@ class SourcePipeline:
     def _refused_packs(self, packs: Sequence[str], domain: str | None) -> str | None:
         """Why ``packs`` cannot be extracted with, or None: each must be a registered pack.
 
-        ``DomainStack.resolve`` is the check (the floor's name and an unknown
-        name are refused), so a dataset naming a pack the registry lacks fails
-        before anything is uploaded, never extracted under the floor alone.
+        ``registered_packs`` is the check every surface makes (the floor's name
+        and an unknown name are refused), so a dataset naming a pack the
+        registry lacks fails before anything is uploaded, never extracted
+        under the floor alone.
         """
-        from chaoscypher_core.services.sources.engine.extraction.domains import (
-            get_domain_registry,
-        )
-        from chaoscypher_core.services.sources.engine.extraction.domains.stack import (
-            DomainStack,
-        )
-
         try:
-            chosen = requested_packs(packs, domain)
-            registry = get_domain_registry(
-                settings=self.service.ctx.settings, database_name=self.service.ctx.database_name
+            registered_packs(
+                packs,
+                domain,
+                settings=self.service.ctx.settings,
+                database_name=self.service.ctx.database_name,
             )
-            DomainStack.resolve(registry, chosen or ())
         except ValueError as exc:
             return f"ValueError: {exc}"
         return None
@@ -467,7 +473,7 @@ class SourcePipeline:
         """
         source_id = skip_info.get("id", "unknown")
         existing_status = skip_info.get("existing_status", "unknown")
-        filename = skip_info.get("filename", "file")
+        filename = escape(skip_info.get("filename", "file"))
 
         if existing_status == "error":
             console.print(
@@ -950,9 +956,9 @@ class SourcePipeline:
         config_line = f"  [dim]{' · '.join(config_parts)}[/dim]" if config_parts else ""
 
         body = (
-            f"  [cyan]{filename}[/cyan]\n{config_line}"
+            f"  [cyan]{escape(filename)}[/cyan]\n{config_line}"
             if config_line
-            else f"  [cyan]{filename}[/cyan]"
+            else f"  [cyan]{escape(filename)}[/cyan]"
         )
         self.console.print()
         self.console.print(
@@ -1248,7 +1254,7 @@ class SourcePipeline:
             """Show detected domain before progress bar starts."""
             result.detected_domain = domain_name
             self.console.print(
-                f"  [dim]\\[{step}/{total}][/dim] [dim]Domain:[/dim] [magenta]{domain_name}[/magenta]"
+                f"  [dim]\\[{step}/{total}][/dim] [dim]Domain:[/dim] [magenta]{escape(domain_name)}[/magenta]"
             )
 
         try:
@@ -1435,7 +1441,7 @@ class SourcePipeline:
 
         table.add_row("File ID", result.file_id)
         if result.detected_domain:
-            table.add_row("Domain", f"[magenta]{result.detected_domain}[/magenta]")
+            table.add_row("Domain", f"[magenta]{escape(result.detected_domain)}[/magenta]")
         if result.chunks_count:
             table.add_row("Chunks", str(result.chunks_count))
         if result.entities_count:
@@ -1464,10 +1470,10 @@ class SourcePipeline:
             table.add_row("", "")  # Spacer
             for i, warning in enumerate(result.warnings):
                 label = "Warnings" if i == 0 else ""
-                table.add_row(label, f"[yellow]⚠ {warning}[/yellow]")
+                table.add_row(label, f"[yellow]⚠ {escape(warning)}[/yellow]")
 
         if result.error:
-            table.add_row("Error", f"[red]{result.error}[/red]")
+            table.add_row("Error", f"[red]{escape(result.error)}[/red]")
 
         # Show panel
         status_icon = "[green]✓[/green]" if result.success else "[red]✗[/red]"

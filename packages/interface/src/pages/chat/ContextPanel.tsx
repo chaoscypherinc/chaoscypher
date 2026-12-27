@@ -21,9 +21,10 @@ interface ContextPanelProps {
   onRetry: (message: string) => void;
   /**
    * Re-run the failed turn server-side (the user message is already
-   * persisted). Used for worker/stream errors; send-POST failures
-   * (`NETWORK_ERROR`) fall back to repopulating the input instead, since
-   * nothing was persisted for those.
+   * persisted). Used for worker/stream errors and for a message the server
+   * stored but could not queue; send-POST failures (`NETWORK_ERROR`) fall
+   * back to repopulating the input instead, since nothing was persisted for
+   * those.
    */
   onRetryTurn?: () => void;
 }

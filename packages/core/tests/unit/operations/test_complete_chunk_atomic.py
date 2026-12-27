@@ -27,6 +27,7 @@ from chaoscypher_core.operations.extraction.chunk_extraction_service import (
     ChunkExtractionOperationsService,
 )
 from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.testing.embedding import FakeEmbeddingProvider
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +169,19 @@ def _fake_extractor_result() -> tuple[list, list, int, int, dict]:
             "filtering_log": None,
             "invalid_relationship_count": 0,
         },
+    )
+
+
+@pytest.fixture(autouse=True)
+def _own_embedding_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the handler a fake embedder.
+
+    The real one is kept for the whole process, so without this the tests use
+    whatever an earlier test in the same worker left there, a local model included.
+    """
+    monkeypatch.setattr(
+        "chaoscypher_core.repo_factories.get_embedding_service",
+        lambda: FakeEmbeddingProvider(),
     )
 
 

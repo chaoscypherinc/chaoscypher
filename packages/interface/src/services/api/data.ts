@@ -3,15 +3,18 @@
 
 import { apiClient } from './client';
 import { BATCH_CONFIG } from '../../constants/config';
+import type { paths } from '../../types/generated/api';
 
-interface ExportOptions {
-  includeTemplates?: boolean;
-  includeKnowledge?: boolean;
-  includeLenses?: boolean;
-  includeWorkflows?: boolean;
-  includeSources?: boolean;
-  includeEmbeddings?: boolean;
-  lensId?: string;
+/** The endpoint's own parameters: one it does not take is a type error, not a choice without effect. */
+type ExportQuery = NonNullable<paths['/api/v1/exports']['post']['parameters']['query']>;
+
+/** What an export contains: one entry per query parameter `POST /exports` takes. */
+export interface ExportOptions {
+  includeTemplates: boolean;
+  includeKnowledge: boolean;
+  includeWorkflows: boolean;
+  includeSources: boolean;
+  includeEmbeddings: boolean;
 }
 
 interface ExportTaskResponse {
@@ -24,6 +27,8 @@ interface ExportResult {
   filename: string;
   content: string; // base64 encoded ZIP
   size_bytes: number;
+  /** Data the export asked for that the package could not carry. */
+  warnings?: string[];
 }
 
 interface TaskStatusResponse {
@@ -32,20 +37,19 @@ interface TaskStatusResponse {
 }
 
 export const dataApi = {
-  export: async (options: ExportOptions = {}, signal?: AbortSignal): Promise<Blob> => {
-    const params: Record<string, boolean | string> = {
+  /** `onWarnings` gets what the package had to leave out; it is not called for a complete export. */
+  export: async (
+    options: Partial<ExportOptions> = {},
+    signal?: AbortSignal,
+    onWarnings?: (warnings: string[]) => void,
+  ): Promise<Blob> => {
+    const params: Required<ExportQuery> = {
       include_templates: options.includeTemplates ?? true,
       include_knowledge: options.includeKnowledge ?? true,
-      include_lenses: options.includeLenses ?? true,
       include_workflows: options.includeWorkflows ?? true,
       include_sources: options.includeSources ?? true,
       include_embeddings: options.includeEmbeddings ?? false,
     };
-
-    // Add lens_id if provided
-    if (options.lensId) {
-      params.lens_id = options.lensId;
-    }
 
     // Step 1: Queue export operation
     const queueResponse = await apiClient.post<ExportTaskResponse>('/exports', {}, { params, signal });
@@ -67,6 +71,7 @@ export const dataApi = {
         // Get the result
         const resultResponse = await apiClient.get<{ result: ExportResult }>(`/queue/tasks/${taskId}/result`, { signal });
         const result = resultResponse.data.result;
+        if (result.warnings?.length) onWarnings?.(result.warnings);
 
         // Decode base64 content to binary
         const binaryString = atob(result.content);

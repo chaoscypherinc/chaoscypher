@@ -194,6 +194,16 @@ class TestConfirmExtractionTool:
 class TestAddDocumentAutoConfirm:
     """add_document gains an auto_confirm bypass flag."""
 
+    def test_add_document_offers_only_what_it_reads(self):
+        """``content`` and ``enable_vision`` were advertised and dropped unread."""
+        from chaoscypher_core.mcp.tools import TOOL_DEFINITIONS
+
+        tool = next(t for t in TOOL_DEFINITIONS if t.name == "add_document")
+        properties = tool.input_schema["properties"]
+        assert "content" not in properties
+        assert "enable_vision" not in properties
+        assert "file_path" in properties
+
     def test_add_document_schema_has_auto_confirm(self):
         from chaoscypher_core.mcp.tools import TOOL_DEFINITIONS
 

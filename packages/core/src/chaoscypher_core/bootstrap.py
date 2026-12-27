@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import structlog
 
+from chaoscypher_core.settings import use_database_settings
+
 
 _T = TypeVar("_T")
 
@@ -54,6 +56,7 @@ if TYPE_CHECKING:
         Edge,
         EdgeCreate,
         EdgeUpdate,
+        ElementKind,
         EmbedResult,
         EngineSearchResult,
         HealthReport,
@@ -166,7 +169,7 @@ class Engine:
     indexing_service: IndexingService
     search_service: SearchService
 
-    def __init__(
+    def __init__(  # noqa: PLR0915
         self,
         data_dir: str | Path | None = None,
         *,
@@ -187,7 +190,9 @@ class Engine:
                 ``{xdg_data_dir}/databases/{database}``. Mutually
                 exclusive with ``data_dir``.
             settings: Optional pre-configured EngineSettings. Mutually
-                exclusive with ``provider``/``api_key``/kwargs.
+                exclusive with ``provider``/``api_key``/kwargs. Its ``database``
+                group is one per process: the last engine made, or the loaded
+                settings.yaml, sets it for all.
             initialize_db: Create tables automatically. Set to False to skip.
             provider: LLM provider name ("openai", "anthropic", "gemini",
                 "ollama"). Same as :meth:`ChaosCypher.configure`.
@@ -218,7 +223,9 @@ class Engine:
         from chaoscypher_core.services.search.engine.search import SearchService
         from chaoscypher_core.services.workflows.management import WorkflowService
         from chaoscypher_core.utils.chunk import ChunkingService
+        from chaoscypher_core.utils.first_use import load_own_modules
 
+        load_own_modules()  # an engine's work runs in threads
         self._closed = False
         self._llm_provider: LLMProvider | None = None
         self._extraction_service: ExtractionService | None = None
@@ -269,6 +276,7 @@ class Engine:
         self.settings = settings.model_copy(deep=True)
         self.settings.current_database = self.database_name
         self.settings.paths.data_dir = str(data_dir.parent.parent)  # Go up from databases/name
+        use_database_settings(self.settings.database)
 
         # Ensure directories exist
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -326,6 +334,7 @@ class Engine:
             graph_repository=self.graph_repository,
             search_repository=self.search_repository,
             settings=self.settings,
+            sources=self.storage_adapter,
         )
         self.edge_service = EdgeService(graph_repository=self.graph_repository)
         self.template_service = TemplateService(graph_repository=self.graph_repository)
@@ -373,7 +382,8 @@ class Engine:
         repository's session and the storage adapter's (which the commit's
         transaction repository shares); the search repository opens a connection per
         call. A session with unflushed changes (a call still running in this process)
-        is left alone: expiring would drop them.
+        is left alone: expiring would drop them. A session still reading a database
+        file that another process has replaced is moved to the new one.
         """
         sessions: list[Any] = []
         for session in (self._graph_session, self.storage_adapter.session):
@@ -383,6 +393,7 @@ class Engine:
             if session.new or session.dirty or session.deleted:
                 logger.debug("engine_expire_skipped_pending_changes")
                 continue
+            session.leave_replaced_file()
             session.expire_all()
 
     def close(self) -> None:
@@ -678,7 +689,7 @@ class Engine:
         from chaoscypher_core.models import Template
 
         result = self.template_service.list_templates(
-            template_type=template_type, page=page, page_size=page_size
+            template_type=template_type, page=page, page_size=page_size, include_usage=False
         )
         return self._to_paginated(Template, result)
 
@@ -894,7 +905,7 @@ class Engine:
 
     # -- Quick Graph Building ------------------------------------------------
 
-    def _get_or_create_template(self, name: str, template_type: str) -> str:
+    def _get_or_create_template(self, name: str, template_type: ElementKind) -> str:
         """Get or create a template by name, returning its ID.
 
         Uses an instance-level cache to avoid repeated DB lookups.
@@ -918,6 +929,7 @@ class Engine:
             template_type=template_type,
             page=1,
             page_size=self.settings.pagination.graph_list_page_size,
+            include_usage=False,
         )
         for t in result["data"]:
             self._template_cache[(t["name"], template_type)] = t["id"]
@@ -1204,6 +1216,7 @@ class Engine:
         *,
         filename: str = "document.txt",
         analysis_depth: AnalysisDepth = "full",
+        create_templates: bool = False,
     ) -> ProcessingResult:
         """Extract entities from stored chunks and commit to the knowledge graph.
 
@@ -1218,6 +1231,7 @@ class Engine:
             source_id: Source identifier (from ``chunk_document().source_id``).
             filename: Original filename for domain detection and metadata.
             analysis_depth: Extraction depth — 'full' (default) or 'quick'.
+            create_templates: See :meth:`extract_and_commit`.
 
         Returns:
             ProcessingResult with lists of created node, edge, and template IDs.
@@ -1244,6 +1258,7 @@ class Engine:
             reconstructed_text,
             analysis_depth=analysis_depth,
             file_info={"filename": filename},
+            embedding_service=self.embedding_service,
         )
 
         # Finalize: deduplicate, normalize, suggest templates
@@ -1257,7 +1272,7 @@ class Engine:
         # Commit to graph
         commit_result = await self.commit_service.commit(
             file_id=source_id,
-            commit_data=results,
+            commit_data={**results, "create_templates": create_templates},
             file_info={"filename": filename},
         )
 
@@ -1287,7 +1302,7 @@ class Engine:
         forced_domain: str | None,
         source_type: str = "file",
         source_fields: Mapping[str, Any] | None = None,
-    ) -> None:
+    ) -> bool:
         """Persist a SourceRow so the confirmation gate has state to read/write.
 
         The direct-extraction engine path (``process_document``) does not
@@ -1307,6 +1322,9 @@ class Engine:
             source_type: The row's ``source_type`` (``"memory"`` for a memory).
             source_fields: Further columns written on the row (a memory's
                 ``memory_by``, ``memory_scope``, ``valid_from``).
+
+        Returns:
+            True when this call wrote the row, False when it was there.
         """
         from chaoscypher_core.models import SourceStatus
 
@@ -1317,7 +1335,7 @@ class Engine:
             if forced_domain:
                 updates["forced_domain"] = forced_domain
             self.storage_adapter.update_source(source_id, updates)
-            return
+            return False
 
         source_data: dict[str, Any] = {
             "id": source_id,
@@ -1334,6 +1352,31 @@ class Engine:
         if forced_domain:
             source_data["forced_domain"] = forced_domain
         self.storage_adapter.create_source(source_data)
+        return True
+
+    def _row_state(self, source_id: str) -> tuple[Any, ...]:
+        """What changes when anyone else takes up the source: a second call stamps ``updated_at``."""
+        source = self.storage_adapter.get_source(source_id, self.settings.current_database) or {}
+        return tuple(source.get(k) for k in ("status", "updated_at", "indexing_complete"))
+
+    def _fail_unindexed(
+        self, source_id: str, error: BaseException, *, left_as: tuple[Any, ...]
+    ) -> None:
+        """Mark a source ``process_document`` wrote and could not index as failed.
+
+        Left ``pending``, the row said nothing had happened yet and nothing ever would.
+        Only while the row is as this call left it (``left_as``, a :meth:`_row_state`):
+        a second call may be indexing it by now, or have finished. Never raises: the
+        caller raises ``error`` on.
+        """
+        try:
+            with self.storage_adapter.write_locked():
+                if self._row_state(source_id) == left_as:
+                    self.storage_adapter.fail_indexing(
+                        source_id, str(error) or type(error).__name__
+                    )
+        except Exception:
+            logger.exception("process_document_failure_not_recorded", source_id=source_id)
 
     async def _maybe_park_for_confirmation(
         self,
@@ -1424,6 +1467,7 @@ class Engine:
         tags: Sequence[str] | None = None,
         replace_tags: bool = False,
         summary: str | None = None,
+        create_templates: bool = False,
     ) -> ProcessingResult:
         """Process a document through the full extraction pipeline.
 
@@ -1464,6 +1508,11 @@ class Engine:
             tags: Tags added to the document (``None`` leaves them alone).
             replace_tags: Make ``tags`` the document's whole set.
             summary: The document's summary (``""`` clears it; ``None`` keeps it).
+            create_templates: See :meth:`extract_and_commit`.
+
+        A failure before the source is indexed is raised, and the source row this
+        call wrote is marked failed with the reason (a memory's is left to its
+        caller, which stores the text again from it).
 
         Returns:
             ProcessingResult model with ``source_id``, ``nodes``, ``edges``,
@@ -1487,7 +1536,7 @@ class Engine:
                 )
 
         """
-        from chaoscypher_core.models import ChunkingResult, IndexingResult
+        from chaoscypher_core.models import MEMORY_SOURCE_TYPE, ChunkingResult, IndexingResult
         from chaoscypher_core.services.sources.labels import (
             apply_source_labels,
             validate_source_labels,
@@ -1511,37 +1560,49 @@ class Engine:
         # status=awaiting_confirmation onto it, and a memory's fields live on
         # it. Until 2026-10-20 the ungated SDK path wrote no row and could only
         # store chunks with chunking mocked.
-        self._ensure_source_row(
-            source_id=source_id,
-            filename=filename,
-            analysis_depth=analysis_depth,
-            confirmation_required=confirmation_required,
-            forced_domain=forced_domain,
-            source_type=source_type,
-            source_fields=source_fields,
-        )
-        # The caller's tags and summary, before chunking: the import's own
-        # summary step reads what the caller gave.
-        tags_after = apply_source_labels(
-            self.storage_adapter,
-            self.settings.current_database,
-            source_id,
-            tags=tags,
-            replace_tags=replace_tags,
-            summary=summary,
-            max_summary_chars=max_summary_chars,
-        )
+        with self.storage_adapter.write_locked():
+            created = self._ensure_source_row(
+                source_id=source_id,
+                filename=filename,
+                analysis_depth=analysis_depth,
+                confirmation_required=confirmation_required,
+                forced_domain=forced_domain,
+                source_type=source_type,
+                source_fields=source_fields,
+            )
+            left_as = self._row_state(source_id)
+        try:
+            # The caller's tags and summary, before chunking: the import's own
+            # summary step reads what the caller gave.
+            with self.storage_adapter.write_locked():
+                still_ours = self._row_state(source_id) == left_as
+                tags_after = apply_source_labels(
+                    self.storage_adapter,
+                    self.settings.current_database,
+                    source_id,
+                    tags=tags,
+                    replace_tags=replace_tags,
+                    summary=summary,
+                    max_summary_chars=max_summary_chars,
+                )
+                labelled = self._row_state(source_id)
+            if still_ours:
+                left_as = labelled
 
-        logger.info(
-            "process_document_started",
-            source_id=source_id,
-            filename=filename,
-            text_length=len(text),
-            confirmation_required=confirmation_required,
-        )
+            logger.info(
+                "process_document_started",
+                source_id=source_id,
+                filename=filename,
+                text_length=len(text),
+                confirmation_required=confirmation_required,
+            )
 
-        # Stages 1-2: chunk, store and index (enables RAG search)
-        chunks_result, index_result = await self.chunk_and_index(source_id, text)
+            # Stages 1-2: chunk, store and index (enables RAG search)
+            chunks_result, index_result = await self.chunk_and_index(source_id, text)
+        except BaseException as error:  # a cancelled call leaves the row behind too
+            if created and source_type != MEMORY_SOURCE_TYPE:
+                self._fail_unindexed(source_id, error, left_as=left_as)
+            raise
         if on_progress:
             on_progress(
                 "chunking",
@@ -1591,6 +1652,7 @@ class Engine:
             small_chunks=chunks_result.small_chunks,
             filename=filename,
             on_progress=on_progress,
+            create_templates=create_templates,
         )
         return result.model_copy(update={"tags": tags_after})
 
@@ -1649,6 +1711,7 @@ class Engine:
         on_progress: ProgressCallback | None = None,
         instructions: Sequence[str] = (),
         facts: FactRequest | None = None,
+        create_templates: bool = False,
     ) -> ProcessingResult:
         """Extract, finalize and commit a stored source: stages 3 to 5 of ``process_document``.
 
@@ -1677,6 +1740,11 @@ class Engine:
                 (``extraction.memory_facts``) instead of the document extractor, its
                 records finalized unfiltered and without semantic merging. None (every
                 document, and a memory without packs) leaves stage 3 as it is.
+            create_templates: True gives the source its own entity types, made from
+                the types its text suggested and deleted with it, as an import in the
+                app does. False, the default, makes none: an entity whose type no
+                template offers keeps it in ``entity_type``, on the built-in item
+                template.
 
         Returns:
             The created node, edge and template ids, ``followups_complete``, and the
@@ -1768,6 +1836,7 @@ class Engine:
             on_progress("extraction", extraction_model)
 
         # Stage 5: Commit to graph
+        results["create_templates"] = create_templates
         if offered_nodes:
             results[OFFERED_NODES_KEY] = list(offered_nodes)
         if offered_types:
@@ -1798,10 +1867,9 @@ class Engine:
         self, facts: FactRequest, small_chunks: Sequence[Mapping[str, Any]]
     ) -> dict[str, Any]:
         """A memory's facts as raw extraction records (``extraction.memory_facts``)."""
-        from chaoscypher_core.services.sources.engine.extraction.domains import (
-            get_domain_registry,
+        from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
+            stored_stack,
         )
-        from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
         from chaoscypher_core.services.sources.engine.extraction.memory_facts import (
             extract_facts,
         )
@@ -1809,13 +1877,12 @@ class Engine:
             AIEntityExtractor,
         )
 
-        registry = get_domain_registry(self.settings, database_name=self.database_name)
         # the document extractor's own provider: the same model, cache and test seam
         provider = AIEntityExtractor(self.settings)._get_llm_provider()  # noqa: SLF001 - one provider for both extractors
         return await extract_facts(
             facts,
             settings=self.settings,
-            stack=DomainStack.from_stored(registry, facts.packs),
+            stack=stored_stack(facts.packs, self.settings, database_name=self.database_name),
             provider=provider,
             small_chunks=small_chunks,
         )
@@ -1833,6 +1900,7 @@ class Engine:
         replace_tags: bool = False,
         summary: str | None = None,
         source_fields: Mapping[str, Any] | None = None,
+        create_templates: bool = False,
     ) -> ProcessingResult:
         """Load a file and process it through the full extraction pipeline.
 
@@ -1857,6 +1925,7 @@ class Engine:
             summary: The document's summary (``""`` clears it; ``None`` keeps it).
             source_fields: Further columns of a new source row (the file's
                 ``content_hash``, say); forwarded to :meth:`process_document`.
+            create_templates: See :meth:`extract_and_commit`.
 
         Returns:
             ProcessingResult with source_id and lists of created node,
@@ -1885,6 +1954,7 @@ class Engine:
             replace_tags=replace_tags,
             summary=summary,
             source_fields=source_fields,
+            create_templates=create_templates,
         )
 
     async def add_documents(

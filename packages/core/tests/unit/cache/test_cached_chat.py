@@ -17,6 +17,7 @@ from chaoscypher_core.cache.chat import COMPLETIONS_NAMESPACE, CachedChatProvide
 from chaoscypher_core.cache.sqlite_store import SqliteCacheStore, read_entries
 from chaoscypher_core.exceptions import ValidationError
 from chaoscypher_core.utils.decoding import TurnDecoding, decoding_override, seed_override
+from chaoscypher_core.utils.logging.privacy import private_text
 
 
 _MESSAGES = [{"role": "user", "content": "Who kept the accounts?"}]
@@ -107,6 +108,16 @@ def _wrap(inner: _FakeChat, store: SqliteCacheStore, **kwargs: Any) -> CachedCha
     return CachedChatProvider(inner, store, **kwargs)
 
 
+def _hit(answer: dict[str, Any]) -> dict[str, Any]:
+    """``answer`` as a hit serves it: marked."""
+    return {**answer, "cached": True}
+
+
+def _hit_chunks(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``chunks`` as a hit replays them: the done chunk marked."""
+    return [*chunks[:-1], _hit(chunks[-1])]
+
+
 async def _drain(stream: Any) -> list[dict[str, Any]]:
     return [chunk async for chunk in stream]
 
@@ -129,7 +140,7 @@ async def test_a_second_identical_call_is_served_from_the_store(tmp_path: Path) 
     second = await cached.chat(_MESSAGES)
     third = await cached.chat(_MESSAGES)
     assert len(inner.calls) == 1
-    assert second == _answer() and third == _answer()
+    assert second == _hit(_answer()) and third == _hit(_answer())
     assert second is not third
     assert _stats(store) == (2, 1, 0, 1)
     assert store.stats(COMPLETIONS_NAMESPACE, _CAP).latency_saved_ms == 2 * 1234
@@ -165,7 +176,7 @@ async def test_a_tool_call_answer_is_stored(tmp_path: Path) -> None:
     inner = _FakeChat(response=answer)
     cached = _wrap(inner, _store(tmp_path))
     await cached.chat(_MESSAGES, tools=tools)
-    assert await cached.chat(_MESSAGES, tools=tools) == answer
+    assert await cached.chat(_MESSAGES, tools=tools) == _hit(answer)
     assert len(inner.calls) == 1
     # other tools are another question
     await cached.chat(_MESSAGES, tools=[{"type": "function", "function": {"name": "Other"}}])
@@ -194,7 +205,8 @@ async def test_a_stream_is_replayed_chunk_for_chunk(tmp_path: Path) -> None:
     cached = _wrap(inner, store)
     first = await _drain(await cached.chat(_MESSAGES, stream=True))
     second = await _drain(await cached.chat(_MESSAGES, stream=True))
-    assert first == second == _chunks()
+    assert first == _chunks()
+    assert second == _hit_chunks(first)
     assert len(inner.calls) == 1
     assert _stats(store) == (1, 1, 0, 1)
 
@@ -211,7 +223,8 @@ async def test_a_consumer_that_stops_at_the_done_chunk_still_stores_the_stream(
         if chunk["type"] == "done":
             break
     await stream.aclose()
-    assert await _drain(await cached.chat(_MESSAGES, stream=True)) == _chunks()
+    again = await _drain(await cached.chat(_MESSAGES, stream=True))
+    assert again == _hit_chunks(_chunks())
     assert len(inner.calls) == 1
 
 
@@ -375,7 +388,9 @@ async def test_options_the_model_sees_are_in_the_key(tmp_path: Path) -> None:
     await cached.chat(_MESSAGES, enable_thinking=True)
     inner.config["ollama_num_ctx"] = 4096
     await cached.chat(_MESSAGES)
-    assert len(inner.calls) == 4
+    inner.config["ollama_num_batch"] = 512
+    await cached.chat(_MESSAGES)
+    assert len(inner.calls) == 5
 
 
 # ------------------------------------------------------- switches, build, sites
@@ -400,7 +415,7 @@ async def test_require_hit_refuses_a_miss_without_calling_the_model(tmp_path: Pa
     await _wrap(recorder, store).chat(_MESSAGES)
     inner = _FakeChat()
     replay = _wrap(inner, store, require_hit=True)
-    assert await replay.chat(_MESSAGES) == _answer()
+    assert await replay.chat(_MESSAGES) == _hit(_answer())
     with pytest.raises(ValidationError):
         await replay.chat([{"role": "user", "content": "Another question"}])
     with pytest.raises(ValidationError):
@@ -422,7 +437,8 @@ async def test_the_build_comes_from_the_resolver_once_per_model(tmp_path: Path) 
     await cached.chat(_MESSAGES)
     inner.chat_model = "qwen3:8b"  # another model: another build, never the first one's answers
     await cached.chat(_MESSAGES)
-    assert asked == ["qwen3:4b", "qwen3:8b"]
+    # per model: before its call and again before the answer is stored; nothing for the hit
+    assert asked == ["qwen3:4b", "qwen3:4b", "qwen3:8b", "qwen3:8b"]
     assert len(inner.calls) == 2
     builds = sorted(e.model_build for _, _, e in read_entries(tmp_path / "c.db"))
     assert builds == ["ollama:qwen3:4b:sha256:abc@0.12.1", "ollama:qwen3:8b:sha256:abc@0.12.1"]
@@ -615,10 +631,11 @@ class TestFactoryWiring:
             assert isinstance(provider, CachedChatProvider)
             first = await provider.chat(_MESSAGES)
             second = await provider.chat(_MESSAGES)
-            assert first == second and first["content"] == "Pierre kept the accounts."
+            assert second == _hit(first) and first["content"] == "Pierre kept the accounts."
             assert len(requests) == 1
             model = settings.llm.ollama_chat_model
-            assert builds == [(settings.llm.primary_ollama_url, model)]
+            # asked before the call, and again before its answer was stored
+            assert builds == [(settings.llm.primary_ollama_url, model)] * 2
             stats = open_store(settings, "completions").stats(COMPLETIONS_NAMESPACE, _CAP)
             assert (stats.hits, stats.misses, stats.entries) == (1, 1, 1)
             with decoding_override(seed=43):  # a retry rung: its own request
@@ -626,3 +643,198 @@ class TestFactoryWiring:
             assert [seed for seed, _ in requests] == [42, 43]
         finally:
             close_stores()
+
+
+# ------------------------------------------------------------------ marks and builds
+
+
+@pytest.mark.asyncio
+async def test_a_hit_is_marked_and_a_live_answer_is_not(tmp_path: Path) -> None:
+    """The spend cap and the cost read the mark: a replayed answer spent nothing."""
+    chat = _wrap(_FakeChat(provider="anthropic"), _store(tmp_path))
+    ask = [{"role": "user", "content": "hi"}]
+    live, hit = await chat.chat(ask), await chat.chat(ask)
+    assert "cached" not in live
+    assert hit == {**live, "cached": True}
+
+    first = await _drain(await chat.chat(ask, stream=True))
+    again = await _drain(await chat.chat(ask, stream=True))
+    assert not any("cached" in chunk for chunk in first)
+    assert again[-1] == {**first[-1], "cached": True}
+    assert again[:-1] == first[:-1]
+
+
+@pytest.mark.asyncio
+async def test_a_build_is_read_again_after_a_while() -> None:
+    """An ``ollama pull`` under a living wrapper changes the build it keys on."""
+    from chaoscypher_core.cache.build import LazyModelBuild
+
+    now = [0.0]
+    answers: list[str | None] = ["old", "new", None, "newest"]
+
+    async def resolve() -> str | None:
+        return answers.pop(0)
+
+    build = LazyModelBuild(resolve=resolve, clock=lambda: now[0])
+    assert [await build.get(), await build.get()] == ["old", "old"]
+    now[0] += LazyModelBuild.REFRESH_SECONDS
+    assert await build.get() == "new"
+    now[0] += LazyModelBuild.REFRESH_SECONDS
+    assert await build.get() is None  # it cannot say: bypass, never the old build
+    assert await build.get() == "newest"
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_could_not_say_is_asked_again_later() -> None:
+    from chaoscypher_core.cache.build import LazyModelBuild
+
+    now = [0.0]
+    asked: list[int] = []
+
+    async def resolve() -> str | None:
+        asked.append(1)
+        return "b" if len(asked) > LazyModelBuild.MAX_ATTEMPTS else None
+
+    build = LazyModelBuild(resolve=resolve, clock=lambda: now[0])
+    for _ in range(LazyModelBuild.MAX_ATTEMPTS + 2):
+        assert await build.get() is None
+    assert len(asked) == LazyModelBuild.MAX_ATTEMPTS
+    now[0] += LazyModelBuild.REFRESH_SECONDS
+    assert await build.get() == "b"
+
+
+@pytest.mark.asyncio
+async def test_two_openai_compatible_servers_never_share_an_answer(tmp_path: Path) -> None:
+    from chaoscypher_core.adapters.llm.factory import chat_build_resolver
+
+    store = _store(tmp_path)
+    login = ":".join(("someone", "pw"))
+    calls = []
+    for url in (
+        "https://api.openai.com/v1",
+        "http://one:8000/v1",
+        f"http://{login}@two:8000/v1",
+    ):
+        inner = _FakeChat(provider="openai")
+        inner.config["openai_base_url"] = url
+        chat = _wrap(inner, store, build_resolver=chat_build_resolver(inner))
+        await chat.chat([{"role": "user", "content": "hi"}])
+        calls.append(len(inner.calls))
+    assert calls == [1, 1, 1]
+
+    official = _FakeChat(provider="openai")
+    official.config["openai_base_url"] = "https://api.openai.com/v1/"
+    assert chat_build_resolver(official) is None  # the key a stored answer already has
+    resolve = chat_build_resolver(inner)
+    assert resolve is not None
+    build = await resolve("m")
+    assert build is not None and "two:8000" in build
+    assert "pw" not in build  # the store keeps the build: no credentials in it
+
+
+@pytest.mark.asyncio
+async def test_the_build_probe_waits_as_long_as_the_setting_says(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chaoscypher_core.adapters.embedding.factory import create_embedding_provider
+    from chaoscypher_core.adapters.llm.factory import ProviderFactory
+    from chaoscypher_core.adapters.llm.providers import ollama_provider
+    from chaoscypher_core.settings import EngineSettings
+
+    waits: list[Any] = []
+
+    async def fake_build(base_url: str, model: str, **kwargs: Any) -> dict[str, Any]:
+        waits.append(kwargs.get("timeout"))
+        return {"digest": "d", "server_version": "1"}
+
+    monkeypatch.setattr(ollama_provider, "ollama_model_build", fake_build)
+    settings = EngineSettings(
+        cache={"model_build_timeout": 17.0},
+        embedding={"provider": "ollama", "model": "qwen3-embedding:0.6b"},
+    )
+    chat: Any = ProviderFactory(settings).get_chat_provider()
+    await chat._model_build("m").get()
+    embedder: Any = create_embedding_provider(settings)
+    await embedder._model_build()
+    assert waits == [17.0, 17.0]
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_that_raises_is_counted() -> None:
+    from chaoscypher_core.cache.build import LazyModelBuild
+
+    asked: list[int] = []
+
+    async def resolve() -> str | None:
+        asked.append(1)
+        raise OSError("no such host")
+
+    build = LazyModelBuild(resolve=resolve, clock=lambda: 0.0)
+    for _ in range(LazyModelBuild.MAX_ATTEMPTS):
+        with pytest.raises(OSError, match="no such host"):
+            await build.get()
+    assert await build.get() is None
+    assert len(asked) == LazyModelBuild.MAX_ATTEMPTS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("now_served", ["new", None])
+async def test_new_weights_answers_are_never_stored_under_the_old_build(
+    tmp_path: Path, stream: bool, now_served: str | None
+) -> None:
+    """An ``ollama pull`` in the minute between two reads of the build."""
+    served: list[str | None] = ["old"]
+
+    async def resolve(_model: str) -> str | None:
+        return served[0]
+
+    async def ask(chat: CachedChatProvider, text: str) -> None:
+        answer = await chat.chat([{"role": "user", "content": text}], stream=stream)
+        if stream:
+            await _drain(answer)
+
+    inner = _FakeChat()
+    chat = _wrap(inner, _store(tmp_path), build_resolver=resolve)
+    await ask(chat, "first")  # the build is read here
+    served[0] = now_served
+    await ask(chat, "second")  # asked under the old build, answered by the new weights
+    served[0] = "old"
+    again = _wrap(inner, _store(tmp_path), build_resolver=resolve)
+    await ask(again, "first")
+    assert len(inner.calls) == 2  # stored before the pull
+    await ask(again, "second")
+    assert len(inner.calls) == 3  # not stored
+
+
+@pytest.mark.asyncio
+async def test_answers_that_arrive_together_share_one_read() -> None:
+    import asyncio
+
+    from chaoscypher_core.cache.build import LazyModelBuild
+
+    reads: list[int] = []
+
+    async def resolve() -> str | None:
+        reads.append(1)
+        await asyncio.sleep(0.01)
+        return "b"
+
+    build = LazyModelBuild(resolve=resolve)
+    assert await build.get() == "b"
+    assert all(await asyncio.gather(*(build.confirm("b") for _ in range(20))))
+    assert len(reads) == 3  # the first, one running when the others arrived, one for them all
+
+
+async def test_a_memorys_answer_is_neither_stored_nor_served(tmp_path: Path) -> None:
+    """A stored answer would outlive the memory's forget (streamed answers included)."""
+    store = SqliteCacheStore(tmp_path / "c.db", max_bytes=_CAP)
+    inner = _FakeChat()
+    provider = CachedChatProvider(inner, store)
+    with private_text():
+        await provider.chat(_MESSAGES)
+        [_ async for _ in await provider.chat(_MESSAGES, stream=True)]
+    stats = store.stats(COMPLETIONS_NAMESPACE, _CAP)
+    assert (stats.entries, stats.bypasses) == (0, 2)
+    await provider.chat(_MESSAGES)  # the same question outside a memory is cached as before
+    assert store.stats(COMPLETIONS_NAMESPACE, _CAP).entries == 1

@@ -33,7 +33,7 @@ import CloseIcon from '@mui/icons-material/CloseOutlined';
 import DescriptionIcon from '@mui/icons-material/DescriptionOutlined';
 import PropertyIcon from '@mui/icons-material/StorageOutlined';
 import HistoryIcon from '@mui/icons-material/HistoryOutlined';
-import { Template } from '../../../types';
+import type { ElementKind, Template } from '../../../types';
 import { useTemplates } from '../../../services/api/useTemplates';
 import TemplateIcon from '../../../components/TemplateIcon';
 import { logger } from '../../../utils/logger';
@@ -42,7 +42,7 @@ interface TemplateSelectionModalProps {
   open: boolean;
   onClose: () => void;
   onSelect: (templateId: string) => void;
-  templateType?: 'node' | 'edge';
+  templateType?: ElementKind;
 }
 
 const RECENT_TEMPLATES_KEY = 'recent_templates';

@@ -17,7 +17,8 @@ After the last pass the suite builds the same per-probe record
 The prompts are rendered by the extractor's own
 :meth:`AIEntityExtractor.render_harvest_prompts` and
 :meth:`AIEntityExtractor.render_relationship_prompt`, so they are
-byte-identical to what a local run sends.
+byte-identical to what a local run sends, and to what the product sends for
+the same text (``benchmark.probes.probe_chunk_kwargs``).
 """
 
 from __future__ import annotations
@@ -33,8 +34,14 @@ from chaoscypher_core.benchmark.probes import (
     completion_counters,
     load_probe_sections,
     prepare_probe_passage,
-    probe_node_templates,
+    probe_chunk_kwargs,
+    probe_guard_recipe,
+    probe_harvest_limits,
+    probe_parse_kwargs,
+    probe_prompt_recipe,
+    probe_stack_inputs,
 )
+from chaoscypher_core.benchmark.results import PROBE_GUARD_KEY, PROBE_PROMPT_KEY
 from chaoscypher_core.benchmark.scorers.probes import PROBE_SCORER_VERSION, ProbeScorer
 from chaoscypher_core.benchmark.types import RawOutput
 from chaoscypher_core.mcp.benchmark.errors import (
@@ -101,6 +108,7 @@ class _PassOutcome:
     aborted_by_loop: bool
     input_tokens: int
     output_tokens: int
+    abort_reason: str | None = None
 
 
 class ProbeSuite:
@@ -131,7 +139,7 @@ class ProbeSuite:
         self._keep = PROBE_SECTIONS[name]
         self._manifest: dict[str, Any] | None = None
         self._probes: dict[str, Probe] | None = None
-        self._templates: dict[str, str] | None = None
+        self._stack_inputs: dict[str, Any] | None = None
         self._extractor: AIEntityExtractor | None = None
         self._limits: HarvestLimits | None = None
         self._contexts: dict[str, _ProbeContext] = {}
@@ -164,14 +172,19 @@ class ProbeSuite:
         return self._extractor
 
     def _get_limits(self) -> HarvestLimits:
-        """Resolve filtering limits the way a local probe run does (no overrides)."""
+        """Resolve filtering limits the way a local probe run does.
+
+        No filtering overrides; the vocabularies the checks read come from the
+        stack the prompt is built from (:meth:`_get_stack_inputs`), as
+        ``extract_single_chunk`` resolves them for a local run.
+        """
         if self._limits is None:
-            self._limits = self._get_extractor().resolve_harvest_limits()
+            self._limits = probe_harvest_limits(self._get_extractor(), self._get_stack_inputs())
         return self._limits
 
-    def _get_templates(self) -> dict[str, str]:
-        """Format the manifest packs' templates exactly as the local runner does."""
-        if self._templates is None:
+    def _get_stack_inputs(self) -> dict[str, Any]:
+        """The manifest packs' prompt inputs and vocabularies, as the local runner reads them."""
+        if self._stack_inputs is None:
             from chaoscypher_core.benchmark.packs import manifest_packs
             from chaoscypher_core.benchmark.probes import PROBES_DEFAULT_PACKS
             from chaoscypher_core.services.sources.engine.extraction.domains.factory import (
@@ -180,44 +193,36 @@ class ProbeSuite:
             from chaoscypher_core.services.sources.engine.extraction.domains.stack import (
                 DomainStack,
             )
-            from chaoscypher_core.services.sources.engine.extraction.orchestration import (
-                format_extraction_templates,
-            )
 
             manifest, _ = self._load_fixture()
             registry = get_domain_registry(self.settings, self.settings.current_database)
             packs = manifest_packs(
                 manifest, where=f"{self.pack_dir}/manifest.yaml", default=PROBES_DEFAULT_PACKS
             )
-            self._templates = format_extraction_templates(
-                DomainStack.resolve(registry, packs),
-                examples_enabled=self.settings.llm.extraction_examples_enabled,
-                examples_max_chars=self.settings.llm.extraction_examples_max_chars,
+            self._stack_inputs = probe_stack_inputs(
+                DomainStack.resolve(registry, packs), self.settings
             )
-        return self._templates
+        return self._stack_inputs
 
-    def _exclusions(self, probe: Probe) -> list[Any] | None:
-        """Build the probe's exclusion rules as the local runner does."""
-        from chaoscypher_core.services.sources.engine.extraction.domains.config_schema import (
-            ExclusionRule,
-        )
-
-        return [ExclusionRule(**e) for e in probe.entity_exclusions] or None
+    def _chunk_kwargs(self, probe: Probe) -> dict[str, Any]:
+        """The probe's ``extract_single_chunk`` keywords, as the local runner builds them."""
+        return probe_chunk_kwargs(probe, self._get_stack_inputs())
 
     def _context(self, probe: Probe) -> _ProbeContext:
         """Prepare the passage and render the pass-1 prompts for ``probe``."""
         ctx = self._contexts.get(probe.id)
         if ctx is None:
-            templates = self._get_templates()
+            kw = self._chunk_kwargs(probe)
             passage, offset = prepare_probe_passage(
                 probe, self.pack_dir, seed=PROBE_SEED, pad_to_chars=PROBE_PAD_TO_CHARS
             )
             prompts = self._get_extractor().render_harvest_prompts(
                 passage,
-                probe_node_templates(probe, templates["node_templates"]),
-                entity_examples=templates.get("entity_examples"),
-                entity_exclusions=self._exclusions(probe),
-                strict_entity_types=probe.strict_types,
+                kw["node_templates_formatted"],
+                entity_guidance=kw["entity_guidance"],
+                entity_examples=kw["entity_examples"],
+                entity_exclusions=kw["entity_exclusions"],
+                strict_entity_types=kw["strict_entity_types"],
             )
             ctx = _ProbeContext(probe=probe, passage=passage, probe_offset=offset, prompts=prompts)
             self._contexts[probe.id] = ctx
@@ -243,17 +248,18 @@ class ProbeSuite:
         completion gate fails it instead of scoring the partial output.
         """
         from chaoscypher_core.services.sources.engine.extraction.utils.ai_entities import (
-            replay_harvest_output,
+            replay_harvest_stream,
         )
         from chaoscypher_core.utils.tokens import estimate_message_tokens, estimate_tokens
 
-        content, finish_reason, aborted = await replay_harvest_output(
+        replayed = await replay_harvest_stream(
             text,
             self.settings.extraction,
             self._get_limits().max_entity_count,
             known_entity_count=known_entity_count,
         )
-        if truncated and not aborted:
+        content, finish_reason = replayed.content, replayed.finish_reason
+        if truncated and not replayed.aborted_by_loop:
             finish_reason = "length"
         input_tokens = estimate_message_tokens(
             [
@@ -267,9 +273,10 @@ class ProbeSuite:
         return _PassOutcome(
             content=content,
             finish_reason=finish_reason,
-            aborted_by_loop=aborted,
+            aborted_by_loop=replayed.aborted_by_loop,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            abort_reason=replayed.abort_reason,
         )
 
     async def _entity_pass(
@@ -277,6 +284,7 @@ class ProbeSuite:
     ) -> tuple[_PassOutcome, list[dict[str, Any]]]:
         """Replay pass 1 and return it with the entities pass 2 would list."""
         ctx = self._context(probe)
+        kw = self._chunk_kwargs(probe)
         outcome = await self._replay(
             stage_state["entities"],
             ctx.prompts.system_prompt,
@@ -289,8 +297,7 @@ class ProbeSuite:
             sentences=ctx.prompts.sentences,
             chunk_content=ctx.passage,
             limits=self._get_limits(),
-            entity_exclusions=self._exclusions(probe),
-            valid_entity_type_names=set(probe.entity_types) or None,
+            **probe_parse_kwargs(kw),
         )
         return outcome, harvest.entities
 
@@ -313,12 +320,13 @@ class ProbeSuite:
 
     def _relationship_prompt(self, probe: Probe, entities: list[dict[str, Any]]) -> str:
         """Render pass 2 for ``probe`` from its filtered pass-1 entities."""
-        templates = self._get_templates()
+        kw = self._chunk_kwargs(probe)
         return self._get_extractor().render_relationship_prompt(
             entities,
             self._context(probe).prompts.numbered_text,
-            templates["edge_templates"],
-            relationship_examples=templates.get("relationship_examples"),
+            kw["edge_templates_formatted"],
+            relationship_guidance=kw["relationship_guidance"],
+            relationship_examples=kw["relationship_examples"],
         )
 
     async def _build_record(self, probe: Probe, stage_state: dict[str, Any]) -> dict[str, Any]:
@@ -329,7 +337,7 @@ class ProbeSuite:
         )
 
         ctx = self._context(probe)
-        templates = self._get_templates()
+        kw = self._chunk_kwargs(probe)
         extractor = self._get_extractor()
         pass1, entities = await self._cached_entity_pass(probe, stage_state)
         pass2 = _PassOutcome("", "stop", False, 0, 0)
@@ -348,11 +356,11 @@ class ProbeSuite:
             sentences=ctx.prompts.sentences,
             chunk_content=ctx.passage,
             numbered_text=ctx.prompts.numbered_text,
-            edge_templates_formatted=templates["edge_templates"],
+            edge_templates_formatted=kw["edge_templates_formatted"],
             limits=self._get_limits(),
-            entity_exclusions=self._exclusions(probe),
-            valid_entity_type_names=set(probe.entity_types) or None,
-            relationship_examples=templates.get("relationship_examples"),
+            **probe_parse_kwargs(kw),
+            relationship_guidance=kw["relationship_guidance"],
+            relationship_examples=kw["relationship_examples"],
         )
         return {
             "id": probe.id,
@@ -363,13 +371,15 @@ class ProbeSuite:
             "latency_ms": 0,
             "finish_reason": combine_finish_reasons(pass1.finish_reason, pass2.finish_reason),
             "aborted_by_loop": pass1.aborted_by_loop or pass2.aborted_by_loop,
+            "abort_reason": pass1.abort_reason or pass2.abort_reason,
             "parser_lines_dropped": parsed.parser_lines_dropped,
             "invalid_relationship_count": parsed.invalid_relationship_count,
             "raw_llm_response": format_raw_harvest_response(pass1.content, pass2.content),
             "sentences": ctx.prompts.sentences,
             "relationship_instructions": extractor.render_relationship_prompt_template(
-                templates["edge_templates"],
-                relationship_examples=templates.get("relationship_examples"),
+                kw["edge_templates_formatted"],
+                relationship_guidance=kw["relationship_guidance"],
+                relationship_examples=kw["relationship_examples"],
             ),
             "probe_offset": ctx.probe_offset,
             "carrier_cast": list(probe.carrier_cast),
@@ -385,12 +395,33 @@ class ProbeSuite:
     # ------------------------------------------------------------------ #
 
     def run_info(self) -> dict[str, Any]:
-        """The probe fixture's id and version, recorded on the run."""
+        """The probe fixture's id and version and the prompt recipe, recorded on the run."""
         manifest, _ = self._load_fixture()
         return {
             "dataset_id": str(manifest.get("id", "probes")),
             "dataset_version": str(manifest.get("version", "")),
+            **self._made_under(),
         }
+
+    def _made_under(self) -> dict[str, str]:
+        """The recipes of the prompts this build serves and of its output guard."""
+        extractor, stack_inputs = self._get_extractor(), self._get_stack_inputs()
+        return {
+            PROBE_PROMPT_KEY: probe_prompt_recipe(extractor, stack_inputs),
+            PROBE_GUARD_KEY: probe_guard_recipe(extractor, stack_inputs),
+        }
+
+    def _run_made_under(self, state: dict[str, Any]) -> dict[str, str]:
+        """The recipes the run's answers were given under.
+
+        A run is resumable across an upgrade: when the prompts or the guard
+        changed since it started, its answers belong to neither recipe and say so.
+        """
+        recipes = {}
+        for key, now in self._made_under().items():
+            started = state.get(key) or "unrecorded"
+            recipes[key] = now if started == now else f"mixed ({started}, then {now})"
+        return recipes
 
     def tasks(self, only: list[str] | None) -> list[TaskRef]:
         """The suite's probes in fixture order, or the ``only`` subset."""
@@ -496,7 +527,11 @@ class ProbeSuite:
             error=None,
             chunks_truncated=truncated,
             chunks_aborted_by_loop=aborted,
-            extras={"probes": records, "selected_ids": selected_ids},
+            extras={
+                "probes": records,
+                "selected_ids": selected_ids,
+                **self._run_made_under(state),
+            },
         )
         score = ProbeScorer().score(raw, probes)
         return ScoreBundle(
@@ -518,6 +553,9 @@ class ProbeSuite:
             chunks_aborted_by_loop=aborted,
             extras=raw.extras,
         )
+
+    async def aclose(self) -> None:
+        """Nothing to close: the probes hold no engine."""
 
 
 def probe_suite_factory(name: str) -> Callable[[SuiteContext], ProbeSuite]:

@@ -133,11 +133,11 @@ export const chatApi = {
    */
   decideTool: async (
     chatId: string,
-    toolCallId: string,
+    approvalId: string,
     decision: 'approve' | 'reject',
   ): Promise<void> => {
     await apiClient.post(`/chats/${chatId}/tool_decision`, {
-      tool_call_id: toolCallId,
+      approval_id: approvalId,
       decision,
     });
   },

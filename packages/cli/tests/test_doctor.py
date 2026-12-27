@@ -12,12 +12,14 @@ drop sections.
 
 from __future__ import annotations
 
-import urllib.error
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from click.testing import CliRunner
+
+from chaoscypher_core.app_config import ShutdownSettings
 
 
 def _fake_settings(**overrides: Any) -> SimpleNamespace:
@@ -29,6 +31,7 @@ def _fake_settings(**overrides: Any) -> SimpleNamespace:
     """
     base = SimpleNamespace(
         llm=SimpleNamespace(
+            chat_provider="ollama",
             primary_ollama_url="http://localhost:11434",
             ollama_chat_model="qwen3:30b-instruct",
             ollama_extraction_model="qwen3:30b-instruct",
@@ -41,6 +44,7 @@ def _fake_settings(**overrides: Any) -> SimpleNamespace:
             api_port=8081,
         ),
         ports=SimpleNamespace(web_ui_api=8080),
+        shutdown=ShutdownSettings(),
     )
     for key, value in overrides.items():
         setattr(base, key, value)
@@ -72,8 +76,8 @@ def test_check_lexicon_hub_returns_true_on_2xx(monkeypatch: pytest.MonkeyPatch) 
     from chaoscypher_cli.commands.doctor import check_lexicon_hub
 
     monkeypatch.setattr(
-        "chaoscypher_cli.commands.doctor.urllib.request.urlopen",
-        lambda *_args, **_kwargs: _FakeResponse(200),
+        "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+        lambda *_args, **_kwargs: httpx.Response(200),
     )
 
     reachable, detail = check_lexicon_hub("https://hub.example.com", timeout=1.0)
@@ -91,16 +95,10 @@ def test_check_lexicon_hub_treats_http_error_as_reachable(
     """
     from chaoscypher_cli.commands.doctor import check_lexicon_hub
 
-    def _raise(*_args: object, **_kwargs: object) -> None:
-        raise urllib.error.HTTPError(
-            url="https://hub.example.com",
-            code=404,
-            msg="Not Found",
-            hdrs=None,  # type: ignore[arg-type]
-            fp=None,
-        )
-
-    monkeypatch.setattr("chaoscypher_cli.commands.doctor.urllib.request.urlopen", _raise)
+    monkeypatch.setattr(
+        "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+        lambda *_args, **_kwargs: httpx.Response(404),
+    )
 
     reachable, detail = check_lexicon_hub("https://hub.example.com", timeout=1.0)
 
@@ -114,14 +112,16 @@ def test_check_lexicon_hub_returns_false_on_connection_error(
     from chaoscypher_cli.commands.doctor import check_lexicon_hub
 
     def _raise(*_args: object, **_kwargs: object) -> None:
-        raise ConnectionRefusedError("nope")
+        raise httpx.ConnectError("nope")
 
-    monkeypatch.setattr("chaoscypher_cli.commands.doctor.urllib.request.urlopen", _raise)
+    monkeypatch.setattr(
+        "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request", _raise
+    )
 
     reachable, detail = check_lexicon_hub("https://hub.example.com", timeout=1.0)
 
     assert reachable is False
-    assert detail == "ConnectionRefusedError"
+    assert detail == "ConnectError"
 
 
 # ---------------------------------------------------------------------------
@@ -136,14 +136,14 @@ def test_check_cortex_returns_first_reachable_candidate(
 
     calls: list[str] = []
 
-    def _urlopen(req: Any, **_kwargs: object) -> _FakeResponse:
+    def _open(_self: object, req: Any, *_args: object, **_kwargs: object) -> _FakeResponse:
         url = req.full_url if hasattr(req, "full_url") else str(req)
         calls.append(url)
         if "8080" in url:
             return _FakeResponse(200)
         raise ConnectionRefusedError("nope")
 
-    monkeypatch.setattr("chaoscypher_cli.commands.doctor.urllib.request.urlopen", _urlopen)
+    monkeypatch.setattr("chaoscypher_cli.commands.doctor.urllib.request.OpenerDirector.open", _open)
 
     reachable, base = check_cortex(["http://127.0.0.1:8000", "http://127.0.0.1:8080"], timeout=1.0)
 
@@ -164,7 +164,9 @@ def test_check_cortex_returns_false_when_no_candidate_responds(
     def _raise(*_args: object, **_kwargs: object) -> None:
         raise ConnectionRefusedError("nope")
 
-    monkeypatch.setattr("chaoscypher_cli.commands.doctor.urllib.request.urlopen", _raise)
+    monkeypatch.setattr(
+        "chaoscypher_cli.commands.doctor.urllib.request.OpenerDirector.open", _raise
+    )
 
     reachable, base = check_cortex(["http://127.0.0.1:8000", "http://127.0.0.1:8080"], timeout=1.0)
 
@@ -263,6 +265,31 @@ def test_doctor_renders_all_expected_sections(
     ]
     for label in expected_labels:
         assert label in result.output, f"expected `{label}` row in doctor output"
+
+
+def test_doctor_warns_about_shutdown_times_that_do_not_fit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from chaoscypher_cli.commands import doctor as doctor_module
+
+    settings = _fake_settings(shutdown=ShutdownSettings(worker_shutdown_grace_seconds=120))
+    monkeypatch.setattr(doctor_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        doctor_module, "check_ollama", lambda _url: (True, None, ["qwen3:30b-instruct"])
+    )
+    monkeypatch.setattr(doctor_module, "connect_context_stats", lambda: {"context_error": True})
+    monkeypatch.setattr(doctor_module, "check_lexicon_hub", lambda _url, _timeout: (True, None))
+    monkeypatch.setattr(doctor_module, "check_cortex", lambda _urls, _timeout: (False, None))
+    monkeypatch.setattr(
+        doctor_module.engine_config, "settings_yaml_path", lambda: tmp_path / "absent.yaml"
+    )
+    monkeypatch.setattr(doctor_module, "check_stale_config_files", list)
+
+    result = CliRunner().invoke(doctor_module.doctor)
+
+    assert result.exit_code == 0, result.output
+    assert "Stop Window" in result.output
+    assert "CHAOSCYPHER_STOP_GRACE_PERIOD" in result.output
 
 
 def test_doctor_marks_cortex_warn_when_unreachable(

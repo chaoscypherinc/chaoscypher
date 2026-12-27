@@ -13,23 +13,22 @@ import {
 import ErrorIcon from '@mui/icons-material/Error';
 import { useAppConfig } from '../../../../contexts/useAppConfig';
 import type { Source } from '../../../../types';
+import { parseServerTime } from '../../../../utils/formatters';
 
 interface McpExtractionBannerProps {
   source: Source;
   onReset: () => void;
-  onFinalize: () => void;
 }
 
 /**
  * Progress banner for sources in the `mcp_extracting` state. Shows
  * chunks submitted / total, entities/relationships preview, last
- * activity, and recovery actions when extraction goes stale (>10 min
+ * activity, and a way back to Indexed when extraction goes stale (>10 min
  * since last activity). Progress data is sourced from stage_progress.
  */
 export function McpExtractionBanner({
   source,
   onReset,
-  onFinalize,
 }: McpExtractionBannerProps) {
   const config = useAppConfig();
   const STALE_THRESHOLD_MS = config.intervals_mcp_stale_threshold_ms;
@@ -51,7 +50,7 @@ export function McpExtractionBanner({
     return () => window.clearInterval(interval);
   }, []);
   const isStale = lastActivity
-    ? now - new Date(lastActivity).getTime() > STALE_THRESHOLD_MS
+    ? now - parseServerTime(lastActivity).getTime() > STALE_THRESHOLD_MS
     : false;
 
   return (
@@ -96,7 +95,7 @@ export function McpExtractionBanner({
               )}
               {lastActivity && (
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                  Last activity: {new Date(lastActivity).toLocaleTimeString()}
+                  Last activity: {parseServerTime(lastActivity).toLocaleTimeString()}
                 </Typography>
               )}
             </Box>
@@ -105,14 +104,6 @@ export function McpExtractionBanner({
             <Box sx={{ display: 'flex', gap: 1, mt: 1.5 }}>
               <Button size="small" variant="outlined" onClick={onReset}>
                 Reset to Indexed
-              </Button>
-              <Button
-                size="small"
-                variant="outlined"
-                color="primary"
-                onClick={onFinalize}
-              >
-                Finalize Partial
               </Button>
             </Box>
           )}

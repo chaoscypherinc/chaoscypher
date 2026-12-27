@@ -4,7 +4,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { act, renderHook } from '@testing-library/react';
 import Graph from 'graphology';
-import type { NodeAttributes, EdgeAttributes } from '../../types';
+import type { NodeAttributes, EdgeAttributes, LayoutType } from '../../types';
+import { graphApi } from '../../../../services/api/graph';
 import { useGraphDataLoader } from '../useGraphDataLoader';
 
 vi.mock('../../../../services/api/graph', () => ({
@@ -45,5 +46,44 @@ describe('useGraphDataLoader', () => {
 
     expect(onLoaded).toHaveBeenCalledTimes(2);
     expect(seen).toEqual([1, 1]);
+  });
+
+  it.each<LayoutType>(['mindmap', 'force', 'grid', 'radial', 'hierarchical'])(
+    'lays the graph out again on a reload in the %s layout',
+    async (layoutType) => {
+      const graph = new Graph<NodeAttributes, EdgeAttributes>({ type: 'directed' });
+      const applyLayout = vi.fn(async () => {});
+      const { result } = renderHook(() => useGraphDataLoader({ graph, applyLayout, layoutType }));
+
+      await act(async () => {
+        await result.current.loadGraphData();
+      });
+      await act(async () => {
+        await result.current.loadGraphData();
+      });
+
+      expect(applyLayout.mock.calls).toEqual([[layoutType], [layoutType]]);
+    },
+  );
+
+  it('says how much is shown when the server left some out, and stops when a filter fits', async () => {
+    const whole = { truncated: false, nodes: [], edges: [], templates: [], total_nodes: 0, total_edges: 0 };
+    vi.mocked(graphApi.fetchCanvasData)
+      .mockResolvedValueOnce({ ...whole, truncated: true, total_nodes: 5000, total_edges: 12 })
+      .mockResolvedValueOnce(whole);
+    const graph = new Graph<NodeAttributes, EdgeAttributes>({ type: 'directed' });
+    const { result } = renderHook(() =>
+      useGraphDataLoader({ graph, applyLayout: async () => {}, layoutType: 'manual' }),
+    );
+
+    await act(async () => {
+      await result.current.loadGraphData();
+    });
+    expect(result.current.cutTo).toEqual({ nodes: 5000, edges: 12 });
+
+    await act(async () => {
+      await result.current.loadGraphData();
+    });
+    expect(result.current.cutTo).toBeNull();
   });
 });

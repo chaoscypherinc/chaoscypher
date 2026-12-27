@@ -23,6 +23,7 @@ from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.operations.sources.processing.validators import SourceFileValidators
 from chaoscypher_core.operations.sources.site_import_handler import handle_import_site
+from chaoscypher_core.operations.sources.site_runs import SITE_RUN_COUNTS
 from chaoscypher_core.services.sources.management.service import SourceProcessingService
 from chaoscypher_core.services.sources.web.site_urls import url_key
 
@@ -53,10 +54,6 @@ def _settings_for(database_name: str) -> Any:
     if settings.current_database == database_name:
         return settings
     return settings.model_copy(update={"current_database": database_name})
-
-
-#: The page counts a run reports, summed over a run and its continuations.
-_COUNTS = ("added", "updated", "unchanged", "failed", "busy", "unreachable", "gone")
 
 
 async def run_site_import(
@@ -96,7 +93,7 @@ async def run_site_import(
         config_manager=_FixedConfig(settings or _settings_for(database_name)),
         validators=SourceFileValidators(source_manager=storage, llm_provider=None),
     )
-    totals = dict.fromkeys(_COUNTS, 0)
+    totals = dict.fromkeys(SITE_RUN_COUNTS, 0)
     while True:
         result = await handle_import_site(
             {"site_id": site_id, "refresh": refresh},
@@ -107,12 +104,13 @@ async def run_site_import(
             throttle=throttle,
             requeue=False,
         )
-        for key in _COUNTS:
+        for key in SITE_RUN_COUNTS:
             totals[key] += int(result.get(key, 0))
         if result.get("status") != "continued":
             break
     if result.get("status") != "ok":
-        return result
+        # The pages changed before it stopped still wait for a search rebuild.
+        return {**result, "search_behind": totals["search_behind"]}
     # "gone" is the last pass's count of unlisted pages, not a sum.
     return {**result, **totals, "gone": int(result.get("gone", 0))}
 

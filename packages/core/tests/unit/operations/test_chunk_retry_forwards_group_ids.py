@@ -113,11 +113,9 @@ async def test_retryable_error_retry_forwards_none_group_ids_when_absent() -> No
 
 
 def _assert_repointed_to(adapter: MagicMock, new_queue_task_id: str) -> None:
-    """The retry clears the stale pointer, then repoints it at the new task."""
+    """The retry requeues the row (which clears the stale pointer), then repoints it."""
+    assert adapter.requeue_chunk_task.call_args.args == ("ct1",)
     calls = adapter.update_chunk_task.call_args_list
-    assert calls[0].args[0] == "ct1"
-    assert calls[0].args[1]["status"] == "queued"
-    assert calls[0].args[1]["queue_task_id"] is None
     assert calls[-1].args[0] == "ct1"
     repoint = calls[-1].args[1]
     assert repoint["queue_task_id"] == new_queue_task_id

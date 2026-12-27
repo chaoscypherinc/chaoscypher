@@ -176,11 +176,11 @@ async def upgrade_gate_middleware(request: Request, call_next: Any) -> Any:
 
     try:
         from chaoscypher_core.database.engine import get_db_path
-        from chaoscypher_core.database.migrations.state import get_upgrade_state
+        from chaoscypher_core.database.migrations.gate import serving_state
 
         settings = get_settings()
         db_path = get_db_path(settings.current_database)
-        state = get_upgrade_state(db_path)
+        state = serving_state(db_path)
     except Exception:
         # If we can't even read the state (e.g. DB not yet initialized),
         # let the request through — the downstream handler will surface

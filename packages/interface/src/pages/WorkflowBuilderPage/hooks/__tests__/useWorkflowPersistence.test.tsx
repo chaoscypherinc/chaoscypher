@@ -39,17 +39,15 @@ vi.mock('react-router', async (importOriginal) => {
 
 const mockLoadWorkflow = vi.fn<(id: string) => Promise<{ nodes: Node[]; edges: Edge[] } | null>>();
 const mockSaveWorkflow =
-  vi.fn<(nodes: Node[], edges: Edge[], meta: Record<string, unknown>) => Promise<string | null>>();
+  vi.fn<(workflowId: string, nodes: Node[], edges: Edge[], meta: Record<string, unknown>) => Promise<string | null>>();
 // Captures the options the persistence hook passes to useWorkflowSerialization
-// (onError, onStepIdsAssigned) so tests can drive those callbacks.
+// so tests can drive its onError.
 const capturedSerializationOptions: {
   onError?: (error: string) => void;
-  onStepIdsAssigned?: (assignments: Array<{ nodeId: string; stepId: string }>) => void;
 } = {};
 vi.mock('../useWorkflowSerialization', () => ({
   useWorkflowSerialization: (options: typeof capturedSerializationOptions = {}) => {
     capturedSerializationOptions.onError = options.onError;
-    capturedSerializationOptions.onStepIdsAssigned = options.onStepIdsAssigned;
     return {
       workflow: null,
       isLoading: false,
@@ -58,7 +56,6 @@ vi.mock('../useWorkflowSerialization', () => ({
       validationErrors: [],
       loadWorkflow: mockLoadWorkflow,
       saveWorkflow: mockSaveWorkflow,
-      createWorkflow: vi.fn(),
       validate: vi.fn(),
     };
   },
@@ -259,33 +256,6 @@ describe('useWorkflowPersistence — save', () => {
     expect(view.current.successMessage).toBeNull();
   });
 
-  it('writes server-assigned step ids back onto the canvas nodes after save', async () => {
-    mockedApiClient.get.mockResolvedValue({ data: makeApiWorkflow({ id: 'wf-7' }) });
-    // Prevent the load-effect hydration from replacing our initial nodes.
-    mockLoadWorkflow.mockResolvedValue(null);
-    mockSaveWorkflow.mockImplementation(async () => {
-      capturedSerializationOptions.onStepIdsAssigned?.([
-        { nodeId: 'n1', stepId: 'step-42' },
-      ]);
-      return 'wf-7';
-    });
-
-    const initialNodes: Node[] = [
-      { id: 'n1', type: 'stepNode', position: { x: 0, y: 0 }, data: { name: 'A' } },
-      { id: 'n2', type: 'stepNode', position: { x: 0, y: 0 }, data: { name: 'B' } },
-    ];
-
-    const view = renderWithRoute({ workflowId: 'wf-7', initialNodes });
-    await waitFor(() => expect(view.current.workflow?.id).toBe('wf-7'));
-
-    await act(async () => {
-      await view.current.handleSave();
-    });
-
-    const nodes = view.getNodes();
-    expect(nodes.find((n) => n.id === 'n1')?.data.stepId).toBe('step-42');
-    expect(nodes.find((n) => n.id === 'n2')?.data.stepId).toBeUndefined();
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -307,6 +277,49 @@ describe('useWorkflowPersistence — settings create/update', () => {
     expect(mockNavigate).toHaveBeenCalledWith('/automations/builder/wf-created', { replace: true });
     expect(view.current.successMessage).toBe('Workflow created');
     expect(view.current.workflow?.id).toBe('wf-created');
+  });
+
+  const drawn: Node[] = [
+    { id: 'n1', type: 'stepNode', position: { x: 0, y: 0 }, data: { name: 'A' } },
+  ];
+
+  it('saves what is already on the canvas into a workflow it creates', async () => {
+    mockedApiClient.post.mockResolvedValue({ data: makeApiWorkflow({ id: 'wf-created' }) });
+    mockSaveWorkflow.mockResolvedValue('wf-created');
+    const view = renderWithRoute({ initialNodes: drawn });
+
+    await act(async () => {
+      await view.current.handleSettingsSave({ name: 'Brand New' });
+    });
+
+    expect(mockSaveWorkflow).toHaveBeenCalledWith('wf-created', drawn, [], expect.anything());
+    expect(mockNavigate).toHaveBeenCalledWith('/automations/builder/wf-created', { replace: true });
+  });
+
+  it('stays with the canvas when that save fails, and goes on once it is saved', async () => {
+    mockedApiClient.post.mockResolvedValue({ data: makeApiWorkflow({ id: 'wf-created' }) });
+    mockSaveWorkflow.mockImplementationOnce(async () => {
+      capturedSerializationOptions.onError?.('Validation failed: Tool selection is required');
+      return null;
+    });
+    const view = renderWithRoute({ initialNodes: drawn });
+
+    await act(async () => {
+      await view.current.handleSettingsSave({ name: 'Brand New' });
+    });
+
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(view.getNodes()).toBe(drawn);
+    expect(view.current.error).toBe('Validation failed: Tool selection is required');
+
+    mockSaveWorkflow.mockResolvedValue('wf-created');
+    await act(async () => {
+      await view.current.handleSave();
+    });
+
+    expect(mockSaveWorkflow).toHaveBeenLastCalledWith('wf-created', drawn, [], expect.anything());
+    expect(mockedApiClient.post).toHaveBeenCalledTimes(1);
+    expect(mockNavigate).toHaveBeenCalledWith('/automations/builder/wf-created', { replace: true });
   });
 
   it('updates an existing workflow (PATCH) without navigating', async () => {

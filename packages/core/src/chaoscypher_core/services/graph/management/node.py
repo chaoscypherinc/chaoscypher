@@ -10,17 +10,48 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.exceptions import NotFoundError
+from chaoscypher_core.constants import SYSTEM_TEMPLATE_IDS
+from chaoscypher_core.exceptions import EmbeddingLengthError, NotFoundError, ValidationError
+from chaoscypher_core.services.graph.memory.supersession import delete_node
+from chaoscypher_core.utils.pagination import page_info
 
 
 if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite import SqliteAdapter
-    from chaoscypher_core.models import NodeCreate, NodeUpdate
-    from chaoscypher_core.ports.graph import GraphRepositoryProtocol
+    from chaoscypher_core.models import Node, NodeCreate, NodeUpdate
+    from chaoscypher_core.ports.graph import GraphRepositoryProtocol, NodeSort
     from chaoscypher_core.ports.search import SearchRepositoryProtocol
+    from chaoscypher_core.ports.storage_sources import SourceStorageProtocol
+    from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
+        NameConventions,
+    )
     from chaoscypher_core.settings import EngineSettings
 
 logger = structlog.get_logger(__name__)
+
+
+def _node_row(node: Node, *, minimal: bool = False) -> dict[str, Any]:
+    """What every answer of this service says of a node.
+
+    ``minimal`` (the graph canvas's list) leaves out the heavy fields:
+    properties, embedding and timestamps.
+    """
+    row: dict[str, Any] = {
+        "id": node.id,
+        "template_id": node.template_id,
+        "label": node.label,
+        "position": {"x": node.position.x, "y": node.position.y} if node.position else None,
+        "source_id": node.source_id,
+        "person_made": node.person_made,
+    }
+    if not minimal:
+        row |= {
+            "properties": node.properties,
+            "embedding": node.embedding,
+            "created_at": node.created_at,
+            "updated_at": node.updated_at,
+        }
+    return row
 
 
 class _NullSearchRepository:
@@ -45,6 +76,7 @@ class NodeService:
         graph_repository: GraphRepositoryProtocol,
         search_repository: SearchRepositoryProtocol,
         settings: EngineSettings,
+        sources: SourceStorageProtocol | None = None,
     ) -> None:
         """Initialize node service.
 
@@ -52,11 +84,15 @@ class NodeService:
             graph_repository: GraphRepository implementation
             search_repository: SearchRepository implementation (for auto-indexing)
             settings: Engine settings for pagination configuration
+            sources: The source rows, whose packs say how the graph's names are read: what a
+                node merged from several sources reads as needs them. Without it, a field of
+                such a node that a person changed and sets back stays theirs.
 
         """
         self.graph_repository = graph_repository
         self.search_repository = search_repository
         self.settings = settings
+        self.sources = sources
 
     @classmethod
     def from_engine(cls, engine: Any) -> NodeService:
@@ -74,6 +110,7 @@ class NodeService:
             graph_repository=engine.graph_repository,
             search_repository=engine.search_repository,
             settings=engine.settings,
+            sources=engine.storage_adapter,
         )
 
     @classmethod
@@ -115,6 +152,7 @@ class NodeService:
             graph_repository=graph_repo,
             search_repository=search_repo,
             settings=settings,
+            sources=adapter,
         )
 
     # ========================================================================
@@ -168,12 +206,18 @@ class NodeService:
         page_size: int = 50,
         minimal: bool = False,
         include_embedding: bool = True,
+        search: str | None = None,
+        *,
+        include_system: bool = True,
+        sort_by: NodeSort | None = None,
+        descending: bool = False,
     ) -> dict[str, Any]:
         """List nodes with pagination.
 
         Args:
             template_id: Filter by template (optional)
             source_ids: Filter by source document IDs (optional)
+            search: Only nodes whose label contains these words (optional)
             page: Page number (1-indexed)
             page_size: Items per page
             minimal: If True, only load essential fields (excludes embedding, properties)
@@ -181,6 +225,10 @@ class NodeService:
             include_embedding: If True (default), include the embedding vector. List
                      views that never use embeddings pass False to skip loading and
                      serializing them. Ignored when minimal=True.
+            include_system: If False, leave out the nodes ChaosCypher keeps for
+                     itself (workflows, lenses, tools), from the total too
+            sort_by: What the whole list is ordered by before it is cut into pages
+            descending: Sort the other way round
 
         Returns:
             Dict with keys:
@@ -190,72 +238,36 @@ class NodeService:
         """
         # Calculate skip from page
         skip = (page - 1) * page_size
+        exclude_template_ids = () if include_system else tuple(sorted(SYSTEM_TEMPLATE_IDS))
 
         # Get total count. list_nodes (below) hides disabled-source rows by
         # default, so the count must do the same or pagination shows phantom
         # trailing pages and a total that ignores source enable/disable.
-        if source_ids:
-            total = self.graph_repository.count_nodes_by_source(
-                source_ids, include_disabled_sources=False
-            )
-        elif template_id:
-            total = self.graph_repository.count_nodes_by_template(
-                [template_id], exclude=False, include_disabled_sources=False
-            )
-        else:
-            total = self.graph_repository.count_nodes(include_disabled_sources=False)
+        total = self.graph_repository.count_nodes(
+            include_disabled_sources=False,
+            template_id=template_id,
+            source_ids=source_ids,
+            search=search,
+            exclude_template_ids=exclude_template_ids,
+        )
 
         # Get paginated nodes
         nodes = self.graph_repository.list_nodes(
             template_id=template_id,
             source_ids=source_ids,
+            search=search,
             skip=skip,
             limit=page_size,
             minimal=minimal,
             include_embedding=include_embedding,
+            exclude_template_ids=exclude_template_ids,
+            sort_by=sort_by,
+            descending=descending,
         )
 
-        total_pages = (total + page_size - 1) // page_size
-
-        # Minimal mode excludes heavyweight fields (properties, embedding,
-        # timestamps) to reduce JSON payload for graph canvas rendering.
-        data: list[dict[str, Any]]
-        if minimal:
-            data = [
-                {
-                    "id": n.id,
-                    "template_id": n.template_id,
-                    "label": n.label,
-                    "position": {"x": n.position.x, "y": n.position.y} if n.position else None,
-                    "source_id": n.source_id,
-                }
-                for n in nodes
-            ]
-        else:
-            data = [
-                {
-                    "id": n.id,
-                    "template_id": n.template_id,
-                    "label": n.label,
-                    "properties": n.properties,
-                    "position": {"x": n.position.x, "y": n.position.y} if n.position else None,
-                    "embedding": n.embedding,
-                    "created_at": n.created_at,
-                    "updated_at": n.updated_at,
-                }
-                for n in nodes
-            ]
-
         return {
-            "data": data,
-            "pagination": {
-                "total": total,
-                "page": page,
-                "page_size": page_size,
-                "total_pages": total_pages,
-                "has_next": page < total_pages,
-                "has_prev": page > 1,
-            },
+            "data": [_node_row(node, minimal=minimal) for node in nodes],
+            "pagination": page_info(total=total, page=page, page_size=page_size),
         }
 
     def get_node(self, node_id: str) -> dict[str, Any]:
@@ -276,16 +288,13 @@ class NodeService:
             msg = "Node"
             raise NotFoundError(msg, node_id)
 
-        return {
-            "id": node.id,
-            "template_id": node.template_id,
-            "label": node.label,
-            "properties": node.properties,
-            "position": {"x": node.position.x, "y": node.position.y} if node.position else None,
-            "embedding": node.embedding,
-            "created_at": node.created_at,
-            "updated_at": node.updated_at,
-        }
+        return _node_row(node)
+
+    def _check_embedding(self, embedding: list[float] | None) -> None:
+        """Refuse a vector the search index would not take, before anything is written."""
+        expected = self.settings.search.vector_dimensions
+        if embedding is not None and len(embedding) != expected:
+            raise EmbeddingLengthError(len(embedding), expected)
 
     def create_node(self, node_create: NodeCreate) -> dict[str, Any]:
         """Create new node with template validation and search indexing.
@@ -298,37 +307,42 @@ class NodeService:
 
         Raises:
             NotFoundError: If template not found
+            ValidationError: If the template is not a node template
+            EmbeddingLengthError: If the embedding is not as long as the search's vectors
 
         """
+        self._check_embedding(node_create.embedding)
+
         # Validate template exists
         template = self.graph_repository.get_template(node_create.template_id)
         if not template:
             msg = "Template"
             raise NotFoundError(msg, node_create.template_id)
 
-        # A node a caller makes with no source is the person's (migration 0025)
+        # Validate template is a node template (create_edge's twin check)
+        if template.template_type != "node":
+            msg = f"Template {node_create.template_id} is not a node template (type: {template.template_type})"
+            raise ValidationError(msg)
+
+        # A node a caller makes with no source is the person's (migration 0025), and so is
+        # what it says (0032): no agent's tool changes it
+        by_person = node_create.source_id is None
         node = self.graph_repository.create_node(
-            node_create, person_made=node_create.source_id is None
+            node_create, person_made=by_person, by_person=by_person
         )
 
         # Index for search (with error handling)
         self.safe_index_node(node.id, node)
 
-        return {
-            "id": node.id,
-            "template_id": node.template_id,
-            "label": node.label,
-            "properties": node.properties,
-            "position": {"x": node.position.x, "y": node.position.y} if node.position else None,
-            "embedding": node.embedding,
-            "source_id": node.source_id,
-            "person_made": node.person_made,
-            "created_at": node.created_at,
-            "updated_at": node.updated_at,
-        }
+        return _node_row(node)
 
     def update_node(self, node_id: str, node_update: NodeUpdate) -> dict[str, Any]:
-        """Update node and refresh search index.
+        """Update node and refresh search index, as a person's change.
+
+        The interface, the API, the CLI and the SDK change a node here, so the label and
+        the properties this changes are kept as the person's: no source deleted or imported
+        later undoes them, and an agent's tool cannot. Every other field goes on following
+        the sources, and so does a changed one set back to what they say.
 
         Args:
             node_id: Node ID
@@ -339,9 +353,15 @@ class NodeService:
 
         Raises:
             NotFoundError: If node not found
+            EmbeddingLengthError: If the embedding is not as long as the search's vectors
 
         """
-        node = self.graph_repository.update_node(node_id, node_update)
+        self._check_embedding(node_update.embedding)
+
+        with self.graph_repository.write_locked():
+            node = self.graph_repository.update_node(
+                node_id, node_update, by_person=True, sources_say=self._sources_say(node_id)
+            )
         if not node:
             msg = "Node"
             raise NotFoundError(msg, node_id)
@@ -349,16 +369,24 @@ class NodeService:
         # Update search index (with error handling)
         self.safe_index_node(node.id, node)
 
-        return {
-            "id": node.id,
-            "template_id": node.template_id,
-            "label": node.label,
-            "properties": node.properties,
-            "position": {"x": node.position.x, "y": node.position.y} if node.position else None,
-            "embedding": node.embedding,
-            "created_at": node.created_at,
-            "updated_at": node.updated_at,
-        }
+        return _node_row(node)
+
+    def _sources_say(self, node_id: str) -> tuple[str, dict[str, Any]] | None:
+        """What an edited node's sources say, or None when it has no edits or that is not known."""
+        from chaoscypher_core.services.graph.management.release import (
+            graph_conventions,
+            node_text_of_sources,
+        )
+
+        def conventions() -> NameConventions | None:
+            """Read only for a node merged from readings that differ."""
+            if self.sources is None:
+                return None
+            return graph_conventions(
+                self.graph_repository, self.sources, self.settings.current_database, self.settings
+            )
+
+        return node_text_of_sources(self.graph_repository, node_id, conventions)
 
     def update_node_position(self, node_id: str, x: float, y: float) -> dict[str, Any]:
         """Update only node position (optimized for layout saving).
@@ -387,19 +415,10 @@ class NodeService:
         # Still update search index (with error handling)
         self.safe_index_node(node.id, node)
 
-        return {
-            "id": node.id,
-            "template_id": node.template_id,
-            "label": node.label,
-            "properties": node.properties,
-            "position": {"x": node.position.x, "y": node.position.y} if node.position else None,
-            "embedding": node.embedding,
-            "created_at": node.created_at,
-            "updated_at": node.updated_at,
-        }
+        return _node_row(node)
 
     def delete_node(self, node_id: str) -> None:
-        """Delete node and remove from search index.
+        """Delete node and remove from search index; a fact it had replaced is current again.
 
         Args:
             node_id: Node ID
@@ -408,7 +427,7 @@ class NodeService:
             NotFoundError: If node not found
 
         """
-        success = self.graph_repository.delete_node(node_id)
+        success = delete_node(self.graph_repository, node_id)
         if not success:
             msg = "Node"
             raise NotFoundError(msg, node_id)

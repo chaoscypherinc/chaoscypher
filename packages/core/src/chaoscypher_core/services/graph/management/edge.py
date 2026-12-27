@@ -11,13 +11,50 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_core.exceptions import NotFoundError, ValidationError
+from chaoscypher_core.models import EdgeWithNodes
+from chaoscypher_core.services.graph.memory.supersession import delete_edge
+from chaoscypher_core.utils.pagination import page_info
 
 
 if TYPE_CHECKING:
-    from chaoscypher_core.models import EdgeCreate, EdgeUpdate
-    from chaoscypher_core.ports.graph import GraphRepositoryProtocol
+    from chaoscypher_core.models import Edge, EdgeCreate, EdgeUpdate, Node
+    from chaoscypher_core.ports.graph import EdgeSort, GraphRepositoryProtocol
 
 logger = structlog.get_logger(__name__)
+
+
+def _endpoint(node: Node | None) -> dict[str, str] | None:
+    """What a list of edges shows of one end: its id, label and template."""
+    if node is None:
+        return None
+    return {"id": node.id, "label": node.label, "template_id": node.template_id}
+
+
+def _edge_row(edge: Edge, *, minimal: bool = False) -> dict[str, Any]:
+    """What every answer of this service says of an edge.
+
+    ``minimal`` (the graph canvas's list) leaves out the heavy fields:
+    properties and timestamps. An edge loaded with its nodes names both ends.
+    """
+    row: dict[str, Any] = {
+        "id": edge.id,
+        "source_node_id": edge.source_node_id,
+        "target_node_id": edge.target_node_id,
+        "template_id": edge.template_id,
+        "label": edge.label,
+        "source_id": edge.source_id,
+        "person_made": edge.person_made,
+    }
+    if not minimal:
+        row |= {
+            "properties": edge.properties,
+            "created_at": edge.created_at,
+            "updated_at": edge.updated_at,
+        }
+    if isinstance(edge, EdgeWithNodes):
+        row["source_node"] = _endpoint(edge.source_node)
+        row["target_node"] = _endpoint(edge.target_node)
+    return row
 
 
 class EdgeService:
@@ -44,6 +81,10 @@ class EdgeService:
         page: int = 1,
         page_size: int = 50,
         minimal: bool = False,
+        with_nodes: bool = False,
+        *,
+        sort_by: EdgeSort | None = None,
+        descending: bool = False,
     ) -> dict[str, Any]:
         """List edges with pagination.
 
@@ -55,6 +96,11 @@ class EdgeService:
             page_size: Items per page
             minimal: If True, only load essential fields (excludes properties)
                      for better performance with large graphs
+            with_nodes: If True, each edge dict also holds ``source_node`` and
+                     ``target_node``: the id, label and template of its two nodes
+                     (None for one that is gone)
+            sort_by: What the whole list is ordered by before it is cut into pages
+            descending: Sort the other way round
 
         Returns:
             Dict with keys:
@@ -82,49 +128,14 @@ class EdgeService:
             skip=skip,
             limit=page_size,
             minimal=minimal,
+            with_nodes=with_nodes,
+            sort_by=sort_by,
+            descending=descending,
         )
 
-        total_pages = (total + page_size - 1) // page_size
-
-        # Minimal mode excludes heavyweight fields (properties, timestamps)
-        # to reduce JSON payload for graph canvas rendering.
-        data: list[dict[str, Any]]
-        if minimal:
-            data = [
-                {
-                    "id": e.id,
-                    "source_node_id": e.source_node_id,
-                    "target_node_id": e.target_node_id,
-                    "template_id": e.template_id,
-                    "label": e.label,
-                }
-                for e in edges
-            ]
-        else:
-            data = [
-                {
-                    "id": e.id,
-                    "source_node_id": e.source_node_id,
-                    "target_node_id": e.target_node_id,
-                    "template_id": e.template_id,
-                    "label": e.label,
-                    "properties": e.properties,
-                    "created_at": e.created_at,
-                    "updated_at": e.updated_at,
-                }
-                for e in edges
-            ]
-
         return {
-            "data": data,
-            "pagination": {
-                "total": total,
-                "page": page,
-                "page_size": page_size,
-                "total_pages": total_pages,
-                "has_next": page < total_pages,
-                "has_prev": page > 1,
-            },
+            "data": [_edge_row(edge, minimal=minimal) for edge in edges],
+            "pagination": page_info(total=total, page=page, page_size=page_size),
         }
 
     def get_edge(self, edge_id: str) -> dict[str, Any]:
@@ -140,6 +151,9 @@ class EdgeService:
             NotFoundError: If edge not found
 
         """
+        # Here, not at the top: the resolution package imports this one's siblings back.
+        from chaoscypher_core.services.graph.resolution.person_edits import edited_fields
+
         edge = self.graph_repository.get_edge(edge_id)
 
         if not edge:
@@ -147,14 +161,8 @@ class EdgeService:
             raise NotFoundError(msg, edge_id)
 
         return {
-            "id": edge.id,
-            "source_node_id": edge.source_node_id,
-            "target_node_id": edge.target_node_id,
-            "template_id": edge.template_id,
-            "label": edge.label,
-            "properties": edge.properties,
-            "created_at": edge.created_at,
-            "updated_at": edge.updated_at,
+            **_edge_row(edge),
+            "corrected_fields": edited_fields(self.graph_repository.edge_person_edits(edge_id)),
         }
 
     def create_edge(self, edge_create: EdgeCreate) -> dict[str, Any]:
@@ -194,25 +202,15 @@ class EdgeService:
             msg = f"Template {edge_create.template_id} is not an edge template (type: {template.template_type})"
             raise ValidationError(msg)
 
-        # An edge a caller makes with no source is the person's (migration 0025)
+        # An edge a caller makes with no source is the person's, text included (see create_node)
+        by_person = edge_create.source_id is None
         edge = self.graph_repository.create_edge(
-            edge_create, person_made=edge_create.source_id is None
+            edge_create, person_made=by_person, by_person=by_person
         )
-        return {
-            "id": edge.id,
-            "source_node_id": edge.source_node_id,
-            "target_node_id": edge.target_node_id,
-            "template_id": edge.template_id,
-            "label": edge.label,
-            "properties": edge.properties,
-            "source_id": edge.source_id,
-            "person_made": edge.person_made,
-            "created_at": edge.created_at,
-            "updated_at": edge.updated_at,
-        }
+        return _edge_row(edge)
 
     def update_edge(self, edge_id: str, edge_update: EdgeUpdate) -> dict[str, Any]:
-        """Update existing edge.
+        """Update existing edge, as a person's change (see ``NodeService.update_node``).
 
         Args:
             edge_id: Edge ID
@@ -225,24 +223,23 @@ class EdgeService:
             NotFoundError: If edge not found
 
         """
-        edge = self.graph_repository.update_edge(edge_id, edge_update)
+        from chaoscypher_core.services.graph.management.release import edge_text_of_sources
+
+        with self.graph_repository.write_locked():
+            edge = self.graph_repository.update_edge(
+                edge_id,
+                edge_update,
+                by_person=True,
+                sources_say=edge_text_of_sources(self.graph_repository, edge_id),
+            )
         if not edge:
             msg = "Edge"
             raise NotFoundError(msg, edge_id)
 
-        return {
-            "id": edge.id,
-            "source_node_id": edge.source_node_id,
-            "target_node_id": edge.target_node_id,
-            "template_id": edge.template_id,
-            "label": edge.label,
-            "properties": edge.properties,
-            "created_at": edge.created_at,
-            "updated_at": edge.updated_at,
-        }
+        return _edge_row(edge)
 
     def delete_edge(self, edge_id: str) -> None:
-        """Delete edge by ID.
+        """Delete edge by ID; a fact it had replaced is current again (``supersession.delete_edge``).
 
         Args:
             edge_id: Edge ID
@@ -251,7 +248,7 @@ class EdgeService:
             NotFoundError: If edge not found
 
         """
-        success = self.graph_repository.delete_edge(edge_id)
+        success = delete_edge(self.graph_repository, edge_id)
 
         if not success:
             msg = "Edge"

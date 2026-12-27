@@ -26,8 +26,8 @@ class RawOutput:
             == "length"`` - the model ran out of generation budget mid-answer.
             A truncated extraction can outscore a complete one, so a score
             reported without this number is not interpretable.
-        chunks_aborted_by_loop: Chunks the stream loop detector cut short on a
-            degenerate pattern. Same reasoning as above.
+        chunks_aborted_by_loop: Chunks whose answer the output guard stopped
+            because it repeated itself. Same reasoning as above.
         extras: Kind-specific payload. Embedding datasets pack per-query
             rank dicts; chat datasets pack per-query answers + judge scores.
             The runner ignores this field; the paired scorer reads it.

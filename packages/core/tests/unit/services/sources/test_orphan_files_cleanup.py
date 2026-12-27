@@ -30,6 +30,7 @@ class TestCleanupOrphanSourceFiles:
         adapter = MagicMock()
         result = cleanup_orphan_source_files(
             staging_dir=tmp_path / "does-not-exist",
+            data_dir=tmp_path,
             adapter=adapter,
             database_name="default",
             retention_seconds=86400,
@@ -49,6 +50,7 @@ class TestCleanupOrphanSourceFiles:
 
         result = cleanup_orphan_source_files(
             staging_dir=staging,
+            data_dir=tmp_path,
             adapter=adapter,
             database_name="default",
             retention_seconds=86400,
@@ -69,6 +71,7 @@ class TestCleanupOrphanSourceFiles:
 
         result = cleanup_orphan_source_files(
             staging_dir=staging,
+            data_dir=tmp_path,
             adapter=adapter,
             database_name="default",
             retention_seconds=86400,
@@ -89,6 +92,7 @@ class TestCleanupOrphanSourceFiles:
 
         result = cleanup_orphan_source_files(
             staging_dir=staging,
+            data_dir=tmp_path,
             adapter=adapter,
             database_name="default",
             retention_seconds=86400,
@@ -121,6 +125,7 @@ class TestCleanupOrphanSourceFiles:
 
         result = cleanup_orphan_source_files(
             staging_dir=staging,
+            data_dir=tmp_path,
             adapter=adapter,
             database_name="default",
             retention_seconds=86400,
@@ -143,6 +148,7 @@ class TestCleanupOrphanSourceFiles:
 
         result = cleanup_orphan_source_files(
             staging_dir=staging,
+            data_dir=tmp_path,
             adapter=adapter,
             database_name="default",
             retention_seconds=86400,
@@ -163,6 +169,7 @@ class TestCleanupOrphanSourceFiles:
 
         result = cleanup_orphan_source_files(
             staging_dir=staging,
+            data_dir=tmp_path,
             adapter=adapter,
             database_name="default",
             retention_seconds=86400,

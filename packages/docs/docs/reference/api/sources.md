@@ -219,6 +219,7 @@ list) to observe the fetch + indexing progress and find the resulting source
 |--------|-------------|
 | `400` | Invalid URL (blocked scheme, loopback address, or cloud metadata endpoint) |
 | `409` | LLM provider has not been verified (`LLM_NOT_VERIFIED`) |
+| `409` | A configured Ollama model is not pulled (`EXTRACTION_MODEL_MISSING`); `details.missing_models` lists them |
 
 ---
 
@@ -245,7 +246,7 @@ curl "http://localhost/api/v1/sources?status=committed"
 | `source_type` | string | No | `null` | Filter by source type (`pdf`, `text`, `csv`, `webpage`, etc.) |
 | `status` | string | No | `null` | Filter by processing status (`pending`, `indexing`, `vision_pending`, `indexed`, `awaiting_confirmation`, `extracting`, `mcp_extracting`, `extracted`, `committing`, `committed`, `error`) |
 | `enabled` | string | No | `null` | Filter by enabled state: `enabled` or `disabled` |
-| `search` | string | No | `null` | Search in title and origin URL |
+| `search` | string | No | `null` | Search in title, filename and origin URL |
 | `tag_id` | string | No | `null` | Filter by tag ID |
 | `tags` | string[] | No | `[]` | Only sources carrying these tags, by name (repeat the parameter: `?tags=research&tags=q3`). A tag the rule refuses is a `400` with its message; a tag no source carries returns an empty page. The filter runs before paging, so `pagination.total` counts only the matches. |
 | `match` | string | No | `any` | `any`: sources carrying any of `tags`; `all`: carrying every one. Another value is a `422`. |
@@ -269,7 +270,10 @@ curl "http://localhost/api/v1/sources?status=committed"
       "chunk_count": 42,
       "extraction_entities_count": 85,
       "extraction_relationships_count": 120,
-      "cached_quality_grade": "A",
+      "domain_version": "1.9.0",
+      "domain_changed_since_extraction": false,
+      "cached_quality_grade": 82.5,
+      "cached_quality_label": "Excellent",
       "summary": "A survey of graph-based retrieval methods.",
       "tags": [
         { "id": "tag_001", "name": "research", "color": "#4dabf5" }
@@ -367,6 +371,16 @@ no other source attests, and the templates it created that nothing left in the g
 uses. A node or edge another source also attests stays and is rebuilt from the sources
 that remain, a template still in use passes to a source that uses it, and person-made
 nodes stay.
+
+Its files go too: the upload and the page images made from it. A file the source only
+reads in place (`/data/mcp`) stays.
+
+Versions up to 0.8.0 also kept a copy of the source's text in the data folder
+(`sources/<source_id>/original.txt`), and left it there when the source was deleted. The
+copy is now deleted with its source. If you copied a database folder by hand, it stays
+until the source is deleted in both databases. To remove the copies of sources that are
+already gone, delete the folders in the data folder's `sources/` whose id no longer
+exists in any of your databases.
 
 ```bash
 curl -X DELETE http://localhost/api/v1/sources/src_abc123
@@ -495,6 +509,7 @@ The site's `title` is its address until the import's discovery names it.
 | `400` | The address fails the SSRF check, or `exclude` has more than `web.site_max_pages` entries or an entry that names no page of the site — no scheme, a bare path, another host, or outside the site's path (`VALIDATION_ERROR`, field `exclude`) |
 | `409` | The site (the same address scope) is already imported in this database (`CONFLICT`); `details.site` is that site as a [SiteResponse](#siteresponse). Refresh it instead. |
 | `409` | LLM provider has not been verified (`LLM_NOT_VERIFIED`) |
+| `409` | A configured Ollama model is not pulled (`EXTRACTION_MODEL_MISSING`); `details.missing_models` lists them |
 
 ---
 
@@ -648,6 +663,7 @@ curl -X POST http://localhost/api/v1/sources/sites/6f1c2a9e-4b7d-4e21-9c55-0a8d3
 | `404` | Site not found |
 | `409` | A live run of the site is queued or under way (`CONFLICT`; `details` carries `site_id` and `status`) |
 | `409` | LLM provider has not been verified (`LLM_NOT_VERIFIED`) |
+| `409` | A configured Ollama model is not pulled (`EXTRACTION_MODEL_MISSING`); `details.missing_models` lists them |
 
 ---
 
@@ -692,6 +708,10 @@ and any per-database custom domains. Each carries its `role`: `floor` for the
 floor every source extracts with (`generic`), `pack` for a pack a source may
 add. Requests name packs only (`packs`); the floor is implied.
 
+`prompt_tokens` is about how many prompt tokens a domain costs before any text:
+for the floor the whole prompt of a source without packs, for a pack what it
+adds. A source costs the floor plus its packs.
+
 ```bash
 curl http://localhost/api/v1/sources/domains
 ```
@@ -709,8 +729,9 @@ curl http://localhost/api/v1/sources/domains
       "builtin": true,
       "has_examples": false,
       "extraction_density": 1.0,
-      "prompt_tokens": 1200,
-      "role": "floor"
+      "prompt_tokens": 1667,
+      "role": "floor",
+      "warnings": []
     },
     {
       "name": "technical",
@@ -720,10 +741,36 @@ curl http://localhost/api/v1/sources/domains
       "builtin": true,
       "has_examples": true,
       "extraction_density": 1.4,
-      "prompt_tokens": 1800,
-      "role": "pack"
+      "prompt_tokens": 639,
+      "role": "pack",
+      "warnings": []
     }
   ]
+}
+```
+
+`warnings` names what a pack's file sets that is ignored, such as an `extraction_limits` key that is no setting. A pack whose file was refused is not listed; `chaoscypher doctor` says why.
+
+---
+
+### List Upload Formats
+
+```
+GET /api/v1/sources/formats
+```
+
+The file extensions an upload gets through with: a loader reads them, a
+plugin's included, and `batching.upload_content_type_allowlist` lets them in.
+
+```bash
+curl http://localhost/api/v1/sources/formats
+```
+
+**Response** `200 OK`
+
+```json
+{
+  "extensions": [".csv", ".docx", ".epub", ".pdf", ".txt"]
 }
 ```
 
@@ -771,8 +818,8 @@ curl http://localhost/api/v1/sources/stats
 POST /api/v1/sources/{source_id}/extraction
 ```
 
-Trigger manual entity extraction for a source. The source must be in `indexed` or
-`extracted` status. Returns `202 Accepted` while extraction runs in the background.
+Trigger manual entity extraction for a source. The source must be in `indexed`
+status, or `committed` with `force`. Returns `202 Accepted` while extraction runs in the background.
 
 ```bash
 curl -X POST http://localhost/api/v1/sources/src_abc123/extraction \
@@ -791,14 +838,14 @@ curl -X POST http://localhost/api/v1/sources/src_abc123/extraction \
 | `packs` | string[] | No | `null` | Force the packs (`[]` is the floor alone). Detected if omitted (with no `domain`). |
 | `domain` | string | No | `null` | One pack, the single-element form of `packs`. |
 | `filtering_mode` | string | No | persisted | Override the source's persisted `filtering_mode` **for this run only**. |
-| `force` | bool | No | `false` | Re-extract even if extraction results already exist |
-| `content_filtering` | bool | No | `true` | Filter non-essential content from entity extraction |
+| `force` | bool | No | `false` | Extract a `committed` source again. Its part of the graph is removed first. |
+| `content_filtering` | bool | No | `true` | Accepted, but the setting stored with the source at upload is the one used. |
 | `enable_direction_correction` | bool | No | `null` | Swap (`true`) or drop (`false`) misdirected relationships. `null` = domain / global default. |
 | `protect_orphans` | bool | No | `null` | Keep (`true`) or drop (`false`) the orphan entities that carry no description or evidence; an orphan that carries either is always kept, flagged. `null` = domain / global default. |
 | `enable_inverse_relationships` | bool | No | `null` | When `false`, inverse edges are not created during commit. `null` = global default (`true`). |
 | `max_entity_degree_override` | int | No | `null` | Hard cap on relationships per entity for this source. `null` = domain / global default. |
 
-The endpoint reuses the source's persisted upload settings (`filtering_mode`, `enable_vision`, `content_filtering`) unless you override them per call.
+`filtering_mode` and content filtering come from the source's upload settings when the call does not name them. `analysis_depth` does not: it is `full` unless you pass `quick`.
 
 :::info Per-call overrides are not persisted
 
@@ -831,9 +878,9 @@ extraction, the response is `{"source_id": "src_abc123", "status":
 
 | Status | Description |
 |--------|-------------|
-| `400` | Source is not in an extractable state |
+| `400` | The source is not `indexed` (with `force`: `indexed` or `committed`), for example because an extraction is already running; or both `packs` and `domain` were given |
 | `404` | Source not found |
-| `409` | Extraction already in progress (use `force=true` to re-extract) |
+| `503` | No LLM provider is configured. The source and its graph are left as they were. |
 
 ---
 
@@ -844,7 +891,7 @@ GET /api/v1/sources/{source_id}/extraction
 ```
 
 Returns detailed extraction progress including job status, chunk-level counts,
-and timing estimates.
+and the chunk being read now.
 
 ```bash
 curl http://localhost/api/v1/sources/src_abc123/extraction
@@ -876,11 +923,12 @@ curl http://localhost/api/v1/sources/src_abc123/extraction
   "extraction_depth": "full",
   "started_at": "2026-03-09T10:00:00",
   "completed_at": null,
-  "timing": null,
   "current_chunk": {
     "chunk_index": 6,
-    "status": "running",
-    "started_at": "2026-03-09T10:02:30"
+    "retry_count": 0,
+    "max_retries": 3,
+    "started_at": "2026-03-09T10:02:30",
+    "elapsed_seconds": 12.4
   }
 }
 ```
@@ -1758,7 +1806,7 @@ curl http://localhost/api/v1/sources/src_abc123/chunks/0/attempts
 | `relationship_count` | int | Relationships extracted |
 | `invalid_relationship_count` | int | Invalid relationships filtered out |
 | `finish_reason` | string? | Normalized provider finish reason: `stop`, `length`, `content_filter`, `tool_calls`, `error`, `unknown`. |
-| `aborted_by_loop` | bool? | `true` when the streaming loop detector aborted the LLM mid-response. |
+| `aborted_by_loop` | bool? | `true` when the answer was stopped early because it repeated itself. |
 | `llm_duration_ms` | int? | LLM call duration in ms |
 | `input_tokens` | int? | Actual input token count from LLM API |
 | `output_tokens` | int? | Actual output token count from LLM API |

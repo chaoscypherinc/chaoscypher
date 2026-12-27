@@ -24,7 +24,10 @@ from chaoscypher_core.adapters.sqlite.repos import GraphRepository
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.services.sources.engine.commit.entity import EntityCommitHandler
 from chaoscypher_core.services.sources.engine.commit.matcher import EntityTemplateMatcher
-from chaoscypher_core.services.sources.engine.commit.template import TemplateCommitHandler
+from chaoscypher_core.services.sources.engine.commit.template import (
+    TemplateCommitHandler,
+    template_from_suggestion,
+)
 from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
 from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 from chaoscypher_core.services.sources.engine.extraction.utils.template_extractor import (
@@ -43,7 +46,7 @@ ENTITIES: list[dict[str, Any]] = [
 
 
 def _floor_templates() -> list[dict[str, Any]]:
-    return DomainStack.resolve(get_domain_registry(), []).get_templates()["node_templates"]
+    return DomainStack.resolve(get_domain_registry(None), []).get_templates()["node_templates"]
 
 
 class _NoEmbeddings:
@@ -104,8 +107,22 @@ def test_an_old_type_name_counts_as_its_core_type_and_no_core_type_gets_no_templ
     assert committed_type({"type": "Xyzzy"}) is None
 
 
+def test_a_suggestion_by_an_old_name_is_the_core_types_template() -> None:
+    """Named by the type its nodes are stored under, ``Concept`` for a name none answers, with that type's visuals."""
+    floor = {t["name"]: t for t in _floor_templates()}
+    for old, core in (("Character", "Person"), ("Xyzzy", "Concept")):
+        made = template_from_suggestion({"name": old, "icon": "Skull", "color": "#000000"})
+        assert made is not None
+        assert made.name == core
+        assert (made.icon, made.color) == (floor[core]["icon"], floor[core]["color"])
+    own = template_from_suggestion({"name": "Person", "icon": "Skull", "color": "#000000"})
+    assert own is not None
+    assert (own.name, own.icon, own.color) == ("Person", "Skull", "#000000")
+    assert template_from_suggestion({"name": "Untitled"}) is None
+
+
 def test_a_pack_subtype_offers_its_own_icon() -> None:
-    stack = DomainStack.resolve(get_domain_registry(), ["literary"])
+    stack = DomainStack.resolve(get_domain_registry(None), ["literary"])
     visuals = stack.subtype_visuals()
     assert visuals["character"]["of"] == "Person"
     suggestions = TemplateExtractor.generate_suggestions_from_entities(

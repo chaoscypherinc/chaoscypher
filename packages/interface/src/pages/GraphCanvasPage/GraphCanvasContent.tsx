@@ -15,7 +15,7 @@
  * - useUnresolvedBucket — the synthetic "Unresolved (N)" hubs, one per source
  */
 
-import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import { useSigma } from '@react-sigma/core';
 import type Graph from 'graphology';
@@ -31,7 +31,6 @@ import {
 import FilterListIcon from '@mui/icons-material/FilterListOutlined';
 
 import { PropertiesPanel } from './components/PropertiesPanel';
-import { ItemCreationModal } from './components/ItemCreationModal';
 import { LinkCreationModal } from './components/LinkCreationModal';
 import { SearchBar } from './components/SearchBar';
 import { TemplateSelectionModal } from './components/TemplateSelectionModal';
@@ -44,6 +43,7 @@ import {
   EdgeContextMenu,
   CanvasContextMenu,
 } from './components/ContextMenus';
+import { CutViewNotice } from './components/CutViewNotice';
 import {
   useNodeContextMenu,
   useEdgeContextMenu,
@@ -66,6 +66,7 @@ import {
 import { searchMatches } from './hooks/useSearchHighlight';
 import { useMenuState } from '../../hooks';
 import type { NodeAttributes, EdgeAttributes, LayoutType, GraphNodeData, GraphEdgeData } from './types';
+import type { ElementKind } from '../../types';
 import { useSourceGroups } from './hooks/useSourceGroups';
 import { useUnresolvedBucket } from './hooks/useUnresolvedBucket';
 import { useNodeDoubleClick } from './hooks/useNodeDoubleClick';
@@ -91,14 +92,10 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
 
   // UI state
   const [layoutType, setLayoutType] = useState<LayoutType>('mindmap');
-  const [nodeCreationModal, setNodeCreationModal] = useState<{
-    open: boolean;
-    position?: { x: number; y: number };
-  }>({ open: false });
   const [showLabels, setShowLabels] = useState(false);
   const [templateSelectionModal, setTemplateSelectionModal] = useState<{
     open: boolean;
-    type: 'node' | 'edge';
+    type: ElementKind;
     position?: { x: number; y: number };
   }>({ open: false, type: 'node' });
   const [templateFilters, setTemplateFilters] = useState<string[]>([]);
@@ -137,6 +134,7 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
     toggleGroup,
     expandAll: expandAllGroups,
     collapseAll: collapseAllGroups,
+    openGroupsOf,
     getNodeSourceGroup,
   } = useSourceGroups();
 
@@ -150,7 +148,7 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
   );
 
   // Graph Data Loader
-  const { loading, reloading, error, setError, loadGraphData } = useGraphDataLoader({
+  const { loading, reloading, error, cutTo, setError, loadGraphData } = useGraphDataLoader({
     graph,
     applyLayout,
     layoutType,
@@ -166,11 +164,11 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
     selectedEdgeData,
     isPropertiesPanelOpen,
     edgeCreationModal,
-    setSelectedNodeData,
     setIsPropertiesPanelOpen,
     setEdgeCreationModal,
     handleNodeClick,
     handleEdgeClick,
+    openNodeEditor,
     handleStageClick,
     handleCopyNodeId,
     handleViewSourceDocument,
@@ -241,8 +239,13 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
   // hidden) until double-clicked, and hidden with its collapsed document.
   const unresolvedBucket = useUnresolvedBucket(graph, collapsedSourceIds);
 
-  // The one "focus node" path: opens the hub when the node is hidden in it.
-  const focusNode = useFocusNode({ graph, bucket: unresolvedBucket, onSelect: handleNodeClick });
+  // The one "focus node" path: opens the document and the hub the node is hidden in.
+  const focusNode = useFocusNode({
+    graph,
+    bucket: unresolvedBucket,
+    openGroupsOf,
+    onSelect: handleNodeClick,
+  });
   const focusFirstMatch = useCallback(
     (query: string) => {
       const [first] = searchMatches(graph, query);
@@ -251,19 +254,12 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
     [graph, focusNode],
   );
 
-  const toggleSourceGroup = useCallback(
-    (sourceId: string) => toggleGroup(graph, sourceId),
-    [graph, toggleGroup],
-  );
   const openNode = useCallback(
-    (data: GraphNodeData) => {
-      setSelectedNodeData(data);
-      setIsPropertiesPanelOpen(true);
-    },
-    [setSelectedNodeData, setIsPropertiesPanelOpen],
+    (data: GraphNodeData) => openNodeEditor(data.nodeId, data),
+    [openNodeEditor],
   );
   const onNodeDoubleClick = useNodeDoubleClick({
-    onToggleSourceGroup: toggleSourceGroup,
+    onToggleSourceGroup: toggleGroup,
     onToggleUnresolved: unresolvedBucket.toggle,
     onOpenNode: openNode,
   });
@@ -307,7 +303,6 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
     hoveredNode,
     hoveredNeighborsRef,
     iconVisibleBySizeRef,
-    collapsedSourceIds,
   });
 
   // Handle template selection from template selection modal
@@ -315,7 +310,6 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
     (templateId: string) => {
       const position = templateSelectionModal.position;
       setTemplateSelectionModal({ open: false, type: 'node' });
-      setNodeCreationModal({ open: true, position });
       handleNodeCreate(templateId, position);
     },
     [templateSelectionModal.position, handleNodeCreate],
@@ -336,13 +330,7 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
   }, [setSearchParams]);
 
   // Load graph data on mount and when source filters change
-  const isInitialMount = useRef(true);
   useEffect(() => {
-    if (isInitialMount.current) {
-      isInitialMount.current = false;
-      loadGraphData();
-      return;
-    }
     loadGraphData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceFilters]);
@@ -423,6 +411,8 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
           {error}
         </Alert>
       )}
+
+      <CutViewNotice cutTo={cutTo} />
 
       {/* Reloading indicator (non-blocking, for filter changes) */}
       {reloading && (
@@ -526,19 +516,11 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
         onNodeDelete={handleNodeDelete}
         onEdgeDelete={handleEdgeDelete}
         getNodeSourceGroup={getNodeSourceGroup}
-        onToggleSourceGroup={toggleSourceGroup}
+        onToggleSourceGroup={toggleGroup}
         onNavigate={(path) => navigate(path)}
         onSelectNode={focusNode}
         graph={graph}
         unresolvedCount={selectedNodeId ? unresolvedBucket.hubs.get(selectedNodeId)?.length ?? 0 : 0}
-      />
-
-      {/* Item Creation Modal */}
-      <ItemCreationModal
-        open={nodeCreationModal.open}
-        onClose={() => setNodeCreationModal({ open: false })}
-        onCreate={handleNodeCreate}
-        position={nodeCreationModal.position}
       />
 
       {/* Link Creation Modal */}
@@ -553,15 +535,12 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
       {/* Context Menus */}
       <NodeContextMenu
         menuState={nodeMenu}
-        onEdit={(_nodeId, data) => {
-          setSelectedNodeData(data);
-          setIsPropertiesPanelOpen(true);
-        }}
+        onEdit={openNodeEditor}
         onDelete={(nodeId) => handleNodeDelete(nodeId)}
         onDuplicate={(nodeId, data) => handleNodeDuplicate(nodeId, data)}
         onCopyId={(nodeId) => handleCopyNodeId(nodeId)}
         onViewSourceDocument={(_nodeId, data) => handleViewSourceDocument(data)}
-        onToggleSourceGroup={toggleSourceGroup}
+        onToggleSourceGroup={toggleGroup}
         onNavigateToSource={(sourceId) => navigate(`/sources/${sourceId}`)}
         isSourceGroupExpanded={(sourceId) => sourceGroups.get(sourceId)?.expanded ?? false}
         onToggleUnresolved={unresolvedBucket.toggle}
@@ -569,10 +548,7 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
       />
       <EdgeContextMenu
         menuState={edgeMenu}
-        onEdit={(_edgeId, _data) => {
-          setSelectedNodeData(null);
-          setIsPropertiesPanelOpen(true);
-        }}
+        onEdit={handleEdgeClick}
         onDelete={(edgeId) => handleEdgeDelete(edgeId)}
         onCopyId={(edgeId) => navigator.clipboard.writeText(edgeId)}
       />
@@ -584,8 +560,8 @@ export const GraphCanvasContent: React.FC<GraphCanvasContentProps> = ({ graph })
         onFitView={() => sigma.getCamera().animatedReset({ duration: 400 })}
         onResetLayout={() => applyLayout(layoutType)}
         hasSourceGroups={sourceGroups.size > 0}
-        onExpandAllGroups={() => expandAllGroups(graph)}
-        onCollapseAllGroups={() => collapseAllGroups(graph)}
+        onExpandAllGroups={expandAllGroups}
+        onCollapseAllGroups={collapseAllGroups}
       />
 
       {/* Floating Action Button with Quick Actions */}

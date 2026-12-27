@@ -33,6 +33,7 @@ import {
 } from '../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../theme/palette';
 import { LoadingState } from '../../components/LoadingState';
+import { isJsonList, useJsonDraft } from '../../hooks/useJsonDraft';
 import { logger } from '../../utils/logger';
 import { TemplateEditorPanel } from './TemplateEditorPanel';
 import { TemplateMetadataSidebar } from './TemplateMetadataSidebar';
@@ -52,7 +53,14 @@ export default function TemplateDetailPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [formData, setFormData] = useState<Partial<Template>>({});
+  // The template as the editor opened with it: what the save is compared against.
+  const [shown, setShown] = useState<Template | null>(null);
   const [activeTab, setActiveTab] = useState(0);
+  const json = useJsonDraft<PropertyDefinition[]>({
+    value: ((editing ? formData : template)?.properties ?? []) as PropertyDefinition[],
+    onChange: (properties) => setFormData({ ...formData, properties }),
+    check: isJsonList,
+  });
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [confirmForceDelete, setConfirmForceDelete] = useState<{
     open: boolean;
@@ -71,17 +79,20 @@ export default function TemplateDetailPage() {
       return;
     }
     setEditing(true);
+    setShown(template);
     setFormData(template || {});
   };
 
   const handleCancel = () => {
     setEditing(false);
+    json.discard();
     setFormData(template || {});
     setActionError(null);
   };
 
   const handleSave = async () => {
-    if (!templateId) return;
+    if (!shown) return;
+    json.leave();
     try {
       if (!formData.name?.trim()) {
         setActionError('Template name is required');
@@ -94,16 +105,7 @@ export default function TemplateDetailPage() {
         );
         return;
       }
-      await updateTemplate.mutateAsync({
-        id: templateId,
-        updates: {
-          name: formData.name,
-          description: formData.description,
-          properties: formData.properties as PropertyDefinition[],
-          icon: formData.icon,
-          color: formData.color,
-        },
-      });
+      await updateTemplate.mutateAsync({ shown, edited: formData });
       setEditing(false);
       setActionError(null);
     } catch (err) {
@@ -185,6 +187,7 @@ export default function TemplateDetailPage() {
         variant="outlined"
         startIcon={<SaveIcon />}
         onClick={handleSave}
+        disabled={json.error !== null}
         sx={ghostButtonSx(ChaosCypherPalette.success)}
       >
         Save
@@ -245,7 +248,8 @@ export default function TemplateDetailPage() {
             editing={editing}
             formData={formData}
             activeTab={activeTab}
-            onActiveTabChange={setActiveTab}
+            onActiveTabChange={(tab) => { json.leave(); setActiveTab(tab); }}
+            json={json}
             onFormDataChange={setFormData}
           />
         }

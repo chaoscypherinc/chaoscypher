@@ -75,7 +75,7 @@ async def test_retryable_llm_error_below_max_requeues_chunk():
     service.queue_extract_chunk = AsyncMock(return_value="task_2")
     adapter = _make_adapter(retry_count=0)
     settings = _make_settings(max_retries=2)
-    exc = LLMRateLimitError(provider="openai", retry_after=1)
+    exc = LLMRateLimitError(provider="openai", retry_after=45)
 
     result = await service._handle_chunk_failure(
         adapter=adapter,
@@ -88,13 +88,13 @@ async def test_retryable_llm_error_below_max_requeues_chunk():
     )
 
     # Requeue write, then the repoint at the newly enqueued task.
-    assert adapter.update_chunk_task.call_count == 2
-    update_args = adapter.update_chunk_task.call_args_list[0]
-    assert update_args[0][0] == "ct1"
-    assert update_args[0][1]["status"] == "queued"
-    assert update_args[0][1]["retry_count"] == 1
-    assert adapter.update_chunk_task.call_args_list[1][0][1]["queue_task_id"] == "task_2"
+    adapter.requeue_chunk_task.assert_called_once()
+    assert adapter.requeue_chunk_task.call_args.args == ("ct1",)
+    assert adapter.requeue_chunk_task.call_args.kwargs["attempt"] == 0
+    adapter.update_chunk_task.assert_called_once()
+    assert adapter.update_chunk_task.call_args_list[0][0][1]["queue_task_id"] == "task_2"
     service.queue_extract_chunk.assert_awaited_once()
+    assert service.queue_extract_chunk.await_args.kwargs["delay_seconds"] == 45
     adapter.fail_chunk_task.assert_not_called()
     assert result["success"] is False
     assert result["retry_count"] == 1
@@ -120,6 +120,7 @@ async def test_retryable_llm_error_at_max_fails_permanently():
     )
 
     adapter.fail_chunk_task.assert_called_once()
+    assert adapter.fail_chunk_task.call_args.kwargs["attempt"] == 2
     service.queue_extract_chunk.assert_not_awaited()
     service._update_chunk_progress.assert_awaited_once()
     assert result["success"] is False
@@ -146,7 +147,8 @@ async def test_non_retryable_llm_error_fails_immediately():
     )
 
     adapter.fail_chunk_task.assert_called_once()
-    adapter.update_chunk_task.assert_not_called()
+    assert adapter.fail_chunk_task.call_args.kwargs["attempt"] == 0
+    adapter.requeue_chunk_task.assert_not_called()
     service.queue_extract_chunk.assert_not_awaited()
     assert result["success"] is False
 
@@ -172,14 +174,14 @@ async def test_generic_exception_fails_immediately_without_retry():
     )
 
     adapter.fail_chunk_task.assert_called_once()
-    adapter.update_chunk_task.assert_not_called()
+    adapter.requeue_chunk_task.assert_not_called()
     service.queue_extract_chunk.assert_not_awaited()
     assert result["success"] is False
 
 
 @pytest.mark.asyncio
 async def test_retryable_llm_error_propagates_storage_failure_during_requeue():
-    """If adapter.update_chunk_task raises during requeue, the storage
+    """If adapter.requeue_chunk_task raises during requeue, the storage
     error propagates so the calling task is marked failed by the
     queue infrastructure (matches the cancellation handler's
     contract).
@@ -187,9 +189,9 @@ async def test_retryable_llm_error_propagates_storage_failure_during_requeue():
     service = ChunkExtractionOperationsService()
     service.queue_extract_chunk = AsyncMock()
     adapter = _make_adapter(retry_count=0)
-    adapter.update_chunk_task.side_effect = RuntimeError("sqlite locked")
+    adapter.requeue_chunk_task.side_effect = RuntimeError("sqlite locked")
     settings = _make_settings(max_retries=2)
-    exc = LLMRateLimitError(provider="openai", retry_after=1)
+    exc = LLMRateLimitError(provider="openai", retry_after=45)
 
     with pytest.raises(RuntimeError, match="sqlite locked"):
         await service._handle_chunk_failure(

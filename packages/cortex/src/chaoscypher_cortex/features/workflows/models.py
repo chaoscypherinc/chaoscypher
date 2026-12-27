@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from chaoscypher_core.models import StepToolType
 from chaoscypher_core.operations.workflows.status import WorkflowExecutionStatus
-from chaoscypher_cortex.shared.api.models import PaginationMetadata
+from chaoscypher_cortex.shared.api.models import PaginationMetadata, PatchModel
 from chaoscypher_cortex.shared.models.summaries import GlobalWorkflowStatsResponse
 
 
@@ -49,6 +49,7 @@ class WorkflowCreate(BaseModel):
     name: str
     description: str | None = None
     category: str | None = None
+    is_active: bool = True
     expose_as_ai_tool: bool = False
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None = None
@@ -59,8 +60,19 @@ class WorkflowCreate(BaseModel):
     icon: str | None = None
 
 
-class WorkflowUpdate(BaseModel):
+class WorkflowUpdate(PatchModel):
     """Model for updating a workflow."""
+
+    not_nullable = frozenset(
+        {
+            "name",
+            "is_active",
+            "expose_as_ai_tool",
+            "input_schema",
+            "allow_parallel_execution",
+            "max_retries",
+        }
+    )
 
     name: str | None = None
     description: str | None = None
@@ -98,8 +110,20 @@ class WorkflowStepCreate(BaseModel):
     thinking_mode: str | None = None
 
 
-class WorkflowStepUpdate(BaseModel):
+class WorkflowStepUpdate(PatchModel):
     """Model for updating a workflow step."""
+
+    not_nullable = frozenset(
+        {
+            "step_number",
+            "name",
+            "tool_type",
+            "tool_id",
+            "configuration",
+            "retry_on_failure",
+            "continue_on_error",
+        }
+    )
 
     step_number: int | None = None
     name: str | None = None

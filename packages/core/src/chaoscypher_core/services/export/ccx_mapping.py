@@ -34,6 +34,7 @@ from __future__ import annotations
 import urllib.parse
 from typing import Any
 
+from chaoscypher_core.models import is_memory_source
 from chaoscypher_core.services.export import ccx_identity
 
 
@@ -81,6 +82,32 @@ RELATIONSHIP_CITATION_KEY = "cc:relationshipCitation"
 # each an :func:`edge_reference` plus the date it was closed at (``cc:validTo``).
 CLOSES_KEY = "cc:closes"
 VALID_TO_KEY = "cc:validTo"
+
+# On a source record whose ``title`` is the document's file name: it had no title.
+TITLE_IS_FILE_NAME_KEY = "cc:titleIsFileName"
+
+# The ``source_type`` the importer gives a document. It writes the package's title as
+# the ``filename`` too, so there the two being equal does not make it a file name.
+_IMPORTED_SOURCE_TYPE = "imported"
+
+# How the names of the files the built-in loaders read end.
+_FILE_ENDINGS: tuple[str, ...] = (
+    *(".aac", ".avi", ".bmp", ".csv", ".docx", ".epub", ".flac", ".flv", ".gif", ".htm"),
+    *(".html", ".jpeg", ".jpg", ".json", ".jsonl", ".log", ".m4a", ".md", ".mkv", ".mov"),
+    *(".mp3", ".mp4", ".ndjson", ".ogg", ".pdf", ".png", ".pptx", ".rest", ".rst", ".tar.gz"),
+    *(".tgz", ".tif", ".tiff", ".txt", ".wav", ".webm", ".webp", ".wma", ".wmv", ".xhtml"),
+    *(".xlsm", ".xlsx", ".zip"),
+)
+
+# Stable manifest path for the optional graph-preview asset. A fixed path
+# (rather than a content-addressed one) keeps the preview discoverable by
+# neutral readers and matches the v2.0 ``graph_preview.png`` location.
+PREVIEW_ASSET_PATH = "assets/graph_preview.png"
+
+# A node property that copies its document's file name. It does not travel: the
+# document's own record names it, and a memory's file name is made up. The importer
+# fills it in from the local source.
+SOURCE_NAME_PROPERTY = "source_document_name"
 
 # Minimal property_type -> xsd datatype map for SHACL. Unknown types omit the
 # datatype constraint (kept minimal per the plan).
@@ -140,7 +167,7 @@ def node_to_jsonld(node: dict, templates_by_id: dict[str, dict]) -> dict:
         # §4): ``source`` / ``@context`` would otherwise be written as the
         # node's own top-level key. CCX defines no escaped form for such a
         # property, so it does not travel.
-        if key in RESERVED_KEYS:
+        if key in RESERVED_KEYS or key == SOURCE_NAME_PROPERTY:
             continue
         obj.setdefault(key, value)
     return obj
@@ -461,10 +488,36 @@ def chunk_iri(src_iri: str, chunk: dict[str, Any]) -> str:
     return f"{src_iri}#chunk-{fragment}"
 
 
+def reads_as_file_name(title: str, source_type: str | None = None) -> bool:
+    """Whether a title that nothing marks as a file name ends like one.
+
+    An upload's ``source_type`` is its file's extension, whatever loader reads it.
+    """
+    endings = (*_FILE_ENDINGS, f".{source_type.lower()}") if source_type else _FILE_ENDINGS
+    return title.lower().endswith(endings)
+
+
+def _own_title(source: dict, file_name: str | None) -> str | None:
+    """The document's title, or ``None`` when that is only its file name.
+
+    An upload is stored with its file name as its title. So is an imported document,
+    but there the name is a copy of the title: only how it reads tells them apart.
+    """
+    title = source.get("title")
+    if not title:
+        return None
+    if title != file_name:
+        return str(title)
+    imported = source.get("source_type") == _IMPORTED_SOURCE_TYPE
+    return str(title) if imported and not reads_as_file_name(title) else None
+
+
 def source_records(
     source: dict,
     chunks: list[dict],
     chunking_config: dict | None,
+    *,
+    file_names: bool = True,
 ) -> list[dict]:
     """Build a ``ccx:Source`` record plus one ``ccx:Chunk`` record per chunk.
 
@@ -480,7 +533,7 @@ def source_records(
     ``ccx:citation`` list.
 
     Args:
-        source: A SourceRow dict (``id, ccx_iri?, title?, full_text?,
+        source: A SourceRow dict (``id, ccx_iri?, title?, filename?, full_text?,
             extraction_mode?, extraction_domain?, extraction_packs?, tags?,
             summary?``).
             ``extraction_mode`` supplies ``extractedBy``; ``extraction_domain``
@@ -495,6 +548,7 @@ def source_records(
             char_start, char_end``, optional ``citations`` and
             ``relationship_citations``).
         chunking_config: Provenance for the ``chunking`` field, or ``None``.
+        file_names: Whether an untitled document is titled by its file name.
 
     Returns:
         ``[source_record, *chunk_records]``.
@@ -528,8 +582,16 @@ def source_records(
     if source.get("summary"):
         # schema.org ``abstract``: the document's one-line summary, beside its keywords.
         src_rec["abstract"] = source["summary"]
-    if source.get("title"):
-        src_rec["title"] = source["title"]
+    # A file name counts as no title, and the mark lets a push list and drop it
+    # (``file_names``). Without a name the importer calls it "Untitled document". A
+    # memory's file name is made up from its id.
+    file_name = None if is_memory_source(source) else source.get("filename")
+    title = _own_title(source, file_name)
+    if title:
+        src_rec["title"] = title
+    elif file_names and file_name:
+        src_rec["title"] = file_name
+        src_rec[TITLE_IS_FILE_NAME_KEY] = True
     src_rec.update(_provenance_terms(source))
     if chunking_config:
         src_rec["chunking"] = chunking_config

@@ -21,6 +21,10 @@ SOURCE_ROW_FILTERING_MODE = "balanced"
 storage port, the SQLite adapter and the extraction plan all read (one fact, one place; audit
 wave 4 found it hard-coded three times)."""
 
+WAITING_SINCE_KEY = "waiting_since"
+"""The ``file_info`` key that carries a taken waiter's ``extraction_queued_at`` through its queue
+task, so a source that goes back to waiting for the extraction slot keeps its place."""
+
 QUEUE_LLM = "llm"
 QUEUE_OPERATIONS = "operations"
 
@@ -200,3 +204,50 @@ OPERATION_RETRY_ON_CRASH: dict[str, bool] = {
     OP_BUILD_GRAPH_SNAPSHOT: False,  # bare-callable registration; no idempotency guard declared
     OP_VISION_FINALIZE: True,  # aggregation + terminal state transition only
 }
+
+
+# -----------------------------------------------------------------------------
+# What a caller may enqueue through POST /queue/tasks.
+#
+# Every other operation is internal: its payload is written by our own code
+# (a pipeline step, an import, a tool call, a reset with its own confirmation),
+# so its handler trusts it: a file path, an address, a row id. An operation
+# belongs here only when any payload is safe: no path, no address, no code,
+# nothing destroyed that the data does not already call for.
+# -----------------------------------------------------------------------------
+CALLER_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "export_graph",
+        "export_by_sources",
+        "recalculate_quality_scores",
+        "regenerate_template_embeddings",
+        OP_REBUILD_SEARCH_INDEXES,
+        OP_CLEANUP_ORPHANS,
+    }
+)
+
+
+SOURCE_FETCH_LIMIT = 100_000
+"""Bulk ceiling for a read that wants every source of a database.
+
+``list_files`` declares ``limit: int = 100`` and applies it as a SQL LIMIT, so an
+omitted argument silently returns only the newest 100 sources. Every caller that
+filters or aggregates the whole source set (quality reports, ``source confirm
+--all``, the ``source add --resume`` picker) passes this instead. Sized like the
+other internal bulk-fetch ceilings (the source table is orders of magnitude
+smaller than the chunk table they bound).
+"""
+
+
+# ============================================================================
+# LLM providers
+# ============================================================================
+
+# The real OpenAI endpoint; anything else is an OpenAI-compatible server.
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+
+# Anthropic's API host, where a key is checked.
+ANTHROPIC_API_BASE = "https://api.anthropic.com"
+
+# Google's Gemini API host, for chat keys and embeddings alike.
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com"

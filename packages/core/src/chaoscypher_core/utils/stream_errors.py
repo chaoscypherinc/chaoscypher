@@ -33,6 +33,7 @@ error with :func:`error_from_stream_chunk`.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,6 +48,7 @@ from chaoscypher_core.exceptions import (
     LLMServiceError,
     ToolCallingNotSupportedError,
 )
+from chaoscypher_core.utils.url_safety import refused_address
 
 
 RUNNER_CRASH_RETRY_LIMIT = 1
@@ -57,6 +59,17 @@ RETRY_LIMIT_KEY = "retry_limit"
 
 MODEL_MISSING_STATUS = 404
 """The server does not have the model (Ollama: ``model 'x' not found``)."""
+
+UNREADABLE_TOOL_CALL = "unreadable_tool_call"
+"""The finish reason of a call that ended in a tool call its server could not read."""
+
+_UNREADABLE_CALL_TEXT = (
+    "expected 'call:' prefix",
+    "expected '{' in tool call",
+    "repair failed to produce valid json arguments",
+)
+"""How Ollama words it (0.40, Gemma 4), as an HTTP 500 or an error inside the stream. A tool call
+the output limit cut in half reads so; Ollama does not say whether the limit was the cause."""
 
 RATE_LIMIT_STATUS = 429
 """Too many requests: the server will take the request later."""
@@ -75,6 +88,12 @@ _TEXT_RULE_STATUS: frozenset[int | None] = frozenset({None, 400, 404})
 """Statuses under which the model-missing text rule may decide: a server error with that text is
 transient (the runner reloading), never fatal."""
 """A model the server does not have, worded by Ollama (``model "x" not found, try pulling it``)."""
+
+
+def is_unreadable_tool_call(error: BaseException) -> bool:
+    """Whether Ollama failed because it could not read the tool call the model wrote."""
+    text = str(error).lower()
+    return any(words in text for words in _UNREADABLE_CALL_TEXT)
 
 
 @dataclass(frozen=True)
@@ -109,6 +128,9 @@ class ProviderErrorPatterns:
 
     provider: str
     rate_limit: tuple[str, ...] = ()
+    quota_spent: tuple[str, ...] = ("quota", "billing")
+    """The words of a rate limit no wait lifts (never retried); a provider whose ordinary
+    per-minute limit also says "quota" or "billing" gives its own."""
     auth: tuple[str, ...] = ()
     model_not_found: tuple[str, ...] = ()
     content_filter: tuple[str, ...] = ()
@@ -130,6 +152,28 @@ OLLAMA_PATTERNS = ProviderErrorPatterns(
     unknown_retryable=False,
 )
 """Ollama's words: a local server has no auth, filter or quota; an unknown error is not retried."""
+
+
+_WAIT = re.compile(
+    r"(?:retry.?after|retry in|try again in|retry.?delay)\D{0,20}?(?=\d)"
+    r"((?:\d+(?:\.\d+)?\s*(?:milliseconds?|ms|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)?\b"
+    r"[\s,]*(?:and\s+)?|\d+(?:\.\d+)?[hm](?=\d))+)"
+)
+"""The wait a rate limit names: "retry in 33.6s", "try again in 1h2m3s", "retry_delay { seconds: 33 }"."""
+
+_WAIT_PART = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|milli|h|m)?")
+"""One amount of a wait and the start of its unit; no unit (or any other word) is seconds."""
+
+_UNIT_SECONDS = {"ms": 0.001, "milli": 0.001, "h": 3600.0, "m": 60.0}
+
+
+def _wait_seconds(text: str) -> int | None:
+    """The seconds a rate limit's (lower-case) text says to wait, rounded up, or None."""
+    for found in _WAIT.finditer(text):
+        parts = _WAIT_PART.findall(found.group(1))
+        seconds = sum(float(amount) * _UNIT_SECONDS.get(unit, 1.0) for amount, unit in parts)
+        return math.ceil(round(seconds, 6))
+    return None
 
 
 def _mentions(text: str, status: int | None, indicators: tuple[str, ...]) -> bool:
@@ -237,12 +281,11 @@ def classify_llm_failure(  # noqa: PLR0911, C901 - one ordered rule list, each r
             details=details,
         )
     if status == RATE_LIMIT_STATUS or _mentions(text, status, patterns.rate_limit):
-        retry_match = re.search(r"retry.?after[:\s]*(\d+)", text)
         return LLMRateLimitError(
             provider=provider,
             model=model,
-            retry_after=int(retry_match.group(1)) if retry_match else None,
-            quota_exceeded="quota" in text or "billing" in text,
+            retry_after=_wait_seconds(text),
+            quota_exceeded=_mentions(text, status, patterns.quota_spent),
             details=details,
         )
     if status in TRANSIENT_STATUS:
@@ -337,11 +380,13 @@ def classify_llm_exception(
 
     An :class:`LLMError` is returned unchanged (already classified, possibly
     by a provider's own fatal check such as ``ToolCallingNotSupportedError``);
-    anything else goes through :func:`classify_llm_failure` with the status
+    a server at an address that is not allowed is not asked again; anything else goes through :func:`classify_llm_failure` with the status
     and kind its type carries.
     """
     if isinstance(error, LLMError):
         return error
+    if refused := refused_address(error):
+        return LLMError(refused, provider=provider, model=model, is_retryable=False)
     message = str(error) or repr(error)
     return classify_llm_failure(
         message,
@@ -483,12 +528,14 @@ __all__ = [
     "OLLAMA_PATTERNS",
     "RETRY_LIMIT_KEY",
     "RUNNER_CRASH_RETRY_LIMIT",
+    "UNREADABLE_TOOL_CALL",
     "ProviderErrorPatterns",
     "classify_llm_exception",
     "classify_llm_failure",
     "classify_provider_error",
     "error_chunk",
     "error_from_stream_chunk",
+    "is_unreadable_tool_call",
     "retry_budget",
     "stream_error_event",
 ]

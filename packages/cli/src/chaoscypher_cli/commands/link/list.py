@@ -7,19 +7,20 @@ import json
 import sys
 
 import click
-from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from chaoscypher_cli.context import get_context
-from chaoscypher_cli.utils.console import print_caught_error, print_json
+from chaoscypher_cli.utils.console import CommandConsole, print_caught_error, print_json, print_yaml
 from chaoscypher_core.app_config import get_settings
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command("list")
 @click.option("--source", "-s", help="Filter by source node ID")
+@click.option("--target", "-t", help="Filter by target node ID")
 @click.option(
     "--format",
     "-f",
@@ -28,11 +29,11 @@ console = Console()
     type=click.Choice(["table", "json", "yaml"]),
     help="Output format",
 )
-@click.option("--page", "-p", default=1, type=int, help="Page number")
+@click.option("--page", "-p", default=1, type=click.IntRange(min=1), help="Page number")
 @click.option(
     "--limit",
     "-l",
-    type=int,
+    type=click.IntRange(min=1),
     default=lambda: get_settings().cli.list_page_size,
     show_default="from settings.cli.list_page_size",
     help="Items per page",
@@ -40,6 +41,7 @@ console = Console()
 @click.option("--database", "-d", default="default", help="Database name")
 def list_links(
     source: str | None,
+    target: str | None,
     output_format: str,
     page: int,
     limit: int,
@@ -48,7 +50,7 @@ def list_links(
     """List all links (edges) in the knowledge graph.
 
     Shows links with their source, target, label, and properties.
-    Supports filtering by source node and pagination.
+    Supports filtering by source or target node, and pagination.
 
     Example:
         chaoscypher graph link list
@@ -62,6 +64,7 @@ def list_links(
         # Get edges with pagination
         result = ctx.edge_service.list_edges(
             source_node_id=source,
+            target_node_id=target,
             page=page,
             page_size=limit,
         )
@@ -73,19 +76,15 @@ def list_links(
             print_json(json.dumps(result, indent=2, default=str))
 
         elif output_format == "yaml":
-            try:
-                import yaml
-
-                console.print(yaml.dump(result, default_flow_style=False))
-            except ImportError:
-                console.print("[yellow]YAML output requires PyYAML. Using JSON.[/yellow]")
-                print_json(json.dumps(result, indent=2, default=str))
+            print_yaml(result)
 
         else:  # table format
             if not edges:
                 console.print("[dim]No links found.[/dim]")
                 if source:
-                    console.print(f"[dim]Filter: source={source}[/dim]")
+                    console.print(f"[dim]Filter: source={escape(source)}[/dim]")
+                if target:
+                    console.print(f"[dim]Filter: target={escape(target)}[/dim]")
                 console.print("\nCreate one with: chaoscypher graph link create <source> <target>")
                 return
 
@@ -120,8 +119,8 @@ def list_links(
                     source_id,
                     "→",
                     target_id,
-                    label,
-                    edge.get("template_id") or "(none)",
+                    escape(label),
+                    escape(edge.get("template_id") or "(none)"),
                 )
 
             console.print(table)

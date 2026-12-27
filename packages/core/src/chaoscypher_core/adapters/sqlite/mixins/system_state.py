@@ -16,8 +16,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import text, update
-from sqlmodel import select
+from sqlalchemy import or_, text, update
+from sqlmodel import col, select
 
 from chaoscypher_core.adapters.sqlite.mixin_base import SqliteMixinBase
 from chaoscypher_core.adapters.sqlite.models import SystemEvent, SystemState
@@ -218,7 +218,10 @@ class SystemStateMixin(SqliteMixinBase):
         event_type: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        """Return the most recent system events.
+        """Return the most recent system events of this database.
+
+        Rows that name another database are left out: before 2026-12-23 the
+        worker wrote the events of a switched-away database's task here.
 
         Args:
             event_type: Optional filter by event type (e.g. ``"pause"``).
@@ -233,8 +236,17 @@ class SystemStateMixin(SqliteMixinBase):
         # No load_only(): the return dict includes all columns (including
         # details), and the table is pruned to max 100 rows so ORM
         # overhead is negligible.
-        stmt = select(SystemEvent).order_by(
-            SystemEvent.timestamp.desc()  # type: ignore[union-attr]
+        stmt = (
+            select(SystemEvent)
+            .where(
+                or_(
+                    col(SystemEvent.database_name).is_(None),
+                    SystemEvent.database_name == self.database_name,
+                )
+            )
+            .order_by(
+                SystemEvent.timestamp.desc()  # type: ignore[union-attr]
+            )
         )
         if event_type is not None:
             stmt = stmt.where(SystemEvent.type == event_type)

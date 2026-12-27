@@ -42,13 +42,13 @@ from chaoscypher_core.models import MemoryLinkState
 from chaoscypher_core.services.sources.engine.extraction.utils.known_entities import (
     KNOWN_GRAPH_HEADER,
 )
+from chaoscypher_core.testing.waiting import until
 from tests.unit.mcp.memory_world import (
     build_world,
     call,
     memory_sources,
     settings,
     store_pending,
-    until,
 )
 
 

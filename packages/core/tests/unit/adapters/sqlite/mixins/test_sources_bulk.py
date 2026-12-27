@@ -79,3 +79,28 @@ def test_list_enabled_source_ids_scoped_and_filtered(adapter: SqliteAdapter) -> 
     )
 
     assert adapter.list_enabled_source_ids() == {"src-on"}
+
+
+def test_list_source_scopes_is_every_source_of_the_database(adapter: SqliteAdapter) -> None:
+    """Every source, switched off or not, with only what a recall picks by."""
+    _seed(adapter, "doc", "test")
+    _seed(adapter, "memory", "test")
+    _seed(adapter, "elsewhere", "other-db")
+    adapter.update_source_columns(
+        source_id="memory",
+        database_name="test",
+        updates={
+            "source_type": "memory",
+            "memory_scope": "work",
+            "valid_from": "2026-10-20",
+            "enabled": False,
+        },
+    )
+
+    rows = {r["id"]: r for r in adapter.list_source_scopes()}
+    assert rows.keys() == {"doc", "memory"}
+    wide = {r["id"]: r for r in adapter.list_sources()[0]}
+    keys = ("id", "source_type", "memory_scope", "memory_by", "valid_from", "created_at", "enabled")
+    assert rows == {sid: {k: wide[sid][k] for k in keys} for sid in rows}  # written the same way
+    assert (rows["memory"]["memory_scope"], rows["memory"]["enabled"]) == ("work", False)
+    assert [r["id"] for r in adapter.list_source_scopes("memory")] == ["memory"]

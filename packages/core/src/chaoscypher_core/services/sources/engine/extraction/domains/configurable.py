@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 import structlog
@@ -106,7 +107,7 @@ def detection_max_confidence(config: dict[str, Any]) -> float:
     Raw scores rank the candidates and decide the evidence floor and the
     runner-up margin (they are not on any common scale and grow with the
     sample: Book One whole scores literary 1.62); the confidence a detection
-    reports is capped here (``DomainRegistry.get_best_domain``), so a
+    reports is capped here (``DomainRegistry.proposal_confidence``), so a
     confidence is never above 1 and never above what the domain declares.
     """
     confidence = (config.get("detection") or {}).get("confidence") or {}
@@ -123,6 +124,7 @@ KEYWORD_INFLECTIONS = (
 _INFLECTION = "(?:" + "|".join(sorted(KEYWORD_INFLECTIONS, key=len, reverse=True)) + ")?"
 
 
+@lru_cache(maxsize=8192)
 def keyword_pattern(term: str) -> re.Pattern[str]:
     """How a detection keyword matches: as a word or an inflection of it, never inside another word.
 
@@ -139,6 +141,9 @@ def keyword_pattern(term: str) -> re.Pattern[str]:
       :data:`KEYWORD_INFLECTIONS` (its last letter may double: "wiretapping"),
       so "teach" counts in "teaching" and "spirit" in "spiritual", and
       "import" not in "important".
+
+    Remembered by term: a registry is built for each data directory and database, and compiling
+    the shipped packs' 1,500 keywords was nine tenths of building one.
     """
     stripped = term.strip()
     escaped = re.escape(stripped)
@@ -749,7 +754,7 @@ class ConfigurableDomain:
         raw = self.config.get("title_equivalents") or []
         return [[str(t) for t in group] for group in raw if isinstance(group, list)]
 
-    def get_relation_vocabulary(self) -> dict[str, dict[str, list[str]]]:
+    def get_relation_vocabulary(self) -> dict[str, dict[str, Any]]:
         """Return the words that state each relation (``relation_vocabulary``).
 
         Each entry names a relation and lists the edge labels that state it
@@ -763,7 +768,8 @@ class ConfigurableDomain:
                 "sibling": {"labels": ["sibling_of"], "words": ["brother", "sister"]}}}
 
         Returns:
-            Mapping of relation name to ``{"labels": [...], "words": [...]}``;
+            Mapping of relation name to ``{"labels": [...], "words": [...]}``, with
+            ``"single_valued": True`` where the entry declares it;
             empty when none is declared.
         """
         raw = self.config.get("relation_vocabulary") or {}
@@ -773,6 +779,7 @@ class ConfigurableDomain:
             str(name): {
                 "labels": [str(x) for x in (entry or {}).get("labels") or []],
                 "words": [str(x) for x in (entry or {}).get("words") or []],
+                **({"single_valued": True} if (entry or {}).get("single_valued") else {}),
             }
             for name, entry in raw.items()
         }
@@ -993,11 +1000,17 @@ class ConfigurableDomain:
         Returns:
             Dictionary of ``FilteringConfig`` field overrides. The preset
             selector lives on ``get_filtering_mode()`` — never inlined here.
-            Empty dict uses global defaults.
+            Empty dict uses global defaults. A key that is no such field is
+            left out (``DomainConfigModel.ignored_settings`` names it).
         """
+        from chaoscypher_core.services.sources.engine.extraction.utils.filtering_config import (
+            VALID_FIELDS,
+        )
+
         if self.role == "floor":
             return dict(FLOOR_LIMITS)
-        return cast("dict[str, float | int]", dict(self.config.get("extraction_limits", {})))
+        limits = cast("dict[str, float | int]", self.config.get("extraction_limits", {}))
+        return {key: value for key, value in limits.items() if key in VALID_FIELDS}
 
     def get_filtering_mode(self) -> str | None:
         """Return the preset selector (``extraction_filtering_mode``) from the jsonld."""

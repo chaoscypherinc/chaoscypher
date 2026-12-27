@@ -5,8 +5,9 @@
 
 A vector process (8 dimensions) writes nodes and a chunk with their vectors; a
 keyword-only engine (vector search off, the default dimensions) then rebuilds the
-indexes and refreshes nodes after a merge. The vector tables keep every row, and
-nothing is queued for a re-embed nobody would run.
+indexes and refreshes nodes after a merge. A rebuild leaves the vector tables every
+row, the refresh takes only those of the nodes it changed, and nothing is queued for
+a re-embed nobody would run.
 """
 
 from __future__ import annotations
@@ -94,4 +95,6 @@ async def test_a_keyword_only_refresh_after_a_merge_queues_nothing(
     )
 
     assert off.search_repository.has_pending_reindex is False
-    assert off.search_repository.count_vectors("node") == 2
+    # of the text before the merge: gone, and the nodes wait for ``--embed-missing``
+    assert off.search_repository.count_vectors("node") == 0
+    assert len(off.graph_repository.list_nodes_without_embeddings()) == 2

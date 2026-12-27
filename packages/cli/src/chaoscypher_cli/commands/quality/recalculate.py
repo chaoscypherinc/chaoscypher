@@ -7,6 +7,7 @@ import sys
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from chaoscypher_cli.context import get_context
@@ -116,17 +117,15 @@ def recalculate(
             try:
                 # Per-source extraction rows live in dedicated tables — the
                 # old ``extraction_results`` JSON column no longer exists.
+                # A finished extraction that found nothing is scored too (zeros),
+                # or it would stay outdated for good.
                 entities, relationships = load_source_extraction(
                     ctx.storage_adapter, source_id_str, ctx.database_name
                 )
 
-                if not entities and not relationships:
-                    progress.advance(task)
-                    continue
-
                 # Get domain-specific quality config
                 source_domain = source.get("extraction_domain")
-                quality_config = get_quality_config(source_domain, ctx.database_name)
+                quality_config = get_quality_config(source_domain, ctx)
 
                 # Calculate scores
                 scorer = QualityScorer(quality_config)
@@ -158,7 +157,7 @@ def recalculate(
     if error_count > 0:
         console.print(f"[red]Errors: {error_count}[/red]")
         for err in errors[:5]:  # Show first 5 errors
-            console.print(f"  - {err['source_id']}: {err['error']}")
+            console.print(f"  - {err['source_id']}: {escape(err['error'])}")
         if len(errors) > 5:
             console.print(f"  ... and {len(errors) - 5} more errors")
         sys.exit(1)

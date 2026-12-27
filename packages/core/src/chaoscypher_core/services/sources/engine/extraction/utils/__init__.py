@@ -46,7 +46,6 @@ from chaoscypher_core.services.sources.engine.extraction.utils.line_parser impor
     parse_extraction_output,
     parse_property_line,
     parse_relationship_line,
-    parse_rename_line,
     safe_float,
     unescape_field,
 )
@@ -64,8 +63,6 @@ from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter
     split_into_sentences,
 )
 from chaoscypher_core.services.sources.engine.extraction.utils.template_formatter import (
-    format_domain_edge_templates,
-    format_domain_node_templates,
     template_name_to_snake_case,
 )
 from chaoscypher_core.services.sources.engine.extraction.utils.text_preparation import (
@@ -100,8 +97,6 @@ __all__ = [
     "filter_entities_by_evidence",
     "filter_relationships_by_evidence",
     "filter_structural_entities",
-    "format_domain_edge_templates",
-    "format_domain_node_templates",
     "format_numbered_sentences",
     "get_domain_structural_filters",
     "normalize_entity_types",
@@ -110,7 +105,6 @@ __all__ = [
     "parse_index",
     "parse_property_line",
     "parse_relationship_line",
-    "parse_rename_line",
     "parse_sent_ref",
     "prepare_text_for_extraction",
     "rescue_invalid_entity_types",

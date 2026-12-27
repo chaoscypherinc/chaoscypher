@@ -12,6 +12,7 @@ from sqlmodel import col, delete, func, select, update
 
 from chaoscypher_core.adapters.sqlite.mixin_base import SqliteMixinBase
 from chaoscypher_core.adapters.sqlite.models import Chat, ChatMessage
+from chaoscypher_core.adapters.sqlite.text_match import contains_text
 from chaoscypher_core.exceptions import NotFoundError
 from chaoscypher_core.ports.storage_chats import ChatStorageProtocol
 
@@ -173,7 +174,7 @@ class ChatsMixin(SqliteMixinBase, ChatStorageProtocol):
         if scoped is not None:
             stmt = stmt.where(_scope_predicate(scoped))
         if search:
-            stmt = stmt.where(col(Chat.title).ilike(f"%{search}%"))
+            stmt = stmt.where(contains_text(Chat.title, search))
 
         stmt = stmt.order_by(Chat.created_at.desc()).limit(limit).offset(offset)
 
@@ -206,7 +207,7 @@ class ChatsMixin(SqliteMixinBase, ChatStorageProtocol):
         if scoped is not None:
             stmt = stmt.where(_scope_predicate(scoped))
         if search:
-            stmt = stmt.where(col(Chat.title).ilike(f"%{search}%"))
+            stmt = stmt.where(contains_text(Chat.title, search))
         return self.session.exec(stmt).one()
 
     def create_message(self, message_data: dict[str, Any]) -> dict[str, Any]:
@@ -222,7 +223,7 @@ class ChatsMixin(SqliteMixinBase, ChatStorageProtocol):
         self.session.refresh(message)
         return self._entity_to_dict(message)
 
-    def get_messages(self, chat_id: str, limit: int = 500) -> list[dict[str, Any]]:
+    def get_messages(self, chat_id: str, limit: int | None = 500) -> list[dict[str, Any]]:
         """Get messages for a chat, ordered by timestamp.
 
         When a chat has more messages than *limit*, only the most recent
@@ -230,7 +231,7 @@ class ChatsMixin(SqliteMixinBase, ChatStorageProtocol):
 
         Args:
             chat_id: Chat ID to retrieve messages for.
-            limit: Maximum number of messages to return (most recent).
+            limit: Maximum number of messages to return (most recent), None for all.
         """
         self._ensure_connected()
         # Sub-select the most recent `limit` messages (descending), then

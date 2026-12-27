@@ -86,65 +86,18 @@ def _log_filtered(
     )
 
 
-def _build_name_index(entities: list[dict[str, Any]]) -> dict[str, int]:
-    """Build a case-insensitive name/alias → entity index mapping.
+def _resolve_property_entity(prop: dict[str, Any], entity_count: int) -> int | None:
+    """The entity a property belongs to: the one it followed, else the index it names.
 
     Args:
-        entities: List of entity dicts.
-
-    Returns:
-        Mapping from lowercased name/alias to entity index.
-
-    """
-    name_to_idx: dict[str, int] = {}
-    for i, entity in enumerate(entities):
-        name = entity.get("name", "")
-        if name:
-            name_to_idx[name.lower()] = i
-            for alias in entity.get("aliases", []):
-                if alias:
-                    name_to_idx[alias.lower()] = i
-    return name_to_idx
-
-
-def _resolve_property_entity(
-    prop: dict[str, Any],
-    entity_count: int,
-    name_to_idx: dict[str, int] | None,
-) -> tuple[int | None, dict[str, int] | None]:
-    """Resolve which entity a property belongs to.
-
-    Resolution order: proximity → V2 index → V1 name.
-
-    Args:
-        prop: Property dict (may have _proximity_entity_index, entity_index, or entity_name).
+        prop: Property dict (``_proximity_entity_index`` and/or ``entity_index``).
         entity_count: Number of entities for bounds checking.
-        name_to_idx: Lazy name mapping (None if not yet built; returned if built here).
-
-    Returns:
-        Tuple of (entity_index_or_None, name_to_idx).
-
     """
-    # Priority 1: Proximity-based (most reliable)
-    proximity_idx = prop.get("_proximity_entity_index")
-    if isinstance(proximity_idx, int) and 0 <= proximity_idx < entity_count:
-        return proximity_idx, name_to_idx
-
-    # Priority 2: V2 explicit index
-    if "entity_index" in prop:
-        idx = prop["entity_index"]
+    for key in ("_proximity_entity_index", "entity_index"):
+        idx = prop.get(key)
         if isinstance(idx, int) and 0 <= idx < entity_count:
-            return idx, name_to_idx
-
-    # Priority 3: V1 name-based fallback
-    entity_name = prop.get("entity_name", "")
-    if not entity_name:
-        return None, name_to_idx
-    # name_to_idx is built on first use by the caller; signalled by returning None
-    return (
-        name_to_idx.get(entity_name.lower()) if name_to_idx is not None else None,
-        name_to_idx,
-    )
+            return idx
+    return None
 
 
 def apply_properties_to_entities(
@@ -157,10 +110,8 @@ def apply_properties_to_entities(
     1. **Proximity** (``_proximity_entity_index``): the entity that the P|
        line physically followed in the LLM output.  This is the most reliable
        signal because LLMs typically emit P| lines right after their parent E|.
-    2. **Index-based** (V2): ``entity_index`` — the explicit 0-based index the
+    2. **Index-based**: ``entity_index`` — the explicit 0-based index the
        LLM wrote.  Used when there is no proximity annotation.
-    3. **Name-based** (V1): ``entity_name`` matched against entity names and
-       aliases (case-insensitive).
 
     A **first-write-wins** guard prevents a second batch of P| lines
     (commonly emitted by LLMs at the end of output with wrong indices)
@@ -168,14 +119,13 @@ def apply_properties_to_entities(
 
     Args:
         entities: List of entity dicts (modified in-place).
-        properties: List of property dicts with entity_name or entity_index, key, value.
+        properties: List of property dicts with entity_index, key, value.
 
     """
     if not properties:
         return
 
     entity_count = len(entities)
-    name_to_idx: dict[str, int] | None = None
     assigned: set[tuple[int, str]] = set()
 
     for prop in properties:
@@ -183,11 +133,7 @@ def apply_properties_to_entities(
         if not key:
             continue
 
-        # Lazy-build name index on first V1 property
-        if name_to_idx is None and "entity_name" in prop:
-            name_to_idx = _build_name_index(entities)
-
-        entity_idx, name_to_idx = _resolve_property_entity(prop, entity_count, name_to_idx)
+        entity_idx = _resolve_property_entity(prop, entity_count)
         if entity_idx is None:
             continue
 
@@ -792,9 +738,7 @@ def filter_excluded_entities(
         logger.info(
             "excluded_entities_filtered",
             removed_count=len(removed_names),
-            removed_names=removed_names,
             flagged_count=len(flagged_names),
-            flagged_names=flagged_names,
         )
 
     if filtering_log is not None:
@@ -1698,8 +1642,8 @@ def move_relation_descriptors(
         descriptors = list(entity.get("descriptors") or [])
         entity["descriptors"] = descriptors + [a for a in out if a not in descriptors]
         moved.extend((name, a) for a in out)
-    for name, alias in moved:
-        logger.info("relation_descriptor_alias_moved", alias=alias, entity_name=name)
+    if moved:
+        logger.info("relation_descriptor_aliases_moved", moved_count=len(moved))
     if filtering_log is not None and moved:
         from chaoscypher_core.services.sources.engine.extraction.utils.filtering_log import (
             FilteredItem,
@@ -1723,7 +1667,7 @@ def move_relation_descriptors(
     return len(moved)
 
 
-def clean_descriptor_aliases(  # noqa: PLR0912 - one branch per kind of alias
+def clean_descriptor_aliases(
     entities: list[dict[str, Any]],
     title_words: frozenset[str] | None = None,
     filtering_log: FilteringLog | None = None,
@@ -1847,13 +1791,11 @@ def clean_descriptor_aliases(  # noqa: PLR0912 - one branch per kind of alias
             and not _shares_word_root(_significant_words(a, stop_words), name_words)
         )
         if unmatched:
-            for alias in unmatched:
-                logger.info(
-                    "descriptor_alias_moved",
-                    alias=alias,
-                    entity_name=name,
-                    reason="unattested_no_name_overlap",
-                )
+            logger.info(
+                "descriptor_aliases_moved",
+                moved_count=len(unmatched),
+                reason="unattested_no_name_overlap",
+            )
             descriptors = list(entity.get("descriptors") or [])
             entity["descriptors"] = descriptors + [a for a in unmatched if a not in descriptors]
             total_moved += len(unmatched)
@@ -2033,9 +1975,9 @@ def filter_implausible_entities(
         logger.info(
             "implausible_entities_filtered",
             removed_count=len(removed),
-            removed=[{"name": n, "type": t, "score": round(s, 2)} for n, t, s in removed],
+            removed_scores=[round(score, 2) for _, _, score in removed],
             flagged_count=len(flagged),
-            flagged=[{"name": n, "type": t, "score": round(s, 2)} for n, t, s in flagged],
+            flagged_scores=[round(score, 2) for _, _, score in flagged],
         )
 
     if filtering_log is not None:

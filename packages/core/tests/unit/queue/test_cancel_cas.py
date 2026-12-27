@@ -29,6 +29,7 @@ import pytest
 
 from chaoscypher_core.constants import QUEUE_OPERATIONS
 from chaoscypher_core.queue.client import QueueClient
+from chaoscypher_core.testing.queue_fakes import serve_pipeline_hgetall
 
 
 def _bare_client() -> QueueClient:
@@ -40,7 +41,7 @@ def _bare_client() -> QueueClient:
     client._operations_result_ttl = 7200
     client._llm_result_ttl = 3600
     client._failed_result_ttl = 14 * 86_400
-    client._cancel_ttl = 300
+    client._worker_timeouts = {}
     client._atomic_complete_sha = None
     client._guarded_status_write_sha = None
     client._guarded_delete_sha = None
@@ -87,6 +88,7 @@ def _make_client(
         valkey.evalsha = AsyncMock(side_effect=evalsha)
     else:
         valkey.evalsha = AsyncMock(return_value=evalsha)
+    serve_pipeline_hgetall(valkey)
     client.client = valkey
     client._persist_cancellation_to_db = MagicMock()  # type: ignore[method-assign]
     return client, valkey
@@ -204,7 +206,7 @@ async def test_cancel_batch_completed_in_window_not_counted() -> None:
 
 
 def _scan_iter_for(keys: list[str]):
-    async def _scan(match: str = "*"):
+    async def _scan(match: str = "*", count: int | None = None):
         for key in keys:
             yield key
 

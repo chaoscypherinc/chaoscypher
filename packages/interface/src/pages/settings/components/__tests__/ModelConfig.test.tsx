@@ -56,28 +56,13 @@ describe('OllamaAutocomplete', () => {
     expect(screen.queryByText(/is not installed/)).not.toBeInTheDocument();
   });
 
-  it('shows an error helper when selected value is not in installedModels', () => {
-    renderOllama({
-      value: 'llama3:8b',
-      installedModels: new Set(['qwen2.5:7b']),
-    });
+  it('says so when the selected model is missing', () => {
+    renderOllama({ value: 'llama3:8b', missing: true });
     expect(screen.getByText(/llama3:8b is not installed/i)).toBeInTheDocument();
   });
 
-  it('does not show error when the selected value IS installed', () => {
-    renderOllama({
-      value: 'llama3:8b',
-      installedModels: new Set(['llama3:8b']),
-    });
-    expect(screen.queryByText(/is not installed/)).not.toBeInTheDocument();
-  });
-
-  it('does not flag an error when installedModels is empty (loading state)', () => {
-    // The error branch requires installedModels.size > 0.
-    renderOllama({
-      value: 'llama3:8b',
-      installedModels: new Set<string>(),
-    });
+  it('does not flag a model that is not known to be missing', () => {
+    renderOllama({ value: 'llama3:8b', installedModels: new Set<string>() });
     expect(screen.queryByText(/is not installed/)).not.toBeInTheDocument();
   });
 

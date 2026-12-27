@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from chaoscypher_core.services.reset.data_reset import DataResetService
-from chaoscypher_core.services.reset.operations import _delete_source_data
+from chaoscypher_core.services.reset.operations import _reset_knowledge_data
 
 
 def _adapter() -> MagicMock:
@@ -73,7 +73,8 @@ def _assert_released_before_deleted(adapter: MagicMock) -> None:
 
 
 def test_knowledge_reset_releases_sources_before_deleting_them(adapter: MagicMock) -> None:
-    _delete_source_data("db", {})
+    with patch("chaoscypher_core.repo_factories.get_search_repository"):
+        _reset_knowledge_data("db", {})
     _assert_released_before_deleted(adapter)
 
 

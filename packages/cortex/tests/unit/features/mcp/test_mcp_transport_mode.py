@@ -3,14 +3,10 @@
 
 """Tests for MCP mode resolution in the Cortex transport.
 
-Per-key MCP ceilings were removed when the auth.db API key store was
-deleted (see ``api.py`` module docstring). The transport now stamps
-``effective_mcp_mode`` on the ASGI scope using server-wide settings only,
-so these tests pin three contracts:
+The transport stamps ``effective_mcp_mode`` on the ASGI scope using
+server-wide settings only, so these tests pin two contracts:
 
-* ``_compute_effective_mcp_mode`` still implements the read/write min
-  helper (kept as a pure function for downstream use).
-* ``MCPTransportApp.__call__`` writes ``effective_mcp_mode = server_mode``
+*``MCPTransportApp.__call__`` writes ``effective_mcp_mode = server_mode``
   to ``scope["state"]`` and forwards to the manager.
 * Outside dev mode, ``MCPTransportApp.__call__`` 401s any request lacking
   ``X-Auth-User`` or a valid edge-auth token before reaching the manager.
@@ -23,10 +19,7 @@ import pytest
 from pydantic import SecretStr
 
 from chaoscypher_core.app_config import LocalAuthSettings, Settings
-from chaoscypher_cortex.features.mcp.api import (
-    MCPTransportApp,
-    _compute_effective_mcp_mode,
-)
+from chaoscypher_cortex.features.mcp.api import MCPTransportApp
 
 
 class _Sender:
@@ -45,28 +38,8 @@ def _mk_scope() -> dict:
     }
 
 
-class TestComputeEffectiveMcpMode:
-    """The pure helper still encodes ``min(server, key)`` semantics."""
-
-    def test_none_key_defers_to_server(self) -> None:
-        assert _compute_effective_mcp_mode("write", None) == "write"
-        assert _compute_effective_mcp_mode("read", None) == "read"
-
-    def test_read_anywhere_clamps_to_read(self) -> None:
-        assert _compute_effective_mcp_mode("write", "read") == "read"
-        assert _compute_effective_mcp_mode("read", "write") == "read"
-
-    def test_write_on_both_stays_write(self) -> None:
-        assert _compute_effective_mcp_mode("write", "write") == "write"
-
-
 class TestEffectiveMcpModeOnScope:
-    """``MCPTransportApp`` stamps ``effective_mcp_mode`` from server settings.
-
-    Per-key MCP downgrade was removed; the transport hard-codes
-    ``key_mode=None`` so the effective mode always equals the server
-    setting.
-    """
+    """``MCPTransportApp`` stamps ``effective_mcp_mode`` from server settings."""
 
     @pytest.mark.asyncio
     async def test_write_server_yields_write_effective_mode(self) -> None:

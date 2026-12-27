@@ -36,6 +36,7 @@ from sqlmodel import SQLModel
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import get_engine
 from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.exceptions import LLMSpendCheckError
 from chaoscypher_core.services.chat.management.service import ChatService
 from chaoscypher_neuron.handlers import chat_completion as cc
 
@@ -295,11 +296,34 @@ async def test_handler_clears_the_cancel_flag_even_when_the_turn_raises(
     clear.assert_awaited_once_with("c1")
 
 
+def test_the_person_sees_why_the_daily_limit_stopped_a_turn() -> None:
+    """Not "an unexpected error"; and no Retry where trying again cannot help."""
+    from chaoscypher_core.exceptions import LLMSpendCapExceededError
+
+    unread = cc._failure_event(LLMSpendCheckError("database is locked"))
+    assert "database is locked" in unread["error"]
+    assert unread["error_code"] == "LLM_SPEND_CHECK_FAILED"
+    assert unread["error_details"]["is_retryable"] is True
+
+    reached = cc._failure_event(
+        LLMSpendCapExceededError(scope="day", cap_tokens=5, consumed_tokens=6)
+    )
+    assert "max_tokens_per_day" in reached["error"]
+    assert reached["error_details"]["is_retryable"] is False
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (RuntimeError("boom"), "WORKER_ERROR"),
+        (LLMSpendCheckError("database is locked"), "LLM_SPEND_CHECK_FAILED"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_handler_exception_sets_error_publishes_and_reraises(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, code: str
 ) -> None:
-    """Error arm: status -> error, ``WORKER_ERROR`` event published, re-raise."""
+    """Error arm: status -> error, the event of this failure published, re-raise."""
     handler, _storage = _register_and_capture_handler()
     statuses: list[str] = []
 
@@ -313,11 +337,11 @@ async def test_handler_exception_sets_error_publishes_and_reraises(
     monkeypatch.setattr(
         "chaoscypher_core.services.chat.management.service.ChatService", _FakeService
     )
-    monkeypatch.setattr(cc, "_run_chat_completion", AsyncMock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(cc, "_run_chat_completion", AsyncMock(side_effect=failure))
     publish = AsyncMock()
     monkeypatch.setattr(cc, "publish_chat_event", publish)
 
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises(type(failure)):
         await handler({"chat_id": "c1"}, None, "task-1")
 
     # processing (pre-run) then error (in the except arm).
@@ -326,11 +350,12 @@ async def test_handler_exception_sets_error_publishes_and_reraises(
     args = publish.await_args.args
     assert args[0] == "c1"
     assert args[1] == "error"
-    assert args[2]["error_code"] == "WORKER_ERROR"
+    assert args[2]["error_code"] == code
     # The UI's Retry button keys off this: a worker failure persisted nothing
     # (buffered-flush idempotency), so the turn is safely re-runnable.
     assert args[2]["error_details"]["is_retryable"] is True
-    assert "Retry" in args[2]["error_details"]["suggested_action"]
+    if code == "WORKER_ERROR":
+        assert "Retry" in args[2]["error_details"]["suggested_action"]
 
 
 @pytest.mark.asyncio
@@ -403,10 +428,41 @@ async def test_handler_exception_original_survives_publish_failure(
 
 
 @pytest.mark.asyncio
-async def test_run_chat_not_found_publishes_and_raises(
+async def test_a_missing_chat_gets_one_error_event_and_no_retry_advice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Missing chat publishes ``CHAT_NOT_FOUND`` then raises ``ValueError``."""
+    """The handler must not follow ``CHAT_NOT_FOUND`` with "click Retry"."""
+    handler, _storage = _register_and_capture_handler()
+
+    class _FakeService:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def update_chat_status(self, chat_id: str, status: str) -> bool:
+            return False
+
+        def get_chat(self, chat_id: str) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "chaoscypher_core.services.chat.management.service.ChatService", _FakeService
+    )
+    monkeypatch.setattr("chaoscypher_core.streaming.chat.cancellation.clear_cancel", AsyncMock())
+    publish = AsyncMock()
+    monkeypatch.setattr(cc, "publish_chat_event", publish)
+
+    result = await handler({"chat_id": "gone"}, None, "task-1")
+
+    assert result["success"] is False
+    codes = [c.args[2].get("error_code") for c in publish.await_args_list if c.args[1] == "error"]
+    assert codes == ["CHAT_NOT_FOUND"]
+
+
+@pytest.mark.asyncio
+async def test_run_chat_not_found_publishes_and_reports_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing chat publishes ``CHAT_NOT_FOUND`` and ends the run as failed."""
     publish = AsyncMock()
     monkeypatch.setattr(cc, "publish_chat_event", publish)
 
@@ -423,9 +479,9 @@ async def test_run_chat_not_found_publishes_and_raises(
         "search_repository": MagicMock(),
     }
 
-    with pytest.raises(ValueError, match="Chat missing not found"):
-        await cc._run_chat_completion(**kwargs)
+    result = await cc._run_chat_completion(**kwargs)
 
+    assert result == {"success": False, "chat_id": "missing", "error": "Chat not found"}
     publish.assert_awaited_once()
     assert publish.await_args.args[2]["error_code"] == "CHAT_NOT_FOUND"
 
@@ -442,18 +498,92 @@ async def test_run_chat_load_runs_off_the_event_loop(
     chat_service = MagicMock()
     chat_service.get_chat.side_effect = lambda _cid: seen.append(threading.get_ident()) or None
 
-    with pytest.raises(ValueError, match="not found"):
-        await cc._run_chat_completion(
-            chat_id="missing",
-            chat_service=chat_service,
-            storage_adapter=MagicMock(),
-            settings=get_settings(),
-            config_manager=MagicMock(),
-            graph_repository=MagicMock(),
-            search_repository=MagicMock(),
-        )
+    await cc._run_chat_completion(
+        chat_id="missing",
+        chat_service=chat_service,
+        storage_adapter=MagicMock(),
+        settings=get_settings(),
+        config_manager=MagicMock(),
+        graph_repository=MagicMock(),
+        search_repository=MagicMock(),
+    )
 
     assert seen and seen[0] != threading.get_ident()
+
+
+# ===========================================================================
+# A long turn keeps its chat row fresh for the stuck-chat sweep
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_a_long_turn_refreshes_the_chat_row_at_step_boundaries(
+    chat_service: ChatService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row's ``updated_at`` moves while the turn runs, about once a minute."""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(cc.time, "monotonic", lambda: clock["now"])
+    is_cancelled = AsyncMock(return_value=False)
+    refreshes: list[tuple[str, str]] = []
+    service = MagicMock()
+    service.update_chat_status.side_effect = lambda *a: refreshes.append(a) or True
+
+    check = cc._step_boundary_check("c1", service, is_cancelled)
+
+    assert await check() is False
+    assert refreshes == []  # the handler has just written the row
+    clock["now"] += cc.CHAT_ROW_REFRESH_SECONDS + 1
+    await check()
+    await check()
+    assert refreshes == [("c1", "processing")]
+    clock["now"] += cc.CHAT_ROW_REFRESH_SECONDS + 1
+    is_cancelled.return_value = True
+    assert await check() is True
+
+
+@pytest.mark.asyncio
+async def test_a_failed_refresh_does_not_lose_the_stop_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refresh is best effort: a locked database must not swallow a Stop."""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(cc.time, "monotonic", lambda: clock["now"])
+    service = MagicMock()
+    service.update_chat_status.side_effect = RuntimeError("database is locked")
+
+    check = cc._step_boundary_check("c1", service, AsyncMock(return_value=True))
+    clock["now"] += cc.CHAT_ROW_REFRESH_SECONDS + 1
+
+    assert await check() is True
+
+
+@pytest.mark.asyncio
+async def test_the_turn_hands_the_refreshing_check_to_the_loop(
+    chat_service: ChatService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real turn over a minute long writes ``processing`` again."""
+    monkeypatch.setattr(cc, "CHAT_ROW_REFRESH_SECONDS", -1.0)
+    chat_service.create_chat(chat_id="long", title="Long")
+    provider = MagicMock()
+    provider.chat = AsyncMock(
+        side_effect=[_stream({"type": "done", "content": "Answer", "tool_calls": None})]
+    )
+    _patch_streaming_seams(
+        monkeypatch, setup_chat_providers=lambda *a, **k: (provider, MagicMock(), [])
+    )
+    statuses: list[str] = []
+    real = chat_service.update_chat_status
+    monkeypatch.setattr(
+        chat_service, "update_chat_status", lambda cid, s: statuses.append(s) or real(cid, s)
+    )
+    kwargs = _run_kwargs(chat_service)
+    kwargs["chat_id"] = "long"
+
+    result = await cc._run_chat_completion(**kwargs)
+
+    assert result["success"] is True
+    assert statuses[0] == "processing"
+    assert statuses[-1] != "processing"
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ and a RecoveryTimeoutError exception. Phase 4 pins:
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -20,6 +21,7 @@ from structlog.testing import capture_logs
 
 import chaoscypher_neuron.worker  # noqa: F401
 from chaoscypher_core.app_config import SourceRecoverySettings
+from chaoscypher_core.testing.waiting import until
 from chaoscypher_neuron.worker import _source_recovery_loop
 
 
@@ -43,7 +45,7 @@ async def test_periodic_loop_timeout_log_includes_timeout_value(
     recovery = MagicMock()
 
     async def too_slow(database_name: str) -> MagicMock:
-        await asyncio.sleep(0.2)
+        await asyncio.Event().wait()  # never done: only the timeout ends it
         return MagicMock(recovered=0, skipped_paused=0)
 
     recovery.reconcile_database = AsyncMock(side_effect=too_slow)
@@ -58,20 +60,17 @@ async def test_periodic_loop_timeout_log_includes_timeout_value(
         )
     )
 
+    def timeout_logs() -> list[Any]:
+        return [c for c in captured if c.get("event") == "source_recovery_reconcile_timeout"]
+
     with capture_logs() as captured:
-        # Wait long enough for the timeout to fire at least once.
-        await asyncio.sleep(0.5)
+        await until(lambda: bool(timeout_logs()))
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
 
-    timeout_logs = [c for c in captured if c.get("event") == "source_recovery_reconcile_timeout"]
-    assert len(timeout_logs) >= 1, (
-        f"Expected at least one source_recovery_reconcile_timeout log; "
-        f"got events {[c.get('event') for c in captured]}"
-    )
-    first = timeout_logs[0]
+    first = timeout_logs()[0]
     assert first.get("database_name") == "test_db"
     assert first.get("timeout_seconds") == 0.05

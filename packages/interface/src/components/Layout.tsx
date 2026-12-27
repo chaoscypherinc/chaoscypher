@@ -26,6 +26,7 @@ import { OmnibarProvider, OmnibarDialog, OmnibarTrigger } from './Omnibar';
 import MiniSystemStatus from './MiniSystemStatus';
 import { SystemPauseBanner } from './SystemPauseBanner';
 import LLMNotConfiguredBanner from './LLMNotConfiguredBanner';
+import SwitchedOffTriggersNotice from './SwitchedOffTriggersNotice';
 import { PostUpgradeNotice } from './PostUpgradeNotice';
 import { useSystemPauseStatus } from '../hooks/useSystemPauseStatus';
 
@@ -262,6 +263,7 @@ export default function Layout({ children }: LayoutProps) {
       >
           <SystemPauseBanner status={systemPauseStatus} onResume={resumeSystem} />
           <LLMNotConfiguredBanner />
+          <SwitchedOffTriggersNotice />
           <PostUpgradeNotice />
           {children}
       </Box>

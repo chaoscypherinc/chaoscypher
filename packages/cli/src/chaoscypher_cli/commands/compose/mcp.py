@@ -24,9 +24,13 @@ from typing import get_args
 import click
 
 from chaoscypher_cli.commands.lexicon.login import get_auth_config, get_lexicon_url
+from chaoscypher_cli.utils.console import echo_wait
 from chaoscypher_core.models import MCPMode
 from chaoscypher_core.services.compose import ComposeConfig, ComposeError, ComposeService
-from chaoscypher_core.services.compose.merger import COMPOSED_DATABASE_NAME
+from chaoscypher_core.services.compose.merger import (
+    COMPOSED_DATABASE_NAME,
+    composition_is_complete,
+)
 
 
 @click.command()
@@ -48,7 +52,7 @@ from chaoscypher_core.services.compose.merger import COMPOSED_DATABASE_NAME
 def mcp(config: str, mode: str | None, rebuild: bool) -> None:
     """Serve the composition to an MCP host over stdio.
 
-    Builds the composed database if it does not exist yet, then serves it
+    Builds the composed database if there is no finished one yet, then serves it
     exactly like `chaoscypher mcp` would. Put this command in Claude
     Desktop's / Claude Code's / Cursor's server config.
 
@@ -58,7 +62,6 @@ def mcp(config: str, mode: str | None, rebuild: bool) -> None:
     """
     # stdout is the MCP JSON-RPC channel once we exec into `chaoscypher mcp`;
     # everything printed here goes to stderr.
-    err = click.get_text_stream("stderr")
 
     try:
         compose_config = ComposeConfig.from_yaml(Path(config))
@@ -67,13 +70,15 @@ def mcp(config: str, mode: str | None, rebuild: bool) -> None:
         raise click.ClickException(msg) from e
 
     output_dir = compose_config.resolved_output_dir
-    db_exists = (output_dir / "databases" / COMPOSED_DATABASE_NAME).exists()
-
-    if rebuild or not db_exists:
-        click.echo(f"Building composition: {compose_config.name}", file=err)
-        service = ComposeService(auth=get_auth_config(), lexicon_url=get_lexicon_url())
+    if rebuild or not composition_is_complete(output_dir):
+        click.echo(f"Building composition: {compose_config.name}", err=True)
+        service = ComposeService(
+            auth=get_auth_config(), lexicon_url=get_lexicon_url(), say=echo_wait
+        )
         try:
-            result = asyncio.run(service.build(compose_config, clean=rebuild))
+            result = asyncio.run(
+                service.build(compose_config, clean=rebuild, only_if_needed=not rebuild)
+            )
         except ComposeError as e:
             msg = f"Build failed: {e.message}"
             raise click.ClickException(msg) from e
@@ -81,7 +86,7 @@ def mcp(config: str, mode: str | None, rebuild: bool) -> None:
             raise click.ClickException("Build failed: " + "; ".join(result.errors))
         click.echo(
             f"Built: {result.total_entities} entities, {result.total_relationships} relationships",
-            file=err,
+            err=True,
         )
 
     env = os.environ.copy()
@@ -89,7 +94,7 @@ def mcp(config: str, mode: str | None, rebuild: bool) -> None:
     args = [sys.executable, "-m", "chaoscypher_cli", "mcp", "--database", COMPOSED_DATABASE_NAME]
     if mode:
         args += ["--mode", mode]
-    click.echo(f"Serving composition '{compose_config.name}' over MCP stdio…", file=err)
+    click.echo(f"Serving composition '{compose_config.name}' over MCP stdio…", err=True)
     # Replace this process: stdio passes straight through to the MCP server,
     # no relay, no buffering, one pid for the host to manage.
     os.execve(sys.executable, args, env)  # noqa: S606 — our own interpreter, fixed argv

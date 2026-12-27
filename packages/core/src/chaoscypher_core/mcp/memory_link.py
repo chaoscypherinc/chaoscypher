@@ -40,6 +40,7 @@ from chaoscypher_core.exceptions import DataIntegrityError, FactAnswerUnusable
 from chaoscypher_core.mcp.memory_seed import MemorySeed, build_seed
 from chaoscypher_core.models import MemoryLinkState, SourceErrorStage
 from chaoscypher_core.policy import SECONDS_PER_DAY
+from chaoscypher_core.services.llm.configured import model_configured
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import packs_choice
 from chaoscypher_core.utils.id import generate_hex_id
 from chaoscypher_core.utils.logging.privacy import (
@@ -47,6 +48,7 @@ from chaoscypher_core.utils.logging.privacy import (
     outside_private_text,
     private_text,
 )
+from chaoscypher_core.utils.tool_failure import discard_failed_work
 
 
 if TYPE_CHECKING:
@@ -74,6 +76,7 @@ class LinkOutcome(StrEnum):
     LINKED_EMPTY = "linked_empty"
     NO_MODEL = "no_model"
     FAILED = "failed"
+    UNINDEXED = "unindexed"  # failed before its text was indexed: kept, and recall may miss it
     TIMED_OUT = "timed_out"  # only ``remember`` gives it: its wait ran out first
     ELSEWHERE = "elsewhere"  # another holder has a live claim
     ALREADY_LINKED = "already_linked"  # linked before this call, which did nothing
@@ -120,8 +123,8 @@ def link_view(row: LinkRow, now: datetime) -> LinkView:
 
 
 def extraction_model_configured(settings: EngineSettings) -> bool:
-    """Whether the settings name an extraction provider at all (no provider: index only)."""
-    return bool(settings.llm.chat_provider)
+    """Whether a memory can be linked now: Core's one rule (:func:`model_configured`)."""
+    return model_configured(settings.llm, settings.paths.data_dir)
 
 
 def configured_memory_packs(engine: Engine) -> tuple[str, ...]:
@@ -133,18 +136,17 @@ def configured_memory_packs(engine: Engine) -> tuple[str, ...]:
     Raises:
         InvalidPacksError: A name is malformed or is no registered pack.
     """
-    from chaoscypher_core.services.sources.engine.extraction.domains.factory import (
-        get_domain_registry,
+    from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
+        registered_packs,
     )
-    from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
-        requested_packs,
-    )
-    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 
-    packs = requested_packs(engine.settings.mcp.memory.packs, where="mcp.memory.packs") or ()
-    registry = get_domain_registry(engine.settings, database_name=engine.database_name)
-    DomainStack.resolve(registry, packs)
-    return packs
+    packs = registered_packs(
+        engine.settings.mcp.memory.packs,
+        settings=engine.settings,
+        database_name=engine.database_name,
+        where="mcp.memory.packs",
+    )
+    return packs or ()
 
 
 def new_claim_token() -> str:
@@ -294,6 +296,8 @@ async def _link(
         await asyncio.to_thread(repo.release, source_id, token)
         raise
     except Exception as error:
+        # the engine's sessions outlive this link: the next call must not write on what it left
+        discard_failed_work(engine.graph_repository, engine.storage_adapter.session)
         log_failure(
             logger, "memory_link_failed", error, source_id=source_id, stage=stage.value.value
         )
@@ -342,7 +346,15 @@ async def _claim(
 async def _record_failure(
     repo: MemoryLinkRepository, source_id: str, token: str, stage: SourceErrorStage
 ) -> LinkOutcome:
-    """Mark the link failed at ``stage``; a mark that cannot be written still answers FAILED."""
+    """Mark the link failed at ``stage``; a mark that cannot be written still answers the failure."""
+    failed = LinkOutcome.FAILED
+    if stage is SourceErrorStage.INDEXING:  # also a link that failed before it read the row
+        with contextlib.suppress(Exception):
+            row = await asyncio.to_thread(repo.read_link_row, source_id)
+            if row is not None and row.indexing_complete:
+                stage = SourceErrorStage.EXTRACTION
+            else:
+                failed = LinkOutcome.UNINDEXED
     try:
         marked = await asyncio.to_thread(
             repo.mark_failed,
@@ -354,8 +366,8 @@ async def _record_failure(
         )
     except Exception as error:
         log_failure(logger, "memory_link_mark_failed_failed", error, source_id=source_id)
-        return LinkOutcome.FAILED
-    return LinkOutcome.FAILED if marked else await _lost(repo, source_id)
+        return failed
+    return failed if marked else await _lost(repo, source_id)
 
 
 async def _lost(repo: MemoryLinkRepository, source_id: str) -> LinkOutcome:
@@ -396,11 +408,11 @@ async def _link_claimed(
         return LinkOutcome.GONE
     if not row.indexing_complete:  # the store never finished (failed, or killed midway)
         await engine.chunk_and_index(source_id, row.full_text or "")
+    stage.value = SourceErrorStage.EXTRACTION
     if not extraction_model_configured(engine.settings):
         marked = await asyncio.to_thread(repo.mark_no_model, source_id, token)
         return LinkOutcome.NO_MODEL if marked else await _lost(repo, source_id)
     if not row.commit_complete:
-        stage.value = SourceErrorStage.EXTRACTION
         seed = _seed(engine, row)
 
         def on_progress(step: str, _result: Any) -> None:

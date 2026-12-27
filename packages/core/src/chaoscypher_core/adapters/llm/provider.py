@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 from chaoscypher_core.adapters.llm.cost import get_cost_tracker
 from chaoscypher_core.adapters.llm.factory import ProviderFactory
 from chaoscypher_core.services.workflows.tools.system_tools import execute_system_tool
+from chaoscypher_core.utils.first_use import load_own_modules
 
 
 logger = structlog.get_logger(__name__)
@@ -81,6 +82,7 @@ class LLMProvider:
             managers: Typed dict of service managers for tool execution
 
         """
+        load_own_modules()  # a program may use the provider from several threads
         if settings is None:
             from chaoscypher_core.settings import EngineSettings
 
@@ -236,19 +238,23 @@ class LLMProvider:
 
         # Normalize usage and attach cost
         raw_usage = self._normalize_usage(response.get("usage", {}))
+        cached = response.get("cached") is True
         self._attach_cost(
             raw_usage,
             self.settings.llm.chat_provider,
             f"{self.settings.llm.chat_provider}_chat_model",
             **kwargs,
         )
+        cost: float | None = raw_usage.get("cost_usd")
+        if cached and cost is not None:
+            cost = 0.0  # replayed from the completion cache: nothing was spent
 
         # Construct TokenUsage with explicit named args to avoid fragility
         usage = TokenUsage(
             input_tokens=raw_usage.get("input_tokens", 0),
             output_tokens=raw_usage.get("output_tokens", 0),
             total_tokens=raw_usage.get("total_tokens", 0),
-            cost_usd=raw_usage.get("cost_usd"),
+            cost_usd=cost,
         )
 
         return LLMChatResponse(
@@ -260,6 +266,7 @@ class LLMProvider:
             is_stream=False,
             instance_id=instance_id,
             finish_reason=response.get("finish_reason"),
+            cached=cached,
         )
 
     # ========================================================================

@@ -31,6 +31,9 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
     DEFAULT_NAME_CONVENTIONS,
     NameConventions,
 )
+from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
+    UNIVERSAL_VOCABULARY,
+)
 from chaoscypher_core.services.workflows.tools.engine.handlers.graphrag_handlers import (
     GraphRAGToolHandlers,
     _naming_terms,
@@ -170,8 +173,17 @@ class _Sources:
     def __init__(self, *domains: str | None) -> None:
         self.rows = [{"id": f"s{i}", "forced_domain": d} for i, d in enumerate(domains)]
 
-    def list_sources(self, page: int = 1, page_size: int = 50) -> tuple[list[dict[str, Any]], int]:
-        return self.rows, len(self.rows)
+    def get_source_pack_rows(
+        self, source_ids: list[str], database_name: str
+    ) -> list[dict[str, Any]]:
+        return [r for r in self.rows if r["id"] in source_ids]
+
+
+def _graph(sources: int) -> MagicMock:
+    """A graph whose nodes come from the first ``sources`` of a :class:`_Sources`."""
+    graph = MagicMock()
+    graph.member_source_ids.return_value = {f"s{i}" for i in range(sources)}
+    return graph
 
 
 def _stack_conventions(*packs: str) -> NameConventions:
@@ -184,14 +196,21 @@ def _stack_conventions(*packs: str) -> NameConventions:
 
 def test_the_conventions_are_the_domain_the_sources_were_extracted_under() -> None:
     """One pack on the rows: its conventions; none: the floor's; no source listing: the universal fallback."""
-    literary = GraphRAGToolHandlers(MagicMock(), MagicMock(), source_storage=_Sources("literary"))
+    literary = GraphRAGToolHandlers(_graph(1), MagicMock(), source_storage=_Sources("literary"))
     assert literary.name_conventions == LITERARY == _stack_conventions("literary")
     for store in (_Sources(None), _Sources("generic", None)):
-        handler = GraphRAGToolHandlers(MagicMock(), MagicMock(), source_storage=store)
+        handler = GraphRAGToolHandlers(_graph(2), MagicMock(), source_storage=store)
         assert handler.name_conventions == _stack_conventions()
-    for store in (MagicMock(), None):
-        handler = GraphRAGToolHandlers(MagicMock(), MagicMock(), source_storage=store)
+    for store in (object(), None):
+        handler = GraphRAGToolHandlers(_graph(1), MagicMock(), source_storage=store)
         assert handler.name_conventions == DEFAULT_NAME_CONVENTIONS
+
+
+def test_every_source_of_the_graph_is_read_and_no_other() -> None:
+    """The packs of the sources with nodes, however many are listed: the identity resolver's own set."""
+    store = _Sources(*[None] * 1200, "literary", "historical")  # the last has no node
+    handler = GraphRAGToolHandlers(_graph(1201), MagicMock(), source_storage=store)
+    assert handler.name_conventions == LITERARY
 
 
 def test_mixed_packs_union_their_conventions() -> None:
@@ -202,26 +221,54 @@ def test_mixed_packs_union_their_conventions() -> None:
     read by literary's and historical's titles by neither.
     """
     from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
-        conventions_of_sources,
+        conventions_of_packs,
+        sources_packs,
     )
 
     store = _Sources("literary", "historical", None)
-    handler = GraphRAGToolHandlers(MagicMock(), MagicMock(), source_storage=store)
+    handler = GraphRAGToolHandlers(_graph(3), MagicMock(), source_storage=store)
     union = _stack_conventions("historical", "literary")
     assert handler.name_conventions == union
-    assert handler.name_conventions == conventions_of_sources(store.rows, EngineSettings())
+    assert handler.name_conventions == conventions_of_packs(
+        sources_packs(store.rows), EngineSettings()
+    )
     assert handler.name_conventions != DEFAULT_NAME_CONVENTIONS
     assert {"character", "historical figure"} <= (union.person_types or frozenset())
     assert LITERARY.titles <= union.titles
 
 
-def test_an_unreadable_source_store_is_a_fault() -> None:
-    """A source listing that raises falls back to the universal conventions, and says so."""
+@pytest.mark.parametrize("reading", ["name_conventions", "relation_vocabulary"])
+def test_a_failed_reading_is_every_retrievals_fault_until_it_works(reading: str) -> None:
+    """The universal tables, said once per retrieval and never kept: the next retrieval reads again."""
     from chaoscypher_core.utils.retrieval_faults import collect_retrieval_faults
 
+    universal = {
+        "name_conventions": DEFAULT_NAME_CONVENTIONS,
+        "relation_vocabulary": UNIVERSAL_VOCABULARY,
+    }[reading]
     store = MagicMock()
-    store.list_sources.side_effect = RuntimeError("database is locked")
-    handler = GraphRAGToolHandlers(MagicMock(), MagicMock(), source_storage=store)
+    store.get_source_pack_rows.side_effect = RuntimeError("database is locked")
+    handler = GraphRAGToolHandlers(_graph(1), MagicMock(), source_storage=store)
+    for retrieval in (1, 2):
+        with collect_retrieval_faults() as faults:
+            assert getattr(handler, reading) == universal
+            assert getattr(handler, reading) == universal
+        assert faults == [reading]
+        assert store.get_source_pack_rows.call_count == retrieval  # once per retrieval
+    store.get_source_pack_rows.side_effect = None
+    store.get_source_pack_rows.return_value = [{"id": "s0", "forced_domain": "literary"}]
+    with collect_retrieval_faults() as faults:
+        assert getattr(handler, reading) != universal
+    assert faults == []
+
+
+def test_packs_that_cannot_be_built_are_a_fault(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The universal tables stand in for the packs', and the retrieval says so."""
+    from chaoscypher_core.services.sources.engine.extraction import domain_resolver
+    from chaoscypher_core.utils.retrieval_faults import collect_retrieval_faults
+
+    monkeypatch.setattr(domain_resolver, "packs_stack", lambda *_a, **_k: None)
+    handler = GraphRAGToolHandlers(_graph(1), MagicMock(), source_storage=_Sources("literary"))
     with collect_retrieval_faults() as faults:
         assert handler.name_conventions == DEFAULT_NAME_CONVENTIONS
     assert faults == ["name_conventions"]

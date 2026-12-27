@@ -7,10 +7,14 @@ Provider for OpenAI models (GPT-4, GPT-3.5, etc.) and OpenAI-compatible APIs.
 Supports chat completion, streaming, and tool calling.
 """
 
+import contextlib
+import socket
+import urllib.request
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import httpx
 import structlog
-from langchain_openai import ChatOpenAI
 
 from chaoscypher_core.adapters.llm.providers.base import (
     BaseLLMProvider,
@@ -23,10 +27,13 @@ from chaoscypher_core.adapters.llm.providers.base import (
 from chaoscypher_core.adapters.llm.utils import (
     convert_to_langchain_messages,
     format_tool_calls_response,
+    message_chars,
 )
 from chaoscypher_core.exceptions import LLMError
 from chaoscypher_core.plugins.base import PluginMetadata
 from chaoscypher_core.utils.decoding import effective_temperature
+from chaoscypher_core.utils.first_use import FirstUse
+from chaoscypher_core.utils.openai_server import is_openai_itself
 from chaoscypher_core.utils.stream_errors import (
     ProviderErrorPatterns,
     classify_provider_error,
@@ -39,13 +46,23 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-# The real OpenAI endpoint; anything else is an OpenAI-compatible server.
-_OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+ChatOpenAI = FirstUse("langchain_openai", "ChatOpenAI")
+DEFAULT_CONNECTION_LIMITS = FirstUse("openai", "DEFAULT_CONNECTION_LIMITS")
+DefaultAsyncHttpxClient = FirstUse("openai", "DefaultAsyncHttpxClient")
+DefaultHttpxClient = FirstUse("openai", "DefaultHttpxClient")
 
 # OpenAI-specific error indicator patterns
 _PATTERNS = ProviderErrorPatterns(
     provider="openai",
     rate_limit=("429", "rate limit", "too many requests", "quota"),
+    # Its per-minute text links to the billing page: only this code means no credit is left.
+    # A compatible server words its own: Gemini's says "exceeded your current quota" for a
+    # per-minute limit too, with a wait or the quota's id beside it; its daily one is spent.
+    quota_spent=(
+        "insufficient_quota",
+        "perday",
+        r"(?s)^(?!.*(?:per.?minute|retry in|try again in|retry.?delay)).*exceeded your.*quota",
+    ),
     auth=(
         "401",
         "403",
@@ -81,6 +98,72 @@ def _classify_openai_error(error: Exception, model: str) -> LLMError:
 
     """
     return classify_provider_error(error, model, _PATTERNS)
+
+
+#: The TCP options langchain-openai sets on its own clients, by their names in ``socket``
+#: (macOS calls the idle time ``TCP_KEEPALIVE``): a quiet connection is probed after 60 s,
+#: every 10 s, and given up after 3 probes, or after 120 s with sent data unacknowledged.
+_TCP_KEEPALIVE = {
+    "TCP_KEEPIDLE": 60,
+    "TCP_KEEPALIVE": 60,
+    "TCP_KEEPINTVL": 10,
+    "TCP_KEEPCNT": 3,
+    "TCP_USER_TIMEOUT": 120_000,
+}
+
+
+def _keepalive_options() -> list[tuple[int, int, int]]:
+    """The keepalive options this platform takes, each tried on a socket that is then closed.
+
+    A long answer that is not streamed leaves its connection quiet for minutes, and a
+    firewall or NAT in between may drop it; an option the system refuses would fail
+    every connect, so it is left out.
+    """
+    wanted = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    wanted += [
+        (socket.IPPROTO_TCP, getattr(socket, name), value)
+        for name, value in _TCP_KEEPALIVE.items()
+        if hasattr(socket, name)
+    ]
+    taken = []
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        for option in wanted:
+            with contextlib.suppress(OSError):
+                probe.setsockopt(*option)
+                taken.append(option)
+    return taken
+
+
+@lru_cache(maxsize=1)
+def _http_clients() -> dict[str, Any]:
+    """The HTTP clients every OpenAI-compatible call goes through: the SDK's own, following no redirect.
+
+    A followed redirect to another host still carries the extra headers
+    (``llm.openai_default_headers``), which may hold a token for the person's
+    own server. One pair for the process, as the library keeps one; the request
+    timeout is sent with each call.
+
+    The connections keep alive as the library's own do (:func:`_keepalive_options`).
+    That takes a transport of our own, with which httpx no longer reads a proxy
+    from the environment, so with a proxy set there is none, again as in the library.
+    """
+    if any(urllib.request.getproxies().get(scheme) for scheme in ("http", "https", "all")):
+        return {
+            "http_client": DefaultHttpxClient(follow_redirects=False),
+            "http_async_client": DefaultAsyncHttpxClient(follow_redirects=False),
+        }
+    transport: dict[str, Any] = {
+        "socket_options": _keepalive_options(),
+        "limits": DEFAULT_CONNECTION_LIMITS.load(),
+    }
+    return {
+        "http_client": DefaultHttpxClient(
+            follow_redirects=False, transport=httpx.HTTPTransport(**transport)
+        ),
+        "http_async_client": DefaultAsyncHttpxClient(
+            follow_redirects=False, transport=httpx.AsyncHTTPTransport(**transport)
+        ),
+    }
 
 
 class OpenAIProvider(BaseLLMProvider):
@@ -131,6 +214,7 @@ class OpenAIProvider(BaseLLMProvider):
             "model": self.chat_model,
             "api_key": self.api_key,
             "base_url": self.base_url,
+            **_http_clients(),
         }
         # langchain-openai only auto-enables usage on streams when no
         # base_url is set; ours always is, so streamed chats reported zero
@@ -139,7 +223,7 @@ class OpenAIProvider(BaseLLMProvider):
         # OpenAI-compatible server (custom base_url) may not accept
         # `stream_options`, so there the library default stands
         # (TODO.md 2026-07-23 llm audit, decided conservative 2026-09-24).
-        if not self.base_url or self.base_url.rstrip("/") == _OPENAI_DEFAULT_BASE_URL:
+        if is_openai_itself(self.base_url):
             kwargs["stream_usage"] = True
 
         # Add generic LLM settings
@@ -213,7 +297,8 @@ class OpenAIProvider(BaseLLMProvider):
                         "openai_request_sent",
                         provider="openai",
                         model=self.chat_model,
-                        messages=messages,
+                        message_count=len(messages),
+                        message_chars=message_chars(messages),
                         tools=bool(tools),
                     )
                     result = await self._make_sync_request(
@@ -231,7 +316,8 @@ class OpenAIProvider(BaseLLMProvider):
                     "openai_request_sent",
                     provider="openai",
                     model=self.chat_model,
-                    messages=messages,
+                    message_count=len(messages),
+                    message_chars=message_chars(messages),
                     tools=bool(tools),
                     priority_disabled=True,
                 )
@@ -286,10 +372,7 @@ class OpenAIProvider(BaseLLMProvider):
         # Invoke LangChain model
         response = await llm_with_tools.ainvoke(lc_messages)
 
-        # Extract tool calls if present
-        tool_calls = None
-        if hasattr(response, "tool_calls") and response.tool_calls:
-            tool_calls = format_tool_calls_response(response.tool_calls)
+        tool_calls = format_tool_calls_response(response)
 
         # Extract usage info
         usage = {}
@@ -366,9 +449,7 @@ class OpenAIProvider(BaseLLMProvider):
 
             # Tool-call arguments arrive as fragments spread over many
             # chunks; only the summed chunk parses to a complete call.
-            aggregated_tool_calls = getattr(aggregated, "tool_calls", None)
-            if aggregated_tool_calls:
-                tool_calls = format_tool_calls_response(aggregated_tool_calls)
+            tool_calls = format_tool_calls_response(aggregated)
 
             # Extract usage from the summed chunks' metadata
             usage = extract_streaming_usage(aggregated) or usage

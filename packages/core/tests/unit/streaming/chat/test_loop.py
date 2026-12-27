@@ -294,8 +294,8 @@ async def test_loop_follow_up_truncation_warning_deduped_by_kind() -> None:
             _stream(
                 {
                     "type": "done",
-                    "content": "",
-                    "tool_calls": [_tc("b", '{"x": 1}', "t2")],
+                    "content": "Let me look.",
+                    "tool_calls": None,
                     "finish_reason": "length",
                     "usage": {},
                 }

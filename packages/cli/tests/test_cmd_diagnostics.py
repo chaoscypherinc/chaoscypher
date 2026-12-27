@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from chaoscypher_cli.commands.diagnostics import diagnostics
@@ -99,16 +100,18 @@ _NO_DB_ENV = {"CHAOSCYPHER_DATABASE": None}
 class TestDiagnosticsCommand:
     """End-to-end tests for the diagnostics command through CliRunner."""
 
-    def test_default_output_path_creates_zip(self, tmp_path: Path) -> None:
+    def test_default_output_path_creates_zip(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Without --output, writes chaoscypher-diagnostics-<ts>.zip."""
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         mock_collector = _make_collector(tmp_path)
 
         runner = CliRunner()
-        with runner.isolated_filesystem(temp_dir=tmp_path):
-            with _patch_diag(data_dir, mock_collector):
-                result = runner.invoke(diagnostics, env=_NO_DB_ENV)
+        monkeypatch.chdir(tmp_path)
+        with _patch_diag(data_dir, mock_collector):
+            result = runner.invoke(diagnostics, env=_NO_DB_ENV)
 
         assert result.exit_code == 0, result.output
         assert "Bundle saved" in result.output

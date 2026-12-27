@@ -181,13 +181,21 @@ async def delete_database(
     - All app data (workflows, triggers, etc.)
     - All search indexes
 
+    Its queued and running jobs are cancelled first.
+
     **Errors:**
     - 400: Trying to delete current database, invalid operation, or database not found
+    - 409: One of its jobs is still running; the delete can be tried again when it has ended
     """
-    databases_service.delete_database(name)
+    action = f"Database deleted: {name}"
+    if not await databases_service.delete_database(name):
+        action += (
+            ". The queue did not answer, so its jobs were not cancelled: "
+            "they could run on a new database of the same name"
+        )
     event_bus.emit(
         "database_deleted",
-        action=f"Database deleted: {name}",
+        action=action,
         source="user",
         details={"database_name": name},
     )

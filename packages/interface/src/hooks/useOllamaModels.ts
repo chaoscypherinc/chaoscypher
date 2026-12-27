@@ -9,9 +9,10 @@
  */
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { settingsApi } from '../services/api/settings';
 import type { OllamaModelsListResponse, OllamaModelShowResponse } from '../types/settings';
-import { isAbortError } from '../utils/errors';
+import { getApiErrorMessage, isAbortError } from '../utils/errors';
 import { logger } from '../utils/logger';
 
 interface PullProgress {
@@ -29,6 +30,10 @@ interface UseOllamaModelsResult {
   loading: boolean;
   /** Set of all installed model names (across all instances) */
   installedModels: Set<string>;
+  /** Why the installed models are not (all) known, or null */
+  error: string | null;
+  /** Whether a model is certainly not installed: false while that is not known */
+  isMissing: (model: string) => boolean;
   /** Active pull progress by model name */
   pullProgress: Record<string, PullProgress>;
   /** Refresh the models list */
@@ -41,9 +46,29 @@ interface UseOllamaModelsResult {
   showModel: (model: string, instanceId?: string) => Promise<OllamaModelShowResponse>;
 }
 
+/** Under `['settings']`, so saving the settings reads the list again, from the saved hosts. */
+const OLLAMA_MODELS_QUERY_KEY = ['settings', 'ollama-models'] as const;
+
+/** Why the list is missing or short: the read failed, or an instance did not answer. */
+function listError(data: OllamaModelsListResponse | null, error: unknown): string | null {
+  if (error) return `Could not load the installed Ollama models: ${getApiErrorMessage(error)}`;
+  const silent = (data?.instances ?? []).filter((i) => !i.healthy).map((i) => i.base_url);
+  return silent.length > 0
+    ? `Could not read the installed models from Ollama at ${silent.join(', ')}.`
+    : null;
+}
+
 export function useOllamaModels(enabled: boolean = true): UseOllamaModelsResult {
-  const [modelsData, setModelsData] = useState<OllamaModelsListResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const queryClient = useQueryClient();
+  const list = useQuery({
+    queryKey: OLLAMA_MODELS_QUERY_KEY,
+    queryFn: () => settingsApi.listOllamaModels(),
+    enabled,
+    // Models are also pulled and removed outside the app.
+    staleTime: 0,
+  });
+  const modelsData = list.data ?? null;
+  const error = listError(modelsData, list.error);
   const [pullProgress, setPullProgress] = useState<Record<string, PullProgress>>({});
   const pullAbortController = useRef<AbortController | null>(null);
   const progressClearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -55,24 +80,8 @@ export function useOllamaModels(enabled: boolean = true): UseOllamaModelsResult 
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!enabled) return;
-    setLoading(true);
-    try {
-      const data = await settingsApi.listOllamaModels();
-      setModelsData(data);
-    } catch (error) {
-      logger.error('Failed to load Ollama models:', error);
-    } finally {
-      setLoading(false);
-    }
-  }, [enabled]);
-
-  // Load on mount
-  useEffect(() => {
-    if (enabled) {
-      refresh();
-    }
-  }, [enabled, refresh]);
+    if (enabled) await queryClient.invalidateQueries({ queryKey: OLLAMA_MODELS_QUERY_KEY });
+  }, [enabled, queryClient]);
 
   // Build installed models set
   const installedModels = useMemo(() => {
@@ -86,6 +95,10 @@ export function useOllamaModels(enabled: boolean = true): UseOllamaModelsResult 
     }
     return set;
   }, [modelsData]);
+
+  // Known only once every configured Ollama has answered.
+  const known = !!modelsData?.instances.length && !error;
+  const isMissing = (model: string) => known && !!model.trim() && !installedModels.has(model);
 
   const pullModel = useCallback(async (model: string, instanceId?: string) => {
     // Abort any in-flight pull before starting a new one
@@ -195,8 +208,10 @@ export function useOllamaModels(enabled: boolean = true): UseOllamaModelsResult 
 
   return {
     modelsData,
-    loading,
+    loading: list.isFetching,
+    error,
     installedModels,
+    isMissing,
     pullProgress,
     refresh,
     pullModel,

@@ -15,6 +15,10 @@ import structlog
 
 from chaoscypher_core.exceptions import NotFoundError, OperationError, ValidationError
 from chaoscypher_core.models import ElementKind
+from chaoscypher_core.services.graph.management.release import reembed_nodes
+from chaoscypher_core.services.sources.engine.deduplication.embedding_generator import (
+    node_embedding_text,
+)
 from chaoscypher_core.utils.tool_schema import schema_enum
 
 
@@ -75,7 +79,7 @@ class EmbeddingPlugin:
                     "description": "Type of entity (required with entity or entity_id)",
                 },
             },
-            "oneOf": [
+            "anyOf": [
                 {"required": ["text"]},
                 {"required": ["entity", "entity_type"]},
                 {"required": ["entity_id", "entity_type"]},
@@ -132,7 +136,7 @@ class EmbeddingPlugin:
             ValidationError: If required input fields are missing or invalid
 
         """
-        # Extract text from various input modes
+        node_id = inputs.get("entity_id") if inputs.get("entity_type") == "node" else None
         text = self._extract_text_from_inputs(inputs, context.graph_manager)
 
         # Prefer the port injected on the context; fall back to a one-shot
@@ -152,36 +156,40 @@ class EmbeddingPlugin:
             )
 
             provider = require_embedding_provider(embedding_provider_for(settings), "Embedding")
-        embed_result = await provider.embed(text)
 
-        embedding = embed_result.embedding
-        model = embed_result.provider
-
-        # Auto-update node if entity_id provided
-        if "entity_id" in inputs and inputs.get("entity_type") == "node":
-            return await self._update_node_embedding(
-                inputs["entity_id"], embedding, model, text, context.graph_manager
+        # A stored node: embed it the way every other path does, and save the vector
+        if node_id and not inputs.get("text") and not inputs.get("entity"):
+            await reembed_nodes(
+                context.graph_manager, [node_id], provider, search=context.search_repository
             )
+            saved = context.graph_manager.get_node(node_id, include_embedding=True)
+            return {
+                "success": True,
+                "embedding": saved.embedding if saved else [],
+                "model": provider.model_name,
+                "text": text,
+                "message": f"Embedding generated and saved to node {node_id}",
+            }
 
-        # Direct tool call - just return embedding
-        return {"embedding": embedding, "model": model, "text": text}
+        embed_result = await provider.embed(text)
+        return {"embedding": embed_result.embedding, "model": provider.model_name, "text": text}
 
     def _extract_text_from_inputs(self, inputs: dict[str, Any], graph_manager: Any) -> str:
         """Extract text to embed from various input formats."""
         from typing import cast
 
         # Direct text input
-        if "text" in inputs:
+        if inputs.get("text"):
             return cast("str", inputs["text"])
 
         # Entity object input
-        if "entity" in inputs:
+        if inputs.get("entity"):
             entity = inputs["entity"]
             entity_type = inputs.get("entity_type", "unknown")
             return self._entity_to_text(entity, entity_type)
 
         # Entity ID input (fetch from database)
-        if "entity_id" in inputs and "entity_type" in inputs:
+        if inputs.get("entity_id") and inputs.get("entity_type"):
             entity_id = inputs["entity_id"]
             entity_type = inputs["entity_type"]
 
@@ -190,12 +198,7 @@ class EmbeddingPlugin:
                 if not node:
                     raise NotFoundError("Node", entity_id)
 
-                # Build text from node properties
-                parts = [f"Label: {node.label}"]
-                for key, value in node.properties.items():
-                    if key not in ["embedding", "id", "created_at", "updated_at"]:
-                        parts.append(f"{key}: {value}")
-                return " | ".join(parts) if len(parts) > 1 else parts[0]
+                return node_embedding_text(node)
 
             from typing import cast
 
@@ -241,39 +244,6 @@ class EmbeddingPlugin:
             return str(entity)
 
         return str(entity)
-
-    async def _update_node_embedding(
-        self, entity_id: str, embedding: list, model: str, text: str, graph_manager: Any
-    ) -> dict[str, Any]:
-        """Update node with generated embedding."""
-        try:
-            from chaoscypher_core.models import NodeUpdate
-
-            # Update the node with the embedding
-            node_update = NodeUpdate(embedding=embedding)
-            updated_node = graph_manager.update_node(entity_id, node_update, publish_events=False)
-
-            if updated_node:
-                return {
-                    "success": True,
-                    "embedding": embedding,
-                    "model": model,
-                    "text": text,
-                    "message": f"Embedding generated and saved to node {entity_id}",
-                }
-            return {
-                "success": False,
-                "error": f"Node {entity_id} not found",
-                "embedding": embedding,
-                "model": model,
-            }
-        except Exception:
-            return {
-                "success": False,
-                "error": "Embedding generation failed",
-                "embedding": embedding,
-                "model": model,
-            }
 
 
 __all__ = ["EmbeddingPlugin"]

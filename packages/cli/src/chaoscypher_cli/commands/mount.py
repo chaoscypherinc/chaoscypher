@@ -24,7 +24,6 @@ Example:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sys
@@ -33,8 +32,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import click
+from rich.markup import escape
 
 from chaoscypher_cli.utils.console import print_caught_error
+from chaoscypher_core.utils.file_hash import file_sha256
 
 
 if TYPE_CHECKING:
@@ -137,21 +138,21 @@ def _pull_from_hub(
     download already on disk is reused without a network call.
     """
     from chaoscypher_cli.commands.lexicon.pull import PackageExistsError, download_package
+    from chaoscypher_cli.utils.packages import package_filename
     from chaoscypher_cli.utils.paths import get_packages_dir
     from chaoscypher_core.exceptions import ExternalServiceError
     from chaoscypher_core.services.lexicon import LexiconClientError
 
     packages_dir = get_packages_dir()
-    safe_name = package.replace("/", "-")
 
     # Cache hit: an explicit version already on disk needs no network call.
     if version:
-        cached = packages_dir / f"{safe_name}-{version}.ccx"
+        cached = packages_dir / package_filename(package, version)
         if cached.is_file():
-            console.print(f"[dim]Using cached package:[/dim] {cached}")
+            console.print(f"[dim]Using cached package:[/dim] {escape(str(cached))}")
             return cached, version
 
-    console.print(f"[cyan]Pulling package:[/cyan] {package} ({version or 'latest'})")
+    console.print(f"[cyan]Pulling package:[/cyan] {escape(package)} ({version or 'latest'})")
     try:
         archive_path, actual_version = download_package(package, version, packages_dir, force=True)
     except PackageExistsError as e:  # pragma: no cover - force=True never raises it
@@ -164,7 +165,7 @@ def _pull_from_hub(
         msg = f"Cannot reach Lexicon Hub: {e}"
         raise click.ClickException(msg) from e
 
-    console.print(f"[dim]Saved:[/dim] {archive_path}")
+    console.print(f"[dim]Saved:[/dim] {escape(str(archive_path))}")
     return archive_path, actual_version
 
 
@@ -189,7 +190,7 @@ def _import_package(ctx: Any, archive_path: Path, console: Console) -> ImportSta
         import_sources=True,
         database_name=ctx.database_name,
     )
-    console.print(f"[cyan]Importing:[/cyan] {archive_path.name}")
+    console.print(f"[cyan]Importing:[/cyan] {escape(archive_path.name)}")
     return asyncio.run(importer.import_from_path(archive_path, options))
 
 
@@ -290,7 +291,7 @@ def mount(
 ) -> None:
     """Pull a knowledge package and serve it over MCP.
 
-    PACKAGE is a local .ccx file or a Lexicon Hub reference (owner/name).
+    PACKAGE is a .ccx file (a path, or the name of a pulled one) or a Lexicon Hub reference (owner/name).
 
     The package is imported once into its own database — templates,
     entities, relationships, sources, chunks and citations — indexed for
@@ -319,8 +320,13 @@ def mount(
     console = _stderr_console()
 
     if package.lower().endswith(".ccx") and not is_local_package(package):
-        msg = f"Package file not found: {package}"
-        raise click.ClickException(msg)
+        from chaoscypher_cli.utils.packages import find_package_file
+
+        installed = find_package_file(package)
+        if installed is None or not installed.is_file():
+            msg = f"Package file not found: {package}"
+            raise click.ClickException(msg)
+        package = str(installed)
 
     from chaoscypher_cli.context import get_context
 
@@ -346,23 +352,25 @@ def mount(
     else:
         archive_path, resolved_version = _pull_from_hub(package, version, console)
 
-    sha256 = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    sha256 = file_sha256(archive_path)
 
     if marker and marker.get("sha256") == sha256 and not refresh:
         console.print(
-            f"[dim]Already mounted:[/dim] {package} → database [cyan]{db_name}[/cyan] "
-            f"(mounted {marker.get('mounted_at', 'earlier')})"
+            f"[dim]Already mounted:[/dim] {escape(package)} → "
+            f"database [cyan]{escape(db_name)}[/cyan] "
+            f"(mounted {escape(str(marker.get('mounted_at', 'earlier')))})"
         )
     else:
         stats = _import_package(ctx, archive_path, console)
         if not stats.is_success:
             for error in stats.errors:
-                console.print(f"  [red]•[/red] {error}")
+                console.print(f"  [red]•[/red] {escape(error)}")
             raise click.ClickException("Import failed")
         for warning in stats.warnings:
-            console.print(f"  [yellow]•[/yellow] {warning}")
+            console.print(f"  [yellow]•[/yellow] {escape(warning)}")
         console.print(
-            f"[green]✓ Mounted[/green] {package} → database [cyan]{db_name}[/cyan]: "
+            f"[green]✓ Mounted[/green] {escape(package)} → "
+            f"database [cyan]{escape(db_name)}[/cyan]: "
             f"{stats.nodes_imported} entities, {stats.edges_imported} relationships, "
             f"{stats.sources_imported} sources, {stats.citations_imported} citations"
         )
@@ -377,7 +385,7 @@ def mount(
             )
 
     if no_serve:
-        console.print(f"\n[dim]Serve it with:[/dim] chaoscypher mcp --database {db_name}")
+        console.print(f"\n[dim]Serve it with:[/dim] chaoscypher mcp --database {escape(db_name)}")
         return
 
     # Release the import-time engine so the MCP server opens the database
@@ -390,5 +398,5 @@ def mount(
 
     from chaoscypher_cli.mcp.command import serve_stdio
 
-    console.print(f"[dim]Serving[/dim] [cyan]{db_name}[/cyan] [dim]over MCP stdio…[/dim]")
+    console.print(f"[dim]Serving[/dim] [cyan]{escape(db_name)}[/cyan] [dim]over MCP stdio…[/dim]")
     serve_stdio(database=db_name, mode=mode, server_extraction=False, explicit_database=True)

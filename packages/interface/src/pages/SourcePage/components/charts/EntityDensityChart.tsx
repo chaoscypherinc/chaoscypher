@@ -2,25 +2,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * Extraction Results Chart - Stacked bar showing entities and relationships per group.
- *
- * Shows entities and relationships stacked for each chunk group.
- * Invalid relationships shown in tooltip.
+ * Extraction Results Chart: what each chunk group gave, as one stacked bar
+ * (invalid relationships at the bottom, then entities, then relationships).
  */
 
 import { Typography, Box, useTheme } from '@mui/material';
-import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  Legend,
-} from 'recharts';
 import type { ExtractionChartTask, ExtractionTaskStats } from '../../../../types';
 import { ChaosCypherPalette } from '../../../../theme/palette';
+import { PlotFrame } from './PlotFrame';
+
+const LEGEND_HEIGHT = 20;
+const CORNER = 2;
+
+/** A box, its top corners rounded by up to `corner`. */
+function barPath(left: number, right: number, top: number, bottom: number, corner: number): string {
+  const r = Math.min(corner, (right - left) / 2, bottom - top);
+  return `M${left} ${bottom}V${top + r}Q${left} ${top} ${left + r} ${top}H${right - r}Q${right} ${top} ${right} ${top + r}V${bottom}Z`;
+}
 
 interface EntityDensityChartProps {
   chartTasks: ExtractionChartTask[];
@@ -31,8 +29,6 @@ interface EntityDensityChartProps {
 export function EntityDensityChart({ chartTasks, stats: _stats, height = 250 }: EntityDensityChartProps) {
   const theme = useTheme();
 
-  // Transform data for stacked bar chart
-  // Stack order (bottom to top): Invalid → Entities → Relationships
   const data = chartTasks.map((t) => ({
     group: t.chunk_index + 1,
     invalid: t.invalid_relationship_count || 0,
@@ -50,78 +46,53 @@ export function EntityDensityChart({ chartTasks, stats: _stats, height = 250 }: 
     );
   }
 
+  // Bottom to top.
+  const layers = [
+    { key: 'invalid', name: 'Invalid', color: theme.palette.error.main },
+    { key: 'entities', name: 'Entities', color: theme.palette.primary.main },
+    { key: 'relationships', name: 'Relationships', color: ChaosCypherPalette.accent },
+  ] as const;
+
   return (
     <Box sx={{ height }}>
-      <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
-        <BarChart data={data} margin={{ top: 20, right: 10, bottom: 25, left: 50 }}>
-          <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-          <XAxis
-            dataKey="group"
-            tick={{ fontSize: 10 }}
-            label={{ value: 'Group', position: 'bottom', offset: 5, fontSize: 10, fill: theme.palette.text.secondary }}
-          />
-          <YAxis
-            tick={{ fontSize: 10 }}
-            width={50}
-            label={{ value: 'Count', angle: -90, position: 'insideLeft', dx: -5, fontSize: 10, fill: theme.palette.text.secondary }}
-          />
-          <Tooltip
-            contentStyle={{
-              backgroundColor: theme.palette.background.paper,
-              border: `1px solid ${theme.palette.divider}`,
-              borderRadius: 4,
-              fontSize: 12,
-            }}
-            itemStyle={{
-              color: theme.palette.text.primary,
-            }}
-            labelStyle={{
-              color: theme.palette.text.primary,
-              fontWeight: 500,
-            }}
-            formatter={(value, name) => {
-              const numeric = typeof value === 'number' ? value : Number(value);
-              const key = String(name);
-              if (key === 'invalid') return [numeric, 'Invalid'];
-              if (key === 'entities') return [numeric, 'Entities'];
-              if (key === 'relationships') return [numeric, 'Relationships'];
-              return [numeric, key];
-            }}
-            labelFormatter={(label) => `Group ${label}`}
-          />
-          <Legend
-            verticalAlign="top"
-            height={20}
-            wrapperStyle={{ fontSize: 10, paddingBottom: 5 }}
-            iconSize={10}
-            formatter={(value) => {
-              if (value === 'entities') return 'Entities';
-              if (value === 'relationships') return 'Relationships';
-              if (value === 'invalid') return 'Invalid';
-              return value;
-            }}
-          />
-          {/* Stack order: Invalid (bottom) → Entities → Relationships (top) */}
-          <Bar
-            dataKey="invalid"
-            stackId="a"
-            fill={theme.palette.error.main}
-            radius={[0, 0, 0, 0]}
-          />
-          <Bar
-            dataKey="entities"
-            stackId="a"
-            fill={theme.palette.primary.main}
-            radius={[0, 0, 0, 0]}
-          />
-          <Bar
-            dataKey="relationships"
-            stackId="a"
-            fill={ChaosCypherPalette.accent}
-            radius={[2, 2, 0, 0]}
-          />
-        </BarChart>
-      </ResponsiveContainer>
+      <Box sx={{ display: 'flex', justifyContent: 'center', gap: 1.5, height: LEGEND_HEIGHT, fontSize: 10 }}>
+        {layers.map(({ key, name, color }) => (
+          <Box key={key} sx={{ display: 'flex', alignItems: 'center', gap: 0.5, color }}>
+            <Box sx={{ width: 10, height: 10, bgcolor: color }} />
+            {name}
+          </Box>
+        ))}
+      </Box>
+      <PlotFrame
+        label="Entities and relationships per chunk group"
+        height={height - LEGEND_HEIGHT}
+        groups={data.map((d) => d.group)}
+        spread="even"
+        yMax={Math.max(...data.map((d) => d.invalid + d.entities + d.relationships))}
+        yLabel="Count"
+        describe={(index) => layers.map(({ key, name }) => `${name}: ${data[index][key]}`)}
+      >
+        {({ x, y, band }) =>
+          data.map((d, index) => {
+            const half = band * 0.4;
+            const whole = d.invalid + d.entities + d.relationships;
+            let below = 0;
+            return layers.map(({ key, name, color }) => {
+              const from = below;
+              below += d[key];
+              if (d[key] === 0) return null;
+              return (
+                <path
+                  key={`${index}-${key}`}
+                  data-testid={`bar-${name}`}
+                  d={barPath(x(index) - half, x(index) + half, y(below), y(from), below === whole ? CORNER : 0)}
+                  fill={color}
+                />
+              );
+            });
+          })
+        }
+      </PlotFrame>
     </Box>
   );
 }

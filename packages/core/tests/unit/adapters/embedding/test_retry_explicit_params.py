@@ -16,12 +16,20 @@ happens to hold).
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from chaoscypher_core.adapters.embedding._retry import request_with_retry
 from chaoscypher_core.settings import BackoffSettings, RetrySettings
+
+
+@pytest.fixture(autouse=True)
+def _no_jitter() -> Iterator[None]:
+    """Pin the backoff jitter to a factor of 1."""
+    with patch("chaoscypher_core.adapters.embedding._retry.random.random", return_value=0.5):
+        yield
 
 
 def _response(status_code: int, *, retry_after: str | None = None) -> MagicMock:

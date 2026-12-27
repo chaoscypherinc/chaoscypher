@@ -82,7 +82,7 @@ export function NodeFormDialog({
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
-        <Button onClick={onSave} variant="outlined">
+        <Button onClick={onSave} variant="outlined" disabled={propEditor.json.error !== null}>
           Save
         </Button>
       </DialogActions>

@@ -170,21 +170,12 @@ async def test_empty_output_on_substantive_chunk_triggers_retry() -> None:
             task_id="test-empty-output-retry",
         )
 
-    # The retry path requeues via update_chunk_task(status='queued', retry_count=1)
-    requeue_calls = [
-        call
-        for call in adapter.update_chunk_task.call_args_list
-        if len(call.args) >= 2
-        and isinstance(call.args[1], dict)
-        and call.args[1].get("status") == "queued"
-    ]
+    # The retry path requeues the attempt it ran
+    requeue_calls = adapter.requeue_chunk_task.call_args_list
     assert len(requeue_calls) == 1, (
-        f"Expected 1 requeue (status='queued') after empty-output retry, "
-        f"got {len(requeue_calls)} from update_chunk_task calls: "
-        f"{adapter.update_chunk_task.call_args_list}"
+        f"Expected 1 requeue after empty-output retry, got {requeue_calls}"
     )
-    update = requeue_calls[0].args[1]
-    assert update["retry_count"] == 1, f"Expected retry_count=1, got {update['retry_count']}"
+    assert requeue_calls[0].kwargs["attempt"] == 0
     # The chunk must NOT have been persisted as a successful completion.
     assert adapter.complete_chunk_task_with_output.call_count == 0, (
         "complete_chunk_task_with_output called despite empty LLM output — "
@@ -241,13 +232,7 @@ async def test_empty_output_on_tiny_chunk_accepts_as_completed() -> None:
         )
 
     # Handler should NOT have requeued for retry.
-    requeue_calls = [
-        call
-        for call in adapter.update_chunk_task.call_args_list
-        if len(call.args) >= 2
-        and isinstance(call.args[1], dict)
-        and call.args[1].get("status") == "queued"
-    ]
+    requeue_calls = adapter.requeue_chunk_task.call_args_list
     assert len(requeue_calls) == 0, (
         f"Below-threshold empty-output chunk should not retry, but "
         f"observed {len(requeue_calls)} requeue calls."

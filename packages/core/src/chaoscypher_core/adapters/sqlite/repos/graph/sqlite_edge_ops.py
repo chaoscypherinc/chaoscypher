@@ -7,14 +7,15 @@ import hashlib
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import func, literal_column, or_
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import aliased, load_only
 from sqlmodel import col, delete, select
 
 from chaoscypher_core.adapters.sqlite.models import GraphEdge, GraphNode
+from chaoscypher_core.adapters.sqlite.repos.graph.listing_order import edge_order
 from chaoscypher_core.adapters.sqlite.repos.graph.sqlite_membership_ops import (
     MembershipOperationsMixin,
 )
@@ -39,6 +40,9 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
     PIPELINE_EDGE_FLAG_KEYS,
 )
 
+
+if TYPE_CHECKING:
+    from chaoscypher_core.ports.graph import EdgeSort
 
 logger = structlog.get_logger(__name__)
 
@@ -135,9 +139,17 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
     """Mixin providing edge CRUD and batch operations for GraphRepository."""
 
     def create_edge(
-        self, edge_create: EdgeCreate, custom_id: str | None = None, *, person_made: bool = False
+        self,
+        edge_create: EdgeCreate,
+        custom_id: str | None = None,
+        *,
+        person_made: bool = False,
+        by_person: bool = False,
     ) -> Edge:
-        """Create a new edge in the graph; ``person_made`` marks a person's (migration 0025)."""
+        """Create a new edge in the graph; ``person_made`` marks a person's (migration 0025).
+
+        ``by_person`` records what it says as the person's edits (:meth:`_typed_in`).
+        """
         edge_id = custom_id or self._generate_id("edge")
 
         db_edge = GraphEdge(
@@ -152,6 +164,8 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
             source_id=edge_create.source_id,
             person_made=person_made,
         )
+        if by_person:
+            self._typed_in(db_edge)
 
         self.session.add(db_edge)
         self.attest_edges([db_edge])
@@ -229,9 +243,11 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
             if resolved_source_id is not None:
                 db_edge.source_id = resolved_source_id
                 self.attest_edges([db_edge])
+            self._lay_person_edits(db_edge)  # after the reading was recorded: it is no source's
             # no writer named: no membership touched (see upsert_node_by_ccx_iri);
             # the importer's edges name none and get no membership
             self.session.add(db_edge)
+            self._connect({db_edge.source_node_id, db_edge.target_node_id})  # the ends may be new
             self.session.maybe_commit()
             self.session.refresh(db_edge)
             updated = entity_to_dict(db_edge)
@@ -290,6 +306,15 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         )
         return [self._db_edge_to_model(e) for e in self.session.exec(statement).all()]
 
+    def edges_into(self, node_id: str, label: str) -> list[Edge]:
+        """Every edge into ``node_id`` with ``label``, open or closed."""
+        statement = select(GraphEdge).where(
+            GraphEdge.database_name == self.database_name,
+            GraphEdge.target_node_id == node_id,
+            GraphEdge.label == label,
+        )
+        return [self._db_edge_to_model(e) for e in self.session.exec(statement).all()]
+
     def set_edge_validity(
         self,
         edge_id: str,
@@ -343,6 +368,12 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         minimal: bool = False,
         with_nodes: bool = False,
         after_id: str | None = None,
+        node_id: str | None = None,
+        edge_types: list[str] | None = None,
+        scope_source_ids: list[str] | None = None,
+        *,
+        sort_by: EdgeSort | None = None,
+        descending: bool = False,
     ) -> list[Edge] | list[EdgeWithNodes]:
         """List all edges, optionally filtered by source/target node, source doc, and enabled status.
 
@@ -362,6 +393,14 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
                 (``""`` for the first page). A whole-graph read pages with it
                 (:func:`~chaoscypher_core.ports.graph.pages_by_id`), never
                 with ``skip`` (:func:`~chaoscypher_core.adapters.sqlite.utils.page_by_id`).
+            node_id: Optional filter by either end
+            edge_types: Optional list of labels or template IDs, one of which the edge has
+            scope_source_ids: Optional source scope both end nodes must be in
+                (:func:`.source_visibility.in_source_scope`): the edges a chat
+                scoped to those sources may read.
+            sort_by: What the list is ordered by (:mod:`.listing_order`); id
+                order without it. Not with ``after_id``.
+            descending: Sort the other way round
 
         Returns:
             List of edges matching the filters.  When with_nodes=True, each
@@ -394,8 +433,30 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         if target_node_id is not None:
             statement = statement.where(GraphEdge.target_node_id == target_node_id)
 
+        if node_id is not None:
+            statement = statement.where(
+                or_(GraphEdge.source_node_id == node_id, GraphEdge.target_node_id == node_id)
+            )
+
+        if edge_types is not None:
+            statement = statement.where(
+                or_(
+                    col(GraphEdge.label).in_(edge_types), col(GraphEdge.template_id).in_(edge_types)
+                )
+            )
+
         if source_ids is not None:
             statement = statement.where(attested_by(GraphEdge, source_ids))
+
+        if scope_source_ids is not None:
+            for end, name in (
+                (GraphEdge.source_node_id, "src_node"),
+                (GraphEdge.target_node_id, "tgt_node"),
+            ):
+                node = aliased(GraphNode, name=name)
+                statement = statement.join(node, end == node.id).where(
+                    in_source_scope(node, scope_source_ids)
+                )
 
         if not include_disabled_sources:
             statement = self._from_enabled_sources(statement)
@@ -407,9 +468,10 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
             skip=skip,
             limit=limit,
             after_id=after_id,
-            narrowed=(
-                source_node_id is not None or target_node_id is not None or source_ids is not None
+            narrowed=any(
+                given is not None for given in (source_node_id, target_node_id, node_id, source_ids)
             ),
+            first_by=edge_order(sort_by, descending=descending),
         )
         db_edges = self.session.exec(statement).all()
 
@@ -426,23 +488,12 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         node_ids: list[str] = list(
             {e.source_node_id for e in edges} | {e.target_node_id for e in edges}
         )
-        nodes_stmt = select(GraphNode).where(
-            GraphNode.database_name == self.database_name,
-            col(GraphNode.id).in_(node_ids),
-        )
-        db_nodes = self.session.exec(nodes_stmt).all()
-        nodes_map = {n.id: self._db_node_to_model(n) for n in db_nodes}
+        # Without the vectors: no caller reads an endpoint's embedding.
+        nodes_map = {n.id: n for n in self.get_nodes_batch(node_ids, include_embedding=False)}
 
         return [
             EdgeWithNodes(
-                id=e.id,
-                template_id=e.template_id,
-                source_node_id=e.source_node_id,
-                target_node_id=e.target_node_id,
-                label=e.label,
-                properties=e.properties,
-                created_at=e.created_at,
-                updated_at=e.updated_at,
+                **dict(e),
                 source_node=nodes_map.get(e.source_node_id),
                 target_node=nodes_map.get(e.target_node_id),
             )
@@ -544,6 +595,7 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         include_disabled_sources: bool = False,
         source_ids: list[str] | None = None,
         attested_only: bool = False,
+        node_template_ids: list[str] | None = None,
     ) -> list[SimpleNamespace]:
         """List edges with minimal fields for analytics (fast).
 
@@ -572,6 +624,9 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
                 source-less node is out), and so must the EDGE itself
                 (``attested_by``): a relationship only an unlisted source
                 states is out even between two listed nodes.
+            node_template_ids: When set, restricts to edges whose SOURCE node
+                has one of these templates (in SQL, before ``limit``; the other
+                end is the caller's to check, as with ``source_ids``).
 
         Returns:
             List of SimpleNamespace objects with minimal edge data: the
@@ -604,9 +659,9 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
             *flag_columns,
         ).where(GraphEdge.database_name == self.database_name)
 
-        # Both the enabled filter and the source scope read the source node;
-        # join it once.
-        if not include_disabled_sources or source_ids is not None:
+        # The enabled filter, the source scope and the node templates read the
+        # source node; join it once.
+        if not include_disabled_sources or source_ids is not None or node_template_ids is not None:
             statement = statement.join(GraphNode, GraphEdge.source_node_id == GraphNode.id)
 
         # Filter by source enabled status via source node
@@ -619,6 +674,9 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
             )
             if attested_only:  # the relationship itself, not only its source node
                 statement = statement.where(attested_by(GraphEdge, source_ids))
+
+        if node_template_ids is not None:
+            statement = statement.where(col(GraphNode.template_id).in_(node_template_ids))
 
         # Ordered by id like list_edges: a LIMIT with no ORDER BY hands the query
         # planner the choice of which rows to keep (audit wave 4).
@@ -640,8 +698,15 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
             for row in rows
         ]
 
-    def update_edge(self, edge_id: str, edge_update: EdgeUpdate) -> Edge | None:
-        """Update an existing edge."""
+    def update_edge(
+        self,
+        edge_id: str,
+        edge_update: EdgeUpdate,
+        *,
+        by_person: bool = False,
+        sources_say: tuple[str, dict[str, Any]] | None = None,
+    ) -> Edge | None:
+        """Update an existing edge; a person's earlier edits win over any write but a person's."""
         statement = select(GraphEdge).where(
             GraphEdge.id == edge_id,
             GraphEdge.database_name == self.database_name,
@@ -651,11 +716,14 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         if db_edge is None:
             return None
 
+        before = (db_edge.label, dict(db_edge.properties or {}))
         if edge_update.label is not None:
             db_edge.label = edge_update.label
 
         if edge_update.properties is not None:
             db_edge.properties = edge_update.properties
+
+        self._settle_person_edits(db_edge, before, by_person=by_person, sources_say=sources_say)
 
         db_edge.updated_at = datetime.now(UTC)
 
@@ -685,6 +753,7 @@ class EdgeOperationsMixin(MembershipOperationsMixin):
         row.target_node_id = target_node_id
         row.updated_at = datetime.now(UTC)
         self.session.add(row)
+        self._connect({source_node_id, target_node_id})
         self.session.flush()
 
     def delete_edge(self, edge_id: str) -> bool:

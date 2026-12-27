@@ -6,7 +6,7 @@
  *
  * Strategy:
  * - Mock workflowsApi and triggersApi with vi.fn() stubs.
- * - Use the REAL serializeWorkflow / deserializeWorkflow / validateWorkflow.
+ * - Use the REAL serializeWorkflowSteps / deserializeWorkflow / validateWorkflow.
  * - Build synthetic @xyflow/react Node/Edge fixtures.
  * - renderHook + act + waitFor from @testing-library/react.
  */
@@ -216,7 +216,6 @@ describe('useWorkflowSerialization — initial state', () => {
     const { result } = renderHook(() => useWorkflowSerialization());
     expect(typeof result.current.loadWorkflow).toBe('function');
     expect(typeof result.current.saveWorkflow).toBe('function');
-    expect(typeof result.current.createWorkflow).toBe('function');
     expect(typeof result.current.validate).toBe('function');
   });
 });
@@ -442,23 +441,24 @@ describe('useWorkflowSerialization — loadWorkflow', () => {
     expect(result.current.error).toBe('Failed to load workflow');
   });
 
-  it('handles triggers failure gracefully (listTriggers rejection)', async () => {
+  it('fails the load when the triggers cannot be fetched', async () => {
     const { useWorkflowSerialization, workflowsApi } = await importHook();
     (workflowsApi.get as Mock).mockResolvedValue(makeApiWorkflow());
     (workflowsApi.listSteps as Mock).mockResolvedValue([]);
-    // listTriggers rejects — hook uses .catch(() => []) so this should not throw
     (workflowsApi.listTriggers as Mock).mockRejectedValue(new Error('Triggers unavailable'));
 
     const { result } = renderHook(() => useWorkflowSerialization());
 
-    let canvasResult: { nodes: Node[]; edges: Edge[] } | null = null;
+    let canvasResult: { nodes: Node[]; edges: Edge[] } | null = undefined as unknown as null;
     await act(async () => {
       canvasResult = await result.current.loadWorkflow('wf-1');
     });
 
-    // Should still succeed with the manual trigger node
-    expect(canvasResult).not.toBeNull();
-    expect(result.current.error).toBeNull();
+    // Loaded as "no triggers", the canvas had none, and the next save deleted
+    // every trigger the server held for the workflow.
+    expect(canvasResult).toBeNull();
+    expect(result.current.error).toBe('Triggers unavailable');
+    expect(result.current.workflow).toBeNull();
   });
 
   it('deserializes trigger nodes when triggers are returned', async () => {
@@ -482,244 +482,10 @@ describe('useWorkflowSerialization — loadWorkflow', () => {
 });
 
 // ===========================================================================
-// Suite: createWorkflow
-// ===========================================================================
-
-describe('useWorkflowSerialization — createWorkflow', () => {
-  it('returns null if validation fails (no steps)', async () => {
-    const { useWorkflowSerialization } = await importHook();
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    let returnValue: string | null = undefined as unknown as null;
-    await act(async () => {
-      returnValue = await result.current.createWorkflow([], [], { name: 'Test' });
-    });
-
-    expect(returnValue).toBeNull();
-  });
-
-  it('sets validationErrors and calls onError when validation fails', async () => {
-    const { useWorkflowSerialization } = await importHook();
-    const onError = vi.fn<(msg: string) => void>();
-    const { result } = renderHook(() => useWorkflowSerialization({ onError }));
-
-    await act(async () => {
-      await result.current.createWorkflow([], [], { name: 'Test' });
-    });
-
-    expect(result.current.validationErrors.length).toBeGreaterThan(0);
-    expect(onError).toHaveBeenCalled();
-  });
-
-  it('calls workflowsApi.create with metadata on valid canvas', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    const newWorkflow = makeApiWorkflow({ id: 'wf-new', name: 'My New Workflow' });
-    (workflowsApi.create as Mock).mockResolvedValue(newWorkflow);
-    (workflowsApi.createStep as Mock).mockResolvedValue({});
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
-
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, { name: 'My New Workflow', description: 'Desc' });
-    });
-
-    expect(workflowsApi.create).toHaveBeenCalledWith(
-      expect.objectContaining({ name: 'My New Workflow', description: 'Desc' })
-    );
-  });
-
-  it('returns the new workflow id on success', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    (workflowsApi.create as Mock).mockResolvedValue(makeApiWorkflow({ id: 'wf-created' }));
-    (workflowsApi.createStep as Mock).mockResolvedValue({});
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
-
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    let returnedId: string | null = null;
-    await act(async () => {
-      returnedId = await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(returnedId).toBe('wf-created');
-  });
-
-  it('calls workflowsApi.createStep for each serialized step', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    (workflowsApi.create as Mock).mockResolvedValue(makeApiWorkflow({ id: 'wf-new' }));
-    (workflowsApi.createStep as Mock).mockResolvedValue({});
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
-
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    // One step node in the canvas → one createStep call
-    expect(workflowsApi.createStep).toHaveBeenCalledTimes(1);
-    expect(workflowsApi.createStep).toHaveBeenCalledWith('wf-new', expect.objectContaining({ name: 'Step s1' }));
-  });
-
-  it('sets workflow state after create', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    const newWorkflow = makeApiWorkflow({ id: 'wf-fresh' });
-    (workflowsApi.create as Mock).mockResolvedValue(newWorkflow);
-    (workflowsApi.createStep as Mock).mockResolvedValue({});
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
-
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(result.current.workflow?.id).toBe('wf-fresh');
-  });
-
-  it('calls onSuccess after create', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    const onSuccess = vi.fn<(msg: string) => void>();
-    (workflowsApi.create as Mock).mockResolvedValue(makeApiWorkflow({ id: 'wf-new' }));
-    (workflowsApi.createStep as Mock).mockResolvedValue({});
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
-
-    const { result } = renderHook(() => useWorkflowSerialization({ onSuccess }));
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(onSuccess).toHaveBeenCalledWith('Workflow created successfully');
-  });
-
-  it('creates triggers via triggersApi.create for eventTriggerNodes', async () => {
-    const { useWorkflowSerialization, workflowsApi, triggersApi } = await importHook();
-
-    const triggerNode = makeEventTriggerNode('t-new', { triggerId: null });
-    const step = makeStepNode('s1');
-    const edge = makeEdge('trigger-t-new', 's1');
-    const nodes = [triggerNode, step];
-    const edges = [edge];
-
-    (workflowsApi.create as Mock).mockResolvedValue(makeApiWorkflow({ id: 'wf-new' }));
-    (workflowsApi.createStep as Mock).mockResolvedValue({});
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
-    (triggersApi.create as Mock).mockResolvedValue({});
-
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(triggersApi.create).toHaveBeenCalledWith(
-      expect.objectContaining({
-        name: 'Trigger t-new',
-        workflow_id: 'wf-new',
-      })
-    );
-  });
-
-  it('sets error and returns null when workflowsApi.create rejects', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    (workflowsApi.create as Mock).mockRejectedValue(new Error('Create failed'));
-
-    const onError = vi.fn<(msg: string) => void>();
-    const { result } = renderHook(() => useWorkflowSerialization({ onError }));
-
-    let returnValue: string | null = undefined as unknown as null;
-    await act(async () => {
-      returnValue = await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(returnValue).toBeNull();
-    expect(result.current.error).toBe('Create failed');
-    expect(onError).toHaveBeenCalledWith('Create failed');
-  });
-
-  it('uses generic error message when thrown value is not an Error', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    (workflowsApi.create as Mock).mockRejectedValue('string error');
-
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(result.current.error).toBe('Failed to create workflow');
-  });
-
-  it('isSaving is true during create, false after', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    let resolveCreate!: (v: Workflow) => void;
-    (workflowsApi.create as Mock).mockReturnValue(new Promise<Workflow>((res) => { resolveCreate = res; }));
-
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    act(() => {
-      void result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(result.current.isSaving).toBe(true);
-
-    await act(async () => {
-      resolveCreate(makeApiWorkflow({ id: 'wf-new' }));
-    });
-
-    await waitFor(() => {
-      expect(result.current.isSaving).toBe(false);
-    });
-  });
-
-  it('defaults name to "New Workflow" when metadata.name is empty', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    (workflowsApi.create as Mock).mockResolvedValue(makeApiWorkflow({ id: 'wf-new' }));
-    (workflowsApi.createStep as Mock).mockResolvedValue({});
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
-
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, {});
-    });
-
-    expect(workflowsApi.create).toHaveBeenCalledWith(
-      expect.objectContaining({ name: 'New Workflow' })
-    );
-  });
-});
-
-// ===========================================================================
 // Suite: saveWorkflow
 // ===========================================================================
 
 describe('useWorkflowSerialization — saveWorkflow', () => {
-  it('returns null and sets error if no workflow is loaded', async () => {
-    const { useWorkflowSerialization } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    const { result } = renderHook(() => useWorkflowSerialization());
-
-    let returnValue: string | null = undefined as unknown as null;
-    await act(async () => {
-      returnValue = await result.current.saveWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(returnValue).toBeNull();
-    expect(result.current.error).toBe('No workflow loaded');
-  });
-
   it('returns null and sets validationErrors if validation fails', async () => {
     const { useWorkflowSerialization, workflowsApi } = await importHook();
     // First load a workflow so workflow.id is set
@@ -738,7 +504,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     // Now attempt save with invalid canvas
     let returnValue: string | null = undefined as unknown as null;
     await act(async () => {
-      returnValue = await result.current.saveWorkflow([], [], { name: 'X' });
+      returnValue = await result.current.saveWorkflow('wf-1', [], [], { name: 'X' });
     });
 
     expect(returnValue).toBeNull();
@@ -768,7 +534,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'Updated Name', description: 'New desc' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'Updated Name', description: 'New desc' });
     });
 
     expect(workflowsApi.update).toHaveBeenCalledWith('wf-1', expect.objectContaining({ name: 'Updated Name' }));
@@ -796,7 +562,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
 
     let returnValue: string | null = null;
     await act(async () => {
-      returnValue = await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      returnValue = await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(returnValue).toBe('wf-1');
@@ -824,7 +590,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(onSuccess).toHaveBeenCalledWith('Workflow saved successfully');
@@ -854,7 +620,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     // 'old-step' is not referenced by any node so it should be deleted
@@ -889,7 +655,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
 
     // nodes does NOT include an eventTriggerNode for 'old-trig'
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(triggersApi.delete).toHaveBeenCalledWith('old-trig');
@@ -924,12 +690,41 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(triggersApi.create).toHaveBeenCalledWith(
       expect.objectContaining({ workflow_id: 'wf-1' })
     );
+  });
+
+  it('fails the save before writing anything when the triggers cannot be fetched', async () => {
+    const { useWorkflowSerialization, workflowsApi, triggersApi } = await importHook();
+    const trigger = makeWorkflowTrigger({ id: 'trig-1', name: 'My Trigger' });
+    const nodes = [makeEventTriggerNode('existing', { triggerId: 'trig-1' }), makeStepNode('s1')];
+    const edges = [makeEdge('trigger-existing', 's1')];
+
+    (workflowsApi.get as Mock).mockResolvedValue(makeApiWorkflow({ id: 'wf-1' }));
+    (workflowsApi.listSteps as Mock).mockResolvedValue([]);
+    (workflowsApi.listTriggers as Mock)
+      .mockResolvedValueOnce([trigger]) // load
+      .mockRejectedValueOnce(new Error('Triggers unavailable')); // save
+
+    const { result } = renderHook(() => useWorkflowSerialization());
+    await act(async () => {
+      await result.current.loadWorkflow('wf-1');
+    });
+
+    let saved: string | null = 'unset';
+    await act(async () => {
+      saved = await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
+    });
+
+    // Read as "no triggers", the save created trig-1 a second time.
+    expect(saved).toBeNull();
+    expect(result.current.error).toBe('Triggers unavailable');
+    expect(triggersApi.create).not.toHaveBeenCalled();
+    expect(workflowsApi.update).not.toHaveBeenCalled();
   });
 
   it('calls triggersApi.update for existing trigger nodes', async () => {
@@ -966,7 +761,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(triggersApi.update).toHaveBeenCalledWith(
@@ -995,7 +790,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
 
     let returnValue: string | null = undefined as unknown as null;
     await act(async () => {
-      returnValue = await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      returnValue = await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(returnValue).toBeNull();
@@ -1021,7 +816,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(result.current.error).toBe('Failed to save workflow');
@@ -1045,7 +840,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(result.current.isSaving).toBe(false);
@@ -1072,7 +867,7 @@ describe('useWorkflowSerialization — saveWorkflow', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     expect(workflowsApi.reorderSteps).toHaveBeenCalledWith('wf-1', expect.any(Array));
@@ -1118,7 +913,7 @@ describe('useWorkflowSerialization — step correlation regressions', () => {
     });
 
     await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
+      await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
     });
 
     // Each step must be updated against its OWN id — the old matcher sent
@@ -1138,98 +933,107 @@ describe('useWorkflowSerialization — step correlation regressions', () => {
     expect(workflowsApi.deleteStep).not.toHaveBeenCalled();
   });
 
-  it('reports created step ids so a second save updates instead of delete+recreate', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-
-    const createdStep = makeWorkflowStep({ id: 'step-new', name: 'Step s1' });
-
-    (workflowsApi.get as Mock).mockResolvedValue(makeApiWorkflow({ id: 'wf-1' }));
-    (workflowsApi.listSteps as Mock)
-      .mockResolvedValueOnce([]) // load
-      .mockResolvedValueOnce([]) // save 1: existing steps
-      .mockResolvedValueOnce([createdStep]) // save 1: reorder listing
-      .mockResolvedValueOnce([createdStep]) // save 2: existing steps
-      .mockResolvedValueOnce([createdStep]); // save 2: reorder listing
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
+  /** A server that keeps what is written to it. `failOn` makes creating that step fail. */
+  async function setUpServer(failOn: { name?: string } = {}) {
+    const { useWorkflowSerialization, workflowsApi, triggersApi } = await importHook();
+    const steps: WorkflowStep[] = [];
+    const triggers: WorkflowTrigger[] = [];
+    let next = 1;
+    (workflowsApi.listSteps as Mock).mockImplementation(async () => steps.map((s) => ({ ...s })));
+    (workflowsApi.listTriggers as Mock).mockImplementation(async () => [...triggers]);
     (workflowsApi.update as Mock).mockResolvedValue(makeApiWorkflow());
-    (workflowsApi.createStep as Mock).mockResolvedValue(createdStep);
-    (workflowsApi.updateStep as Mock).mockResolvedValue(createdStep);
-    (workflowsApi.deleteStep as Mock).mockResolvedValue(undefined);
     (workflowsApi.reorderSteps as Mock).mockResolvedValue(undefined);
-
-    const onStepIdsAssigned = vi.fn<(a: Array<{ nodeId: string; stepId: string }>) => void>();
-    const { result } = renderHook(() => useWorkflowSerialization({ onStepIdsAssigned }));
-
-    await act(async () => {
-      await result.current.loadWorkflow('wf-1');
+    (workflowsApi.createStep as Mock).mockImplementation(async (_wf, data) => {
+      if (data.name === failOn.name) throw new Error('no');
+      const step = makeWorkflowStep({ ...data, id: `srv-${next++}` });
+      steps.push(step);
+      return step;
     });
-
-    // First save: the node has no stepId yet → createStep, then the
-    // server-assigned id is reported back for the node.
-    await act(async () => {
-      await result.current.saveWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(workflowsApi.createStep).toHaveBeenCalledTimes(1);
-    expect(onStepIdsAssigned).toHaveBeenCalledWith([{ nodeId: 's1', stepId: 'step-new' }]);
-
-    // Simulate the caller writing the assigned id back onto the node
-    // (useWorkflowPersistence does this via setNodes).
-    const nodesWithIds = nodes.map((n) =>
-      n.id === 's1' ? { ...n, data: { ...n.data, stepId: 'step-new' } } : n,
+    (workflowsApi.updateStep as Mock).mockImplementation(async (_wf, id, data) =>
+      Object.assign(steps.find((s) => s.id === id)!, data),
     );
-
-    // Second save: the unchanged step must be updated in place — no
-    // delete+recreate churn.
-    await act(async () => {
-      await result.current.saveWorkflow(nodesWithIds, edges, { name: 'X' });
+    (workflowsApi.deleteStep as Mock).mockImplementation(async (_wf, id) => {
+      steps.splice(steps.findIndex((s) => s.id === id), 1);
     });
+    (triggersApi.create as Mock).mockImplementation(async (data) => {
+      const trigger = makeWorkflowTrigger({ ...data, id: `trg-${next++}` });
+      triggers.push(trigger);
+      return trigger;
+    });
+    (triggersApi.update as Mock).mockResolvedValue({});
+    const { result } = renderHook(() => useWorkflowSerialization());
+    const save = async (nodes: Node[], edges: Edge[]) => {
+      let id: string | null = null;
+      await act(async () => {
+        id = await result.current.saveWorkflow('wf-1', nodes, edges, { name: 'X' });
+      });
+      return id;
+    };
+    return { steps, triggers, save, workflowsApi, triggersApi };
+  }
+
+  const chain = () => {
+    const nodes = [
+      makeEventTriggerNode('new', { triggerId: undefined }),
+      makeStepNode('n1', { name: 'A' }),
+      makeStepNode('n2', { name: 'B', configuration: { prompt: '{{ steps.n1.output }}' } }),
+    ];
+    const edges = [makeEdge('trigger-new', 'n1'), makeEdge('n1', 'n2')];
+    return { nodes, edges };
+  };
+
+  it('saves new steps under the ids the server gave them', async () => {
+    const { steps, save } = await setUpServer();
+    const { nodes, edges } = chain();
+
+    expect(await save(nodes, edges)).toBe('wf-1');
+
+    expect(steps).toMatchObject([
+      { id: 'srv-1', name: 'A', depends_on: [] },
+      {
+        id: 'srv-2',
+        name: 'B',
+        depends_on: ['srv-1'],
+        configuration: { prompt: '{{ steps.srv-1.output }}' },
+      },
+    ]);
+  });
+
+  it('updates the same steps and trigger when the canvas goes back to before a save', async () => {
+    const { steps, triggers, save, workflowsApi, triggersApi } = await setUpServer();
+    const { nodes, edges } = chain();
+
+    await save(nodes, edges);
+    // Undo restores the very nodes from before the save, which know no server id.
+    await save(nodes, edges);
+
+    expect(steps.map((s) => s.id)).toEqual(['srv-1', 'srv-2']);
+    expect(triggers).toHaveLength(1);
+    expect(workflowsApi.createStep).toHaveBeenCalledTimes(2);
+    expect(workflowsApi.deleteStep).not.toHaveBeenCalled();
+    expect(triggersApi.create).toHaveBeenCalledTimes(1);
+    expect(triggersApi.delete).not.toHaveBeenCalled();
+  });
+
+  it('does not create a step twice after a save that failed half-way', async () => {
+    const failOn: { name?: string } = { name: 'B' };
+    const { steps, save } = await setUpServer(failOn);
+    const { nodes, edges } = chain();
+
+    expect(await save(nodes, edges)).toBeNull();
+    failOn.name = undefined;
+    expect(await save(nodes, edges)).toBe('wf-1');
+
+    expect(steps.map((s) => s.name)).toEqual(['A', 'B']);
+  });
+
+  it('removes nothing when a write fails', async () => {
+    const { steps, save, workflowsApi } = await setUpServer({ name: 'B' });
+    steps.push(makeWorkflowStep({ id: 'old', name: 'Old' }));
+    const { nodes, edges } = chain();
+
+    expect(await save(nodes, edges)).toBeNull();
 
     expect(workflowsApi.deleteStep).not.toHaveBeenCalled();
-    expect(workflowsApi.createStep).toHaveBeenCalledTimes(1); // still just the first save
-    expect(workflowsApi.updateStep).toHaveBeenCalledWith(
-      'wf-1',
-      'step-new',
-      expect.objectContaining({ name: 'Step s1' }),
-    );
-  });
-});
-
-// ===========================================================================
-// Suite: options callbacks
-// ===========================================================================
-
-describe('useWorkflowSerialization — options callbacks', () => {
-  it('onError is not called when there is no error', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    const onError = vi.fn<(msg: string) => void>();
-    (workflowsApi.create as Mock).mockResolvedValue(makeApiWorkflow({ id: 'wf-new' }));
-    (workflowsApi.createStep as Mock).mockResolvedValue({});
-    (workflowsApi.listTriggers as Mock).mockResolvedValue([]);
-
-    const { result } = renderHook(() => useWorkflowSerialization({ onError }));
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(onError).not.toHaveBeenCalled();
-  });
-
-  it('onSuccess is not called when creation fails', async () => {
-    const { useWorkflowSerialization, workflowsApi } = await importHook();
-    const { nodes, edges } = makeValidCanvas();
-    const onSuccess = vi.fn<(msg: string) => void>();
-    (workflowsApi.create as Mock).mockRejectedValue(new Error('fail'));
-
-    const { result } = renderHook(() => useWorkflowSerialization({ onSuccess }));
-
-    await act(async () => {
-      await result.current.createWorkflow(nodes, edges, { name: 'X' });
-    });
-
-    expect(onSuccess).not.toHaveBeenCalled();
   });
 });

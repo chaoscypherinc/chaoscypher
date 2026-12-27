@@ -85,23 +85,19 @@ def test_loop_max_same_pair_default_is_six() -> None:
     """Default loop_max_same_pair of 6 is stored on the detector."""
     cfg = ExtractionSettings()  # default = 6
     detector = _StreamLoopDetector(extraction_cfg=cfg)
-    assert detector._max_same_pair == 6
+    assert detector._repeat_guard.max_same_pair == 6
 
 
 def test_loop_max_same_pair_custom_value() -> None:
     """Custom loop_max_same_pair is wired through to the detector."""
     cfg = ExtractionSettings(loop_max_same_pair=3)
     detector = _StreamLoopDetector(extraction_cfg=cfg)
-    assert detector._max_same_pair == 3
+    assert detector._repeat_guard.max_same_pair == 3
 
 
 def test_loop_max_same_pair_triggers_abort() -> None:
-    """With loop_max_same_pair=2, abort fires on the 2nd identical (src,tgt) pair.
-
-    The check is `pair_count >= max_same_pair`, so a limit of 2 means the
-    abort fires when the pair appears for the second time.
-    """
-    cfg = ExtractionSettings(loop_max_entity_count=10, loop_max_same_pair=2)
+    """The limit says from which line of a pair on it is checked: a repeated line stops there."""
+    cfg = ExtractionSettings(loop_max_entity_count=10, loop_max_same_pair=5)
     detector = _StreamLoopDetector(extraction_cfg=cfg)
     detector.entity_count = 10
 
@@ -109,11 +105,8 @@ def test_loop_max_same_pair_triggers_abort() -> None:
         line = f"R|{src}|{tgt}|RELATES_TO"
         return detector.check_line(line, content_length=len(line))
 
-    # First occurrence: no abort yet
-    assert not feed(0, 1)
-    # Second occurrence: pair_count == max_same_pair == 2, abort fires
-    aborted = feed(0, 1)
-    assert aborted
+    assert not any(feed(0, 1) for _ in range(4))
+    assert feed(0, 1)
     assert detector.aborted
 
 

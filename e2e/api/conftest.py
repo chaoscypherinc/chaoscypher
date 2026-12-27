@@ -26,41 +26,26 @@ import pytest
 ADMIN_USERNAME = "e2e_admin"
 ADMIN_PASSWORD = "E2eTestPass123"
 ADMIN_EMAIL = "admin@e2e-test.example.com"
+E2E_SETUP_CODE = "e2e-setup-code"  # packages/docker/e2e/docker-compose.yml
 SESSION_COOKIE = "cc_session"
-
-# Tests in these files exercise paths gated by ``/api/v1/sources`` upload
-# / extraction code which the cortex blocks with HTTP 409
-# LLM_NOT_VERIFIED when no LLM is configured. The e2e Docker stack ships
-# fake-ollama, so there the gate is open — but on an LLM-less stack,
-# rather than fail every one of these tests we mark them requires_llm
-# and skip when the runtime says LLM is not verified.
-_LLM_REQUIRED_FILES = frozenset(
-    {
-        "test_sources.py",
-        "test_source_url.py",
-        "test_source_data.py",
-        "test_source_extraction.py",
-        "test_extraction_control.py",
-        "test_loader_matrix.py",  # uploads gated by the same 409
-        "test_journeys.py",  # source-upload journey only
-        "test_negative_paths.py",  # source-url negative paths only
-    }
-)
 
 
 def pytest_collection_modifyitems(config, items):
-    """Auto-apply api marker + requires_llm marker (where applicable)."""
+    """Auto-apply the api marker."""
     for item in items:
         path = str(item.fspath).replace("\\", "/")
         if "/api/" in path:
             item.add_marker(pytest.mark.api)
-            filename = path.rsplit("/", 1)[-1]
-            if filename in _LLM_REQUIRED_FILES:
-                item.add_marker(pytest.mark.requires_llm)
 
 
 def pytest_configure(config):
-    """Register custom markers used by this tier."""
+    """Register custom markers used by this tier.
+
+    A test that uploads a source carries ``requires_llm`` itself: the API
+    refuses an upload with 409 LLM_NOT_VERIFIED until an LLM is verified. The
+    e2e Docker stack ships fake-ollama, so there the gate is open; elsewhere
+    the marked tests are skipped and the rest of their file still runs.
+    """
     config.addinivalue_line(
         "markers",
         "requires_llm: test exercises code paths gated by /llm/health "
@@ -93,7 +78,7 @@ def session_cookie(base_url: str, e2e_phase: str) -> str:
         """POST that retries past nginx/app auth-zone 429s.
 
         Successive ``pytest`` invocations against the same hot stack
-        each re-run this fixture, consuming the 5-logins / 3-setups
+        each re-run this fixture, consuming the 5-logins / 10-setups
         per-60s budget. Without this retry the first test in a
         rerun-within-60s session 429s and every subsequent test
         cascades the failure (the ``client`` fixture depends on
@@ -116,6 +101,8 @@ def session_cookie(base_url: str, e2e_phase: str) -> str:
                     "username": ADMIN_USERNAME,
                     "password": ADMIN_PASSWORD,
                     "email": ADMIN_EMAIL,
+                    "network_access": "home_network",
+                    "setup_code": E2E_SETUP_CODE,
                 },
             )
             if setup_resp.status_code in (200, 201):

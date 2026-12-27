@@ -15,13 +15,13 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { ThemeProvider, createTheme } from '@mui/material';
 import EntityReference from '../EntityReference';
-import type { EntityReferenceSummary } from '../../../types';
+import type { ElementKind, EntityReferenceSummary } from '../../../types';
 
 const theme = createTheme({ palette: { mode: 'dark' } });
 
 function renderChip(
   entity: EntityReferenceSummary,
-  onFetchEntity?: (id: string, type: 'node' | 'edge') => Promise<EntityReferenceSummary | null>,
+  onFetchEntity?: (id: string, type: ElementKind) => Promise<EntityReferenceSummary | null>,
 ) {
   render(
     <MemoryRouter>

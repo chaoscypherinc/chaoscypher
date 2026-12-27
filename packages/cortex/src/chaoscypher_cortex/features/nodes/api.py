@@ -23,6 +23,7 @@ from chaoscypher_core.models import (
     NodeCreate,
     NodeUpdate,
 )
+from chaoscypher_core.ports.graph import NodeSort
 from chaoscypher_core.queue import queue_client
 from chaoscypher_cortex.features.nodes.models import (
     CitationListResponse,
@@ -32,6 +33,7 @@ from chaoscypher_cortex.features.nodes.models import (
     PaginatedNodesResponse,
 )
 from chaoscypher_cortex.features.nodes.service import NodeService
+from chaoscypher_cortex.shared.api.models import SortOrder
 from chaoscypher_cortex.shared.api.responses import (
     AUTH_ERROR_RESPONSES,
     COMMON_ERROR_RESPONSES,
@@ -76,6 +78,7 @@ def get_node_service(
         graph_repository=repos.graph,
         search_repository=repos.search,
         settings=settings,
+        sources=repos.adapter,
     )
 
 
@@ -84,6 +87,7 @@ def get_node_service(
     response_model=PaginatedNodesResponse,
     responses={
         **COMMON_ERROR_RESPONSES,
+        **AUTH_ERROR_RESPONSES,
     },
 )
 async def list_nodes(
@@ -98,6 +102,19 @@ async def list_nodes(
         False, description="Load minimal fields only (better performance for large graphs)"
     ),
     include_stats: bool = Query(False, description="Include edge/citation stats for each node"),
+    search: str | None = Query(
+        None,
+        max_length=200,
+        description="Only nodes whose label contains this text, in any case",
+    ),
+    include_system: bool = Query(
+        True,
+        description="False leaves out the nodes the app keeps for itself (workflows, lenses, tools)",
+    ),
+    sort_by: NodeSort | None = Query(
+        None, description="Sort the whole list, not one page of it (default: in id order)"
+    ),
+    sort_order: SortOrder = Query("asc", description="Sort order, with sort_by"),
 ) -> PaginatedNodesResponse:
     """List all nodes with pagination.
 
@@ -110,6 +127,12 @@ async def list_nodes(
                  Excludes properties and embedding for better performance with large graphs.
     - `include_stats`: If true, includes edge_count, citation_count, relationship_type_count
                        for each node. Slightly slower due to additional queries.
+    - `search`: Only nodes whose label contains this text, in any case (optional)
+    - `include_system`: If false, leaves out the nodes the app keeps for itself
+                        (workflows, lenses, tools), from the page and from the total
+    - `sort_by`: label, template (by its name), edge_count, relationship_type_count or
+                 property_count. The whole list is sorted before it is cut into pages.
+    - `sort_order`: asc (default) or desc
 
     **Returns:**
     - Paginated list of nodes with metadata
@@ -123,6 +146,10 @@ async def list_nodes(
         page_size=page_size,
         minimal=minimal,
         include_stats=include_stats,
+        search=search,
+        include_system=include_system,
+        sort_by=sort_by,
+        descending=sort_order == "desc",
     )
 
 
@@ -158,6 +185,7 @@ async def create_node(
 
     **Errors:**
     - 404: Template not found
+    - 422: `embedding` is not `search.vector_dimensions` values long
     """
     return await node_service.create_node(node_create)
 
@@ -167,6 +195,7 @@ async def create_node(
     response_model=NodeResponse,
     responses={
         **COMMON_ERROR_RESPONSES,
+        **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
     },
 )
@@ -188,6 +217,7 @@ async def get_node(
     response_model=ConnectionsResponse,
     responses={
         **COMMON_ERROR_RESPONSES,
+        **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
     },
 )
@@ -232,6 +262,7 @@ async def get_node_connections(
     response_model=CitationListResponse,
     responses={
         **COMMON_ERROR_RESPONSES,
+        **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
     },
 )
@@ -304,9 +335,12 @@ async def update_node(
 
     **Side Effects:**
     - Search index automatically updated
+    - A new label or new properties without an `embedding` get one made here; an
+      `embedding` you send is stored and searched as sent
 
     **Errors:**
     - 404: Node not found
+    - 422: `embedding` is not `search.vector_dimensions` values long
     """
     return await node_service.update_node(node_id, node_update)
 
@@ -444,7 +478,10 @@ async def batch_nodes_operation(
         operation="bulk_nodes",
         data={"operations": [op.model_dump() for op in request.operations]},
         priority=settings.priorities.background,
-        metadata={"operation_type": "bulk_nodes"},
+        metadata={
+            "operation_type": "bulk_nodes",
+            "database_name": settings.current_database,
+        },
     )
 
     return BulkResponse(

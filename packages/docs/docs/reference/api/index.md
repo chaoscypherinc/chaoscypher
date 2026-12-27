@@ -17,13 +17,13 @@ All endpoints described in this reference are relative to the base URL above.
 
 :::note
 
-On the multi-container dev stack, Cortex is also reachable directly at `http://127.0.0.1:8080` (bypassing nginx).
+On the multi-container dev stack, Cortex also listens at `http://127.0.0.1:8080`, without nginx in front. Calls that need a sign-in answer `401` there.
 
 :::
 
 ## Authentication
 
-Chaos Cypher is single-user and local-first. Nginx terminates every request and gates `/api/` behind an internal `auth_request` subrequest to `/api/v1/auth/verify`. Sessions are HMAC-signed `cc_session` cookies — no JWT, no bearer tokens, no user management.
+Chaos Cypher is single-user and local-first. Nginx terminates every request and gates `/api/` behind an internal `auth_request` subrequest to `/api/v1/auth/verify`. Sessions are HMAC-signed `cc_session` cookies; scripts send an [API key](#api-keys) instead. There is no user management.
 
 On first run, `/api/v1/auth/status` reports `{"setup_needed": true}` and the UI shows a one-time setup form that creates the single operator credential. After setup, you log in with that username/password and the cookie is set automatically.
 
@@ -198,7 +198,7 @@ Domain exceptions (raised by business logic) carry semantic codes like `NOT_FOUN
 }
 ```
 
-Request-body validation failures return `422` with:
+Request-body validation failures return `422` with the code below. Some endpoints use the same code, without `details`, for a `400`, so go by the status and the code together:
 
 ```json
 {

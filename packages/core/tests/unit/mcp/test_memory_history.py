@@ -8,6 +8,7 @@ handles of the memories stating it, so ``forget`` with those handles forgets the
 
 from __future__ import annotations
 
+import random
 import re
 from collections.abc import Generator, Iterator
 from pathlib import Path
@@ -175,7 +176,7 @@ async def test_nothing_remembered_still_counts_what_is_not_linked(
     assert text.splitlines() == ["Nothing remembered about Zoe.", WAITING]
 
 
-async def test_a_scope_lists_its_own_facts_with_every_handle(world: SimpleNamespace) -> None:
+async def test_a_scope_lists_its_own_facts_with_its_own_handles(world: SimpleNamespace) -> None:
     await call(world.server, "remember", {"text": HILLS, "by": "bob", "scope": "estate"})
     text = await call(world.server, "facts", {"about": "Pierre Bezukhov", "scope": ["estate"]})
     assert _bare(text)[:3] == [
@@ -183,10 +184,12 @@ async def test_a_scope_lists_its_own_facts_with_every_handle(world: SimpleNamesp
         "Labels: owner_of (1).",
         "owner_of:",
     ]
-    every = [r["id"] for r in memory_rows(world.engine)]
-    handles = ", ".join(memory_handle(i, every) for i in _ids_of(world, HILLS))
-    # the unscoped memory's handle too: forgetting the fact needs both
-    assert text.splitlines()[3].endswith(f" (memories {handles})")
+    # the other memory stating it is filed under no scope: neither its handle nor a hint
+    estate = next(r["id"] for r in memory_rows(world.engine) if r["memory_scope"] == "estate")
+    handle = memory_handle(estate, [r["id"] for r in memory_rows(world.engine)])
+    assert text.splitlines()[3].endswith(f" (memory {handle})")
+    everything = await call(world.server, "facts", {"about": "Pierre Bezukhov"})
+    assert "(memories " in everything
     assert await call(world.server, "facts", {"about": "Pierre Bezukhov", "scope": ["x"]}) == (
         "Nothing remembered about Pierre Bezukhov."
     )
@@ -455,3 +458,18 @@ async def test_facts_is_a_read_tool_of_the_memory_profile(
         assert names == {"recall", "list_memories", "digest", "facts"}
     finally:
         w.engine.close()
+
+
+def test_a_facts_handle_is_the_one_every_other_tool_prints(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read off the sorted neighbours, it is the shortest unique prefix over every memory."""
+    rng = random.Random(4)
+    ids = [f"{rng.getrandbits(32):08x}" for _ in range(300)]
+    ids += [i[:6] + tail for i in ids[:60] for tail in ("00", "0f", "f0")]
+    ids += [ids[0] + "a", ids[1] + "ab", ids[1] + "ac"]  # an id that begins another
+    rows = [{"id": i, "memory_scope": None, "enabled": True} for i in dict.fromkeys(ids)]
+    monkeypatch.setattr(memory_history, "memory_rows", lambda _engine: rows)
+    sources = memory_history._Sources(world.engine, None)
+    every = [r["id"] for r in rows]
+    assert [sources.handle(i) for i in every] == [memory_handle(i, every) for i in every]

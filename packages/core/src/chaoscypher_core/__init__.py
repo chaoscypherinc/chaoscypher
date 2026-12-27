@@ -10,7 +10,9 @@ and full graph engine with persistent storage.
 
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from chaoscypher_core.utils.first_use import load_own_modules, names_on_first_use
 
 
 try:
@@ -20,125 +22,229 @@ except PackageNotFoundError:
     # `uv sync`'d). Fall back to a sentinel so imports still succeed.
     __version__ = "0.0.0+unknown"
 
-# Embedding providers
-from chaoscypher_core.adapters.embedding.factory import (
-    create_embedding_provider,
-    embedding_provider_for,
-    require_embedding_provider,
-)
+if TYPE_CHECKING:
+    # Embedding providers
+    from chaoscypher_core.adapters.embedding.factory import (
+        create_embedding_provider,
+        embedding_provider_for,
+        require_embedding_provider,
+    )
 
-# LLM providers
-from chaoscypher_core.adapters.llm.factory import ProviderFactory
-from chaoscypher_core.adapters.llm.provider import LLMProvider
-from chaoscypher_core.adapters.llm.providers.base import BaseLLMProvider
+    # LLM providers
+    from chaoscypher_core.adapters.llm.factory import ProviderFactory
+    from chaoscypher_core.adapters.llm.provider import LLMProvider
+    from chaoscypher_core.adapters.llm.providers.base import BaseLLMProvider
 
-# Storage adapters
-from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
+    # Storage adapters
+    from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 
-# Bootstrap
-from chaoscypher_core.bootstrap import Engine
+    # Bootstrap
+    from chaoscypher_core.bootstrap import Engine
 
-# Core exceptions
-from chaoscypher_core.exceptions import (
-    ChaosCypherException,
-    ConflictError,
-    DataIntegrityError,
-    EncryptedPDFError,
-    InsufficientStorageError,
-    InvalidStateError,
-    MaxBytesExceeded,
-    NotFoundError,
-    OperationError,
-    ValidationError,
-)
+    # Core exceptions
+    from chaoscypher_core.exceptions import (
+        ChaosCypherException,
+        ConflictError,
+        DataIntegrityError,
+        EncryptedPDFError,
+        InsufficientStorageError,
+        InvalidStateError,
+        MaxBytesExceeded,
+        NotFoundError,
+        OperationError,
+        ValidationError,
+    )
 
-# Namespace facade
-from chaoscypher_core.facade import CC, ChaosCypher
+    # Namespace facade
+    from chaoscypher_core.facade import CC, ChaosCypher
 
-# Graph CRUD models and type aliases
-from chaoscypher_core.models import (
-    AnalysisDepth,
-    BatchEmbedResult,
-    ChunkingResult,
-    ChunksResult,
-    DatabaseInfo,
-    DatabaseStats,
-    Edge,
-    EdgeCreate,
-    EdgeUpdate,
-    EdgeWithNodes,
-    EmbedResult,
-    EngineSearchResult,
-    ExtractionResult,
-    HealthReport,
-    HealthResult,
-    IndexingResult,
-    LLMChatResponse,
-    Node,
-    NodeCreate,
-    NodePosition,
-    NodeUpdate,
-    PaginatedResult,
-    ProcessingResult,
-    ProgressCallback,
-    ProgressStage,
-    PropertyDefinition,
-    PropertyType,
-    RebuildResult,
-    SearchMode,
-    SourceErrorStage,
-    SourceStatus,
-    Template,
-    TemplateCreate,
-    TemplateUpdate,
-    TokenUsage,
-    ToolResult,
-)
+    # Graph CRUD models and type aliases
+    from chaoscypher_core.models import (
+        AnalysisDepth,
+        BatchEmbedResult,
+        ChunkingResult,
+        ChunksResult,
+        DatabaseInfo,
+        DatabaseStats,
+        Edge,
+        EdgeCreate,
+        EdgeUpdate,
+        EdgeWithNodes,
+        EmbedResult,
+        EngineSearchResult,
+        ExtractionResult,
+        HealthReport,
+        HealthResult,
+        IndexingResult,
+        LLMChatResponse,
+        Node,
+        NodeCreate,
+        NodePosition,
+        NodeUpdate,
+        PaginatedResult,
+        ProcessingResult,
+        ProgressCallback,
+        ProgressStage,
+        PropertyDefinition,
+        PropertyType,
+        RebuildResult,
+        SearchMode,
+        SourceErrorStage,
+        SourceStatus,
+        Template,
+        TemplateCreate,
+        TemplateUpdate,
+        TokenUsage,
+        ToolResult,
+    )
 
-# Port protocols (for custom adapter authors)
-from chaoscypher_core.ports import (
-    ChunkingProtocol,
-    ChunkStorageProtocol,
-    CitationStorageProtocol,
-    EmbeddingProviderProtocol,
-    EntityEmbeddingStorageProtocol,
-    ExtractionQueueStorageProtocol,
-    GraphRepositoryProtocol,
-    IndexingProtocol,
-    SearchRepositoryProtocol,
-    SourceStorageProtocol,
-    SourceTagStorageProtocol,
-)
+    # Port protocols (for custom adapter authors)
+    from chaoscypher_core.ports import (
+        ChunkingProtocol,
+        ChunkStorageProtocol,
+        CitationStorageProtocol,
+        EmbeddingProviderProtocol,
+        EntityEmbeddingStorageProtocol,
+        ExtractionQueueStorageProtocol,
+        GraphRepositoryProtocol,
+        IndexingProtocol,
+        SearchRepositoryProtocol,
+        SourceStorageProtocol,
+        SourceTagStorageProtocol,
+    )
 
-# Services
-from chaoscypher_core.services.graph.management.edge import EdgeService
-from chaoscypher_core.services.graph.management.node import NodeService
-from chaoscypher_core.services.graph.management.template import TemplateService
-from chaoscypher_core.services.search.engine.index import IndexingService
-from chaoscypher_core.services.search.engine.search import SearchService
-from chaoscypher_core.services.sources.engine.commit.service import (
-    SourceCommitService,
-)
-from chaoscypher_core.services.sources.engine.extraction.service import (
-    ExtractionService,
-)
+    # Services
+    from chaoscypher_core.services.graph.management.edge import EdgeService
+    from chaoscypher_core.services.graph.management.node import NodeService
+    from chaoscypher_core.services.graph.management.template import TemplateService
+    from chaoscypher_core.services.search.engine.index import IndexingService
+    from chaoscypher_core.services.search.engine.search import SearchService
+    from chaoscypher_core.services.sources.engine.commit.service import (
+        SourceCommitService,
+    )
+    from chaoscypher_core.services.sources.engine.extraction.service import (
+        ExtractionService,
+    )
 
-# Document loading
-from chaoscypher_core.services.sources.loaders.facade import Loaders
+    # Document loading
+    from chaoscypher_core.services.sources.loaders.facade import Loaders
 
-# Tool plugin context
-from chaoscypher_core.services.workflows.tools.engine.context import (
-    ToolExecutionContext,
-)
+    # Tool plugin context
+    from chaoscypher_core.services.workflows.tools.engine.context import (
+        ToolExecutionContext,
+    )
 
-# Settings
-from chaoscypher_core.settings import EngineSettings, LLMSettings
+    # Settings
+    from chaoscypher_core.settings import EngineSettings, LLMSettings
 
-# Utilities
-from chaoscypher_core.utils import generate_id
+    # Utilities
+    from chaoscypher_core.utils import generate_id
 
-# RAG pipeline
-from chaoscypher_core.utils.chunk import ChunkingService
+    # RAG pipeline
+    from chaoscypher_core.utils.chunk import ChunkingService
+
+
+# Importing all of them took a second and 130 MB of every program that needed one module of Core
+# (``chaoscypher --help`` needs its logging).
+if not TYPE_CHECKING:  # the type checker reads the imports above, and knows a wrong name
+    __getattr__, __dir__ = names_on_first_use(
+        __name__,
+        {
+            "adapters.embedding.factory": (
+                "create_embedding_provider",
+                "embedding_provider_for",
+                "require_embedding_provider",
+            ),
+            "adapters.llm.factory": ("ProviderFactory",),
+            "adapters.llm.provider": ("LLMProvider",),
+            "adapters.llm.providers.base": ("BaseLLMProvider",),
+            "adapters.sqlite.adapter": ("SqliteAdapter",),
+            "bootstrap": ("Engine",),
+            "exceptions": (
+                "ChaosCypherException",
+                "ConflictError",
+                "DataIntegrityError",
+                "EncryptedPDFError",
+                "InsufficientStorageError",
+                "InvalidStateError",
+                "MaxBytesExceeded",
+                "NotFoundError",
+                "OperationError",
+                "ValidationError",
+            ),
+            "facade": (
+                "CC",
+                "ChaosCypher",
+            ),
+            "models": (
+                "AnalysisDepth",
+                "BatchEmbedResult",
+                "ChunkingResult",
+                "ChunksResult",
+                "DatabaseInfo",
+                "DatabaseStats",
+                "Edge",
+                "EdgeCreate",
+                "EdgeUpdate",
+                "EdgeWithNodes",
+                "EmbedResult",
+                "EngineSearchResult",
+                "ExtractionResult",
+                "HealthReport",
+                "HealthResult",
+                "IndexingResult",
+                "LLMChatResponse",
+                "Node",
+                "NodeCreate",
+                "NodePosition",
+                "NodeUpdate",
+                "PaginatedResult",
+                "ProcessingResult",
+                "ProgressCallback",
+                "ProgressStage",
+                "PropertyDefinition",
+                "PropertyType",
+                "RebuildResult",
+                "SearchMode",
+                "SourceErrorStage",
+                "SourceStatus",
+                "Template",
+                "TemplateCreate",
+                "TemplateUpdate",
+                "TokenUsage",
+                "ToolResult",
+            ),
+            "ports": (
+                "ChunkingProtocol",
+                "ChunkStorageProtocol",
+                "CitationStorageProtocol",
+                "EmbeddingProviderProtocol",
+                "EntityEmbeddingStorageProtocol",
+                "ExtractionQueueStorageProtocol",
+                "GraphRepositoryProtocol",
+                "IndexingProtocol",
+                "SearchRepositoryProtocol",
+                "SourceStorageProtocol",
+                "SourceTagStorageProtocol",
+            ),
+            "services.graph.management.edge": ("EdgeService",),
+            "services.graph.management.node": ("NodeService",),
+            "services.graph.management.template": ("TemplateService",),
+            "services.search.engine.index": ("IndexingService",),
+            "services.search.engine.search": ("SearchService",),
+            "services.sources.engine.commit.service": ("SourceCommitService",),
+            "services.sources.engine.extraction.service": ("ExtractionService",),
+            "services.sources.loaders.facade": ("Loaders",),
+            "services.workflows.tools.engine.context": ("ToolExecutionContext",),
+            "settings": (
+                "EngineSettings",
+                "LLMSettings",
+            ),
+            "utils": ("generate_id",),
+            "utils.chunk": ("ChunkingService",),
+        },
+        all_at_once=True,
+    )
 
 
 # ============================================================================
@@ -175,6 +281,9 @@ async def extract(
         >>> result = await extract(text="Raw content...")  # explicit text
 
     """
+    from chaoscypher_core import ChunkingService, Loaders
+    from chaoscypher_core.facade import _get_default_settings
+
     if source is not None and text is not None:
         raise ValueError("Pass either 'source' or 'text', not both.")
     if source is None and text is None:
@@ -183,8 +292,6 @@ async def extract(
     if text is None:
         path = Path(source) if not isinstance(source, Path) else source  # type: ignore[arg-type]
         text = Loaders.load_text(str(path)) if path.exists() else str(source)
-
-    from chaoscypher_core.facade import _get_default_settings
 
     return await ChunkingService(_get_default_settings()).process(
         text, analysis_depth=analysis_depth
@@ -217,6 +324,7 @@ async def chat(
         >>> print(response.content)
 
     """
+    from chaoscypher_core import LLMProvider
     from chaoscypher_core.facade import _get_default_settings
 
     if isinstance(messages, str):
@@ -233,6 +341,7 @@ def _default_embedding_provider(model: str | None) -> EmbeddingProviderProtocol:
         VectorSearchOff: When vector search is off in the default settings.
 
     """
+    from chaoscypher_core import embedding_provider_for, require_embedding_provider
     from chaoscypher_core.facade import _get_default_settings
 
     settings = _get_default_settings()
@@ -344,6 +453,7 @@ async def search(
         ...     print(f"{r.label} ({r.score:.2f})")
 
     """
+    from chaoscypher_core import Engine
     from chaoscypher_core.facade import _get_default_settings
 
     if data_dir is None:
@@ -383,6 +493,9 @@ async def chunk(
         >>> result = await chunk(text="Raw content...")      # explicit text
 
     """
+    from chaoscypher_core import ChunkingService, Loaders
+    from chaoscypher_core.facade import _get_default_settings
+
     if source is not None and text is not None:
         raise ValueError("Pass either 'source' or 'text', not both.")
     if source is None and text is None:
@@ -391,8 +504,6 @@ async def chunk(
     if text is None:
         path = Path(source) if not isinstance(source, Path) else source  # type: ignore[arg-type]
         text = Loaders.load_text(str(path)) if path.exists() else str(source)
-
-    from chaoscypher_core.facade import _get_default_settings
 
     return await ChunkingService(_get_default_settings()).create_chunks(
         text, analysis_depth=analysis_depth
@@ -432,6 +543,7 @@ async def add_document(
         >>> print(f"Created {len(result.nodes)} nodes")
 
     """
+    from chaoscypher_core import Engine
     from chaoscypher_core.facade import _get_default_settings
 
     if data_dir is None:
@@ -474,6 +586,7 @@ async def add_documents(
         >>> print(f"Processed {len(results)} documents")
 
     """
+    from chaoscypher_core import Engine
     from chaoscypher_core.facade import _get_default_settings
 
     if data_dir is None:
@@ -786,4 +899,5 @@ __all__ = [  # noqa: RUF022 — intentionally grouped by tier, not sorted
     "SourceTagStorageProtocol",
     "ToolExecutionContext",
     "generate_id",
+    "load_own_modules",
 ]

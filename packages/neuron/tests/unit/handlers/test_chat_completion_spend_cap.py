@@ -99,7 +99,7 @@ def test_spend_check_raises_when_daily_cap_reached(mock_get_adapter: MagicMock) 
     mock_get_adapter.return_value = adapter
 
     with pytest.raises(LLMSpendCapExceededError):
-        cc._spend_check(_settings(per_day=5_000))
+        cc._spend_check(_settings(per_day=5_000), "default")
 
     adapter.disconnect.assert_called_once()
 
@@ -111,7 +111,7 @@ def test_spend_check_passes_when_under_cap(mock_get_adapter: MagicMock) -> None:
     adapter.get_daily_token_spend.return_value = 100
     mock_get_adapter.return_value = adapter
 
-    cc._spend_check(_settings(per_day=5_000))  # no raise
+    cc._spend_check(_settings(per_day=5_000), "default")  # no raise
 
     adapter.disconnect.assert_called_once()
 
@@ -131,7 +131,7 @@ def test_spend_check_cap_error_survives_disconnect_failure(mock_get_adapter: Mag
     mock_get_adapter.return_value = adapter
 
     with pytest.raises(LLMSpendCapExceededError):
-        cc._spend_check(_settings(per_day=5_000))
+        cc._spend_check(_settings(per_day=5_000), "default")
 
 
 @patch(_ADAPTER_FACTORY)
@@ -140,11 +140,31 @@ def test_spend_record_adds_turn_tokens_to_daily_total(mock_get_adapter: MagicMoc
     adapter = MagicMock()
     mock_get_adapter.return_value = adapter
 
-    cc._spend_record(_settings(per_day=5_000), 1234)
+    cc._spend_record("default", 1234)
 
     adapter.add_daily_token_spend.assert_called_once()
     assert adapter.add_daily_token_spend.call_args.kwargs["tokens"] == 1234
     adapter.disconnect.assert_called_once()
+
+
+@patch(_ADAPTER_FACTORY, side_effect=OSError("disk gone"))
+def test_a_database_that_does_not_open(mock_get_adapter: MagicMock) -> None:
+    """With a cap the call is refused and spent tokens stay counted; without one neither matters."""
+    from chaoscypher_core.exceptions import LLMSpendCheckError
+
+    cc._spend_check(_settings(per_day=None), "default")
+    mock_get_adapter.assert_not_called()
+    with pytest.raises(LLMSpendCheckError):
+        cc._spend_check(_settings(per_day=5_000), "default")
+    cc._spend_record("default", 5_000)
+
+    adapter = MagicMock()
+    adapter.get_daily_token_spend.return_value = 0
+    adapter.add_daily_token_spend.side_effect = OSError("disk gone")
+    mock_get_adapter.side_effect = None
+    mock_get_adapter.return_value = adapter
+    with pytest.raises(LLMSpendCapExceededError):
+        cc._spend_check(_settings(per_day=5_000), "default")
 
 
 # ===========================================================================
@@ -171,7 +191,7 @@ async def test_run_chat_completion_blocks_llm_when_cap_reached(
         setup_chat_providers=lambda *a, **k: (provider, tool_executor, []),
     )
 
-    def _raise(_settings: Any) -> None:
+    def _raise(*_args: Any) -> None:
         raise LLMSpendCapExceededError(scope="day", cap_tokens=5_000, consumed_tokens=10_000)
 
     monkeypatch.setattr(cc, "_spend_check", _raise)
@@ -183,13 +203,18 @@ async def test_run_chat_completion_blocks_llm_when_cap_reached(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
 async def test_run_chat_completion_records_spend_on_success(
-    chat_service: ChatService, monkeypatch: pytest.MonkeyPatch
+    chat_service: ChatService, monkeypatch: pytest.MonkeyPatch, cached: bool
 ) -> None:
-    """A successful turn records its estimated tokens against the daily cap."""
+    """A successful turn records its estimated tokens against the daily cap; a replayed one none."""
     provider = MagicMock()
     provider.chat = AsyncMock(
-        side_effect=[_stream({"type": "done", "content": "Final answer", "tool_calls": None})]
+        side_effect=[
+            _stream(
+                {"type": "done", "content": "Final answer", "tool_calls": None, "cached": cached}
+            )
+        ]
     )
     tool_executor = MagicMock()
 
@@ -199,13 +224,16 @@ async def test_run_chat_completion_records_spend_on_success(
     )
     # Neutralise the pre-call gate so it doesn't touch a real adapter; the
     # recording seam is what this test asserts.
-    monkeypatch.setattr(cc, "_spend_check", lambda settings: None)
+    monkeypatch.setattr(cc, "_spend_check", lambda *_args: None)
     record = MagicMock()
     monkeypatch.setattr(cc, "_spend_record", record)
 
     result = await cc._run_chat_completion(**_run_kwargs(chat_service))
 
     assert result["success"] is True
+    if cached:
+        record.assert_not_called()
+        return
     record.assert_called_once()
     # Second positional arg is the estimated input+output token total.
     assert record.call_args.args[1] > 0
@@ -241,15 +269,107 @@ async def test_run_chat_completion_records_spend_when_the_loop_errors(
         monkeypatch,
         setup_chat_providers=lambda *a, **k: (provider, tool_executor, [tool_call]),
     )
-    monkeypatch.setattr(cc, "_spend_check", lambda settings: None)
+    monkeypatch.setattr(cc, "_spend_check", lambda *_args: None)
     record = MagicMock()
     monkeypatch.setattr(cc, "_spend_record", record)
 
     result = await cc._run_chat_completion(**_run_kwargs(chat_service))
 
-    # Spend is recorded even for a failed turn — tokens were consumed.
+    # Spend is recorded even for a failed turn: each call, as it ended.
     assert result["success"] is False
     assert provider.chat.await_count == 2
-    record.assert_called_once()
+    first, second = (call.args[1] for call in record.call_args_list)
     # The tool result the second call was sent is part of what was billed.
+    assert second > first > 0
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_raises_has_recorded_its_calls(
+    chat_service: ChatService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The queue runs a dropped turn again, up to five times: each attempt counts.
+
+    The old record sat after the loop returned, so a call that raised left the
+    counter where it was and every retry was free as far as the limit knew.
+    """
+
+    async def _dropped() -> Any:
+        yield {"type": "content", "delta": "Half", "accumulated": "Half"}
+        raise ConnectionError("connection dropped")
+
+    provider = MagicMock()
+    provider.chat = AsyncMock(side_effect=[_dropped()])
+    _patch_streaming_seams(
+        monkeypatch,
+        setup_chat_providers=lambda *a, **k: (provider, MagicMock(), []),
+    )
+    monkeypatch.setattr(cc, "_spend_check", lambda *_args: None)
+    record = MagicMock()
+    monkeypatch.setattr(cc, "_spend_record", record)
+
+    with pytest.raises(ConnectionError):
+        await cc._run_chat_completion(**_run_kwargs(chat_service))
+
+    record.assert_called_once()
     assert record.call_args.args[1] > 0
+
+
+@pytest.mark.asyncio
+async def test_a_chat_is_checked_and_counted_in_its_own_database(
+    chat_service: ChatService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user can have switched databases while the turn waited in the queue."""
+    provider = MagicMock()
+    provider.chat = AsyncMock(side_effect=[_stream({"type": "done", "content": "Answer"})])
+    _patch_streaming_seams(
+        monkeypatch, setup_chat_providers=lambda *a, **k: (provider, MagicMock(), [])
+    )
+    check, record = MagicMock(), MagicMock()
+    monkeypatch.setattr(cc, "_spend_check", check)
+    monkeypatch.setattr(cc, "_spend_record", record)
+    kwargs = _run_kwargs(chat_service)
+    kwargs["settings"] = kwargs["settings"].model_copy(update={"current_database": "elsewhere"})
+    await cc._run_chat_completion(**kwargs)
+
+    assert chat_service.database_name != "elsewhere"
+    assert check.call_args.args[1] == chat_service.database_name
+    assert record.call_args.args[0] == chat_service.database_name
+
+
+@pytest.mark.asyncio
+async def test_a_tools_own_model_call_is_checked_and_recorded(
+    chat_service: ChatService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The callback the tools get (summarize, the question router) is metered too."""
+    provider = MagicMock()
+    provider.chat = AsyncMock(
+        side_effect=[_stream({"type": "done", "content": "Final answer", "tool_calls": None})]
+    )
+    given: dict[str, Any] = {}
+
+    def _setup(*_args: Any, **kwargs: Any) -> tuple[Any, Any, list[Any]]:
+        given.update(kwargs)
+        return provider, MagicMock(), []
+
+    _patch_streaming_seams(monkeypatch, setup_chat_providers=_setup)
+    tool_provider = MagicMock()
+    tool_provider.chat = AsyncMock(return_value={"content": "A summary."})
+    factory = MagicMock()
+    factory.get_chat_provider.return_value = tool_provider
+    monkeypatch.setattr("chaoscypher_core.llm_queue.factory.get_provider_factory", lambda: factory)
+    check, record = MagicMock(), MagicMock()
+    monkeypatch.setattr(cc, "_spend_check", check)
+    monkeypatch.setattr(cc, "_spend_record", record)
+    await cc._run_chat_completion(**_run_kwargs(chat_service))
+    check.reset_mock()
+    record.reset_mock()
+
+    callback = given["llm_chat_callback_override"]
+    assert await callback([{"role": "user", "content": "Sum it up"}]) == {"content": "A summary."}
+    check.assert_called_once()
+    assert record.call_args.args[1] > 0
+
+    check.side_effect = LLMSpendCapExceededError(scope="day", cap_tokens=1, consumed_tokens=2)
+    with pytest.raises(LLMSpendCapExceededError):
+        await callback([{"role": "user", "content": "Again"}])
+    assert tool_provider.chat.await_count == 1

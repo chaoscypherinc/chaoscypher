@@ -24,6 +24,7 @@ The contract for adding a new ``OP_*``:
    but the user gets no signal — explicit categorization is required by
    CC044-style discipline for queue ops; see lint rule CC044).
 2. ``source_bound`` ops MUST carry ``source_id`` in ``data`` or ``metadata``.
+   Name the statuses that wait for it in ``SOURCE_STATUSES_WAITING_ON``.
 3. ``chat_bound`` ops MUST carry ``chat_id`` in ``data`` or ``metadata``.
 4. ``site_bound`` ops MUST carry ``site_id`` in ``data`` or ``metadata``.
 5. All MUST carry ``data["database_name"]`` (or fall back to the
@@ -37,7 +38,7 @@ caller regardless of recovery outcome.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
 
@@ -65,6 +66,9 @@ from chaoscypher_core.constants import (
     OP_VISION_PAGE,
 )
 
+
+if TYPE_CHECKING:
+    from chaoscypher_core.adapters.sqlite.models import SourceRow
 
 logger = structlog.get_logger(__name__)
 
@@ -130,6 +134,36 @@ OPERATION_RECOVERY_CATEGORY: dict[str, OperationCategory] = {
 }
 
 
+# The statuses in which a source still waits for the operation. In any other the
+# task is a leftover (a second copy, a job that was replaced): the source moved
+# on without it and stays as it is. An imported source is committed before
+# ``OP_INDEX_IMPORTED_SOURCE`` runs, so it has no status here: its search index
+# is marked degraded instead. ``OP_IMPORT_ANALYSIS`` names no job, so it cannot
+# tell whether it started the extraction an ``extracting`` source runs: that one
+# is left to the recovery of stuck sources.
+SOURCE_STATUSES_WAITING_ON: dict[str, frozenset[str]] = {
+    OP_IMPORT_INDEXING: frozenset({"pending", "indexing"}),
+    OP_INDEX_DOCUMENT: frozenset({"pending", "indexing"}),
+    OP_EMBED_CHUNKS: frozenset({"indexing"}),
+    OP_VISION_PAGE: frozenset({"vision_pending"}),
+    OP_VISION_FINALIZE: frozenset({"vision_pending", "indexing"}),
+    OP_IMPORT_ANALYSIS: frozenset({"indexed"}),
+    OP_EXTRACT_CHUNK: frozenset({"extracting"}),
+    OP_FINALIZE_EXTRACTION: frozenset({"extracting"}),
+    OP_IMPORT_COMMIT: frozenset({"extracted", "committing"}),
+    OP_INDEX_IMPORTED_SOURCE: frozenset(),
+}
+
+
+def _still_waits_for(row: SourceRow, operation: str, data: dict[str, Any]) -> bool:
+    """Whether the source ``row`` still waits for this task of ``operation``."""
+    if row.status not in SOURCE_STATUSES_WAITING_ON[operation]:
+        return False
+    # A chunk or finalize task of a job the source no longer runs.
+    job_id, current = data.get("job_id"), row.current_extraction_job_id
+    return not (job_id and current and job_id != current)
+
+
 _UPGRADE_INTERRUPTED_MESSAGE = (
     "Interrupted by a worker upgrade (payload version mismatch). Click Retry to resume."
 )
@@ -149,7 +183,7 @@ def _resolve_database_name(data: dict[str, Any], metadata: dict[str, Any]) -> st
 def _recover_source_bound(
     data: dict[str, Any], metadata: dict[str, Any], operation: str, task_id: str
 ) -> None:
-    """Mark the owning source as ERROR with an upgrade-interruption message."""
+    """Mark the owning source as ERROR with an upgrade-interruption message, if it still waits."""
     source_id = data.get("source_id") or metadata.get("source_id")
     database_name = _resolve_database_name(data, metadata)
     if not isinstance(source_id, str) or not source_id:
@@ -172,6 +206,7 @@ def _recover_source_bound(
     # the adapter chain into queue/__init__.py.
     from chaoscypher_core.database.adapter_factory import get_sqlite_adapter
     from chaoscypher_core.models import SourceStatus
+    from chaoscypher_core.services.quality.counters import mark_search_indexing_degraded
 
     adapter = get_sqlite_adapter(database_name)
     try:
@@ -187,6 +222,20 @@ def _recover_source_bound(
                     operation=operation,
                     task_id=task_id,
                     source_id=source_id,
+                )
+                return
+            if operation == OP_INDEX_IMPORTED_SOURCE:
+                mark_search_indexing_degraded(
+                    adapter=adapter, source_id=source_id, database_name=database_name
+                )
+                return
+            if not _still_waits_for(row, operation, data):
+                logger.info(
+                    "upgrade_recovery_source_moved_on",
+                    operation=operation,
+                    task_id=task_id,
+                    source_id=source_id,
+                    status=row.status,
                 )
                 return
             row.status = SourceStatus.ERROR
@@ -250,6 +299,16 @@ def _recover_chat_bound(
                     operation=operation,
                     task_id=task_id,
                     chat_id=chat_id,
+                )
+                return
+            if row.status != "processing":
+                # It answered, failed or was cancelled without this task.
+                logger.info(
+                    "upgrade_recovery_chat_moved_on",
+                    operation=operation,
+                    task_id=task_id,
+                    chat_id=chat_id,
+                    status=row.status,
                 )
                 return
             row.status = "error"
@@ -350,6 +409,7 @@ def apply_upgrade_recovery(
 
 __all__ = [
     "OPERATION_RECOVERY_CATEGORY",
+    "SOURCE_STATUSES_WAITING_ON",
     "OperationCategory",
     "apply_upgrade_recovery",
 ]

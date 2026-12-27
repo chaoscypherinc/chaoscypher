@@ -92,4 +92,37 @@ describe('WorkflowsPage', () => {
       expect(screen.getByText(/server boom/i)).toBeTruthy();
     });
   });
+
+  it('says before a delete what goes with the workflow', async () => {
+    let triggersFail = false;
+    mockedApiClient.get.mockImplementation((url: string) => {
+      if (url === '/workflows') return Promise.resolve({ data: { data: [makeWorkflow()] } });
+      if (url === '/workflows/wf1/executions') {
+        return Promise.resolve({ data: { data: [], pagination: { total: 12 } } });
+      }
+      if (url === '/workflows/wf1/triggers') {
+        return triggersFail
+          ? Promise.reject(new Error('no'))
+          : Promise.resolve({ data: [{ id: 't1' }] });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    const page = () =>
+      render(
+        <Routes>
+          <Route path="/workflows" element={<WorkflowsPage />} />
+        </Routes>,
+        { wrapper: makeWrapper({ initialEntries: ['/workflows'] }) },
+      );
+
+    const first = page();
+    fireEvent.click(await screen.findByLabelText('Delete workflow'));
+    expect(await screen.findByText(/its 12 recorded runs and its 1 trigger\./)).toBeTruthy();
+    first.unmount();
+
+    triggersFail = true;
+    page();
+    fireEvent.click(await screen.findByLabelText('Delete workflow'));
+    expect(await screen.findByText(/its 12 recorded runs and its triggers\./)).toBeTruthy();
+  });
 });

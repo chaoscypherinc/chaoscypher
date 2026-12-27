@@ -44,9 +44,16 @@ services:
     image: ghcr.io/chaoscypherinc/chaoscypher:latest   # pin a vX.Y.Z tag for production
     ports:
       - "127.0.0.1:8080:80"   # bind on loopback only — Caddy is the public face
+    environment:
+      - CHAOSCYPHER_PUBLISHED_ON=127.0.0.1
+      - CHAOSCYPHER_ALLOWED_HOSTS=localhost,127.0.0.1,cypher.example.com
 ```
 
 If you are building from source instead, build and tag the image locally (`docker build -f packages/docker/Dockerfile -t chaoscypher:local .`) and use `image: chaoscypher:local`.
+
+`CHAOSCYPHER_ALLOWED_HOSTS` names the addresses the app answers to; it refuses any other with `421`. Put your domain there.
+
+Tick *Let other computers on my home network reach this installation* in the setup. Everybody who comes through Caddy counts as another computer, and without the tick they are refused with `403`. For the same reason the setup asks for the [setup code](./first-login.md#the-setup-code) when you open it through your domain.
 
 Binding to `127.0.0.1` means the application port is not reachable directly from the internet; all traffic must flow through Caddy.
 
@@ -83,16 +90,27 @@ Chaos Cypher is a **single-user self-hosted product**. The main performance leve
 
 ## Log rotation
 
-Container logs are written under `/data/logs/`. The image includes a `logrotate` configuration at `/etc/logrotate.d/chaoscypher` that rotates daily and keeps seven days of compressed history. No operator action is required unless you want to tune the retention window:
+Container logs are written under `/data/logs/`. The image includes a `logrotate` configuration at `/etc/logrotate.d/chaoscypher` that rotates each log daily, or within the hour once it passes 100 MB, and keeps seven rotations (all but the newest compressed). No operator action is required unless you want to tune the retention window:
 
 ```bash
 # Inside the running container
 docker exec -it chaoscypher cat /etc/logrotate.d/chaoscypher
 # Edit to taste, then force a rotation to verify
-docker exec -it chaoscypher logrotate -f /etc/logrotate.d/chaoscypher
+docker exec -it -u appuser chaoscypher \
+  logrotate -f --state /data/logs/.logrotate.state /etc/logrotate.d/chaoscypher
 ```
 
-If you mount `/data` as a named volume or bind-mount, the rotated `.gz` files accumulate there. Periodically prune files older than your retention window.
+If you mount `/data` as a named volume or bind-mount, the rotated files live there too; rotations past the seventh are deleted.
+
+## Stopping the container
+
+On a stop, running tasks and open requests get up to 30 seconds to finish, then the queue store and nginx close. An idle container stops in a few seconds; a busy one can need almost a minute. Docker Compose allows 60 seconds (`CHAOSCYPHER_STOP_GRACE_PERIOD`), but plain `docker stop` kills the container after 10. The `docker run` command in the installation guide sets 60 with `--stop-timeout`. For a container started without it:
+
+```bash
+docker stop -t 60 chaoscypher
+```
+
+Work that does not finish in time is picked up again after the next start.
 
 ## Backups
 

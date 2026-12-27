@@ -10,6 +10,7 @@ the memory's line with its state, ``digest`` counts what is not linked yet.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Generator
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from chaoscypher_core.mcp.memory import (
     NO_MODEL_LINE,
     NOT_STORED,
     TIMED_OUT_LINE,
+    UNINDEXED_LINE,
     link_status_lines,
     link_suffix,
     remembered_line,
@@ -41,9 +43,12 @@ from chaoscypher_core.mcp.memory_link import (
 )
 from chaoscypher_core.mcp.memory_relink import counts_line, memory_views
 from chaoscypher_core.models import MEMORY_SOURCE_TYPE, MemoryLinkState
+from chaoscypher_core.services.llm.configured import SETUP_ENV_VAR
 from chaoscypher_core.services.workflows.tools.engine.memory_render import SENTENCE_CHARS
 from chaoscypher_core.settings import EngineSettings
-from tests.unit.mcp.memory_world import build_world, call, call_raw, memory_sources, until
+from chaoscypher_core.testing.waiting import until
+from chaoscypher_core.utils.tool_failure import TOOL_FAILURES
+from tests.unit.mcp.memory_world import build_world, call, call_raw, memory_sources
 
 
 if TYPE_CHECKING:
@@ -252,7 +257,7 @@ async def test_a_store_blocked_after_the_row_keeps_the_text_and_links_later(
     with patch.object(Engine, "chunk_and_index", blocked):
         text, is_error = await call_raw(world.server, "remember", {"text": LYON})
     assert not is_error
-    assert text.splitlines()[-1] == FAILED_LINE
+    assert text.splitlines()[-1] == UNINDEXED_LINE
     source_id = _source_of(world, LYON)
     _, chunks = world.storage.get_chunks_by_source(source_id, page_size=1)
     assert chunks == 0
@@ -269,14 +274,33 @@ async def test_a_store_blocked_after_the_row_keeps_the_text_and_links_later(
     assert chunks == 1
 
 
-async def test_a_store_that_writes_no_row_is_not_stored(world: SimpleNamespace) -> None:
+def _sqlite_error(code: int) -> OperationalError:
+    driver = sqlite3.OperationalError("made up")
+    driver.sqlite_errorcode = code
+    return OperationalError("INSERT INTO sources", {"full_text": LYON}, driver)
+
+
+@pytest.mark.parametrize(
+    ("error", "answer"),
+    [
+        (_sqlite_error(sqlite3.SQLITE_BUSY), NOT_STORED),
+        (_sqlite_error(sqlite3.SQLITE_FULL), TOOL_FAILURES["OPERATION_FAILED"]),
+        (OSError("database is locked"), TOOL_FAILURES["OPERATION_FAILED"]),
+    ],
+    ids=["busy", "disk full", "not the database"],
+)
+async def test_a_store_that_writes_no_row_says_why(
+    world: SimpleNamespace, error: Exception, answer: str
+) -> None:
+    """Only a busy database is worth trying again; the error's own text is never passed on."""
+
     def no_row(self: Engine, **kwargs: Any) -> None:
-        raise OSError("database is locked")
+        raise error
 
     with patch.object(Engine, "_ensure_source_row", no_row):
         text, is_error = await call_raw(world.server, "remember", {"text": LYON})
     assert is_error
-    assert text == NOT_STORED
+    assert text == answer
     assert memory_sources(world.storage) == []
 
 
@@ -304,6 +328,27 @@ async def test_a_heartbeat_that_raises_still_answers_with_the_linked_lines(
     assert not is_error, text
     assert text.splitlines()[1].startswith("Linked: ")
     assert _state(world, _source_of(world, LYON)).state is MemoryLinkState.LINKED
+
+
+@pytest.mark.parametrize("failing", ["read_link_row", "mark_no_model"])
+async def test_a_link_that_fails_before_extraction_calls_an_indexed_memory_indexed(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    real = getattr(MemoryLinkRepository, failing)
+    calls = {"n": 0}
+
+    def fails_once(self: Any, *args: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OperationalError("sources", {}, Exception("disk I/O error"))
+        return real(self, *args)
+
+    monkeypatch.setattr(MemoryLinkRepository, failing, fails_once)
+    answer = await _no_model(world, LYON)
+    assert calls["n"] >= 1
+    assert answer.splitlines()[-1] == FAILED_LINE
+    source = world.storage.get_source(_source_of(world, LYON), world.engine.database_name)
+    assert source is not None and source["error_stage"] == "extraction"
 
 
 async def test_a_mark_linked_that_raises_answers_the_failed_line(
@@ -387,3 +432,18 @@ async def test_an_already_linked_memory_answers_with_its_linked_lines(
     for text, answer in ((LYON, linked), (GREY, empty)):
         lines = link_status_lines(world.engine, _source_of(world, text), LinkOutcome.ALREADY_LINKED)
         assert lines == answer.splitlines()[1:]
+
+
+@pytest.mark.parametrize("missing", ["setup", "key"])
+async def test_a_memory_waits_for_a_model_that_is_not_set_up(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """A provider's name alone is no model: setup never ran, or a cloud provider has no key."""
+    if missing == "setup":
+        monkeypatch.delenv(SETUP_ENV_VAR)
+    else:
+        world.engine.settings.llm.chat_provider = "openai"
+        world.engine.settings.llm.openai_api_key = None
+    text = await call(world.server, "remember", {"text": LYON})
+    assert text.splitlines()[1:] == [NO_MODEL_LINE]
+    assert _state(world, _source_of(world, LYON)).state is MemoryLinkState.NO_MODEL

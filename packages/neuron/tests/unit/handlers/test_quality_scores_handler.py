@@ -43,9 +43,11 @@ from worker_harness import WorkerHarness  # type: ignore[import-not-found]
 
 # Import for side-effect (configure_logging at import time)
 import chaoscypher_neuron.worker  # noqa: F401
+from chaoscypher_core.settings import EngineSettings
 
 
 _QS_OP = "recalculate_quality_scores"
+_ENGINE_SETTINGS = EngineSettings()
 
 
 def _make_settings(
@@ -82,7 +84,7 @@ def _register_handler(
         "chaoscypher_neuron.handlers.quality_scores.get_neuron_settings",
         return_value=neuron_settings,
     ):
-        register_quality_score_handler(storage_adapter, "test_db", settings)
+        register_quality_score_handler(storage_adapter, "test_db", settings, _ENGINE_SETTINGS)
 
     handler = harness.queue.registered_on("operations")[_QS_OP]
     return getattr(handler, "handler", handler)
@@ -157,7 +159,7 @@ async def test_source_not_found_records_error(
 async def test_source_with_no_entities_skipped(
     worker_harness: WorkerHarness,
 ) -> None:
-    """A source with no entities is skipped — no error, no update."""
+    """A source not extracted yet is skipped — no error, no update."""
     storage = MagicMock(name="storage")
     storage.get_source_extraction_metadata.return_value = {"chunk_count": 3}
     storage.list_source_entities.return_value = []
@@ -170,6 +172,49 @@ async def test_source_with_no_entities_skipped(
     assert result["recalculated_count"] == 0
     assert result["errors"] == []
     storage.update_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_extraction_that_found_nothing_is_scored_once(
+    worker_harness: WorkerHarness, tmp_path: Path
+) -> None:
+    """Its scores get the current version, so the start-up check stops queueing it.
+
+    It was skipped without a write, stayed outdated and was queued at every start.
+    """
+    from sqlmodel import SQLModel
+
+    from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
+    from chaoscypher_core.adapters.sqlite.engine import get_engine
+    from chaoscypher_core.services.quality import SCORING_VERSION
+
+    db_path = tmp_path / "app.db"
+    SQLModel.metadata.create_all(get_engine(str(db_path)), checkfirst=True)
+    adapter = SqliteAdapter(str(db_path), database_name="test_db")
+    adapter.connect()
+    try:
+        for source_id in ("empty", "waiting"):
+            adapter.create_source(
+                {
+                    "id": source_id,
+                    "database_name": "test_db",
+                    "filename": "a.txt",
+                    "filepath": "a.txt",
+                    "status": "indexed",
+                }
+            )
+        adapter.complete_extraction("empty", entities=[], relationships=[])
+        handler = _register_handler(worker_harness, adapter, _make_settings())  # type: ignore[arg-type]
+
+        result = await handler({"source_ids": ["empty", "waiting"], "database_name": "test_db"})
+
+        assert result["recalculated_count"] == 1
+        rows = {row["id"]: row for row in adapter.list_files("test_db")}
+        assert rows["empty"]["cached_scores_version"] == SCORING_VERSION
+        assert rows["empty"]["cached_quality_grade"] == 0.0
+        assert rows["waiting"]["cached_scores_version"] is None
+    finally:
+        adapter.disconnect()
 
 
 @pytest.mark.asyncio
@@ -225,7 +270,7 @@ async def test_domain_present_drives_registry_lookup(
     from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
     from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 
-    real = get_domain_registry()
+    real = get_domain_registry(None)
     get_registry = MagicMock(name="get_domain_registry", return_value=real)
     # The source's stack: the floor's core-type scores, medical's subtype scores (Task 7).
     domain_config = DomainStack.from_domain_name(real, "medical").get_quality_scoring()
@@ -245,7 +290,7 @@ async def test_domain_present_drives_registry_lookup(
         result = await handler({"source_ids": ["s1"], "database_name": "test_db"})
 
     assert result["recalculated_count"] == 1
-    get_registry.assert_called_once_with(settings=None, database_name="test_db")
+    get_registry.assert_called_once_with(settings=_ENGINE_SETTINGS, database_name="test_db")
     # The domain config flowed into the scorer constructor.
     scorer_cls.assert_called_once_with(domain_config)
 

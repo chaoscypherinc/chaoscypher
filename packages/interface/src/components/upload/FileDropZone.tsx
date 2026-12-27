@@ -29,7 +29,16 @@ function formatCap(bytes: number): string {
   return `${bytes} B`;
 }
 
+/** The media the hint line names, each by a format that shows the server takes it. */
+const MEDIA_HINTS = [
+  ['Images', '.png'],
+  ['Audio', '.mp3'],
+  ['Video', '.mp4'],
+] as const;
+
 interface FileDropZoneProps {
+  /** The extensions the server takes; undefined while unknown. */
+  formats: string[] | undefined;
   hasFiles: boolean;
   hasUrl: boolean;
   urlInput: string;
@@ -44,6 +53,7 @@ interface FileDropZoneProps {
 }
 
 export function FileDropZone({
+  formats,
   hasFiles,
   hasUrl,
   urlInput,
@@ -58,6 +68,9 @@ export function FileDropZone({
   const [isDragOver, setIsDragOver] = useState(false);
   const { batch_max_upload_bytes: maxUploadBytes } = useAppConfig();
   const uploadCapLabel = formatCap(maxUploadBytes);
+  const media = MEDIA_HINTS.filter(([, extension]) => formats?.includes(extension)).map(
+    ([label]) => label,
+  );
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -165,10 +178,14 @@ export function FileDropZone({
               fontWeight: "medium"
             }}>Data:</Box> CSV, JSON
             {' \u00B7 '}
-            <Box component="span" sx={{
-              fontWeight: "medium"
-            }}>Media:</Box> Images, Audio, Video
-            {' \u00B7 '}
+            {media.length > 0 && (
+              <>
+                <Box component="span" sx={{
+                  fontWeight: "medium"
+                }}>Media:</Box> {media.join(', ')}
+                {' \u00B7 '}
+              </>
+            )}
             Max {uploadCapLabel} per file
           </Typography>
         </Box>

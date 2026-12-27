@@ -4,9 +4,13 @@ title: Import & Export
 description: Export and import knowledge graphs using the CCX format — share nodes, edges, templates and sources between databases or with the Lexicon Hub community.
 ---
 
+import CallingTheApi from '../_partials/_calling-the-api.md';
+
 # Import & Export
 
 Export and import knowledge graphs using the CCX (Chaos Cypher eXchange) format. Share your extracted knowledge with others or move it between databases and instances.
+
+<CallingTheApi />
 
 ## CCX Format
 
@@ -26,7 +30,7 @@ CCX is a compressed archive format with the `.ccx` file extension. A CCX package
 Export the entire knowledge graph from the current database:
 
 ```bash
-curl -X POST "http://localhost:8080/api/v1/exports?include_templates=true&include_knowledge=true&include_workflows=true&include_sources=true&include_embeddings=false"
+curl -X POST "http://localhost/api/v1/exports?include_templates=true&include_knowledge=true&include_workflows=true&include_sources=true&include_embeddings=false"
 ```
 
 Returns a `task_id` — the export runs asynchronously. Poll `GET /api/v1/queue/tasks/{task_id}` until the task completes, then download the `.ccx` via `GET /api/v1/queue/tasks/{task_id}/result`. See the [Queue API reference](../reference/api/queue.md) for task-status details.
@@ -36,7 +40,7 @@ Returns a `task_id` — the export runs asynchronously. Poll `GET /api/v1/queue/
 Export only data related to specific sources:
 
 ```bash
-curl -X POST "http://localhost:8080/api/v1/exports/by_sources?include_templates=true&include_embeddings=false" \
+curl -X POST "http://localhost/api/v1/exports/by_sources?include_templates=true&include_embeddings=false" \
   -H "Content-Type: application/json" \
   -d '["source-id-1", "source-id-2"]'
 ```
@@ -64,7 +68,7 @@ Toggle individual components to export exactly what you need. The four component
 Import a CCX package into the current database:
 
 ```bash
-curl -X POST "http://localhost:8080/api/v1/exports/import?merge=false" \
+curl -X POST "http://localhost/api/v1/exports/import?merge=false" \
   -F "file=@package.ccx"
 ```
 
@@ -104,7 +108,7 @@ chaoscypher lexicon search "medical ontology"
 # Download a package
 chaoscypher pull john/medical-ontology
 
-# Import into your database
+# Import into your database (the pulled file is found by name)
 chaoscypher graph package load john-medical-ontology.ccx
 
 # Or mount it for an MCP client in one step (pull + import + serve)

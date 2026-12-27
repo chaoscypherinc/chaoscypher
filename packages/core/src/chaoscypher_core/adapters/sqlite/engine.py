@@ -12,10 +12,16 @@ that, the pooled connections of the cached engine kept writing into the old,
 unlinked file while the file on disk stayed empty (a clean ``compose build``
 deletes the database folder the CLI's upgrade gate had just opened).
 
+Whoever keeps an engine follows a replacement too: an idle connection to the old
+file is dropped when it is next asked for, and a transaction that was writing when
+the file went fails at its commit (``DatabaseReplacedError``).
+
 NOTE: This is the engine version (framework-agnostic).
 For backend-specific initialization and migrations, see backend/shared/database/init.py
 """
 
+import contextlib
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -23,41 +29,105 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import create_engine, event
+from sqlalchemy.exc import DBAPIError, DisconnectionError
 from sqlmodel import SQLModel
 
-from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.adapters.sqlite.text_match import register_text_functions
+from chaoscypher_core.exceptions import DatabaseReplacedError, ValidationError
+from chaoscypher_core.utils.database_name import is_valid_database_name
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from sqlite3 import Connection as SQLite3Connection
 
-    from sqlalchemy.engine import Connection, Engine
+    from sqlalchemy.engine import Connection, Engine, ExceptionContext
+    from sqlalchemy.pool import ConnectionPoolEntry
+
+    from chaoscypher_core.settings import DatabaseSettings
 
 logger = structlog.get_logger(__name__)
 
 # Engine cache (one database path → one engine)
 _engines: dict[str, Engine] = {}
+
+# What a WAL is cut back to once its commits are in the database file.
+_WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+
 # Resolved path → ``(st_dev, st_ino)`` of the file the cached engine connected to.
 # Recorded on the engine's first connection; guarded by ``_engines_lock``.
 _identities: dict[str, tuple[int, int]] = {}
+
+# Resolved path → the database settings in use when the cached engine was made.
+_made_with: dict[str, DatabaseSettings] = {}
 _engines_lock = threading.Lock()
 
-# Mirror ``DatabaseRepository.create_database``'s unicode-aware name rule exactly
-# (alnum after stripping ``_``/``-``, at most 64 chars) rather than an ASCII
-# regex: a name such as ``研究ノート`` is legitimately creatable, and a stricter
-# sink would 500 every request that touches it with no in-app recovery (the
-# same reasoning ``Settings._validate_current_database`` records). Guarding at
-# this sink still covers every reader of caller-supplied names (e.g. task
-# metadata), since ``get_engine`` mkdirs the resulting path on first connect.
-# Keep the length bound in lockstep with ``DatabaseRepository``.
-_MAX_DB_NAME_LENGTH = 64
+_WRITE = re.compile(
+    r"(?:\s|--[^\n]*\n|/\*.*?\*/)*(?:INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE | re.DOTALL
+)
+"""The statements the driver sends a BEGIN of its own before, as it recognises them."""
 
 
-def _is_safe_db_name(database_name: str) -> bool:
-    """Whether the name is non-empty, short enough, and only letters, digits, ``_`` and ``-``."""
-    if not database_name or len(database_name) > _MAX_DB_NAME_LENGTH:
-        return False
-    return database_name.replace("_", "").replace("-", "").isalnum()
+def begin_write(conn: Connection) -> None:
+    """Open a transaction that holds the writer lock and knows the schema as it is now.
+
+    Every write runs in one: the engine opens it before a transaction's first INSERT,
+    UPDATE, DELETE or REPLACE (reads before that run outside any transaction), and a unit of
+    work that reads first opens it itself (``SafeSession.write_locked``).
+
+    Left to the driver, that BEGIN is a deferred one: it takes no lock, so the write itself
+    has to, and SQLite waits for another writer (the busy timeout) only while the transaction
+    has read nothing yet. A write can read before it asks for the lock. When a cached
+    statement is compiled again (this connection renewed its statistics after another process
+    changed the schema), SQLite opens the full-text tables its triggers name and reads their
+    settings. If the lock was held elsewhere at that moment, or the other writer had just
+    committed, the write failed at once with "database is locked" (SQLITE_BUSY,
+    SQLITE_BUSY_SNAPSHOT), and the driver's transaction stayed open on that old read, so the
+    session's next writes failed too: memories were not stored (2026-12-24).
+
+    ``BEGIN IMMEDIATE`` waits for the lock, and one that fails leaves no transaction behind.
+    The read after it makes SQLite notice a schema another process changed: otherwise the
+    full-text table notices it while the write is being compiled, which then fails with
+    "no such table". Nobody can change it again while the lock is held.
+
+    A read that fails gives the lock back. So does a first write that fails and changed
+    nothing (``_let_go_of_a_failed_first_write``).
+    """
+    conn.exec_driver_sql("BEGIN IMMEDIATE")
+    try:
+        conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1").first()
+    except BaseException:
+        _roll_back_driver(conn)
+        raise
+
+
+# Set while the statement running is the one the engine opened the transaction for: the
+# driver's count of changed rows before it.
+_OPENED_FOR_THIS_WRITE = "chaoscypher_opened_for_this_write"
+
+
+def _roll_back_driver(conn: Connection) -> None:
+    """End SQLite's transaction alone; the caller's own error is the one that is raised."""
+    driver = conn.connection.driver_connection
+    if driver is not None:
+        with contextlib.suppress(sqlite3.Error):
+            driver.rollback()
+
+
+def _let_go_of_a_failed_first_write(context: ExceptionContext) -> None:
+    """Roll back the transaction the engine opened for a write that failed and changed nothing.
+
+    A write can fail before it runs (a missing table, a wrong number of values), and its
+    caller may go on without a rollback: every other writer would wait for nothing. A
+    transaction somebody else opened, or with rows changed in it, is its owner's to end.
+    """
+    conn = context.connection
+    if conn is None:
+        return
+    changed = conn.info.pop(_OPENED_FOR_THIS_WRITE, None)
+    driver = conn.connection.driver_connection
+    if changed is not None and driver is not None and driver.total_changes == changed:
+        _roll_back_driver(conn)
 
 
 def get_db_path(
@@ -87,7 +157,9 @@ def get_db_path(
             which would escape the databases directory when joined.
 
     """
-    if not _is_safe_db_name(database_name):
+    # Guarding at this sink covers every reader of caller-supplied names (e.g. task
+    # metadata): ``get_engine`` makes the folder on first connect.
+    if not is_valid_database_name(database_name):
         msg = f"Invalid database name: {database_name!r}"
         raise ValidationError(msg, field="database_name")
     return Path(data_dir) / databases_subdir / database_name / app_db_filename
@@ -120,22 +192,24 @@ def get_engine(
     engine whose file was deleted or replaced since it first connected (a
     different device/inode, or no file at all) is disposed and a fresh engine
     is created, so writes never land in a file that is no longer on disk. An
-    engine that never connected has no recorded file and is kept.
+    engine that never connected has no recorded file and is kept. So is an engine
+    replaced that was made before the database settings in use changed (a command
+    looks at the schema before it has read settings.yaml).
 
     Args:
         db_path: Path to SQLite database file
         echo: Enable SQL logging (default: False)
-        connection_timeout: Seconds to wait for locks (default from DatabaseSettings)
-        busy_timeout_ms: Milliseconds for busy_timeout PRAGMA (default from DatabaseSettings)
-        cache_size_kb: Cache size in KB (default from DatabaseSettings)
+        connection_timeout: Seconds to wait for locks (default: the database settings in use)
+        busy_timeout_ms: Milliseconds for busy_timeout PRAGMA (default: the same)
+        cache_size_kb: Cache size in KB (default: the same)
 
     Returns:
         SQLAlchemy Engine instance
 
     """
-    from chaoscypher_core.settings import DatabaseSettings
+    from chaoscypher_core.settings import database_settings_in_use
 
-    defaults = DatabaseSettings()
+    defaults = database_settings_in_use()
     effective_timeout = (
         connection_timeout if connection_timeout is not None else defaults.connection_timeout_secs
     )
@@ -147,7 +221,9 @@ def get_engine(
     db_path_str = str(db_path)
 
     with _engines_lock:
-        stale = _pop_engine_if_file_changed(db_path_str)
+        stale = _pop_engine_if_file_changed(db_path_str) or _pop_engine_if_settings_changed(
+            db_path_str, defaults
+        )
         if db_path_str not in _engines:
             # Ensure parent directory exists
             db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -178,14 +254,20 @@ def get_engine(
             # WAL allows concurrent reads during writes (critical for multi-process)
             @event.listens_for(engine, "connect")
             def set_sqlite_pragma(
-                dbapi_connection: SQLite3Connection, _connection_record: object
+                dbapi_connection: SQLite3Connection, connection_record: ConnectionPoolEntry
             ) -> None:
+                # First, while the path still names the file just opened: the statements
+                # below can wait for a writer, and the file be replaced meanwhile.
+                opened = _file_identity(db_path_str)
+                connection_record.info[_OPENED_FILE] = opened
+
                 # Load sqlite-vec extension for vector search
                 import sqlite_vec  # type: ignore[import-untyped]
 
                 dbapi_connection.enable_load_extension(True)
                 sqlite_vec.load(dbapi_connection)
                 dbapi_connection.enable_load_extension(False)
+                register_text_functions(dbapi_connection)
 
                 cursor = dbapi_connection.cursor()
                 try:
@@ -195,17 +277,59 @@ def get_engine(
                     cursor.execute("PRAGMA synchronous=NORMAL")
                     # Increase cache size (negative = KB)
                     cursor.execute(f"PRAGMA cache_size=-{effective_cache_kb}")
+                    # Zero what a delete or an update frees: without it a deleted
+                    # row's text stays readable in the file's free pages.
+                    cursor.execute("PRAGMA secure_delete=ON")
                     # Enable foreign keys
                     cursor.execute("PRAGMA foreign_keys=ON")
                     # Busy timeout: Wait for locks instead of failing immediately
                     # This is critical for multi-process writes (Cortex + Neuron workers)
                     cursor.execute(f"PRAGMA busy_timeout={effective_busy_ms}")
+                    # A restore or a bulk write grows the WAL to its own size; SQLite
+                    # reuses it but never shrinks it without a limit.
+                    cursor.execute(f"PRAGMA journal_size_limit={_WAL_SIZE_LIMIT_BYTES}")
                     _optimize_on_open(cursor)
                 finally:
                     cursor.close()
-                _record_file_identity(db_path_str, engine)
+                _record_file_identity(db_path_str, engine, opened)
+
+            # The one place every write passes, whichever session or connection sends it.
+            @event.listens_for(engine, "before_cursor_execute")
+            def lock_before_the_first_write(
+                conn: Connection, _cursor: object, statement: str, *_: object
+            ) -> None:
+                conn.info.pop(_OPENED_FOR_THIS_WRITE, None)
+                if not _has_open_transaction(conn) and _WRITE.match(statement):
+                    begin_write(conn)
+                    driver = conn.connection.driver_connection
+                    conn.info[_OPENED_FOR_THIS_WRITE] = driver.total_changes  # type: ignore[union-attr]
+
+            event.listen(engine, "handle_error", _let_go_of_a_failed_first_write)
+
+            # A holder keeps the engine it was given (the worker's search index, an
+            # adapter) and never comes back to this cache, so the cache replacing the
+            # engine does not reach it: its idle connections would go on reading and
+            # writing a file that was deleted or replaced.
+            @event.listens_for(engine, "checkout")
+            def refuse_replaced_file(
+                _dbapi_connection: SQLite3Connection,
+                connection_record: ConnectionPoolEntry,
+                _connection_proxy: object,
+            ) -> None:
+                if _was_replaced(connection_record.info, db_path_str):
+                    msg = "the database file was replaced"
+                    raise DisconnectionError(msg)  # the pool opens a new connection
+
+            # A connection already out when the file went is past that check. Its commit
+            # would succeed, into a file nobody can open again.
+            @event.listens_for(engine, "commit")
+            def refuse_lost_commit(conn: Connection) -> None:
+                if _has_open_transaction(conn) and _is_on_replaced_file(conn):
+                    logger.warning("database_commit_refused_file_replaced", db_path=db_path_str)
+                    raise DatabaseReplacedError
 
             _engines[db_path_str] = engine
+            _made_with[db_path_str] = defaults
             logger.info("database_engine_created", db_path=db_path_str, wal_mode=True)
 
         cached = _engines[db_path_str]
@@ -219,6 +343,9 @@ def get_engine(
 # ``_file_identity`` result when the file's identity cannot be read (an unreadable
 # folder): not known to have changed, so the cached engine is kept.
 _UNKNOWN_IDENTITY = "unknown"
+
+# Where a pooled connection keeps the identity of the file it opened.
+_OPENED_FILE = "chaoscypher_opened_file"
 
 
 def _file_identity(db_path_str: str) -> tuple[int, int] | None | str:
@@ -237,13 +364,49 @@ def _file_identity(db_path_str: str) -> tuple[int, int] | None | str:
     return (stat.st_dev, stat.st_ino)
 
 
-def _record_file_identity(db_path_str: str, engine: Engine) -> None:
+def _was_replaced(connection_info: Mapping[Any, Any], db_path_str: str) -> bool:
+    """Whether the path no longer names the file a pooled connection opened."""
+    opened = connection_info.get(_OPENED_FILE)
+    now = _file_identity(db_path_str)
+    return opened not in (now, None) and _UNKNOWN_IDENTITY not in (opened, now)
+
+
+def _has_open_transaction(conn: Connection) -> bool:
+    """Whether SQLite holds a transaction open: the driver begins one at the first write."""
+    driver = conn.connection.driver_connection
+    return driver is not None and bool(driver.in_transaction)
+
+
+def _is_on_replaced_file(conn: Connection) -> bool:
+    """Whether a connection in use is on a file since replaced or deleted."""
+    return _was_replaced(conn.connection.info, conn.engine.url.database or "")
+
+
+def only_reads_replaced_file(conn: Connection) -> bool:
+    """Whether a connection reads a file since replaced, and has nothing uncommitted to lose."""
+    return _is_on_replaced_file(conn) and not _has_open_transaction(conn)
+
+
+def is_same_database(one: Any, other: Any) -> bool:
+    """Whether two engines are of one database file.
+
+    Not whether they are one engine: the cache makes a new one when the file is
+    replaced or the settings change, while a holder keeps the old one, which follows.
+    """
+    if one is other:
+        return True
+    paths = [getattr(getattr(engine, "url", None), "database", None) for engine in (one, other)]
+    return isinstance(paths[0], str) and paths[0] == paths[1] and paths[0] != ":memory:"
+
+
+def _record_file_identity(
+    db_path_str: str, engine: Engine, identity: tuple[int, int] | None | str
+) -> None:
     """Remember which file the cached engine for this path opened (first connection only).
 
     Only the engine the cache currently holds for the path records: a connection
     opened late by an engine already replaced must not vouch for the new file.
     """
-    identity = _file_identity(db_path_str)
     if not isinstance(identity, tuple):
         return
     with _engines_lock:
@@ -274,6 +437,19 @@ def _pop_engine_if_file_changed(db_path_str: str) -> Engine | None:
     return engine
 
 
+def _pop_engine_if_settings_changed(db_path_str: str, in_use: DatabaseSettings) -> Engine | None:
+    """Uncache the engine made with other database settings; the caller disposes it.
+
+    Caller holds the lock. Whoever holds the engine can go on using it.
+    """
+    if db_path_str not in _engines or _made_with.get(db_path_str, in_use) == in_use:
+        return None
+    engine = _engines.pop(db_path_str)
+    _identities.pop(db_path_str, None)
+    logger.info("database_engine_settings_changed", db_path=db_path_str)
+    return engine
+
+
 def _dispose_quietly(engine: Engine, db_path_str: str) -> None:
     """Dispose an engine already uncached: a failure must not stop the caller."""
     try:
@@ -282,8 +458,15 @@ def _dispose_quietly(engine: Engine, db_path_str: str) -> None:
         logger.exception("database_engine_dispose_failed", db_path=db_path_str)
 
 
+_OPTIMIZE = "PRAGMA optimize=0x10012"
+"""Analyze (0x02), over every table (0x10000), with a bounded ``analysis_limit`` (0x10).
+
+Without the last bit a table is read whole, and the write lock is held meanwhile.
+"""
+
+
 def _optimize_on_open(cursor: Any) -> None:
-    """Give the query planner statistics: ``PRAGMA optimize=0x10002`` on every new connection.
+    """Give the query planner statistics: :data:`_OPTIMIZE` on every new connection.
 
     No code ever ran ``ANALYZE``, so the planner guessed: a source-scoped
     graph listing (``source_visibility.attested_by``) scanned every node of
@@ -295,9 +478,29 @@ def _optimize_on_open(cursor: Any) -> None:
     still a working connection, so a failure is logged, never raised.
     """
     try:
-        cursor.execute("PRAGMA optimize=0x10002")
+        cursor.execute(_OPTIMIZE)
     except sqlite3.Error as exc:
         logger.warning("sqlite_optimize_on_open_failed", error=str(exc))
+
+
+def refresh_statistics(conn: Connection) -> None:
+    """Renew the planner's statistics on ``conn`` where a table outgrew them; never waits for a lock.
+
+    :func:`_optimize_on_open` measures the tables once per connection. A bulk
+    import into a running server then leaves the planner reading a table of
+    thousands of rows as one of two, and it scans: a keyword search scoped to
+    5,000 memories took 8.6 s against 0.14 s unscoped. With nothing to renew
+    this costs about 0.1 ms. Held off by another writer it gives up at once,
+    and the next call tries again.
+    """
+    waits = conn.exec_driver_sql("PRAGMA busy_timeout").scalar()
+    conn.exec_driver_sql("PRAGMA busy_timeout=0")
+    try:
+        conn.exec_driver_sql(_OPTIMIZE)
+    except DBAPIError as exc:
+        logger.debug("sqlite_statistics_not_renewed", error_type=type(exc.orig).__name__)
+    finally:
+        conn.exec_driver_sql(f"PRAGMA busy_timeout={int(waits or 0)}")
 
 
 def evict_engine(db_path: Path) -> None:
@@ -427,7 +630,7 @@ def apply_schema_updates(engine: Engine) -> None:
         db_file = Path(db_path_str)
         lock_path = db_file.with_suffix(db_file.suffix + ".schema.lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_handle = open(lock_path, "w")  # noqa: SIM115
+        lock_handle = open(lock_path, "w", encoding="utf-8")  # noqa: SIM115
         try:
             from chaoscypher_core.utils.filelock import lock_file
 
@@ -624,7 +827,7 @@ def _build_domain_visual_lookup() -> dict[str, dict[str, str | None]]:
 
     for f in domains_dir.glob("*.jsonld"):
         try:
-            cfg = json.loads(f.read_text())
+            cfg = json.loads(f.read_text(encoding="utf-8"))
             for ttype_key in ("node_templates", "edge_templates"):
                 for t in cfg.get("templates", {}).get(ttype_key, []):
                     name = t.get("name", "")

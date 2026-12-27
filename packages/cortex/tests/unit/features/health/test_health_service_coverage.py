@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chaoscypher_core.app_config import ShutdownSettings
 from chaoscypher_core.ports.embedding import EmbeddingHealthStatus
 from chaoscypher_cortex.features.health.models import (
     HealthCheckItem,
@@ -48,6 +49,7 @@ def _make_healthy_embedding_provider() -> MagicMock:
 def ollama_settings() -> MagicMock:
     """Mock settings configured for the ollama provider."""
     settings = MagicMock()
+    settings.shutdown = ShutdownSettings()
     settings.llm.chat_provider = "ollama"
     settings.llm.ollama_chat_model = "qwen3:30b"
     settings.llm.ollama_extraction_model = "qwen3:30b-instruct"
@@ -62,6 +64,7 @@ def ollama_settings() -> MagicMock:
 def cloud_settings() -> MagicMock:
     """Mock settings configured for a cloud (openai) provider."""
     settings = MagicMock()
+    settings.shutdown = ShutdownSettings()
     settings.llm.chat_provider = "openai"
     settings.llm.openai_api_key = "sk-test-key"
     settings.current_database = "default"

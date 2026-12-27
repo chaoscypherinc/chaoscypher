@@ -13,10 +13,13 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import structlog
 
-from chaoscypher_core.exceptions import NotFoundError
+from chaoscypher_core.exceptions import NotFoundError, OperationError, ValidationError
 from chaoscypher_core.services.graph.engine.analytics import GraphAnalyticsService
 from chaoscypher_core.services.workflows.tools.engine.handlers.analytics_handlers import (
     AnalyticsToolHandlers,
+)
+from chaoscypher_core.services.workflows.tools.engine.handlers.document_handlers import (
+    DocumentToolHandlers,
 )
 from chaoscypher_core.services.workflows.tools.engine.handlers.edge_handlers import EdgeToolHandlers
 from chaoscypher_core.services.workflows.tools.engine.handlers.external_handlers import (
@@ -57,6 +60,7 @@ class ToolExecutorService:
 
     _SOURCE_SCOPED_TOOLS: ClassVar[set[str]] = {
         "graphrag_search",
+        "list_documents",
         "search_chunks",
         "search_nodes",
         "get_node",
@@ -104,8 +108,10 @@ class ToolExecutorService:
             research_agent_callback: Optional callback for research agent (backend-specific)
             search_settings: Optional SearchSettings for reranking configuration
             engine_settings: Optional full engine settings for summarize handler
-            scope: Optional scope constraints (e.g. {"source_ids": [...]})
+            scope: Optional ``database_name`` (the one the tools read, else
+                "default") and ``source_ids`` (the only sources they read)
             source_storage: Optional SourceStorageProtocol for citation lookups
+                and the document list
             embedding_provider: The provider that embeds a node written through the
                 tools (handed to ``NodeToolHandlers``); None indexes keywords alone
 
@@ -135,21 +141,25 @@ class ToolExecutorService:
             graph_repository, search_repository, analytics_service, settings=engine_settings
         )
         self.external_handlers = ExternalToolHandlers(research_agent_callback)
-        # SummarizeToolHandlers requires concrete settings — fall back to
-        # default EngineSettings when none provided so the executor still
-        # boots in lightweight contexts (tests, headless tools).
+        # The summarize and document handlers require concrete settings — fall
+        # back to default EngineSettings when none provided so the executor
+        # still boots in lightweight contexts (tests, headless tools).
         if engine_settings is None:
             from chaoscypher_core.settings import EngineSettings as _EngineSettings
 
-            summarize_settings: EngineSettings = _EngineSettings()
+            concrete_settings: EngineSettings = _EngineSettings()
         else:
-            summarize_settings = engine_settings
+            concrete_settings = engine_settings
+        database_name = self.scope.get("database_name", "default")
+        self.document_handlers = DocumentToolHandlers(
+            source_storage, database_name, concrete_settings
+        )
         self.summarize_handlers = SummarizeToolHandlers(
             indexing_repository=indexing_repository,
             search_repository=search_repository,
             llm_chat_callback=llm_chat_callback,
             embedding_callback=embedding_callback,
-            settings=summarize_settings,
+            settings=concrete_settings,
             scope=scope,
         )
         if engine_settings is not None:
@@ -171,7 +181,7 @@ class ToolExecutorService:
             source_storage=source_storage,
             embedding_callback=embedding_callback,
             settings=engine_settings,
-            database_name=scope.get("database_name", "default") if scope else "default",
+            database_name=database_name,
             chat_callback=llm_chat_callback,
         )
 
@@ -179,6 +189,8 @@ class ToolExecutorService:
         self._tool_handlers = {
             # GraphRAG search (primary)
             "graphrag_search": self.graphrag_handlers.graphrag_search,
+            # Documents
+            "list_documents": self.document_handlers.list_documents,
             # Node operations
             "search_nodes": self.node_handlers.search_nodes,
             "search_chunks": self.node_handlers.search_chunks,
@@ -213,25 +225,30 @@ class ToolExecutorService:
             "identify_knowledge_gaps": self.external_handlers.identify_knowledge_gaps,
         }
 
-    def _apply_scope(self, tool_name: str, parameters: dict[str, Any]) -> dict[str, Any]:
-        """Inject scope constraints into tool parameters.
+    def _apply_scope(self, tool_name: str, parameters: dict[str, Any]) -> dict[str, Any] | None:
+        """Keep a tool call inside the executor's source scope.
+
+        A call may ask for fewer sources than the scope holds, never for others.
 
         Args:
             tool_name: Name of the tool being called
             parameters: Original parameters from LLM
 
         Returns:
-            Parameters with scope constraints injected
+            Parameters with the scope applied, or None when the call names only
+            sources outside it (an empty list would read as "every source").
 
         """
-        source_ids = self.scope.get("source_ids")
-        if not source_ids:
+        allowed = self.scope.get("source_ids")
+        if not allowed or tool_name not in self._SOURCE_SCOPED_TOOLS:
             return parameters
 
-        if tool_name in self._SOURCE_SCOPED_TOOLS:
-            parameters = {**parameters, "source_ids": source_ids}
-
-        return parameters
+        asked = parameters.get("source_ids")
+        if not asked:
+            return {**parameters, "source_ids": allowed}
+        asked = {asked} if isinstance(asked, str) else set(asked)
+        narrowed = [source_id for source_id in allowed if source_id in asked]
+        return {**parameters, "source_ids": narrowed} if narrowed else None
 
     async def execute_tool(self, tool_name: str, parameters: dict[str, Any]) -> dict[str, Any]:
         """Execute a tool using dictionary dispatch (O(1) lookup).
@@ -250,7 +267,13 @@ class ToolExecutorService:
 
             # Apply scope constraints
             if self.scope:
-                parameters = self._apply_scope(tool_name, parameters)
+                scoped = self._apply_scope(tool_name, parameters)
+                if scoped is None:
+                    return {
+                        "success": False,
+                        "error": "None of the given source_ids is in the current source scope",
+                    }
+                parameters = scoped
 
             from typing import cast
 
@@ -311,8 +334,9 @@ async def execute_tool(
 ) -> dict[str, Any]:
     """Execute a tool plugin by ID.
 
-    Convenience wrapper for executing tools outside of workflows.
-    Creates a ToolExecutionContext and calls the plugin.
+    The one way a tool plugin is run, by a workflow's step or outside of one:
+    checks the inputs against the plugin's schema, creates a
+    ToolExecutionContext and calls the plugin.
 
     Args:
         tool_id: Tool plugin ID (e.g., "ai.prompt", "templates.list")
@@ -328,6 +352,9 @@ async def execute_tool(
 
     Raises:
         NotFoundError: If tool_id not found in the registry
+        ValidationError: If the inputs do not fit the plugin's input schema
+        OperationError: If the plugin answers with ``success`` false and its
+            ``output_schema`` declares ``success``
 
     Example:
         result = await execute_tool(
@@ -340,6 +367,7 @@ async def execute_tool(
 
     """
     from chaoscypher_core.services.workflows.tools.engine.context import ToolExecutionContext
+    from chaoscypher_core.services.workflows.tools.engine.validators import validate_inputs
 
     registry = get_tool_discovery()
 
@@ -349,6 +377,11 @@ async def execute_tool(
         available_tools = list(registry.list_all().keys())
         logger.warning("tool_not_found", tool_id=tool_id, available=available_tools)
         raise NotFoundError("Tool", tool_id)
+
+    validation = validate_inputs(inputs, plugin.input_schema)
+    if not validation.is_valid:
+        msg = f"Invalid inputs for {tool_id}: {', '.join(validation.errors)}"
+        raise ValidationError(msg)
 
     # Create execution context
     context = ToolExecutionContext(
@@ -363,6 +396,14 @@ async def execute_tool(
     logger.debug("executing_tool", tool_id=tool_id, plugin_name=plugin.name)
 
     result = await plugin.execute(inputs, context)
+    # Only a tool that declares the flag speaks through it: the keys of an
+    # ai.prompt JSON answer are the model's words, and it may write "success".
+    declared = (getattr(plugin, "output_schema", None) or {}).get("properties") or {}
+    if "success" in declared and result.get("success") is False:
+        raise OperationError(
+            str(result.get("error") or "The tool answered that it did not succeed"),
+            operation=tool_id,
+        )
 
     logger.debug("tool_executed", tool_id=tool_id, success=True)
 

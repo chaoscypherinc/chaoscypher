@@ -11,6 +11,7 @@
  * - "Thinking..." placeholder with animated dots during loading
  */
 
+import { memo } from 'react';
 import { Box, Typography } from '@mui/material';
 import type { SxProps, Theme } from '@mui/material';
 import { ChatMarkdown } from '../../../components/chat';
@@ -82,7 +83,8 @@ interface MessageContentProps {
   chunkCitations?: ChunkCitationMap;
 }
 
-export default function MessageContent({
+/** Memoized: parsing the markdown is the costly part of a bubble. */
+export default memo(function MessageContent({
   isUser,
   loading,
   isLatest,
@@ -117,4 +119,4 @@ export default function MessageContent({
       )}
     </Box>
   );
-}
+});

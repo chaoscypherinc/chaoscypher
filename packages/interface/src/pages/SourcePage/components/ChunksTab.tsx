@@ -32,6 +32,7 @@ import {
 import {
   useSourceChunks,
   useChunkOutputFeeds,
+  useGroupTasks,
   useResolveHighlightChunkPage,
 } from '../hooks/useSourceChunks';
 import {
@@ -39,13 +40,7 @@ import {
   type VisionPageStatus,
 } from '../../../services/api/useVisionPages';
 import { useChunkDetail } from '../../../services/api/useChunkDetail';
-import type {
-  SourceChunk,
-  ExtractedEntity,
-  InferredRelationship,
-  ExtractionTask,
-  Source,
-} from '../../../types';
+import type { SourceChunk, ExtractionTask, Source } from '../../../types';
 import { isSourceExtracted } from '../../../types';
 import { ChunkOverviewBand } from './chunks/ChunkOverviewBand';
 import { PromptsSection } from './pipeline/PromptsSection';
@@ -53,17 +48,14 @@ import { useLLMProcessing } from './pipeline/hooks/useLLMProcessing';
 import { Overlays } from '../../../theme/overlays';
 import { surfaceSx } from '../../../theme/cardStyles';
 import GhostPagination from '../../../components/GhostPagination';
+import { LoadFailed } from '../../../components/LoadFailed';
 import { ChunkPageThumbnail } from './ChunkPageThumbnail';
 import { ChunkContentToggle } from './chunks/ChunkContentToggle';
 import { ChunkInputDiff } from './chunks/ChunkInputDiff';
 import { ChunkInputView } from './chunks/ChunkInputView';
-import { ChunkOutputView } from './chunks/ChunkOutputView';
+import { ChunkOutputView, type ChunkOutputViewProps } from './chunks/ChunkOutputView';
 
-// Stable empty fallbacks for the OUTPUT feeds. Sharing one reference per
-// kind keeps the `chunkGroups`/child props referentially stable while the
-// feeds query is still loading (new `[]` literals each render would not be).
-const EMPTY_ENTITIES: ExtractedEntity[] = [];
-const EMPTY_RELATIONSHIPS: InferredRelationship[] = [];
+// One shared empty list, so child props stay the same while the tasks load.
 const EMPTY_TASKS: ExtractionTask[] = [];
 
 interface ChunksTabProps {
@@ -258,11 +250,45 @@ function MemberChunkRow({
   );
 }
 
+interface GroupOutputProps extends Omit<ChunkOutputViewProps, 'entities' | 'relationships'> {
+  sourceId: string;
+}
+
+/**
+ * An open OUTPUT view. It loads the feeds itself, so a tab where nobody opens
+ * an OUTPUT never fetches the source's whole entity and relationship lists.
+ */
+function GroupOutput({ sourceId, ...view }: GroupOutputProps) {
+  const feeds = useChunkOutputFeeds(sourceId);
+  if (feeds.data) {
+    return (
+      <ChunkOutputView
+        {...view}
+        entities={feeds.data.entities}
+        relationships={feeds.data.relationships}
+      />
+    );
+  }
+  // A retry keeps the error until it ends: show it loading meanwhile.
+  if (feeds.isError && !feeds.isFetching) {
+    return (
+      <LoadFailed
+        what="the extraction output"
+        error={feeds.error}
+        onRetry={() => void feeds.refetch()}
+      />
+    );
+  }
+  return (
+    <Typography variant="body2" color="text.secondary">
+      Loading the extraction output…
+    </Typography>
+  );
+}
+
 interface GroupExtractionBodyProps {
   sourceId: string;
   group: ChunkGroup;
-  entities: ExtractedEntity[];
-  relationships: InferredRelationship[];
   tasks: ExtractionTask[];
   showRemoved: boolean;
   highlightChunkId?: string | null;
@@ -288,8 +314,6 @@ interface GroupExtractionBodyProps {
 function GroupExtractionBody({
   sourceId,
   group,
-  entities,
-  relationships,
   tasks,
   showRemoved,
   highlightChunkId,
@@ -395,15 +419,9 @@ function GroupExtractionBody({
       {/* Group-level OUTPUT — one block for the whole group's extraction. */}
       {view === 'output' && (
         <Box sx={{ px: 2, pb: 1.5, pt: 1 }}>
-          <ChunkOutputView
+          <GroupOutput
+            sourceId={sourceId}
             chunkIndex={outputIndex}
-            // ChunkOutputView's prop type names an `InferredEntity` alias
-            // that isn't exported from ../../../types (Wave 3 naming
-            // mismatch — its accessors all match ExtractedEntity:
-            // name/type/chunk_index/confidence). Cast through unknown so
-            // the integration compiles without editing chunks/*.
-            entities={entities as unknown as Parameters<typeof ChunkOutputView>[0]['entities']}
-            relationships={relationships}
             task={task}
             showFiltered={showFiltered}
           />
@@ -452,16 +470,9 @@ export function ChunksTab({ source, highlightChunkId }: ChunksTabProps) {
   const [showRemoved, setShowRemoved] = useState(false);
   const pageSize = 50;
 
-  // Tab-level OUTPUT feeds used by every Separate-mode <ChunkRowBody>:
-  // entities + relationships filtered per-chunk in OUTPUT view, and the
-  // extraction tasks list used to find the per-chunk filtering_log.
-  // Loaded once at the tab level (single combined query) so we don't N+1
-  // across chunks. On failure the OUTPUT view simply shows empty panels —
-  // the rest of the tab (chunk list, INPUT view) still works.
-  const { data: outputFeeds } = useChunkOutputFeeds(sourceId);
-  const entities = outputFeeds?.entities ?? EMPTY_ENTITIES;
-  const relationships = outputFeeds?.relationships ?? EMPTY_RELATIONSHIPS;
-  const extractionTasks = outputFeeds?.tasks ?? EMPTY_TASKS;
+  // Every group's extraction task: whether it has an OUTPUT to open, and its
+  // filtering_log. Loaded once for the tab, so groups do not each ask.
+  const { data: extractionTasks = EMPTY_TASKS } = useGroupTasks(sourceId);
 
   const highlightedGroupRef = useRef<HTMLDivElement>(null);
 
@@ -864,8 +875,6 @@ export function ChunksTab({ source, highlightChunkId }: ChunksTabProps) {
                     <GroupExtractionBody
                       sourceId={sourceId}
                       group={group}
-                      entities={entities}
-                      relationships={relationships}
                       tasks={extractionTasks}
                       showRemoved={showRemoved}
                       highlightChunkId={effectiveHighlightChunkId}

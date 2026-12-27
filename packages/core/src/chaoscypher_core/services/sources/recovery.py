@@ -447,7 +447,9 @@ class SourceRecovery:
             return
 
         source_status = source.get("status")
-        action = await self._classify(source, database_name)
+        action = await self._classify(
+            source, database_name, respect_stall_threshold=respect_stall_threshold
+        )
         if action is None:
             stats.skipped_healthy += 1
             return
@@ -521,6 +523,8 @@ class SourceRecovery:
             )
         else:
             await self._dispatch(action, source, database_name)
+            if action.get("taken_waiter"):
+                self.adapter.clear_taken_extraction(source["id"])
 
         # Touch last_activity so the next reconcile pass sees this
         # source as moving forward rather than stalled.
@@ -576,8 +580,13 @@ class SourceRecovery:
         self,
         source: dict[str, Any],
         database_name: str,
+        *,
+        respect_stall_threshold: bool = True,
     ) -> dict[str, Any] | None:
         """Classify a source into a recovery action.
+
+        ``respect_stall_threshold`` is False only for the user's own resume
+        (see :meth:`_classify_extracting`).
 
         Returns None if the source is healthy (no action needed) or
         a dict describing the dispatch operation otherwise. The
@@ -635,6 +644,7 @@ class SourceRecovery:
                 source=source,
                 source_id=source_id,
                 database_name=database_name,
+                respect_stall_threshold=respect_stall_threshold,
             )
         if status == "extracted":
             return await self._classify_extracted(
@@ -770,9 +780,14 @@ class SourceRecovery:
         # the status field just hasn't been re-synced yet. Matches
         # the guard pattern on every other branch — skip dispatch
         # rather than re-run work that's already done.
+        # A waiter that was taken out of the line but never queued (the worker
+        # was killed in between) is one the user asked for, whatever
+        # auto_analyze says.
         if source.get("extraction_complete"):
             return None
-        if not source.get("auto_analyze", True):
+        pending_file_info = source.get("extraction_pending_file_info") or {}
+        taken_waiter = bool(pending_file_info) and not source.get("extraction_queued_at")
+        if not taken_waiter and not source.get("auto_analyze", True):
             return None
         if await self._queue_has_task_for(
             source_id=source_id,
@@ -780,6 +795,19 @@ class SourceRecovery:
             operations=(_OP_IMPORT_ANALYSIS,),
         ):
             return None
+        if taken_waiter:
+            return {
+                "queue": _QUEUE_OPERATIONS,
+                "operation": _OP_IMPORT_ANALYSIS,
+                "data": {
+                    "file_id": source_id,
+                    "file_info": pending_file_info,
+                    "analysis_depth": pending_file_info.get("analysis_depth", "full"),
+                    "generate_embeddings": pending_file_info.get("generate_embeddings", True),
+                },
+                "priority": 0,
+                "taken_waiter": True,
+            }
         return {
             "queue": _QUEUE_OPERATIONS,
             "operation": _OP_IMPORT_ANALYSIS,
@@ -800,8 +828,13 @@ class SourceRecovery:
         source: dict[str, Any],
         source_id: str,
         database_name: str,
+        respect_stall_threshold: bool,
     ) -> dict[str, Any] | None:
-        """Classify a source in ``extracting`` status (three sub-cases)."""
+        """Classify a source in ``extracting`` status (three sub-cases).
+
+        ``respect_stall_threshold`` is False for the user's own resume: chunks
+        still waiting (``queued``) are then sent whatever their age.
+        """
         # --- extracting (three sub-cases) ----------------------------
         # 1. No active job row → analysis handler crashed before the
         #    create_extraction_job call committed. Re-dispatch
@@ -885,9 +918,12 @@ class SourceRecovery:
         # the source stalls in 'extracting' forever because the FINALIZE
         # gate above sees a non-terminal task and refuses to dispatch.
         # The bulk reconciler and manual-resume both need to recover these.
+        # A job that ended once was reopened by a chunk re-run: the person asked
+        # for that chunk, not for those that had failed before.
+        reopened = job.get("completed_at") is not None
         pending_tasks = self.adapter.list_extraction_tasks_by_status(
             job_id=job["id"],
-            statuses=["pending", "queued", "failed", "running"],
+            statuses=["pending", "queued", "running", *([] if reopened else ["failed"])],
             database_name=database_name,
         )
         # Age-filter the 'queued' and 'running' subsets: a chunk whose
@@ -903,6 +939,11 @@ class SourceRecovery:
             """Return True when a chunk's claim/queue timestamp is older than the stall cutoff."""
             status = t.get("status")
             if status == "queued":
+                if not respect_stall_threshold:
+                    # The user asked for this one now. A waiting row has no
+                    # worker on it, and the in-flight check below still drops
+                    # it when its queue task is alive.
+                    return True
                 ts = t.get("queued_at")
             elif status == "running":
                 # 'started_at' is set when the worker claims the task; fall
@@ -936,9 +977,8 @@ class SourceRecovery:
         # Filter out chunks that already have a live Valkey queue task —
         # those are in-flight, not stalled, and re-dispatching them would
         # be a no-op that still bumps recovery_attempts on the source.
-        # Older queue clients without the helper degrade to legacy behavior
-        # (dispatch all pending tasks) so this filter never breaks
-        # recovery.
+        # When the queue cannot say, nothing is dispatched: a chunk that is
+        # in flight after all would be asked of the model twice.
         in_flight_method = getattr(self.queue_client, "in_flight_chunk_task_ids", None)
         if in_flight_method is not None:
             try:
@@ -948,13 +988,13 @@ class SourceRecovery:
                 )
             except Exception as exc:
                 logger.warning(
-                    "in_flight_chunk_check_failed_assuming_none",
+                    "in_flight_chunk_check_failed",
                     source_id=source_id,
                     database_name=database_name,
                     error_type=type(exc).__name__,
                     error_message=str(exc),
                 )
-                in_flight = set()
+                return None
             if in_flight:
                 pending_tasks = [t for t in pending_tasks if t["id"] not in in_flight]
                 if not pending_tasks:
@@ -1405,7 +1445,9 @@ class SourceRecovery:
                 error_type=type(exc).__name__,
                 error_message=str(exc),
             )
-            payload = None
+            # The rows below lack the suggested templates: a commit from them
+            # would lose what a later pass can still read.
+            return None
         if payload:
             return payload
 

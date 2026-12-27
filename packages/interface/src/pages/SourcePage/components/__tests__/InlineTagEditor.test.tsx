@@ -477,6 +477,10 @@ describe('InlineTagEditor', () => {
       await user.click(await screen.findByText(/Create "Work Docs"/i));
 
       expect(await screen.findByText(rule)).toBeInTheDocument();
+
+      // Opening the editor again starts clean.
+      await user.click(screen.getByText('Add tag'));
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });
   });
 

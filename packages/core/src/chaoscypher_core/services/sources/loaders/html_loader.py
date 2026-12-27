@@ -120,7 +120,6 @@ class HTMLLoader:
             filepath=str(path),
             character_count=len(text),
             encoding_used=encoding_used,
-            title=title,
             dropped_per_tag=dropped_per_tag,
         )
 

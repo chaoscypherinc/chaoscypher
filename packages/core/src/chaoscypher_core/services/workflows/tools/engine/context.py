@@ -47,6 +47,8 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from chaoscypher_core.ports.embedding import EmbeddingProviderProtocol
     from chaoscypher_core.ports.graph import GraphRepositoryProtocol
     from chaoscypher_core.ports.structured_extraction import StructuredExtractorPort
@@ -74,6 +76,9 @@ class ToolExecutionContext:
         search_repository: Search repository for vector/fulltext search (None if not available)
         embedding_provider: EmbeddingProviderProtocol for plugins that
             embed text directly (None if not configured).
+        build_embedding_provider: Builds that provider from the settings, or
+            returns None when vector search is off. For a caller that does
+            not know whether the tool will embed anything.
         structured_extractor: StructuredExtractorPort for plugins that
             extract JSON-schema-typed structured data (None if not configured).
         workflow_state: Current workflow state (step outputs)
@@ -107,6 +112,9 @@ class ToolExecutionContext:
     operations_service: Any | None = None
     search_repository: Any | None = None
     embedding_provider: EmbeddingProviderProtocol | None = None
+    build_embedding_provider: (
+        Callable[[EngineSettings], EmbeddingProviderProtocol | None] | None
+    ) = None
     structured_extractor: StructuredExtractorPort | None = None
 
     # Workflow state

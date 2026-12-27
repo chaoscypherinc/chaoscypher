@@ -27,6 +27,7 @@ from chaoscypher_core.services.graph.management.release import refresh_after_rel
 from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
     source_domain_name,
     source_packs,
+    stored_stack,
 )
 from chaoscypher_core.services.sources.engine.extraction.domains import (
     get_domain_registry,
@@ -40,7 +41,6 @@ from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     proposal_packs,
     stored_packs,
 )
-from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
 from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
     ExtractionPlan,
     build_extraction_plan,
@@ -311,6 +311,9 @@ class ExtractionOrchestrator:
         # and ``submit_chunk`` probes it once per chunk group purely to test one
         # integer. Refreshed at get_tasks, evicted at finalize.
         self._group_indices: dict[str, set[int]] = {}
+        # User patterns that timed out in the last build of a source's groups. The groups are
+        # built several times in a protocol span; ``finalize`` takes and counts its own build's.
+        self._regex_timeouts: dict[str, int] = {}
         # Sources whose finalize has reached the commit phase (entity rows
         # written, graph commit in flight). A failure before this point rolls
         # the status back to mcp_extracting so a retry can win the CAS again;
@@ -357,9 +360,6 @@ class ExtractionOrchestrator:
             List of group dicts from ``build_extraction_groups``.
 
         """
-        from chaoscypher_core.services.sources.engine.extraction.domains import (
-            get_domain_registry,
-        )
         from chaoscypher_core.services.sources.engine.extraction.orchestration import (
             build_extraction_groups,
             filter_and_strip_chunks,
@@ -385,14 +385,8 @@ class ExtractionOrchestrator:
 
         domain_obj = None
         if domain_name:
-            from chaoscypher_core.services.sources.engine.extraction.domains.stack import (
-                DomainStack,
-            )
-
             # The floor plus every pack the source names: every member's exclusions.
-            domain_obj = DomainStack.from_stored(
-                get_domain_registry(database_name=db), source_packs(source)
-            )
+            domain_obj = stored_stack(source_packs(source), self.engine.settings, database_name=db)
 
         # Apply content exclusion filtering — honouring the row's
         # ``content_filtering`` toggle the same way the pipeline's
@@ -410,6 +404,7 @@ class ExtractionOrchestrator:
                 excluded_chunks=filter_stats.excluded_chunks,
                 categories=filter_stats.categories_matched,
             )
+            self._regex_timeouts[source_id] = filter_stats.regex_timeouts
 
         # Build groups with dynamic token-budget sizing — read sizes from
         # ``EngineSettings.chunking`` so MCP-driven extractions match the
@@ -506,7 +501,7 @@ class ExtractionOrchestrator:
         """The source's extraction plan: :func:`build_extraction_plan` over its stack and row.
 
         The stack is the floor plus the source's packs
-        (:meth:`DomainStack.from_stored`). A preset the row carries that
+        (:func:`stored_stack`). A preset the row carries that
         is no longer a valid mode (a legacy alias) falls back to the engine's
         default preset, still through the plan, rather than failing the MCP
         call.
@@ -521,7 +516,7 @@ class ExtractionOrchestrator:
 
         """
         settings = self.engine.settings
-        stack = DomainStack.from_stored(get_domain_registry(database_name=self._get_db()), packs)
+        stack = stored_stack(packs, settings, database_name=self._get_db())
         try:
             return build_extraction_plan(stack, settings, source_row=source)
         except ValueError:
@@ -575,7 +570,7 @@ class ExtractionOrchestrator:
             ``numbered_sentences`` and its pass-1 entity list.
 
         Raises:
-            ValueError: If source not found or in invalid status.
+            ValueError: If source not found, in invalid status or paused.
 
         """
         source = self._get_source(source_id)
@@ -594,6 +589,10 @@ class ExtractionOrchestrator:
                 f"expected 'indexed' (or 'committed' with force=True)"
             )
             raise ValueError(msg)
+        # Nothing would clear the pause when the client finishes.
+        if source.get("is_paused"):
+            msg = f"Source {source_id} is paused. Resume it, then start the extraction."
+            raise ValueError(msg)
 
         # --- Confirmation gate -------------------------------------------- #
         # Evaluate the gate from PERSISTED SourceRow state BEFORE the
@@ -605,7 +604,7 @@ class ExtractionOrchestrator:
             # Detection is a fast heuristic — compute the proposal so the
             # client sees the recommended domain even while parked. ranking[0]
             # is the winner; low_confidence flags the generic-fallback case.
-            registry = get_domain_registry(database_name=self._get_db())
+            registry = get_domain_registry(self.engine.settings, database_name=self._get_db())
             sample_text = source_domain_sample(
                 self.engine.storage_adapter, source_id, self._get_db()
             )
@@ -659,10 +658,6 @@ class ExtractionOrchestrator:
                 source_id=source_id,
                 previous_status=status,
             )
-            # Clear MCP extraction submissions first (these are separate from
-            # graph artifacts — force_re_extract clears graph nodes/edges but
-            # not the extraction submission table).
-            self.engine.storage_adapter.delete_extraction_submissions(source_id, self._get_db())
             # Atomically reset commit_complete, extraction_complete,
             # extraction_results, and graph artifacts inside a single
             # adapter.transaction(). Leaves the source at INDEXED.
@@ -700,6 +695,11 @@ class ExtractionOrchestrator:
                 f"extraction by another client — refresh and retry."
             )
             raise ValueError(msg)
+
+        # A start from INDEXED is a new session. Rows still stored are an earlier one's
+        # (it went stale and the source was reset) and would count toward this one's
+        # completeness, mixing two sessions' output in one graph.
+        self.engine.storage_adapter.delete_extraction_submissions(source_id, self._get_db())
 
         # Record extraction start + mode metadata (status is already mcp_extracting).
         self.engine.storage_adapter.start_extraction(source_id, depth=extraction_depth)
@@ -753,7 +753,7 @@ class ExtractionOrchestrator:
 
         if source_domain_name(source) is None:
             # The row names none: detect from chunk content
-            registry = get_domain_registry(database_name=self._get_db())
+            registry = get_domain_registry(self.engine.settings, database_name=self._get_db())
             sample_text = source_domain_sample(
                 self.engine.storage_adapter, source_id, self._get_db()
             )
@@ -1263,6 +1263,7 @@ class ExtractionOrchestrator:
         plan = self._plans.get(source_id) or self._plan_for(source, source_packs(source))
         filtering_config = plan.filtering_config
         minimum_alias_length = int(filtering_config.minimum_alias_length)
+        loop_cfg = self.engine.settings.extraction
 
         # Parse every submission, then aggregate through the shared Core
         # aggregator, which also resolves each item's citation evidence: a
@@ -1273,15 +1274,22 @@ class ExtractionOrchestrator:
             aggregate_chunk_results,
         )
 
+        self._regex_timeouts.pop(source_id, None)
         groups_by_index = {g["group_index"]: g for g in self._build_source_groups(source_id)}
+        regex_timeouts = self._regex_timeouts.pop(source_id, 0)
         group_results: list[dict[str, Any]] = []
+        parse_stats: dict[str, int] = {}  # summed over the submissions
 
         for sub in submissions:
             # Parse via line parser
             entities, relationships, properties = parse_extraction_output(
                 entities_str=sub.get("entities_text", ""),
                 relationships_str=sub.get("relationships_text", ""),
+                # The repetition rules under the user's limits, as the stream applies them.
+                max_source_type_repeat=loop_cfg.loop_max_source_type_repeat,
+                max_same_pair=loop_cfg.loop_max_same_pair,
                 minimum_alias_length=minimum_alias_length,
+                stats=parse_stats,
             )
 
             # Apply properties to entities (modifies in-place)
@@ -1344,6 +1352,18 @@ class ExtractionOrchestrator:
             filtering_config=filtering_config,
         )
 
+        from chaoscypher_core.services.quality.counters import QualityCounter
+        from chaoscypher_core.services.quality.finalization import record_counts
+
+        quality_counts = {
+            QualityCounter.PARSER_LINES_DROPPED: parse_stats.get("dropped_lines", 0),
+            QualityCounter.USER_REGEX_TIMEOUT_HITS: regex_timeouts,
+            QualityCounter.AGGREGATOR_RELATIONSHIPS_DROPPED: aggregated[
+                "dropped_relationships_invalid_index"
+            ],
+            **result.pop("quality_counts", {}),
+        }
+
         # Persist the generated entity embeddings so the commit phase can
         # attach real vectors to the graph nodes — parity with the worker
         # finalizer's ``_store_entity_embeddings`` call. Previously the MCP
@@ -1383,7 +1403,9 @@ class ExtractionOrchestrator:
             resolve_domain_fingerprint,
         )
 
-        _dom_version, _dom_hash = resolve_domain_fingerprint(effective_domain, db)
+        _dom_version, _dom_hash = resolve_domain_fingerprint(
+            effective_domain, db, self.engine.settings
+        )
         self._commit_phase.add(source_id)
         self.engine.storage_adapter.complete_extraction(
             source_id,
@@ -1396,6 +1418,13 @@ class ExtractionOrchestrator:
             cross_chunk_filtering_log=filtering_log,
             domain_version=_dom_version,
             domain_content_hash=_dom_hash,
+        )
+        # Only now: a finalize that failed earlier is rolled back and run again whole.
+        await record_counts(
+            quality_counts,
+            adapter=self.engine.storage_adapter,
+            source_id=source_id,
+            database_name=db,
         )
 
         # Mark MCP extraction stage complete in the universal facility
@@ -1428,6 +1457,7 @@ class ExtractionOrchestrator:
             relationships=relationships,
             domain_name=effective_domain,
             database_name=db,
+            settings=self.engine.settings,
             chunk_count=chunk_count,
         )
 

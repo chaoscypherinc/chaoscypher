@@ -17,7 +17,12 @@ import pydantic
 import structlog
 from sqlalchemy.exc import IntegrityError
 
-from chaoscypher_core.exceptions import NotFoundError, PropertyValidationError, ValidationError
+from chaoscypher_core.exceptions import (
+    DatabaseReplacedError,
+    NotFoundError,
+    PropertyValidationError,
+    ValidationError,
+)
 from chaoscypher_core.utils.retry import is_sqlite_lock_error
 
 
@@ -25,6 +30,7 @@ _logger = structlog.get_logger(__name__)
 
 TOOL_FAILURES: dict[str, str] = {
     "DATABASE_BUSY": "Not done: the database is busy with another process's write. Try again.",
+    "DATABASE_REPLACED": "Not done: the database was just restored or rebuilt. Try again.",
     "MISSING_REFERENCE": "Not done: a template or node this call names does not exist.",
     "DUPLICATE": "Not done: something with the same id already exists.",
     "INVALID_INPUT": "Not done: a value given to this tool is not valid.",
@@ -60,6 +66,8 @@ def _failure_code(error: BaseException) -> str:
         return _constraint_code(error)
     if is_sqlite_lock_error(error):
         return "DATABASE_BUSY"
+    if isinstance(error, DatabaseReplacedError):
+        return "DATABASE_REPLACED"
     if isinstance(error, (ValidationError, PropertyValidationError, pydantic.ValidationError)):
         return "INVALID_INPUT"
     if isinstance(error, NotFoundError):

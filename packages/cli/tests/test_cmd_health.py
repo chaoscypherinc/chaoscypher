@@ -16,30 +16,16 @@ import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from click.testing import CliRunner
+
+from chaoscypher_core.app_config import ShutdownSettings
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-class _FakeResp:
-    """Minimal stand-in for urllib.request.urlopen context-manager return."""
-
-    def __init__(self, status: int, body: bytes = b"") -> None:
-        self.status = status
-        self._body = body
-
-    def __enter__(self) -> _FakeResp:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def read(self) -> bytes:
-        return self._body
 
 
 def _tags_body(model_names: list[str]) -> bytes:
@@ -51,10 +37,11 @@ def _fake_settings(timeout: float = 2.0, workers: int = 2) -> Any:
     from types import SimpleNamespace
 
     return SimpleNamespace(
+        llm=SimpleNamespace(ollama_api_keys={}),
         cli=SimpleNamespace(
             ollama_connect_timeout_seconds=timeout,
             health_check_workers=workers,
-        )
+        ),
     )
 
 
@@ -66,6 +53,7 @@ def _fake_engine_settings(
     embedding_model: str = "Qwen/Qwen3-Embedding-0.6B",
     timeout: float = 2.0,
     workers: int = 2,
+    shutdown: ShutdownSettings | None = None,
 ) -> Any:
     """Build a SimpleNamespace shaped like the app settings the health command reads.
 
@@ -76,6 +64,7 @@ def _fake_engine_settings(
 
     return SimpleNamespace(
         llm=SimpleNamespace(
+            chat_provider="ollama",
             primary_ollama_url=base_url,
             ollama_chat_model=chat_model,
             ollama_extraction_model=extraction_model,
@@ -85,6 +74,7 @@ def _fake_engine_settings(
             ollama_connect_timeout_seconds=timeout,
             health_check_workers=workers,
         ),
+        shutdown=shutdown or ShutdownSettings(),
     )
 
 
@@ -101,8 +91,8 @@ class TestCheckOllama:
 
         body = _tags_body(["qwen3:30b-instruct", "llama3.2"])
         monkeypatch.setattr(
-            "chaoscypher_cli.commands.health.urllib.request.urlopen",
-            lambda *_a, **_kw: _FakeResp(200, body),
+            "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+            lambda *_a, **_kw: httpx.Response(200, content=body),
         )
         monkeypatch.setattr(
             "chaoscypher_cli.commands.health.get_settings",
@@ -121,8 +111,8 @@ class TestCheckOllama:
 
         body = _tags_body([])
         monkeypatch.setattr(
-            "chaoscypher_cli.commands.health.urllib.request.urlopen",
-            lambda *_a, **_kw: _FakeResp(200, body),
+            "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+            lambda *_a, **_kw: httpx.Response(200, content=body),
         )
         monkeypatch.setattr(
             "chaoscypher_cli.commands.health.get_settings",
@@ -138,9 +128,11 @@ class TestCheckOllama:
         from chaoscypher_cli.commands.health import check_ollama
 
         def _raise(*_a: object, **_kw: object) -> None:
-            raise ConnectionRefusedError("nope")
+            raise httpx.ConnectError("nope")
 
-        monkeypatch.setattr("chaoscypher_cli.commands.health.urllib.request.urlopen", _raise)
+        monkeypatch.setattr(
+            "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request", _raise
+        )
         monkeypatch.setattr(
             "chaoscypher_cli.commands.health.get_settings",
             lambda: _fake_settings(),
@@ -262,6 +254,7 @@ def _invoke_health(
     chat_model: str = "qwen3:30b-instruct",
     extraction_model: str = "qwen3:30b-instruct",
     embedding_model: str = "Qwen/Qwen3-Embedding-0.6B",
+    shutdown: ShutdownSettings | None = None,
 ) -> Any:
     """Helper: patch all health probes and invoke the health command."""
     from chaoscypher_cli.commands.health import health
@@ -272,6 +265,7 @@ def _invoke_health(
             chat_model=chat_model,
             extraction_model=extraction_model,
             embedding_model=embedding_model,
+            shutdown=shutdown,
         ),
     )
     monkeypatch.setattr(
@@ -305,6 +299,22 @@ class TestHealthCommand:
         )
         assert result.exit_code == 0, result.output
         assert "All systems healthy." in result.output
+
+    def test_shutdown_times_that_do_not_fit_are_a_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for shutdown, shown in (
+            (ShutdownSettings(), False),
+            (ShutdownSettings(worker_shutdown_grace_seconds=120), True),
+        ):
+            result = _invoke_health(
+                monkeypatch,
+                ollama_result=(True, None, ["qwen3:30b-instruct"]),
+                db_result={"node_count": 20, "edge_count": 8},
+                shutdown=shutdown,
+            )
+            assert result.exit_code == 0, result.output
+            assert ("CHAOSCYPHER_STOP_GRACE_PERIOD" in result.output) is shown
 
     def test_all_healthy_output_contains_checks(self, monkeypatch: pytest.MonkeyPatch) -> None:
         result = _invoke_health(
@@ -534,3 +544,72 @@ class TestHealthCommand:
             extraction_model="some-model",
         )
         assert "Ollama unreachable" in result.output
+
+
+# ---------------------------------------------------------------------------
+# A cloud chat provider
+# ---------------------------------------------------------------------------
+
+_KEY = "sk-" + "a" * 60
+_DB_OK = {
+    "search_stats": {"fulltext": {"document_count": 1}, "vector": {"vector_count": 1}},
+    "node_count": 1,
+    "edge_count": 0,
+}
+
+
+@pytest.mark.parametrize("command", ["health", "doctor"])
+@pytest.mark.parametrize(
+    ("key", "exit_code", "line"),
+    [
+        (_KEY, 0, "+ OpenAI          API key set (not tested)"),
+        (None, 1, "x OpenAI          No usable API key"),
+    ],
+)
+def test_a_cloud_provider_is_checked_and_ollama_is_not(
+    monkeypatch: pytest.MonkeyPatch, command: str, key: str | None, exit_code: int, line: str
+) -> None:
+    from importlib import import_module
+
+    from chaoscypher_core.app_config import get_settings
+
+    settings = get_settings().model_copy(deep=True)
+    settings.llm = settings.llm.model_validate(
+        {
+            "chat_provider": "openai",
+            "openai_api_key": key,
+            "openai_chat_model": "gpt-chat",
+            "openai_extraction_model": None,
+        }
+    )
+    module = import_module(f"chaoscypher_cli.commands.{command}")
+    monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(module, "connect_context_stats", lambda: _DB_OK)
+    ollama = MagicMock(return_value=(False, None, []))
+    monkeypatch.setattr(module, "check_ollama", ollama)
+    if command == "doctor":
+        monkeypatch.setattr(module, "check_lexicon_hub", lambda *_: (True, None))
+        monkeypatch.setattr(module, "check_cortex", lambda *_: (True, None))
+
+    result = CliRunner().invoke(getattr(module, command))
+
+    assert result.exit_code == exit_code, result.output
+    ollama.assert_not_called()
+    assert "Ollama" not in result.output
+    assert line in result.output
+    assert "+ Chat Model      gpt-chat" in result.output
+    assert "+ Extraction      gpt-chat" in result.output
+
+
+def test_an_unknown_provider_is_said_not_to_be_checked(capsys: pytest.CaptureFixture[str]) -> None:
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from chaoscypher_cli.commands.health import print_llm_checks
+
+    settings = SimpleNamespace(llm=SimpleNamespace(chat_provider="other"))
+    assert print_llm_checks(settings, None, Console()) == 0
+    printed = capsys.readouterr().out
+    assert printed.strip().startswith("! other") and "Not checked (unknown provider)" in printed
+    assert "+" not in printed and "None" not in printed

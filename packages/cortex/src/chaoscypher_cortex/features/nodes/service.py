@@ -10,14 +10,18 @@ from typing import TYPE_CHECKING
 
 import structlog
 
-from chaoscypher_core.adapters.sqlite.repos import extract_searchable_text
 from chaoscypher_core.app_config.engine_factory import (
     build_engine_settings,
 )
-from chaoscypher_core.exceptions import NotFoundError
+from chaoscypher_core.exceptions import EmbeddingTextTooLongError, NotFoundError
 from chaoscypher_core.models import NodeUpdate
+from chaoscypher_core.services.embedding_skips import SkippedText, tell_skipped
 from chaoscypher_core.services.graph.management.node import (
     NodeService as EngineNodeService,
+)
+from chaoscypher_core.services.graph.resolution.person_edits import edited_fields
+from chaoscypher_core.services.sources.engine.deduplication.embedding_generator import (
+    node_embedding_text,
 )
 from chaoscypher_cortex.features.nodes.models import (
     ChunkReference,
@@ -30,12 +34,15 @@ from chaoscypher_cortex.features.nodes.models import (
     PaginatedNodesResponse,
     SourceReference,
 )
+from chaoscypher_cortex.shared.api.models import PaginationMetadata
 
 
 if TYPE_CHECKING:
     from chaoscypher_core.adapters.sqlite.repos import GraphRepository, SearchRepository
     from chaoscypher_core.app_config import Settings
     from chaoscypher_core.models import NodeCreate
+    from chaoscypher_core.ports.graph import NodeSort
+    from chaoscypher_core.ports.storage_sources import SourceStorageProtocol
     from chaoscypher_cortex.features.nodes.graph_repository import GraphNodeRepository
     from chaoscypher_cortex.features.nodes.sql_repository import SqlNodeRepository
 
@@ -47,7 +54,7 @@ class NodeService:
 
     Provides VSA-compliant service layer that:
     - Delegates core CRUD and search integration to chaoscypher service
-    - Adds backend-specific features (source_id lookup, citations)
+    - Adds backend-specific features (stats, connections, citations)
     - Converts dict results to Pydantic response models
     """
 
@@ -58,6 +65,7 @@ class NodeService:
         graph_repository: GraphRepository,
         search_repository: SearchRepository,
         settings: Settings,
+        sources: SourceStorageProtocol | None = None,
     ):
         """Initialize node service.
 
@@ -67,6 +75,7 @@ class NodeService:
             graph_repository: Core GraphRepository instance
             search_repository: SearchRepository instance
             settings: Application settings
+            sources: The source rows (Core's ``NodeService``: setting an edited field back)
 
         """
         self.graph_node_repository = graph_node_repository
@@ -78,6 +87,7 @@ class NodeService:
             graph_repository=graph_repository,
             search_repository=search_repository,
             settings=build_engine_settings(settings),
+            sources=sources,
         )
 
     # ========================================================================
@@ -92,6 +102,11 @@ class NodeService:
         page_size: int | None = None,
         minimal: bool = False,
         include_stats: bool = False,
+        search: str | None = None,
+        *,
+        include_system: bool = True,
+        sort_by: NodeSort | None = None,
+        descending: bool = False,
     ) -> PaginatedNodesResponse:
         """List nodes with pagination.
 
@@ -105,6 +120,10 @@ class NodeService:
             minimal: If True, only load essential fields (excludes embedding, properties)
                      for better performance with large graphs
             include_stats: If True, include edge/citation stats for each node
+            search: Only nodes whose label contains this text (optional)
+            include_system: If False, leave out workflow, lens and tool nodes
+            sort_by: What the whole list is ordered by before it is cut into pages
+            descending: Sort the other way round
 
         Returns:
             PaginatedNodesResponse with data and pagination metadata
@@ -127,6 +146,10 @@ class NodeService:
             page_size=page_size,
             minimal=minimal,
             include_embedding=False,
+            search=search,
+            include_system=include_system,
+            sort_by=sort_by,
+            descending=descending,
         )
 
         # Convert dict to Pydantic models for API response
@@ -152,9 +175,7 @@ class NodeService:
         )
 
     def get_node(self, node_id: str) -> NodeResponse:
-        """Get node by ID with source_id lookup.
-
-        If the node is a source document node, also includes the source_id.
+        """Get node by ID, with its edge and citation stats.
 
         Args:
             node_id: Node ID
@@ -173,6 +194,9 @@ class NodeService:
 
         # Convert to response
         response = NodeResponse.model_validate(node)
+        response.corrected_fields = edited_fields(
+            self.engine_service.graph_repository.node_person_edits(node_id)
+        )
 
         # Populate stats fields so the detail page can render them eagerly
         # (matches what list views get and avoids the citation-count-stays-zero
@@ -185,15 +209,6 @@ class NodeService:
             response.outgoing_edge_count = node_stats["outgoing_edge_count"]
             response.citation_count = node_stats["citation_count"]
             response.relationship_type_count = node_stats["relationship_type_count"]
-
-        # Check if this node is a source document and add source_id
-        source_id = self.sql_node_repository.get_source_id_for_node(
-            node_id=node_id,
-            node_label=node.label,
-            node_definition=node.properties.get("definition"),
-        )
-        if source_id:
-            response.source_id = source_id
 
         return response
 
@@ -232,7 +247,8 @@ class NodeService:
 
         Delegates to engine NodeService for business logic.
         Regenerates the embedding when label or properties change to keep
-        semantic search up to date.
+        semantic search up to date; a vector the caller sends stays (the
+        engine's update stored and indexed it).
 
         Args:
             node_id: Node ID
@@ -250,7 +266,7 @@ class NodeService:
 
         # Regenerate embedding if label or properties changed (content that affects search)
         content_changed = node_update.label is not None or node_update.properties is not None
-        if content_changed:
+        if content_changed and not node_update.embedding:
             node_dict = await self._generate_and_store_embedding(
                 node_id=node_id,
                 node_dict=node_dict,
@@ -326,11 +342,13 @@ class NodeService:
         """Generate an embedding for a node, store it, and update the search index.
 
         Uses the singleton embedding provider to generate a vector from the
-        node's searchable text (label + properties). The embedding is persisted
-        on the node and indexed in the vector search table.
+        node's text (:func:`node_embedding_text`, as every other path does). The
+        embedding is persisted on the node and indexed in the vector search table.
 
         If embedding generation fails, the node is still usable via keyword
         search -- the failure is logged as a warning and silently swallowed.
+        A text longer than the model may read is reported (:func:`tell_skipped`).
+        With vector search off nothing is embedded.
 
         Args:
             node_id: Node ID
@@ -345,6 +363,11 @@ class NodeService:
             from chaoscypher_core.repo_factories import get_embedding_service
 
             embedding_service = get_embedding_service()
+            if embedding_service is None:
+                # Its old vector, if any, is of the old text: cleared, so
+                # ``rebuild-search --embed-missing`` gives it a new one.
+                self.engine_service.graph_repository.clear_node_embeddings([node_id])
+                return node_dict
 
             # Build a lightweight Node for text extraction
             node_obj = Node(
@@ -355,10 +378,18 @@ class NodeService:
                 created_at=node_dict["created_at"],
                 updated_at=node_dict["updated_at"],
             )
-            text = extract_searchable_text(node_obj)
+            text = node_embedding_text(node_obj)
 
             # Generate embedding
-            result = await embedding_service.embed(text)
+            try:
+                result = await embedding_service.embed(text)
+            except EmbeddingTextTooLongError as error:
+                # Its old vector, if any, is of the old text: cleared, stored and indexed.
+                name = node_dict["label"]
+                tell_skipped([SkippedText.of("node", node_id, name, text, error.reason)])
+                self.engine_service.graph_repository.clear_node_embeddings([node_id])
+                self.engine_service.search_repository.remove_embeddings_batch([node_id], "node")
+                return node_dict
             embedding = result.embedding
             if not embedding:
                 logger.warning("node_embedding_empty_result", node_id=node_id)
@@ -469,18 +500,9 @@ class NodeService:
                 )
             )
 
-        total_pages = (total + page_size - 1) // page_size
-
         return CitationListResponse(
             data=citations,
-            pagination={
-                "total": total,
-                "page": page,
-                "page_size": page_size,
-                "total_pages": total_pages,
-                "has_next": page < total_pages,
-                "has_prev": page > 1,
-            },
+            pagination=PaginationMetadata.for_page(total=total, page=page, page_size=page_size),
         )
 
     def get_node_connections(
@@ -545,16 +567,7 @@ class NodeService:
             for r in results
         ]
 
-        total_pages = (total + page_size - 1) // page_size if page_size > 0 else 0
-
         return ConnectionsResponse(
             data=connections,
-            pagination={
-                "total": total,
-                "page": page,
-                "page_size": page_size,
-                "total_pages": total_pages,
-                "has_next": page < total_pages,
-                "has_prev": page > 1,
-            },
+            pagination=PaginationMetadata.for_page(total=total, page=page, page_size=page_size),
         )

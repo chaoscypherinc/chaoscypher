@@ -11,7 +11,7 @@ the file under the process umask, typically 0644). The final rename is
 atomic, so a concurrent reader never observes a partial file.
 
 Extracted 2026-08-16 from the two private copies that already did this
-correctly (``services/tls/service._write_private_key`` and
+correctly (``services/tls/service.write_private_key`` and
 ``services/local_auth/credentials._atomic_write``), which now delegate
 here.
 """
@@ -21,9 +21,20 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 
-def atomic_secret_write(path: Path, data: bytes | str, *, prefix: str = ".secret_") -> None:
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+def atomic_secret_write(
+    path: Path,
+    data: bytes | str,
+    *,
+    prefix: str = ".secret_",
+    check: Callable[[Path], None] | None = None,
+) -> None:
     """Write ``data`` to ``path`` atomically with owner-only permissions.
 
     Args:
@@ -31,16 +42,20 @@ def atomic_secret_write(path: Path, data: bytes | str, *, prefix: str = ".secret
         data: Secret payload; ``str`` is encoded as UTF-8.
         prefix: Tempfile prefix, kept distinctive per call site so an
             interrupted write is attributable on inspection.
+        check: Called with the written tempfile, which has the suffix of
+            ``path``. What it raises leaves ``path`` as it was.
 
     """
     payload = data.encode("utf-8") if isinstance(data, str) else data
-    fd, tmp_path_str = tempfile.mkstemp(prefix=prefix, dir=str(path.parent))
+    fd, tmp_path_str = tempfile.mkstemp(prefix=prefix, suffix=path.suffix, dir=str(path.parent))
     tmp_path = Path(tmp_path_str)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(payload)
         if os.name == "posix":
             tmp_path.chmod(0o600)
+        if check is not None:
+            check(tmp_path)
         # ``os.replace`` (not ``Path.replace``) is intentional: tests
         # monkeypatch the global to simulate a failed rename, and
         # ``Path.replace`` would bypass those patches.

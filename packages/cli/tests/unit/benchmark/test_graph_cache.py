@@ -263,37 +263,47 @@ def test_the_cache_keys_its_slots_with_the_settings_extraction_recipe():
     assert cache.key_for(**pins, temperature=0.0) != other.key_for(**pins, temperature=0.0)
 
 
+@pytest.fixture(scope="module")
+def recipe_watch():
+    """The recipe a corpus with no domain is cached under, by the default settings."""
+    from chaoscypher_cli.benchmark.graph_cache import extraction_recipe_for
+    from chaoscypher_core.settings import EngineSettings
+    from chaoscypher_core.testing.recipe_watch import RecipeWatch
+
+    return RecipeWatch(lambda: extraction_recipe_for(EngineSettings(), domain=None))
+
+
 @pytest.mark.parametrize(
     ("section", "field", "value"),
     [
         ("source_processing", "dedup_require_type_compatibility", False),
         ("extraction", "dedup_borderline_penalty", 0.42),
         ("extraction", "semantic_dedup_threshold", 0.5),
-        ("chunking", "max_chunk_size", 777),
+        ("chunking", "max_chunk_size", 5000),
         ("llm", "ollama_num_ctx", 4096),
         ("graph", "default_relationship_type", "linked_to"),
     ],
 )
-def test_the_extraction_recipe_moves_with_a_setting_that_shapes_the_graph(section, field, value):
+def test_the_extraction_recipe_moves_with_a_setting_that_shapes_the_graph(
+    recipe_watch, section, field, value
+):
     from chaoscypher_cli.benchmark.graph_cache import extraction_recipe_for
     from chaoscypher_core.settings import EngineSettings
 
     settings = EngineSettings()
-    before = extraction_recipe_for(settings, domain=None)
     setattr(getattr(settings, section), field, value)
-    assert extraction_recipe_for(settings, domain=None) != before
+    assert recipe_watch.moved(lambda: extraction_recipe_for(settings, domain=None))
 
 
-def test_the_extraction_recipe_ignores_retry_timing_and_the_settings_own_thinking():
+def test_the_extraction_recipe_ignores_retry_timing_and_the_settings_own_thinking(recipe_watch):
     """The stage pins extraction thinking itself; a backoff only times the calls."""
     from chaoscypher_cli.benchmark.graph_cache import extraction_recipe_for
     from chaoscypher_core.settings import EngineSettings
 
     settings = EngineSettings()
-    before = extraction_recipe_for(settings, domain=None)
     settings.extraction.llm_backoff_max_seconds += 5
     settings.llm.thinking_for_extraction = not settings.llm.thinking_for_extraction
-    assert extraction_recipe_for(settings, domain=None) == before
+    assert not recipe_watch.moved(lambda: extraction_recipe_for(settings, domain=None))
 
 
 def test_the_extraction_recipe_moves_with_the_extraction_prompt(monkeypatch):
@@ -477,12 +487,13 @@ def test_the_recipe_of_several_packs_is_their_stacks_and_read_sorted() -> None:
     """Sources carry a list of packs: a two-pack recipe hashes that stack, in any spelling."""
     from chaoscypher_cli.benchmark.graph_cache import extraction_recipe_for
     from chaoscypher_core.app_config import get_settings
+    from chaoscypher_core.testing.recipe_watch import RecipeWatch
 
     settings = get_settings()
-    two = extraction_recipe_for(settings, domain="historical+literary")
-    assert two == extraction_recipe_for(settings, domain="literary+historical")
-    assert two != extraction_recipe_for(settings, domain="literary")
-    assert two != extraction_recipe_for(settings, domain="historical")
+    two = RecipeWatch(lambda: extraction_recipe_for(settings, domain="historical+literary"))
+    assert not two.moved(lambda: extraction_recipe_for(settings, domain="literary+historical"))
+    assert two.moved(lambda: extraction_recipe_for(settings, domain="literary"))
+    assert two.moved(lambda: extraction_recipe_for(settings, domain="historical"))
 
 
 @pytest.mark.asyncio

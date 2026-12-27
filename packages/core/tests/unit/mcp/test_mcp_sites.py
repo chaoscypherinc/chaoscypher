@@ -18,12 +18,13 @@ import re
 from collections.abc import Generator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from chaoscypher_core.mcp.sites import wait_for_site_imports
-from chaoscypher_core.models import SiteStatus, SourceStatus
+from chaoscypher_core.models import ReleasedRows, SiteStatus, SourceStatus
+from chaoscypher_core.operations.sources import page_reimport
 
 from .memory_world import build_world, call_raw, settings
 
@@ -98,6 +99,43 @@ async def test_add_site_answers_in_plain_words_then_indexes_every_page(
     assert world.storage.list_chunks("test", source_id=pages[f"{ROOT}/intro.md"]["id"])
 
 
+async def test_add_site_leaves_out_the_excluded_pages(
+    world: SimpleNamespace, fake_site: FakeSite
+) -> None:
+    """``exclude`` at import: the page is never fetched, and the site keeps it out."""
+    _serve(fake_site, {"intro": _page("Intro"), "faq": _page("FAQ")})
+    args = {"url": ROOT, "exclude": [f"{ROOT}/faq/"]}
+
+    text, is_error = await call_raw(world.server, "add_site", args)
+
+    assert not is_error, text
+    assert f"1 page is left out: {ROOT}/faq." in text
+    await wait_for_site_imports()
+    [site] = _sites(world)
+    assert site["excluded_pages"] == [f"{ROOT}/faq"]
+    assert sorted(_pages(world, site["id"])) == [f"{ROOT}/intro.md"]
+    assert f"{ROOT}/faq.md" not in fake_site.requested
+
+    text, is_error = await call_raw(world.server, "add_site", {**args, "tags": ["beta"]})
+    assert is_error and "nothing was changed; refresh_site with exclude" in text
+    assert not _sites(world)[0]["options"].get("tags")
+
+
+@pytest.mark.parametrize(
+    ("exclude", "said"),
+    [(["/faq"], f"Not pages of {ROOT}"), ("faq", "is not of type 'array'")],
+)
+async def test_add_site_refuses_an_exclusion_that_names_no_page(
+    world: SimpleNamespace, fake_site: FakeSite, exclude: object, said: str
+) -> None:
+    _serve(fake_site, {"intro": _page("Intro")})
+
+    text, is_error = await call_raw(world.server, "add_site", {"url": ROOT, "exclude": exclude})
+
+    assert is_error and said in text, text
+    assert fake_site.requested == [] and _sites(world) == []
+
+
 async def test_add_site_refuses_an_unsafe_address(
     world: SimpleNamespace, fake_site: FakeSite
 ) -> None:
@@ -158,6 +196,41 @@ async def test_refresh_site_reimports_only_what_changed(
     assert after[f"{ROOT}/edited.md"]["id"] == before[f"{ROOT}/edited.md"]["id"]
     assert after[f"{ROOT}/edited.md"]["content_hash"] != before[f"{ROOT}/edited.md"]["content_hash"]
     assert after[f"{ROOT}/edited.md"]["status"] == SourceStatus.INDEXED
+
+
+async def test_the_next_answer_says_that_search_needs_a_rebuild_once(
+    world: SimpleNamespace, fake_site: FakeSite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``refresh_site`` answers before its run: what the run could not finish is said next time."""
+    _serve(fake_site, {"edited": _page("Edited")})
+    await call_raw(world.server, "add_site", {"url": ROOT})
+    await wait_for_site_imports()
+    released = ReleasedRows(deleted_node_ids=frozenset(), stale_node_ids=frozenset({"stale"}))
+    real_release = page_reimport.force_re_extract
+
+    def releases(**kwargs: Any) -> ReleasedRows:
+        real_release(**kwargs)
+        return released
+
+    async def fails(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("no embedder")
+
+    monkeypatch.setattr(page_reimport, "force_re_extract", releases)
+    monkeypatch.setattr(page_reimport, "refresh_after_release", fails)
+    _serve(fake_site, {"edited": _page("Edited, with more words")})
+    text, _ = await call_raw(world.server, "refresh_site", {"site": ROOT})
+    assert "rebuild-search" not in text
+    await wait_for_site_imports()
+
+    text, is_error = await call_raw(world.server, "refresh_site", {"site": ROOT})
+
+    assert not is_error, text
+    assert "The search index is not up to date for 1 changed page" in text
+    assert "chaoscypher source rebuild-search" in text
+    await wait_for_site_imports()
+    text, _ = await call_raw(world.server, "refresh_site", {"site": ROOT})
+    assert "rebuild-search" not in text
+    await wait_for_site_imports()
 
 
 async def test_refresh_site_remembers_the_pages_left_out(

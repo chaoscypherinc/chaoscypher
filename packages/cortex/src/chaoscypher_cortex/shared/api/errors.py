@@ -14,9 +14,11 @@ import structlog
 from fastapi import HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from starlette import status
+from valkey.exceptions import AuthenticationError, AuthorizationError
 
 from chaoscypher_core.exceptions import (
-    ChaosCypherException,  # noqa: TC001 - used at runtime in isinstance()
+    ChaosCypherException,
+    ExternalServiceError,
 )
 from chaoscypher_cortex.shared.api.responses import ErrorCode, ErrorDetail
 
@@ -238,6 +240,7 @@ async def chaoscypher_exception_handler(
         "VALIDATION_ERROR": status.HTTP_400_BAD_REQUEST,
         "CONFLICT": status.HTTP_409_CONFLICT,
         "INVALID_STATE": status.HTTP_409_CONFLICT,
+        "DATABASE_REPLACED": status.HTTP_409_CONFLICT,
         "LLM_NOT_VERIFIED": status.HTTP_409_CONFLICT,
         "EXTRACTION_MODEL_MISSING": status.HTTP_409_CONFLICT,
         "PERMISSION_DENIED": status.HTTP_403_FORBIDDEN,
@@ -265,7 +268,10 @@ async def chaoscypher_exception_handler(
         # (is_retryable=False) so the queue doesn't retry — operator
         # must raise the cap or wait for UTC rollover.
         "LLM_SPEND_CAP_EXCEEDED": status.HTTP_429_TOO_MANY_REQUESTS,
+        "LLM_SPEND_CHECK_FAILED": status.HTTP_503_SERVICE_UNAVAILABLE,
+        "EMBEDDING_LENGTH": status.HTTP_422_UNPROCESSABLE_ENTITY,
         # Phase 5b (2026-05-08): encrypted PDF detection
+        "MISSING_WORKFLOW_INPUT": status.HTTP_422_UNPROCESSABLE_ENTITY,
         "ENCRYPTED_PDF": status.HTTP_422_UNPROCESSABLE_ENTITY,
         # 2026-05-21 (P0 OOM guard): file exceeds settings.loader.max_disk_bytes.
         # 413 is the RFC 9110 fit for "the request payload is larger than the
@@ -311,6 +317,25 @@ async def chaoscypher_exception_handler(
         headers["Retry-After"] = str(retry_after)
 
     return JSONResponse(status_code=http_status, content=response_data, headers=headers)
+
+
+async def queue_connection_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Answer 503 when a request needs Valkey and Valkey does not answer.
+
+    The client reconnects by itself with the next call, so this is "not now", like every
+    other ``EXTERNAL_SERVICE_ERROR``, and not an error of this program (500). The reason
+    names no address; that is in the log.
+
+    Args:
+        request: FastAPI request object.
+        exc: ``ConnectionError`` or ``TimeoutError`` of the ``valkey`` package.
+
+    """
+    refused = isinstance(exc, (AuthenticationError, AuthorizationError))
+    error = ExternalServiceError(
+        "Queue", "Valkey refused the login" if refused else "Valkey cannot be reached"
+    )
+    return await chaoscypher_exception_handler(request, error)
 
 
 async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
@@ -396,6 +421,12 @@ async def validation_exception_handler(request: Request, exc: Exception) -> JSON
     if isinstance(exc, RequestValidationError):
         for err in exc.errors():
             safe = dict(err)
+            # For a missing field the refused input is the whole body, with whatever secrets
+            # stand beside it; on the sign-in routes a single value is a secret too.
+            if isinstance(safe.get("input"), (dict, list)) or request.url.path.startswith(
+                "/api/v1/auth/"
+            ):
+                del safe["input"]
             ctx = safe.get("ctx")
             if isinstance(ctx, dict) and "error" in ctx:
                 # ``ctx['error']`` is the raw Python exception object.

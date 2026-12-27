@@ -138,7 +138,7 @@ Detailed health responses are cached in-process for **5 seconds** — polling fa
 
 :::note[Unauthenticated access]
 
-The `checks` field is omitted when the request bypasses the auth gate (e.g. Docker `HEALTHCHECK` probes hitting the internal port directly). This prevents fingerprinting the deployed LLM stack. Unauthenticated callers see only `{"healthy": true, "status": "ok"}`.
+The `checks` field is omitted when the caller is not signed in. This prevents fingerprinting the deployed LLM stack. Unauthenticated callers see only `healthy` and `status`, taken from the last signed-in check; no check runs for them, and before the first one the answer is `{"healthy": true, "status": "ok"}`. To learn whether the system works, call it signed in or with an API key.
 
 :::
 

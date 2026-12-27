@@ -76,7 +76,7 @@ def test_no_drift_supervisor_cortex_grace_matches_setting() -> None:
     assert block is not None, "[program:cortex] block missing"
     m = re.search(r"stopwaitsecs=(\d+)", block.group(0))
     assert m is not None, "cortex stopwaitsecs missing"
-    assert int(m.group(1)) == settings.shutdown.cortex_shutdown_grace_seconds
+    assert int(m.group(1)) == settings.shutdown.cortex_shutdown_grace_seconds + 10
 
 
 def test_no_drift_supervisor_neuron_grace_matches_setting() -> None:
@@ -86,7 +86,7 @@ def test_no_drift_supervisor_neuron_grace_matches_setting() -> None:
     assert block is not None, "[program:neuron] block missing"
     m = re.search(r"stopwaitsecs=(\d+)", block.group(0))
     assert m is not None, "neuron stopwaitsecs missing"
-    assert int(m.group(1)) == settings.shutdown.worker_shutdown_grace_seconds
+    assert int(m.group(1)) == settings.shutdown.worker_shutdown_grace_seconds + 10
 
 
 def test_no_drift_valkey_maxmemory_matches_setting() -> None:

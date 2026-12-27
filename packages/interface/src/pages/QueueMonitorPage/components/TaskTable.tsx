@@ -21,6 +21,7 @@ import {
   Button,
 } from '@mui/material';
 import DeleteIcon from '@mui/icons-material/Delete';
+import ReplayIcon from '@mui/icons-material/Replay';
 import type { QueueTask } from '../../../services/api/useQueue';
 import { glassPanelSx } from '../../../theme/cardStyles';
 import {
@@ -41,8 +42,14 @@ import {
 interface TaskTableProps {
   /** Sorted task list for the current page. */
   tasks: QueueTask[];
+  /** The list could not be loaded, so an empty one says nothing. */
+  loadFailed?: boolean;
   /** Callback when user clicks cancel on a single task. */
   onCancelTask: (taskId: string) => void;
+  /** Callback when user clicks retry on a failed task. */
+  onRetryTask: (taskId: string) => void;
+  /** The task whose retry is under way, if any. */
+  retryingTaskId?: string;
   /** Callback to initiate the clear-history confirmation flow. */
   onClearHistory: () => void;
   /** Whether clearing is in progress. */
@@ -76,7 +83,10 @@ const COLUMN_HEADERS = [
 /** Task table panel with header, rows, and pagination. */
 export function TaskTable({
   tasks,
+  loadFailed = false,
   onCancelTask,
+  onRetryTask,
+  retryingTaskId,
   onClearHistory,
   clearingHistory,
   hasFinishedTasks,
@@ -137,12 +147,20 @@ export function TaskTable({
                     variant="body2"
                     sx={{ color: ChaosCypherNeutrals.textMuted, py: 3 }}
                   >
-                    No active tasks
+                    {loadFailed ? 'Tasks could not be loaded' : 'No active tasks'}
                   </Typography>
                 </TableCell>
               </TableRow>
             ) : (
-              tasks.map((task) => <TaskRow key={task.task_id} task={task} onCancel={onCancelTask} />)
+              tasks.map((task) => (
+                <TaskRow
+                  key={task.task_id}
+                  task={task}
+                  onCancel={onCancelTask}
+                  onRetry={onRetryTask}
+                  retrying={retryingTaskId === task.task_id}
+                />
+              ))
             )}
           </TableBody>
         </Table>
@@ -169,10 +187,12 @@ export function TaskTable({
 interface TaskRowProps {
   task: QueueTask;
   onCancel: (taskId: string) => void;
+  onRetry: (taskId: string) => void;
+  retrying: boolean;
 }
 
-/** Single task row with status, priority, duration, and cancel action. */
-function TaskRow({ task, onCancel }: TaskRowProps) {
+/** Single task row with status, priority, duration, and its cancel or retry action. */
+function TaskRow({ task, onCancel, onRetry, retrying }: TaskRowProps) {
   const details = getTaskDetails(task);
   const isActive = task.status === 'queued' || task.status === 'running';
 
@@ -207,6 +227,19 @@ function TaskRow({ task, onCancel }: TaskRowProps) {
               sx={{ borderColor: 'rgba(255, 255, 255, 0.1)', color: 'text.secondary' }}
             />
           ))}
+          {task.waiting_reason && (
+            <Tooltip title={task.waiting_reason}>
+              <Chip
+                label="Waiting"
+                size="small"
+                variant="outlined"
+                sx={{
+                  borderColor: alpha(ChaosCypherPalette.warning, 0.3),
+                  color: 'warning.main',
+                }}
+              />
+            </Tooltip>
+          )}
           {task.error && (
             <Tooltip title={task.error}>
               <Chip
@@ -238,6 +271,20 @@ function TaskRow({ task, onCancel }: TaskRowProps) {
       </TableCell>
       <TableCell sx={{ color: 'text.secondary' }}>{task.attempts || 0}</TableCell>
       <TableCell align="right">
+        {task.status === 'failed' && (
+          <Tooltip title="Retry task">
+            <span>
+              <IconButton
+                aria-label="Retry task"
+                size="small"
+                disabled={retrying}
+                onClick={() => onRetry(task.task_id)}
+              >
+                <ReplayIcon fontSize="small" />
+              </IconButton>
+            </span>
+          </Tooltip>
+        )}
         {isActive && (
           <Tooltip title="Cancel task">
             <IconButton

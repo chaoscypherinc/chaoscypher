@@ -21,7 +21,7 @@ All providers extend `BaseLLMProvider` and implement a consistent interface for 
 
 :::note[Embeddings are handled separately]
 
-Vector embeddings are produced by a dedicated **embedding provider** using sentence-transformers on the local CPU by default. The chat-side LLM provider does not generate embeddings. See [Embedding Service](#embedding-service) below.
+Vector embeddings are produced by a dedicated **embedding provider**, not by the chat-side LLM provider. In code its default is sentence-transformers on the local CPU; the setup wizards propose an Ollama embedding model when Ollama is the chat provider. See [Embedding Service](#embedding-service) below.
 
 :::
 
@@ -179,6 +179,7 @@ settings = EngineSettings(llm={"ollama_chat_model": "llama3:70b"})
 | `ollama_instances` | `[OllamaInstance(id="default", name="Default", base_url="http://localhost:11434")]` |
 | `ollama_chat_model` | `qwen3:30b-instruct` |
 | `ollama_num_ctx` | `32768` |
+| `ollama_num_batch` | `512` (the size our model tests ask for) |
 | `ollama_extraction_model` | same as `ollama_chat_model` |
 
 Pick the extraction model from the [leaderboard](/leaderboard): it ranks local models
@@ -221,7 +222,8 @@ settings = EngineSettings(
 ```
 
 **Routing through a local proxy.** Any OpenAI-compatible server works through `openai_base_url`,
-including a local router that decides where each request goes. If the router reads a header (say,
+including a local router that decides where each request goes. An Ollama server reached this way
+gets no `num_batch` or `num_ctx`: only the `ollama` provider sends them. If the router reads a header (say,
 "keep this request on the local model"), set it in `openai_default_headers` and every chat,
 extraction and import-summary call carries it:
 
@@ -237,6 +239,10 @@ settings = EngineSettings(
 
 Header values are masked like API keys wherever settings are shown, and `Authorization` cannot be
 set this way (see [Configuration](../getting-started/configuration.md#openai)).
+
+The server may take any key: only OpenAI's own endpoint has a key format (`sk-…`), though some key
+must be set. "Test connection" and `chaoscypher setup` send the key to this server's `/models`, never
+to `api.openai.com`.
 
 ### Anthropic
 
@@ -264,7 +270,7 @@ settings = EngineSettings(
 
 ## Embedding Service
 
-Vector embeddings are produced by a dedicated **embedding provider** that, by default, runs locally on the CPU using [sentence-transformers](https://www.sbert.net/). This is independent of LLM providers — no API keys or external services are needed for the local default. Cloud providers (OpenAI, Gemini) and Ollama are also supported and selected via `EmbeddingSettings.provider`.
+Vector embeddings are produced by a dedicated **embedding provider** that, by default, runs locally on the CPU using [sentence-transformers](https://www.sbert.net/). This is independent of LLM providers — no API keys or external services are needed for the local default. An app that was set up with the wizard and Ollama uses an Ollama embedding model instead, and `embedding.provider` in its `settings.yaml` says so. Cloud providers (OpenAI, Gemini) and Ollama are also supported and selected via `EmbeddingSettings.provider`.
 
 **Build a provider:**
 
@@ -405,7 +411,7 @@ settings = EngineSettings(
 )
 ```
 
-The load balancer automatically acquires and releases instance slots, distributing requests across healthy instances. Streaming requests bypass the load balancer and use the default single-provider path.
+The load balancer automatically acquires and releases instance slots, distributing requests across healthy instances. An instance that failed is asked again after `ollama_unhealthy_recheck_seconds` (30) and comes back when it answers. Streaming requests bypass the load balancer and use the default single-provider path.
 
 <details>
 <summary>Advanced: Provider Factory</summary>
@@ -437,6 +443,26 @@ ProviderFactory(
 Provider instances are **cached** -- calling `get_chat_provider()` twice returns the same instance, reusing the underlying connection.
 
 </details>
+
+## Spend Caps
+
+Two settings cap how many tokens a provider may use. Both are off (`null`) by default:
+
+| Setting | Caps |
+|---------|------|
+| `llm.max_tokens_per_source` | Input and output tokens one source may use during extraction (counted in the worker's memory) |
+| `llm.max_tokens_per_day` | Input and output tokens per UTC day and database, chat included (kept in the database) |
+
+Once a cap is reached the next call raises `LLMSpendCapExceededError`, which is permanent: the queue does not retry it, the source is marked failed, and a chat turn stops and says so. See [Spend Caps](../getting-started/configuration.md#spend-caps) for what counts and what happens when a total cannot be read.
+
+## VRAM Presets
+
+A VRAM preset is a set of Ollama models and limits for one size of GPU memory. The built-in ones are the JSON files `services/presets/plugins/vram_*.json` in Core; a file of the same shape in `data/plugins/presets/` adds your own.
+
+- The setup wizards offer them. `chaoscypher setup --provider ollama --vram 24` applies one directly; the [preset table](../reference/cli/setup.md#vram-presets-ollama) lists the models of each.
+- The API lists, reads and applies them: see [VRAM Presets](../reference/api/settings.md#vram-presets).
+
+A preset only writes settings. Every value can be changed afterwards.
 
 ## Finish-reason propagation
 
@@ -503,7 +529,7 @@ abort visibility don't break.
 
 The streaming consumer (`_consume_extraction_stream` in
 `utils/ai_entities.py`) flushes any trailing partial line through the
-loop detector when the stream ends, so the last entity / relationship
+repetition check when the stream ends, so the last entity / relationship
 line is no longer silently dropped when the model tops out mid-token.
 Provider authors don't need to do anything for this — it's handled in
 the shared consumer.

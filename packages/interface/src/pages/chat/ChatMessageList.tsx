@@ -30,7 +30,7 @@ interface ChatMessageListProps {
   chatStatus?: string;
   /** Context window usage information */
   contextInfo: ContextInfo | null;
-  /** Callback for quick action buttons (approve/decline) */
+  /** Callback for the quick reply buttons (yes/no) */
   onQuickAction: (response: string) => void;
   /** Regenerate the latest answer (rendered on the last assistant bubble) */
   onRegenerate?: () => void;
@@ -76,11 +76,23 @@ function groupConsecutiveAssistantMessages(
   return result;
 }
 
+/** The merged message of each group, by its last member. */
+const mergedGroups = new WeakMap<
+  ExtendedChatMessage,
+  { members: ExtendedChatMessage[]; merged: ExtendedChatMessage }
+>();
+
 /**
- * Merge an array of consecutive assistant IndexedMessages into one.
+ * Merge an array of consecutive assistant IndexedMessages into one. The same
+ * messages give the same merged object, so an unchanged bubble stays as it is.
  */
 function mergeAssistantGroup(group: IndexedMessage[]): IndexedMessage {
   const last = group[group.length - 1];
+  const members = group.map(g => g.msg);
+  const known = mergedGroups.get(last.msg);
+  if (known?.members.length === members.length && known.members.every((m, i) => m === members[i])) {
+    return { msg: known.merged, originalIndex: last.originalIndex };
+  }
 
   // Content: join non-empty contents
   const contents = group
@@ -115,22 +127,21 @@ function mergeAssistantGroup(group: IndexedMessage[]): IndexedMessage {
     return acc;
   }, {});
 
-  return {
-    msg: {
-      ...last.msg,
-      content: mergedContent,
-      thinking: mergedThinking,
-      tool_calls: mergedToolCalls.length > 0 ? mergedToolCalls : undefined,
-      referenced_entities: Object.keys(mergedEntities).length > 0
-        ? mergedEntities
-        : undefined,
-      chunk_citations: Object.keys(mergedChunkCitations).length > 0
-        ? mergedChunkCitations
-        : undefined,
-      // llm_debug: keep from last (most complete)
-    },
-    originalIndex: last.originalIndex,
+  const merged: ExtendedChatMessage = {
+    ...last.msg,
+    content: mergedContent,
+    thinking: mergedThinking,
+    tool_calls: mergedToolCalls.length > 0 ? mergedToolCalls : undefined,
+    referenced_entities: Object.keys(mergedEntities).length > 0
+      ? mergedEntities
+      : undefined,
+    chunk_citations: Object.keys(mergedChunkCitations).length > 0
+      ? mergedChunkCitations
+      : undefined,
+    // llm_debug: keep from last (most complete)
   };
+  mergedGroups.set(last.msg, { members, merged });
+  return { msg: merged, originalIndex: last.originalIndex };
 }
 
 /** How close to the bottom (px) still counts as "following" the stream. */
@@ -162,6 +173,22 @@ export default function ChatMessageList({
     .filter(({ msg }) => msg.role !== 'tool');
 
   const groupedMessages = groupConsecutiveAssistantMessages(displayMessages);
+
+  // The page's handlers are new on every render (they read the input text).
+  // The bubbles get ones that stay the same and call the latest.
+  const handlers = useRef({ onQuickAction, onRegenerate, onEditMessage });
+  useEffect(() => {
+    handlers.current = { onQuickAction, onRegenerate, onEditMessage };
+  });
+  const quickAction = useCallback(
+    (response: string) => handlers.current.onQuickAction(response),
+    [],
+  );
+  const regenerate = useCallback(() => handlers.current.onRegenerate?.(), []);
+  const editMessage = useCallback(
+    (messageId: string, content: string) => handlers.current.onEditMessage?.(messageId, content),
+    [],
+  );
 
   // ---- Scroll-follow state -------------------------------------------------
   const [nearBottom, setNearBottom] = useState(true);
@@ -252,9 +279,9 @@ export default function ChatMessageList({
             message={msg}
             messageIndex={originalIndex}
             firstInContextIndex={contextInfo?.first_in_context_index ?? 0}
-            onQuickAction={onQuickAction}
-            onRegenerate={onRegenerate}
-            onEditMessage={onEditMessage}
+            onQuickAction={quickAction}
+            onRegenerate={onRegenerate && regenerate}
+            onEditMessage={onEditMessage && editMessage}
             isLatest={displayIndex === groupedMessages.length - 1}
             loading={loading}
             toolResults={toolResultMessages}

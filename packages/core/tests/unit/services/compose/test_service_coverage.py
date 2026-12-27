@@ -51,9 +51,10 @@ def _config(tmp_path: Path, packages: list[str] | None = None) -> ComposeConfig:
 
 
 def _composed_db(tmp_path: Path) -> Path:
-    """Pretend `compose build` ran: create the composed database directory."""
+    """Pretend `compose build` ran: the composed database directory and its manifest."""
     db_dir = tmp_path / "out" / "databases" / "default"
     db_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "out" / "composition.json").write_text("{}", encoding="utf-8")
     return db_dir
 
 
@@ -268,9 +269,7 @@ class TestUp:
     @pytest.mark.asyncio
     async def test_uses_existing_database(self, tmp_path: Path) -> None:
         config = _config(tmp_path)
-        output_dir = config.resolved_output_dir
-        # Create the existing-DB marker dir.
-        (output_dir / "databases" / "default").mkdir(parents=True, exist_ok=True)
+        _composed_db(tmp_path)
 
         service = ComposeService()
         with (
@@ -739,6 +738,18 @@ class TestStartServer:
 # ---------------------------------------------------------------------------
 # ComposeConfig YAML round-trip
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_a_config_that_is_not_utf8_is_named_in_the_error(tmp_path: Path) -> None:
+    """`compose build` printed the decoder's message alone, which names no file."""
+    config = tmp_path / "axiomatize.yaml"
+    config.write_bytes(b"name: caf\xe9\n")
+
+    with pytest.raises(ValueError, match="is not UTF-8 text") as raised:
+        ComposeConfig.from_yaml(config)
+
+    assert str(config) in str(raised.value)
 
 
 @pytest.mark.unit

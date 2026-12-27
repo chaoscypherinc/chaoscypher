@@ -5,20 +5,23 @@
 
 Auto-detects whether the embedding model or dimensions have changed
 and regenerates embeddings if needed, then rebuilds the vector index.
-``--embed-missing`` instead embeds only the chunks and nodes written while
-vector search was off (templates made then are not covered).
+``--embed-missing`` instead embeds only the chunks, nodes and templates
+written while vector search was off.
 """
 
 import asyncio
 import sys
+from collections.abc import Sequence
 from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.utils.console import print_error
 from chaoscypher_core.exceptions import VectorSearchOff
+from chaoscypher_core.services.embedding_skips import SkippedText, skipped_lines, skipped_note
 
 
 console = Console()
@@ -30,8 +33,8 @@ console = Console()
     "--embed-missing",
     is_flag=True,
     help=(
-        "Embed only the chunks and nodes with no vector yet (written while vector search "
-        "was off); templates are not covered."
+        "Embed only the chunks, nodes and templates with no vector yet (written while "
+        "vector search was off)."
     ),
 )
 def rebuild_search(database: str, embed_missing: bool) -> None:
@@ -42,7 +45,7 @@ def rebuild_search(database: str, embed_missing: bool) -> None:
     \b
     - If model/dimensions changed: regenerates all embeddings (slower)
     - Otherwise: rebuilds indexes from stored embeddings (fast)
-    - With --embed-missing: embeds only the chunks and nodes with no vector
+    - With --embed-missing: embeds only the chunks, nodes and templates with no vector
 
     \b
     Example:
@@ -91,7 +94,10 @@ def rebuild_search(database: str, embed_missing: bool) -> None:
                 indexing_service=indexing_service,
             )
 
-        result = asyncio.run(_run())
+        def rebuild() -> dict[str, Any]:
+            """Run the regeneration to its end."""
+            return asyncio.run(_run())
+
     else:
         console.print("Rebuilding search indexes from stored embeddings...")
 
@@ -105,19 +111,36 @@ def rebuild_search(database: str, embed_missing: bool) -> None:
             sources_repository=ctx.storage_adapter,
             settings=ctx.settings,
         )
-        result = search_service.rebuild_indexes()
+        rebuild = search_service.rebuild_indexes
 
-    # Display results
-    if result.get("success", True):
-        console.print("[green]Search indexes rebuilt successfully.[/green]")
-        if needs_regeneration:
-            console.print(f"  Sources re-embedded: {result.get('sources_regenerated', 0)}")
-        console.print(f"  Nodes indexed: {result.get('total_nodes', 0)}")
-        console.print(f"  Nodes with embeddings: {result.get('nodes_with_embeddings', 0)}")
-        console.print(f"  Chunks indexed: {result.get('chunks_indexed', 0)}")
-    else:
-        console.print(f"[red]Rebuild failed:[/red] {result.get('message', 'Unknown error')}")
+    try:
+        result = rebuild()
+    except Exception as e:
+        print_error(f"Rebuild failed, the old search indexes were kept: {e}", console=console)
         sys.exit(1)
+
+    console.print("[green]Search indexes rebuilt successfully.[/green]")
+    if needs_regeneration:
+        console.print(f"  Sources re-embedded: {result.get('sources_regenerated', 0)}")
+    console.print(f"  Nodes indexed: {result.get('total_nodes', 0)}")
+    console.print(f"  Nodes with embeddings: {result.get('nodes_with_embeddings', 0)}")
+    console.print(f"  Chunks indexed: {result.get('chunks_indexed', 0)}")
+    if result.get("vectors_skipped"):
+        console.print(
+            f"  [yellow]Vectors skipped (unreadable or of another dimension): "
+            f"{result['vectors_skipped']}[/yellow]"
+        )
+    _print_skipped(result.get("skipped_texts", ()))
+
+
+def _print_skipped(skipped: Sequence[SkippedText]) -> None:
+    """Name the rows left without a vector because their text is too long, and say why."""
+    if not skipped:
+        return
+    console.print(f"  [yellow]{escape(skipped_note(skipped))}.[/yellow]")
+    for line in skipped_lines(skipped):
+        console.print(f"    {escape(line)}")
+    console.print("  Search finds them by their words, not by meaning.")
 
 
 def _embed_missing(ctx: Any) -> None:
@@ -148,3 +171,5 @@ def _embed_missing(ctx: Any) -> None:
     )
     console.print(f"  Chunks embedded: {counts.chunks}")
     console.print(f"  Nodes embedded: {counts.nodes}")
+    console.print(f"  Templates embedded: {counts.templates}")
+    _print_skipped(counts.skipped)

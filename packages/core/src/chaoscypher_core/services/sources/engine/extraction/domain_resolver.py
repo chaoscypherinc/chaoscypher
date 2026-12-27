@@ -9,7 +9,7 @@ words, name forms), symmetric relationships and inverse relationship
 mappings. Each is read off the source's :class:`DomainStack` (the floor plus
 its packs), so the floor's tables hold whatever packs are chosen; a graph
 whose sources chose different packs reads the union of their packs
-(:func:`conventions_of_sources`).
+(:func:`conventions_of_packs`).
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from chaoscypher_core.services.sources.engine.deduplication.name_identity import
 )
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     first_domain_name,
+    requested_packs,
     source_packs,
     stored_name_packs,
 )
@@ -225,12 +226,64 @@ def domain_stack(
     return packs_stack(stored_name_packs(domain_name), settings, strict=strict)
 
 
+def stored_stack(
+    packs: Iterable[str],
+    settings: EngineSettings | None,
+    *,
+    strict: bool = False,
+    database_name: str | None = None,
+) -> DomainStack:
+    """The floor plus ``packs`` off the database's registry: the one lookup of a stack by pack names.
+
+    A pack no longer registered is left out and logged
+    (``DomainStack.from_stored``); with ``strict`` it is refused
+    (``DomainStack.resolve``). ``settings`` name the data directory whose
+    user packs are registered, and the database when ``database_name`` is
+    None; with no settings only the built-in packs are.
+
+    Raises:
+        InvalidPacksError: With ``strict``, a name is no registered pack.
+        OperationError: The registry has no floor.
+    """
+    from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
+    from chaoscypher_core.services.sources.engine.extraction.domains.stack import DomainStack
+
+    if database_name is None:
+        database_name = settings.current_database if settings is not None else "default"
+    registry = get_domain_registry(settings, database_name=database_name)
+    build = DomainStack.resolve if strict else DomainStack.from_stored
+    return build(registry, sorted(set(packs)))
+
+
+def registered_packs(
+    packs: Iterable[str] | None = None,
+    domain: str | None = None,
+    *,
+    settings: EngineSettings | None,
+    database_name: str | None = None,
+    where: str = "packs",
+) -> tuple[str, ...] | None:
+    """The packs a request forces (:func:`requested_packs`), each a registered pack; None to detect.
+
+    What every surface that takes a pack choice reads it with (the API, the
+    MCP tools, the CLI, ``mcp.memory.packs``), so an unknown pack is refused
+    where it is named, never stored and then left out of the extraction.
+
+    Raises:
+        InvalidPacksError: The choice is malformed, or names no registered pack.
+    """
+    chosen = requested_packs(packs, domain, where=where)
+    if chosen is not None:
+        stored_stack(chosen, settings, strict=True, database_name=database_name)
+    return chosen
+
+
 def packs_stack(
     packs: Iterable[str],
     settings: EngineSettings | None,
     *,
     strict: bool = False,
-    database_name: str = "default",
+    database_name: str | None = None,
 ) -> DomainStack | None:
     """The floor plus ``packs`` as stored (``DomainStack.from_stored``), or None when the registry cannot be read.
 
@@ -238,21 +291,12 @@ def packs_stack(
     no longer registered is left out (logged). With ``strict`` the packs are
     read with ``DomainStack.resolve``: an unregistered pack, or a registry
     failure, raises (a forced choice must not run silently as the floor).
-    ``database_name`` picks the database whose registry is read (its own packs).
+    ``database_name`` picks the database whose registry is read; None is the
+    settings' own (:func:`stored_stack`, which this reads, without raising).
     """
     chosen = sorted(set(packs))
     try:
-        from chaoscypher_core.services.sources.engine.extraction.domains import (
-            get_domain_registry,
-        )
-        from chaoscypher_core.services.sources.engine.extraction.domains.stack import (
-            DomainStack,
-        )
-
-        registry = get_domain_registry(settings, database_name=database_name)
-        if strict:
-            return DomainStack.resolve(registry, chosen)
-        return DomainStack.from_stored(registry, chosen)
+        return stored_stack(chosen, settings, strict=strict, database_name=database_name)
     except Exception:
         if strict:
             raise
@@ -263,11 +307,12 @@ def packs_stack(
 def quality_config_of(
     domain_name: str | None,
     *,
-    settings: EngineSettings | None = None,
+    settings: EngineSettings,
     database_name: str = "default",
 ) -> dict[str, Any]:
     """The quality scoring config of the stack a source extracted with: the one lookup every scorer makes.
 
+    ``settings`` name the folder of the user's own packs, which score by their own rules.
     ``domain_name`` is the source's ``extraction_domain`` (one pack's name or
     the packs' label; ``generic`` is the floor alone): the floor's scores per
     core type and core label, the packs' per subtype and extra label
@@ -348,49 +393,52 @@ def sources_packs(rows: Iterable[Mapping[str, Any] | None]) -> tuple[str, ...]:
 
 
 def conventions_of_packs(
-    packs: Iterable[str], settings: EngineSettings | None = None
-) -> NameConventions:
+    packs: Iterable[str],
+    settings: EngineSettings | None = None,
+    *,
+    database_name: str | None = None,
+) -> NameConventions | None:
     """The conventions names are read by under the floor and ``packs``: their tables' union.
 
     The one rule the post-commit identity resolver and retrieval's name
-    matcher share for a graph's sources (:func:`conventions_of_sources`):
+    matcher share for a graph's sources (``release.graph_packs``):
     sources that chose different packs are read by the union of their packs'
     tables over the floor's (spec 2026-10-07 § 6: a pack cannot contradict
     the floor, so the union is coherent), never skipped nor defaulted. A pack
-    no longer registered is left out (:func:`packs_stack`); an unreadable
-    registry is the universal conventions.
+    no longer registered is left out (:func:`packs_stack`). None when packs
+    are named and their stack or its tables cannot be read, so the caller
+    says so instead of reading the universal conventions as if they were the
+    packs'; the universal ones when none is named.
     """
-    stack = packs_stack(packs, settings)
+    packs = tuple(packs)
+    stack = packs_stack(packs, settings, database_name=database_name)
     conventions = name_conventions_of_packs(stack) if stack is not None else None
-    return conventions or DEFAULT_NAME_CONVENTIONS
+    if conventions is None and not packs:
+        return DEFAULT_NAME_CONVENTIONS
+    return conventions
 
 
-def conventions_of_sources(
-    rows: Iterable[Mapping[str, Any] | None], settings: EngineSettings | None = None
-) -> NameConventions:
-    """The conventions a graph of these source rows reads names by: :func:`conventions_of_packs` of their packs."""
-    return conventions_of_packs(sources_packs(rows), settings)
-
-
-def vocabulary_of_sources(
-    rows: Iterable[Mapping[str, Any] | None], settings: EngineSettings | None = None
+def vocabulary_of_packs(
+    packs: Iterable[str],
+    settings: EngineSettings | None = None,
+    *,
+    database_name: str | None = None,
 ) -> RelationVocabulary | None:
-    """The relation vocabulary a graph of these source rows reads: the floor's and their packs' together.
+    """The relation vocabulary a graph of ``packs`` reads: the floor's and the packs' together.
 
-    The stack :func:`conventions_of_sources` reads names by (the floor plus
-    the union of the rows' packs, :func:`packs_stack`), read for its
-    relations (``DomainStack.relation_vocabulary``). None when the rows name
-    packs and the stack cannot be built (``packs_stack`` logs a registry
+    The stack :func:`conventions_of_packs` reads names by, read for its
+    relations (``DomainStack.relation_vocabulary``). None when packs are
+    named and the stack cannot be built (``packs_stack`` logs a registry
     failure at debug only), so the reader records its fault instead of
     reading the universal vocabulary as if it were the packs'; the universal
-    vocabulary when they name none and the registry cannot be read.
+    vocabulary when none is named and the registry cannot be read.
     """
     from chaoscypher_core.services.sources.engine.extraction.utils.relation_vocabulary import (
         UNIVERSAL_VOCABULARY,
     )
 
-    packs = sources_packs(rows)
-    stack = packs_stack(packs, settings)
+    packs = tuple(packs)
+    stack = packs_stack(packs, settings, database_name=database_name)
     if stack is not None:
         return stack.relation_vocabulary()
     return None if packs else UNIVERSAL_VOCABULARY
@@ -444,7 +492,7 @@ def name_conventions_of_packs(stack: DomainStack) -> NameConventions | None:
     floor). Both resolvers (:class:`DomainResolver`, ``ExtractionService``)
     answer ``get_domain_name_conventions`` with it, and so do the
     post-commit resolver and retrieval for a graph's sources
-    (:func:`conventions_of_sources`). None when a member's tables cannot be
+    (:func:`conventions_of_packs`). None when a member's tables cannot be
     read.
     """
     try:
@@ -461,16 +509,11 @@ def domain_name_conventions(domain_name: str | None, resolver: Any) -> NameConve
     alone: every source has the floor), or the universal ones when the
     resolver can read none. The lookup the pre-commit deduplication
     (``run_deduplication``) makes; the post-commit identity resolver reads the
-    union over its graph's sources (:func:`conventions_of_sources`), the same
+    union over its graph's sources (:func:`conventions_of_packs`), the same
     tables for a graph of one source. ``resolver`` answers
     ``get_domain_name_conventions`` (:class:`DomainResolverProtocol`).
     """
     return resolver.get_domain_name_conventions(domain_name) or DEFAULT_NAME_CONVENTIONS
-
-
-def domain_title_words(domain_name: str | None, resolver: Any) -> frozenset[str]:
-    """The title words of :func:`domain_name_conventions` (the domain's, or the universal ones)."""
-    return domain_name_conventions(domain_name, resolver).titles
 
 
 def registered_name_conventions(

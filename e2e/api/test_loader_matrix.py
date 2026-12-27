@@ -82,6 +82,7 @@ def _poll_indexed(client: httpx.Client, source_id: str, timeout: int = 60) -> di
     raise TimeoutError(f"Source {source_id} did not index within {timeout}s")
 
 
+@pytest.mark.requires_llm
 @pytest.mark.parametrize(
     ("filename", "content_type"),
     _LOADER_CASES,
@@ -116,6 +117,5 @@ def test_loader_indexes_cleanly(
     chunks_body = chunks_resp.json()
     total = chunks_body["pagination"]["total"]
     assert total > 0, (
-        f"loader '{filename}' produced no chunks; detail.chunk_count="
-        f"{detail.get('chunk_count')!r}"
+        f"loader '{filename}' produced no chunks; detail.chunk_count={detail.get('chunk_count')!r}"
     )

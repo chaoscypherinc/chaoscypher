@@ -43,6 +43,7 @@ import structlog
 
 from chaoscypher_core.app_config import get_settings
 from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.media_types import extension_for_media_type
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import forced_packs_of
 from chaoscypher_core.services.sources.web import (
     MIN_PAGE_CONTENT_CHARS,
@@ -50,6 +51,7 @@ from chaoscypher_core.services.sources.web import (
     fetch_page,
     page_names,
 )
+from chaoscypher_core.services.sources.web.site_parsers import HTML_TYPES
 from chaoscypher_core.utils.id import generate_id
 
 
@@ -60,62 +62,28 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
-# Map common Content-Type values to a sensible filesystem extension so
-# the loader registry routes binary URL fetches to the right loader.
-# Anything not in this map falls back to ``.bin`` (which the loader
-# registry will reject — surfacing a clear "unsupported file type"
-# error rather than silently mojibake-ing).
-_CONTENT_TYPE_TO_EXTENSION: dict[str, str] = {
-    "application/pdf": ".pdf",
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-    "application/msword": ".doc",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
-    "application/epub+zip": ".epub",
-    "application/zip": ".zip",
-    "application/x-zip-compressed": ".zip",
-}
-
-
 def _content_type_to_extension(content_type: str) -> str:
-    """Return the filesystem suffix matching *content_type*.
+    """Return the filesystem suffix matching a binary response's *content_type*.
 
-    Unknown types fall through to ``.bin`` so the loader registry can
-    surface a clear "unsupported file type" error instead of guessing.
+    The shared extension table names it, so the loader registry routes the
+    file to the loader that reads it. Unknown types fall through to ``.bin``
+    so the registry can surface a clear "unsupported file type" error instead
+    of guessing.
     """
-    return _CONTENT_TYPE_TO_EXTENSION.get(content_type.lower(), ".bin")
-
-
-# Symmetric to ``_CONTENT_TYPE_TO_EXTENSION`` for textual responses.
-# Without this, every textual fetch was staged as ``.md`` regardless of
-# Content-Type — a URL serving JSON or CSV got the markdown loader and
-# lost the W6/W7 format-aware loaders' line-by-line / dialect-sniffing
-# behaviour. Unknown textual types fall back to ``.md`` because
-# trafilatura emits markdown for HTML-ish content (the historical
-# default).
-_TEXTUAL_CONTENT_TYPE_TO_EXTENSION: dict[str, str] = {
-    "text/html": ".md",  # trafilatura emits markdown
-    "text/markdown": ".md",
-    "text/plain": ".txt",
-    "text/csv": ".csv",
-    "text/xml": ".xml",
-    "application/xml": ".xml",
-    "application/json": ".json",
-    "application/xhtml+xml": ".html",
-}
+    return extension_for_media_type(content_type) or ".bin"
 
 
 def _textual_extension_for(content_type: str) -> str:
     """Return the filesystem suffix for a textual *content_type*.
 
-    Unknown textual types fall through to ``.md`` (the historical
-    default for trafilatura-extracted HTML).
+    The shared extension table names it, so a JSON or CSV address reaches the
+    loader that reads the format. ``text/html`` is ``.md``: the scraper hands
+    over the Markdown it extracted, not the page. A text the table does not
+    know is read as Markdown too.
     """
-    return _TEXTUAL_CONTENT_TYPE_TO_EXTENSION.get(content_type.lower(), ".md")
+    if content_type.lower() == "text/html":
+        return ".md"
+    return extension_for_media_type(content_type) or ".md"
 
 
 def _write_tempfile(payload: bytes, suffix: str = ".md") -> str:
@@ -134,12 +102,27 @@ def _write_tempfile(payload: bytes, suffix: str = ".md") -> str:
 PageFetch = Callable[[str], Awaitable[FetchedPage]]
 
 
+def _too_little(page: FetchedPage, length: int) -> str | None:
+    """What to say of a page whose content is ``length`` long, or ``None`` when that is enough."""
+    if not page.is_binary and page.content_type.lower() not in HTML_TYPES:
+        # Stored word for word: a short one is a short file, never a JavaScript shell.
+        return None if length else "The page is empty."
+    if length >= MIN_PAGE_CONTENT_CHARS:
+        return None
+    if page.is_binary:
+        return "The file is empty or too short to import."
+    if length:
+        return "The page has too little text to import."
+    return "The page has no text. It may need JavaScript to show any."
+
+
 def page_upload_problem(page: FetchedPage, url: str, max_bytes: int) -> str | None:
     """Why a fetched page cannot be staged as a source, or ``None`` when it can.
 
     The one set of checks every URL import applies after the fetch: the
-    fetch's own error, too little content (a JavaScript shell or an empty
-    response), a payload over ``max_upload_bytes``. Each refusal is logged
+    fetch's own error, too little content (a web page needs
+    ``MIN_PAGE_CONTENT_CHARS`` of text; a text file only needs some), a payload
+    over ``max_upload_bytes``. Each refusal is logged
     under its ``fetch_url_*`` event.
 
     Args:
@@ -155,16 +138,11 @@ def page_upload_problem(page: FetchedPage, url: str, max_bytes: int) -> str | No
         return f"Failed to fetch URL: {page.error}"
     payload = page.payload
     # The length that must clear the minimum: the body of a binary response,
-    # the extracted text of a textual one.
-    length = len(payload) if page.is_binary else len(page.content or "")
-    if length < MIN_PAGE_CONTENT_CHARS:
+    # the extracted text of a textual one without the blanks around it.
+    length = len(payload) if page.is_binary else len((page.content or "").strip())
+    if (too_little := _too_little(page, length)) is not None:
         logger.warning("fetch_url_empty_content", url=url, length=length, is_binary=page.is_binary)
-        if page.is_binary:
-            return (
-                "Fetched binary content is too short or empty. "
-                "Page may require JavaScript or be inaccessible."
-            )
-        return "Extracted content is too short or empty. Page may require JavaScript."
+        return too_little
     if len(payload) > max_bytes:
         logger.warning("fetch_url_content_too_large", url=url, size=len(payload))
         kind = "Fetched" if page.is_binary else "Encoded"
@@ -309,7 +287,6 @@ async def import_url_page(
         logger.info(
             "fetch_url_succeeded",
             url=url,
-            title=names.title,
             content_bytes=len(payload),
             content_type=page.content_type,
             is_binary=page.is_binary,

@@ -54,7 +54,7 @@ async def setup_done(worker_harness: WorkerHarness) -> WorkerHarness:
     tool_execution).  Without this, the MagicMock's no-op register_handlers
     would silently skip those two routing-table entries.
 
-    Also patches create_embedding_provider (called inside
+    Also patches get_embedding_service (called inside
     setup_operations_handlers) to avoid needing a real embedding backend.
 
     Async (rather than a sync fixture wrapping ``asyncio.run``) per CC041:
@@ -95,10 +95,9 @@ async def setup_done(worker_harness: WorkerHarness) -> WorkerHarness:
         "llm_service"
     ].register_handlers.side_effect = _llm_service_register_handlers_side_effect
 
-    # create_embedding_provider inspects engine_settings.embedding.provider for a
-    # real string value and raises ValueError on MagicMock — patch it out.
+    # The process's embedder is built from the real settings: patch it out.
     with patch(
-        "chaoscypher_core.adapters.embedding.create_embedding_provider",
+        "chaoscypher_core.repo_factories.get_embedding_service",
         return_value=MagicMock(name="embedding_provider"),
     ):
         await setup_llm_handlers(worker_harness.ctx)
@@ -207,10 +206,9 @@ async def test_setup_operations_handlers_idempotent(worker_harness: WorkerHarnes
 
     from chaoscypher_neuron.setup import setup_operations_handlers
 
-    # create_embedding_provider inspects engine_settings.embedding.provider for a
-    # real string value and raises ValueError on MagicMock — patch it out.
+    # The process's embedder is built from the real settings: patch it out.
     with patch(
-        "chaoscypher_core.adapters.embedding.create_embedding_provider",
+        "chaoscypher_core.repo_factories.get_embedding_service",
         return_value=MagicMock(name="embedding_provider"),
     ):
         await setup_operations_handlers(worker_harness.ctx)
@@ -223,6 +221,35 @@ async def test_setup_operations_handlers_idempotent(worker_harness: WorkerHarnes
         f"operations-queue op set changed between two setup_operations_handlers calls. "
         f"First: {sorted(after_first)}; second: {sorted(after_second)}"
     )
+
+
+@pytest.mark.asyncio
+async def test_the_worker_starts_with_vector_search_off_and_no_embedding_key(
+    worker_harness: WorkerHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keyword-only needs no embedding provider, so a missing key must not stop the worker.
+
+    The process's real embedder is asked for, not a stand-in: it is what failed.
+    """
+    from unittest.mock import patch
+
+    from chaoscypher_core import app_config
+    from chaoscypher_core.repo_factories import embedding_factory
+    from chaoscypher_core.services.search.engine import index
+    from chaoscypher_neuron.setup import setup_operations_handlers
+
+    settings = app_config.Settings()
+    settings.embedding.provider = "openai"
+    settings.search.enable_vector_search = False
+    monkeypatch.setattr(app_config, "get_settings", lambda: settings)
+    monkeypatch.setattr(embedding_factory, "_embedding_service", None)
+    monkeypatch.setattr(embedding_factory, "_built_from", None)
+
+    with patch.object(index, "IndexingService", wraps=index.IndexingService) as indexing:
+        await setup_operations_handlers(worker_harness.ctx)
+
+    assert indexing.call_args.kwargs["embedding_service"] is None
+    assert worker_harness.queue.registered_on("operations")
 
 
 @pytest.mark.asyncio
@@ -244,7 +271,7 @@ async def test_the_chat_handler_is_registered_with_the_contexts_settings(
             "chaoscypher_neuron.handlers.chat_completion.register_chat_completion_handler"
         ) as register,
         patch(
-            "chaoscypher_core.adapters.embedding.create_embedding_provider",
+            "chaoscypher_core.repo_factories.get_embedding_service",
             return_value=MagicMock(name="embedding_provider"),
         ),
     ):

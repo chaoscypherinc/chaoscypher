@@ -28,6 +28,7 @@ from chaoscypher_core.adapters.sqlite.models import (
     SourceRelationship,
     SourceRow,
 )
+from chaoscypher_core.constants import WAITING_SINCE_KEY
 from chaoscypher_core.models import SourceErrorStage, SourceStatus
 from chaoscypher_core.ports.storage_embeddings import EntityEmbeddingStorageProtocol
 from chaoscypher_core.ports.storage_extraction_queue import ExtractionQueueStorageProtocol
@@ -66,6 +67,7 @@ class SourceIndexingMixin(
     def start_indexing(self, source_id: str) -> None:
         """Mark file as starting indexing stage."""
         self._ensure_connected()
+        self.clear_taken_extraction(source_id)
         statement = select(SourceRow).where(SourceRow.id == source_id)
         result = self.session.exec(statement)
         source = result.first()
@@ -145,6 +147,7 @@ class SourceIndexingMixin(
     def start_extraction(self, source_id: str, depth: str = "full") -> None:
         """Mark file as starting extraction stage."""
         self._ensure_connected()
+        self.clear_taken_extraction(source_id)
         statement = select(SourceRow).where(SourceRow.id == source_id)
         result = self.session.exec(statement)
         source = result.first()
@@ -532,6 +535,7 @@ class SourceIndexingMixin(
             source_id: Source whose extraction was cancelled.
         """
         self._ensure_connected()
+        self.clear_taken_extraction(source_id)
         source = self.session.get(SourceRow, source_id)
 
         if not source:
@@ -599,6 +603,7 @@ class SourceIndexingMixin(
         # crash can never leave the source INDEXED with its old job still
         # active (which is exactly the resume the re-extract must avoid).
         with self.transaction():  # type: ignore[attr-defined]  # resolved at runtime via SqliteAdapter mixin composition
+            self.clear_taken_extraction(source_id)
             source = self.session.get(SourceRow, source_id)
 
             if not source:
@@ -663,6 +668,7 @@ class SourceIndexingMixin(
             error_message: Optional human-readable reason to persist.
         """
         self._ensure_connected()
+        self.clear_taken_extraction(source_id)
         source = self.session.get(SourceRow, source_id)
 
         if not source:
@@ -785,6 +791,8 @@ class SourceIndexingMixin(
                     SourceRow.is_paused,
                     SourceRow.auto_analyze,
                     SourceRow.extraction_depth,
+                    SourceRow.extraction_queued_at,
+                    SourceRow.extraction_pending_file_info,
                     SourceRow.filename,
                     SourceRow.filepath,
                     SourceRow.file_type,
@@ -1068,7 +1076,9 @@ class SourceIndexingMixin(
         result = self.session.exec(statement)
         return result.one()
 
-    def try_claim_extraction(self, source_id: str, database_name: str, depth: str = "full") -> bool:
+    def try_claim_extraction(
+        self, source_id: str, database_name: str, depth: str = "full", *, resume: bool = False
+    ) -> bool:
         """Atomically claim extraction slot if no other source is extracting.
 
         Uses a single UPDATE ... WHERE query to avoid TOCTOU race conditions
@@ -1078,10 +1088,13 @@ class SourceIndexingMixin(
             source_id: Source to claim extraction for
             database_name: Database context
             depth: Extraction depth level
+            resume: Claim again for a source that is extracting already, whose
+                run a crash cut off. A first claim refuses it: another worker
+                claimed the source a moment ago.
 
         Returns:
             True if this source claimed the extraction slot, False if another
-            source is already extracting.
+            source, or another task of this one, is already extracting.
         """
         self._ensure_connected()
 
@@ -1096,20 +1109,19 @@ class SourceIndexingMixin(
         )
 
         # Atomic UPDATE: only update if no other source is extracting
-        stmt = (
-            update(SourceRow)
-            .where(SourceRow.id == source_id)
-            .where(extracting_count == 0)
-            .values(
+        stmt = update(SourceRow).where(SourceRow.id == source_id).where(extracting_count == 0)
+        if not resume:
+            stmt = stmt.where(SourceRow.status != SourceStatus.EXTRACTING)
+        result = self.session.execute(
+            stmt.values(
                 status=SourceStatus.EXTRACTING,
                 extraction_started_at=datetime.now(UTC),
                 extraction_depth=depth,
             )
         )
-        result = self.session.execute(stmt)
         self._maybe_commit()
 
-        # rowcount == 1 means we claimed the slot; 0 means another source is extracting
+        # rowcount == 1 means we claimed the slot; 0 means the slot is taken
         return result.rowcount == 1
 
     def mark_extraction_waiting(self, source_id: str, file_info: dict[str, Any]) -> None:
@@ -1117,6 +1129,10 @@ class SourceIndexingMixin(
 
         Sets extraction_queued_at timestamp to track queue order.
         Stores file_info for later use when extraction starts.
+
+        A source that waits already keeps its time, and one that was taken out
+        of the line gets back the time its ``file_info`` carries
+        (``WAITING_SINCE_KEY``), so the order of the waiters stays.
 
         Atomicity invariant
         -------------------
@@ -1127,13 +1143,10 @@ class SourceIndexingMixin(
         readers see neither column changed; if the commit succeeds both columns
         flip together.
 
-        This means the reconciler in
-        ``chaoscypher_core.services.sources.recovery`` always observes one of
-        two states for a source — both fields ``NULL`` (not yet queued) or both
-        fields populated (queued and waiting). It will never see a half-written
-        row with ``extraction_queued_at`` set but ``extraction_pending_file_info``
-        empty (or vice versa). Tests that assert pairwise behaviour can rely
-        on this guarantee.
+        So ``chaoscypher_core.services.sources.recovery`` sees one of three
+        states: both ``NULL`` (in no line), both set (waiting), or only
+        ``extraction_pending_file_info`` set: taken out of the line by
+        :meth:`take_waiting_extraction` and not known to be queued yet.
 
         Args:
             source_id: Source ID to mark as waiting
@@ -1148,9 +1161,15 @@ class SourceIndexingMixin(
             logger.warning("source_not_found_for_waiting", source_id=source_id)
             return
 
-        source.extraction_queued_at = datetime.now(UTC)
+        if source.extraction_queued_at is None:
+            since = file_info.get(WAITING_SINCE_KEY)
+            source.extraction_queued_at = (
+                datetime.fromisoformat(since) if since else datetime.now(UTC)
+            )
         # Store file_info in a JSON field for later retrieval
-        source.extraction_pending_file_info = file_info
+        source.extraction_pending_file_info = {
+            key: value for key, value in file_info.items() if key != WAITING_SINCE_KEY
+        }
 
         self.session.add(source)
         self._maybe_commit()
@@ -1167,6 +1186,7 @@ class SourceIndexingMixin(
         Finds sources that:
         - Have status='indexed' (ready for extraction)
         - Have extraction_queued_at set (waiting in queue)
+        - Are not paused (a paused one keeps its place and lets the next go)
 
         Args:
             database_name: Database context
@@ -1180,6 +1200,7 @@ class SourceIndexingMixin(
             .where(SourceRow.database_name == database_name)
             .where(SourceRow.status == SourceStatus.INDEXED)
             .where(SourceRow.extraction_queued_at.isnot(None))
+            .where(SourceRow.is_paused.is_(False))
             .order_by(SourceRow.extraction_queued_at.asc())
             .limit(1)
         )
@@ -1190,6 +1211,60 @@ class SourceIndexingMixin(
             return None
 
         return self._entity_to_dict(source)
+
+    def take_waiting_extraction(self, source_id: str) -> bool:
+        """Take a waiting source out of the line, for the one caller that queues it.
+
+        One conditional UPDATE: when two releases of the slot read the same
+        waiter, only one gets True. ``extraction_pending_file_info`` stays as
+        the mark of a taken waiter until :meth:`clear_taken_extraction`: when
+        the worker is killed before the source is queued, recovery finds it,
+        with the time it waits since (``WAITING_SINCE_KEY``).
+
+        Args:
+            source_id: The waiter :meth:`get_oldest_waiting_extraction` returned.
+
+        Returns:
+            True when this caller took it and must queue it.
+        """
+        self._ensure_connected()
+        waiting = self.session.exec(
+            select(SourceRow.extraction_queued_at, SourceRow.extraction_pending_file_info).where(
+                SourceRow.id == source_id
+            )
+        ).first()
+        if waiting is None or waiting[0] is None:
+            return False
+        file_info = {**(waiting[1] or {}), WAITING_SINCE_KEY: waiting[0].isoformat()}
+        result = self.session.execute(
+            update(SourceRow)
+            .where(SourceRow.id == source_id)
+            .where(SourceRow.status == SourceStatus.INDEXED)
+            .where(SourceRow.extraction_queued_at.isnot(None))
+            .values(extraction_queued_at=None, extraction_pending_file_info=file_info)
+        )
+        self._maybe_commit()
+        return result.rowcount == 1
+
+    def clear_taken_extraction(self, source_id: str) -> None:
+        """Remove the mark of a taken waiter: queued, or not wanted any more.
+
+        Recovery starts an extraction for every mark it finds, so each step
+        that ends or replaces the wanted one calls this too: a cancel, an
+        abort, a reset, a new indexing run, a start by another way (MCP, CLI).
+        A source its task has put back in the line meanwhile stays there.
+
+        Args:
+            source_id: The source :meth:`take_waiting_extraction` took.
+        """
+        self._ensure_connected()
+        self.session.execute(
+            update(SourceRow)
+            .where(SourceRow.id == source_id)
+            .where(SourceRow.extraction_queued_at.is_(None))
+            .values(extraction_pending_file_info=None)
+        )
+        self._maybe_commit()
 
     def clear_extraction_waiting(self, source_id: str) -> None:
         """Clear the extraction waiting flag after extraction starts.
@@ -1321,6 +1396,7 @@ class SourceIndexingMixin(
                 # been reset (e.g. by a concurrent retry request).  Treat as
                 # idempotent success — the caller need not distinguish these cases.
                 return
+            self.clear_taken_extraction(source_id)
 
             # Capture the orphan job pointer BEFORE clearing it so we can cancel
             # the job + its non-terminal tasks atomically with the source reset
@@ -1426,6 +1502,7 @@ class SourceIndexingMixin(
         source = self.session.get(SourceRow, source_id)
         if not source or source.database_name != database_name:
             return
+        self.clear_taken_extraction(source_id)
 
         # Drop the per-source entity/relationship rows. FK CASCADE would
         # collect them when the source is deleted, but a re-extract keeps

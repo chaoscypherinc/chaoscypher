@@ -15,8 +15,8 @@ import time
 import httpx
 import structlog
 
-from chaoscypher_core.adapters.embedding._retry import request_with_retry
-from chaoscypher_core.adapters.embedding.vectors import fit_provider_vector
+from chaoscypher_core.adapters.embedding._retry import PROBE_ERRORS, RetryArgs, request_with_retry
+from chaoscypher_core.adapters.embedding.vectors import check_vector_count, fit_provider_vector
 from chaoscypher_core.exceptions import LLMError
 from chaoscypher_core.models import BatchEmbedResult, EmbedResult, TokenUsage
 from chaoscypher_core.ports.embedding import EmbeddingHealthStatus
@@ -62,6 +62,7 @@ class OpenAIEmbeddingProvider:
         vector_dimensions: int,
         api_key: str,
         api_base: str | None = None,
+        retry: RetryArgs | None = None,
     ) -> None:
         """Initialize OpenAI embedding provider configuration.
 
@@ -70,8 +71,10 @@ class OpenAIEmbeddingProvider:
             vector_dimensions: Target vector dimensions for MRL truncation.
             api_key: OpenAI API key for authentication.
             api_base: Optional custom API base URL.
+            retry: Retry and backoff values (the settings' class defaults when left out).
 
         """
+        self.retry: RetryArgs = retry or {}
         self.model_name = model_name
         self.vector_dimensions = vector_dimensions
         self.api_key = api_key
@@ -130,6 +133,7 @@ class OpenAIEmbeddingProvider:
             request_fn=lambda: client.post(url, json=payload, headers=headers),
             provider="openai",
             auth_error_codes=(401, 403),
+            **self.retry,
         )
 
         if response.status_code != 200:
@@ -137,14 +141,19 @@ class OpenAIEmbeddingProvider:
             raise LLMError(msg)
 
         data = response.json()
+        answered = data.get("data", [])
+        check_vector_count(len(answered), len(texts), provider="openai")
 
         # Sort by index to preserve input order; every vector leaves at
         # vector_dimensions and unit length (an OpenAI-compatible server may
         # ignore the dimensions parameter)
-        sorted_data = sorted(data["data"], key=lambda d: d["index"])
+        sorted_data = sorted(answered, key=lambda d: d["index"])
         embeddings = [
             fit_provider_vector(
-                item["embedding"], self.vector_dimensions, provider="openai", model=self.model_name
+                item.get("embedding", []),
+                self.vector_dimensions,
+                provider="openai",
+                model=self.model_name,
             )
             for item in sorted_data
         ]
@@ -273,7 +282,7 @@ class OpenAIEmbeddingProvider:
                 dimensions=self.vector_dimensions,
                 response_time_ms=elapsed_ms,
             )
-        except (httpx.ConnectError, httpx.TimeoutException) as e:
+        except PROBE_ERRORS as e:
             return EmbeddingHealthStatus(
                 healthy=False,
                 provider="openai",

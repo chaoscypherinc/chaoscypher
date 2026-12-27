@@ -116,6 +116,29 @@ class TestPrimaryGateUnconfigured:
         )
 
 
+@pytest.mark.asyncio
+async def test_vector_search_off_skips_warmup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, structlog_for_caplog: None
+) -> None:
+    """No provider to warm is a skip, not a failed warmup."""
+    from chaoscypher_neuron.worker import _warmup_embedding_model
+
+    settings = _make_settings_with_embedding(
+        _make_embedding_settings(is_configured=True, provider="ollama"), data_dir=tmp_path
+    )
+
+    with (
+        caplog.at_level(logging.INFO),
+        patch("chaoscypher_neuron.worker.get_settings", return_value=settings),
+        patch("chaoscypher_core.repo_factories.get_embedding_service", return_value=None),
+    ):
+        await _warmup_embedding_model()
+
+    messages = [r.message for r in caplog.records]
+    assert any("embedding_warmup_skipped_vector_search_off" in m for m in messages)
+    assert not any("embedding_model_warmup_failed" in m for m in messages)
+
+
 # ============================================================================
 # Defense in depth: cache + allow_model_download
 # ============================================================================

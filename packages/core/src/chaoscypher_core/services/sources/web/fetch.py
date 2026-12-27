@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from chaoscypher_core.services.sources.web.site_parsers import MARKDOWN_TYPES, markdown_title
+from chaoscypher_core.utils.one_line import one_line
 
 
 if TYPE_CHECKING:
@@ -95,13 +96,9 @@ class FetchedPage:
 _TITLE_FALLBACK = "Untitled Page"
 _STEM_FALLBACK = "web_import"
 # A fetched page's <title> is remote-controlled; it is persisted as
-# ``SourceRow.title`` and later interpolated into the chat system prompt's
-# ``<source_list>`` fence. The authoritative guard lives at that interpolation
-# point (``streaming/chat/messages.py:_sanitize_source_title``); stripping the
-# fence-significant (``<``/``>``) and control characters here too means the
-# stored title never carries them.
-_TITLE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_TITLE_FENCE_CHARS_RE = re.compile(r"[<>]+")
+# ``SourceRow.title`` and later interpolated into the chat's fenced
+# list of scoped documents. The guard is there (``utils/one_line.py``); cleaning
+# it here too means the stored title never carries what the guard removes.
 
 
 @dataclass(frozen=True)
@@ -150,9 +147,7 @@ def page_names(
         The stored title and the filename stem (``web_import`` when no word
         character survives).
     """
-    cleaned = _TITLE_CONTROL_CHARS_RE.sub(" ", title or "")
-    cleaned = re.sub(r"\s+", " ", _TITLE_FENCE_CHARS_RE.sub("", cleaned)).strip()
-    stored = cleaned or fallback_title
+    stored = one_line(title, max_chars=None) or fallback_title
     stem = re.sub(r"\s+", "_", re.sub(r"[^\w\s-]", "", stored).strip())
     return PageNames(title=stored, stem=stem[: _max_filename_length(settings)] or _STEM_FALLBACK)
 

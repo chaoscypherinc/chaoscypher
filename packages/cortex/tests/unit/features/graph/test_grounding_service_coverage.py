@@ -171,6 +171,7 @@ def test_get_node_with_edges_returns_incoming_and_outgoing() -> None:
     outgoing = [_make_edge("e1", "center", "n2"), _make_edge("e2", "center", "n3")]
     incoming = [_make_edge("e3", "n4", "center")]
     repo.list_edges.side_effect = [outgoing, incoming]
+    repo.count_edges.side_effect = [2, 1]
     service = _make_service(repo=repo)
 
     result = service.get_node_with_edges("center")

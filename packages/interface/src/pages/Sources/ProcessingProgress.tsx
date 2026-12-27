@@ -11,27 +11,15 @@ import {
 } from '@mui/material';
 import ProcessingIcon from '@mui/icons-material/HourglassEmpty';
 import type { UnifiedSource } from '../../types';
-import { ACTIVE_PROCESSING_STATUSES } from '../../types';
+import type { LlmStats } from '../../types/queue';
+import { ACTIVE_PROCESSING_STATUSES, isSourceInFlight } from '../../types';
 import { aggregateProgress } from './utils/progressCalculation';
-import { formatDurationNullable } from '../../utils/formatters';
+import { formatDurationNullable, parseServerTime } from '../../utils/formatters';
 import { StageColors } from '../../theme/colors';
 
 interface ProcessingProgressProps {
   sources: UnifiedSource[];
-  queueStats: { estimated_completion_times_human?: { llm: string; operations: string } } | null;
-}
-
-/**
- * Parse a timestamp string as UTC.
- * Backend returns timestamps without timezone suffix, but they are UTC.
- */
-function parseAsUTC(timestamp: string): Date {
-  // If timestamp doesn't have timezone info, treat it as UTC
-  if (!timestamp.endsWith('Z') && !timestamp.includes('+') && !timestamp.includes('-', 10)) {
-    // Replace space with 'T' for ISO format and add 'Z' for UTC
-    return new Date(timestamp.replace(' ', 'T') + 'Z');
-  }
-  return new Date(timestamp);
+  queueStats: Pick<LlmStats, 'estimated_completion_times_human'> | null;
 }
 
 /**
@@ -46,7 +34,7 @@ function calculateElapsedSeconds(sources: UnifiedSource[]): number | null {
 
     // Check indexing start time
     if (ingestion.indexing_started_at) {
-      const startDate = parseAsUTC(ingestion.indexing_started_at);
+      const startDate = parseServerTime(ingestion.indexing_started_at);
       if (!earliestStart || startDate < earliestStart) {
         earliestStart = startDate;
       }
@@ -54,7 +42,7 @@ function calculateElapsedSeconds(sources: UnifiedSource[]): number | null {
 
     // Check extraction start time
     if (ingestion.extraction_started_at) {
-      const startDate = parseAsUTC(ingestion.extraction_started_at);
+      const startDate = parseServerTime(ingestion.extraction_started_at);
       if (!earliestStart || startDate < earliestStart) {
         earliestStart = startDate;
       }
@@ -68,17 +56,12 @@ function calculateElapsedSeconds(sources: UnifiedSource[]): number | null {
 }
 
 export function ProcessingProgress({ sources, queueStats }: ProcessingProgressProps) {
-  // Filter to only processing sources (not active, not queued without progress)
-  const processingSources = sources.filter(
-    s => s.stage === 'processing' ||
-    (s.stage === 'queued' && ACTIVE_PROCESSING_STATUSES.has(s.status))
-  );
+  const processingSources = sources.filter((s) => ACTIVE_PROCESSING_STATUSES.has(s.status));
 
-  // Count queued sources waiting to be processed (exclude error status)
+  // Waiting for a worker. A source at rest (parked for a person, paused, or
+  // indexed with nothing to follow) is not queued for anything.
   const queuedSources = sources.filter(
-    s => s.stage === 'queued' &&
-    s.status !== 'error' &&
-    !ACTIVE_PROCESSING_STATUSES.has(s.status)
+    (s) => isSourceInFlight(s) && !ACTIVE_PROCESSING_STATUSES.has(s.status),
   );
 
   // Count failed sources

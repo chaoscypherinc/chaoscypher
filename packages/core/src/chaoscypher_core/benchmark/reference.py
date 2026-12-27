@@ -36,7 +36,7 @@ from chaoscypher_core.benchmark.snapshot import snapshot_database_name
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     from chaoscypher_core.benchmark.queries import LabeledQuerySet
     from chaoscypher_core.settings import EngineSettings
@@ -80,12 +80,18 @@ sha256 (the installer refuses a file that does not match) and
 (:func:`~chaoscypher_core.cache.keys.model_build_id`), which a replay pins
 so it needs no server to say the digest."""
 
+LLM_STORE_NUM_BATCH_FIELD = "llm_store_num_batch"
+"""The Ollama batch size the store's answers were asked with, as digits: part of their keys.
+
+A pack made before 2026-12-25 has none, and neither have its keys; a replay needs to know."""
+
 OPTIONAL_MANIFEST_FIELDS = (
     "resolution",
     "extraction_recipe",
     "extraction_domain",
     "corpus_sha256",
     *LLM_STORE_FIELDS,
+    LLM_STORE_NUM_BATCH_FIELD,
 )
 """Fields a manifest may carry: ``resolution``, the identity resolver's recipe
 (:func:`~chaoscypher_core.services.graph.resolution.resolution_recipe`) when the
@@ -98,6 +104,7 @@ LLM_STORE_FILE = "llm_store.db"
 """The file name ``benchmark reference export`` gives a pack's LLM store."""
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_POSITIVE_RE = re.compile(r"^[1-9][0-9]*$")
 
 PACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 """A pack name: it is a directory name and appears in tool arguments."""
@@ -165,13 +172,11 @@ async def _default_reindex(engine: Any) -> None:
     """Re-embed the engine's nodes and chunks with its own embedding service."""
     from chaoscypher_core.adapters.embedding import require_embedding_provider
     from chaoscypher_core.benchmark.reindex import reindex_graph
-    from chaoscypher_core.cache.call_site import call_site
 
     provider = require_embedding_provider(
         engine.embedding_service, "The benchmark's vector retrieval"
     )
-    with call_site("embeddings.index"):
-        await reindex_graph(engine, provider, settings=engine.settings)
+    await reindex_graph(engine, provider, settings=engine.settings)
 
 
 @dataclass(frozen=True)
@@ -202,6 +207,7 @@ class ReferencePack:
         llm_store: The pack's LLM store file, when it ships one (:data:`LLM_STORE_FIELDS`).
         llm_store_sha256: That file's sha256.
         model_build: The extractor's build id the store's entries are keyed on.
+        llm_store_num_batch: The batch size they are keyed on, when they are.
     """
 
     root: Path
@@ -225,6 +231,7 @@ class ReferencePack:
     llm_store: str | None = None
     llm_store_sha256: str | None = None
     model_build: str | None = None
+    llm_store_num_batch: str | None = None
 
     @property
     def llm_store_path(self) -> Path | None:
@@ -304,7 +311,7 @@ class ReferencePack:
         ``vector_dimensions`` used to empty a READY index silently).
         """
         from chaoscypher_core.benchmark.reindex import reindex_recipe
-        from chaoscypher_core.cache.export import file_sha256
+        from chaoscypher_core.utils.file_hash import file_sha256
 
         return {
             "embedder": self.embedder,
@@ -447,16 +454,25 @@ def pack_domain(pack: ReferencePack) -> str | None:
             under one of them, and which is not for this function to guess
             (until 2026-10-06 the manifest won silently, audit wave 5).
     """
+    return graph_domain(pack.manifest, pack.snapshot_path, name=pack.name)
+
+
+def graph_domain(manifest: Mapping[str, Any], db: Path, *, name: str) -> str | None:
+    """:func:`pack_domain` from a manifest's fields and a snapshot, for a pack being made.
+
+    Raises:
+        ReferencePackError: Naming ``name``, when the two disagree.
+    """
     from chaoscypher_core.benchmark.packs import packs_label, packs_of_label
 
-    snapshot = snapshot_domain(pack.snapshot_path)
+    snapshot = snapshot_domain(db)
     for key in ("extraction_domain", "domain"):
-        value = pack.manifest.get(key)
+        value = manifest.get(key)
         if isinstance(value, str) and value:
             value = packs_label(packs_of_label(value))  # one spelling of a label (packs sorted)
             if snapshot is not None and snapshot != value:
                 msg = (
-                    f"{pack.name}: the manifest's {key} is {value!r} but the snapshot's "
+                    f"{name}: the manifest's {key} is {value!r} but the snapshot's "
                     f"source rows were extracted under {snapshot!r}; fix the manifest "
                     "or re-export the pack"
                 )
@@ -522,12 +538,22 @@ def llm_store_file(root: Path, manifest: dict[str, Any]) -> Path | None:
     Raises:
         ReferencePackError: When only some of the fields are given, the file
             name is not a plain name or the file is missing, or the sha256 is
-            not 64 hex digits.
+            not 64 hex digits; or the batch size is no positive number, or has no store.
     """
     given = [f for f in LLM_STORE_FIELDS if manifest.get(f)]
+    where = root / MANIFEST_FILE
+    num_batch = manifest.get(LLM_STORE_NUM_BATCH_FIELD)
+    if num_batch is not None:
+        if not given:
+            msg = f"{where}: {LLM_STORE_NUM_BATCH_FIELD} without an LLM store"
+            raise ReferencePackError(msg)
+        if not _POSITIVE_RE.match(str(num_batch)):
+            msg = (
+                f"{where}: {LLM_STORE_NUM_BATCH_FIELD} must be a positive number, got {num_batch!r}"
+            )
+            raise ReferencePackError(msg)
     if not given:
         return None
-    where = root / MANIFEST_FILE
     if len(given) != len(LLM_STORE_FIELDS):
         missing = [f for f in LLM_STORE_FIELDS if f not in given]
         msg = f"{where}: an LLM store needs {', '.join(LLM_STORE_FIELDS)}; missing {', '.join(missing)}"
@@ -551,7 +577,7 @@ def verified_llm_store(root: Path, manifest: dict[str, Any]) -> Path | None:
     Raises:
         ReferencePackError: As :func:`llm_store_file`, or when the sha256 differs.
     """
-    from chaoscypher_core.cache.export import file_sha256
+    from chaoscypher_core.utils.file_hash import file_sha256
 
     path = llm_store_file(root, manifest)
     if path is None:
@@ -621,6 +647,7 @@ __all__ = [
     "INDEX_DIR",
     "LLM_STORE_FIELDS",
     "LLM_STORE_FILE",
+    "LLM_STORE_NUM_BATCH_FIELD",
     "MANIFEST_FIELDS",
     "MANIFEST_FILE",
     "OPTIONAL_MANIFEST_FIELDS",

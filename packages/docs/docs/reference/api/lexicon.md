@@ -13,6 +13,8 @@ Package registry for sharing and discovering Chaos Cypher knowledge packages. Su
 
 ## Authentication
 
+A successful login is stored in `settings.yaml` and used by later requests. No endpoint returns the token. It is sent only to the Hub that issued it; everybody who uses this installation, with any API key, acts on the Hub as that user. A `lexicon_url` other than the Hub in the settings (`lexicon.url`) is refused with `400`. So is a Hub on the internet with a plain `http://` address (`LEXICON_PLAIN_HTTP`). When an environment variable sets a token, that one stays in use after a login, and the answer says so in `note`. See [Credential Storage](../../lexicon-hub/authentication.md#credential-storage).
+
 ### Initiate Device Authorization
 
 ```
@@ -25,7 +27,7 @@ Starts an OAuth 2.0 Device Authorization Grant flow (RFC 8628). Returns a user c
 
 | Field         | Type   | Required | Default          | Description                |
 |---------------|--------|----------|------------------|----------------------------|
-| `lexicon_url` | string | No       | `LEXICON_URL` env var or `https://lexicon.chaoscypher.com` | Lexicon server URL |
+| `lexicon_url` | string | No       | The Hub in the settings (`lexicon.url`) | Lexicon server URL |
 | `client_id`   | string | No       | `chaoscypher`    | OAuth client identifier    |
 | `scope`       | string | No       | `read write`     | Requested OAuth scopes     |
 
@@ -82,7 +84,7 @@ Single non-blocking poll to check whether the user has completed browser authent
 | Field         | Type   | Required | Default          | Description                     |
 |---------------|--------|----------|------------------|---------------------------------|
 | `device_code` | string | Yes      | --               | Device code from the initial request |
-| `lexicon_url` | string | No       | `LEXICON_URL` env var or `https://lexicon.chaoscypher.com` | Lexicon server URL |
+| `lexicon_url` | string | No       | The Hub in the settings (`lexicon.url`) | Lexicon server URL |
 | `client_id`   | string | No       | `chaoscypher`    | OAuth client identifier         |
 
 #### Example
@@ -146,7 +148,7 @@ Authenticates with the Lexicon using username and password credentials.
 |---------------|--------|----------|------------------|-----------------------|
 | `username`    | string | Yes      | --               | Lexicon username      |
 | `password`    | string | Yes      | --               | Lexicon password      |
-| `lexicon_url` | string | No       | `LEXICON_URL` env var or `https://lexicon.chaoscypher.com` | Lexicon server URL |
+| `lexicon_url` | string | No       | The Hub in the settings (`lexicon.url`) | Lexicon server URL |
 
 #### Example
 
@@ -180,6 +182,7 @@ curl -X POST "http://localhost/api/v1/lexicon/auth/login" \
 | `username`    | string/null | Authenticated username (if applicable)  |
 | `lexicon_url` | string      | Lexicon URL used for the operation      |
 | `message`     | string      | Human-readable status message           |
+| `note`        | string/null | What else to know: an environment variable's token stays in use |
 
 #### Error Responses
 
@@ -204,7 +207,7 @@ Sets a JWT access token directly, bypassing interactive login. Designed for CI/C
 |---------------|-------------|----------|------------------|-------------------------------------|
 | `token`       | string      | Yes      | --               | JWT access token                    |
 | `username`    | string/null | No       | `null`           | Optional username (for display)     |
-| `lexicon_url` | string      | No       | `LEXICON_URL` env var or `https://lexicon.chaoscypher.com` | Lexicon server URL |
+| `lexicon_url` | string      | No       | The Hub in the settings (`lexicon.url`) | Lexicon server URL |
 
 #### Example
 
@@ -238,7 +241,7 @@ curl -X POST "http://localhost/api/v1/lexicon/auth/token" \
 POST /api/v1/lexicon/auth/logout
 ```
 
-Clears all stored Lexicon credentials.
+Removes the stored login; the Hub is not told. If an environment variable of the server still sets a token, `success` is `false` and `message` says so.
 
 #### Example
 
@@ -305,10 +308,11 @@ curl "http://localhost/api/v1/lexicon/auth/status"
 
 | Field           | Type        | Description                          |
 |-----------------|-------------|--------------------------------------|
-| `authenticated` | bool        | Whether the user is authenticated    |
-| `username`      | string/null | Authenticated username (if any)      |
+| `authenticated` | bool        | Whether a login is stored that has not expired or been refused |
+| `username`      | string/null | Username of the login (if any)       |
 | `lexicon_url`   | string/null | Configured Lexicon URL               |
-| `token_present` | bool        | Whether a token is currently stored  |
+| `token_present` | bool        | Whether a token is stored. `true` with `authenticated: false` means: log in again |
+| `note`          | string/null | Why the login is not sent to the Hub, if it is not (plain `http://` over the internet) |
 
 ---
 
@@ -580,7 +584,7 @@ the queued job envelope (job id + status), not the finished package metadata:
 
 | Status | Condition                     |
 |--------|-------------------------------|
-| `401`  | Authentication required       |
+| `409`  | `LEXICON_SIGN_IN_NEEDED`: not logged in to the Hub, or the login has expired or was refused |
 | `403`  | Insufficient permissions      |
 | `413`  | Package file exceeds `batching.max_upload_bytes` (default 5 GB) — error code `PAYLOAD_TOO_LARGE` |
 | `503`  | Lexicon server unavailable    |
@@ -605,7 +609,8 @@ Errors from the upstream Lexicon server are mapped to HTTP status codes:
 
 | Upstream Status | API Status | Meaning              |
 |-----------------|------------|----------------------|
-| `401`           | `401`      | Unauthorized         |
+| `401` (login endpoints) | `401` | Wrong username or password |
+| `401` (other endpoints) | `409` | `LEXICON_SIGN_IN_NEEDED`: log in to the Hub (again). Not `401`, which here means your Chaos Cypher session |
 | `403`           | `403`      | Forbidden            |
 | `404`           | `404`      | Not found            |
 | `408`           | `408`      | Request timeout      |

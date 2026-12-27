@@ -112,8 +112,8 @@ class TestSearchPluginExceptions:
         )
 
         plugin = SearchPlugin()
-        # graph_manager has no search_manager attribute → getattr returns None
-        graph_manager = MagicMock(spec=[])  # no search_manager attr
+        # The context has no search_repository
+        graph_manager = MagicMock(spec=[])
         context = _make_context(graph_manager=graph_manager)
 
         with pytest.raises(OperationError) as exc_info:
@@ -122,7 +122,7 @@ class TestSearchPluginExceptions:
         err = exc_info.value
         assert err.code == "OPERATION_ERROR"
         assert err.operation == "ai.vector_search"
-        assert "Search manager" in err.message
+        assert "Search repository" in err.message
 
 
 # ---------------------------------------------------------------------------

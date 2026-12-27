@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from chaoscypher_core.app_config import Settings
+    from chaoscypher_cortex.features.mcp.service import MCPServiceManager
 
 
 logger = structlog.get_logger(__name__)
@@ -59,18 +60,61 @@ async def _connect_queue(settings: Settings) -> None:
         logger.info("queue_client_connected", backend="valkey")
 
 
-async def _backup_scheduler(settings: Settings) -> None:
-    """Run scheduled backups based on configuration.
+async def _back_up_due_databases(settings: Settings, interval_seconds: int) -> float:
+    """Run every database's scheduled backup, each on its own clock and count.
 
-    A backup is due when the newest one on disk is at least one interval
-    old (``BackupService.seconds_until_due``), so a restart never resets
-    the clock: an overdue install backs up at startup. Settings are
+    One database failing (a full disk, a damaged file) logs
+    ``scheduled_backup_failed`` with its name; the others still get theirs,
+    and it is tried again at the next check. Databases are done one after the
+    other, so the disk is checked for one backup at a time.
+
+    Args:
+        settings: Current settings (data dir, backup folder, retention).
+        interval_seconds: The schedule's interval.
+
+    Returns:
+        Seconds until the next backup of any database is due.
+
+    """
+    from chaoscypher_core.database.repository import DatabaseRepository
+    from chaoscypher_core.services.backup import BackupService
+
+    service = BackupService(str(settings.data_dir), settings.backup.backup_dir)
+    repository = DatabaseRepository(data_root=str(settings.data_dir))
+    next_due = float(interval_seconds)
+    for database in await asyncio.to_thread(repository.list_databases):
+        try:
+            due_in = await asyncio.to_thread(
+                service.run_scheduled,
+                database.name,
+                interval_seconds,
+                settings.backup.retention_count,
+            )
+            next_due = min(next_due, due_in)
+        except Exception:
+            logger.exception("scheduled_backup_failed", database=database.name)
+    return next_due
+
+
+async def _backup_scheduler(settings: Settings) -> None:
+    """Run every database's scheduled backups based on configuration.
+
+    A database's backup is due when its newest one on disk is at least one
+    interval old (``BackupService.seconds_until_due``), so a restart never
+    resets the clock: an overdue install backs up at startup. Settings are
     re-read at least once per shortest preset interval, so changes to the
     backup interval, retention, or enabled flag take effect without
     restart. Uses a file lock to prevent duplicate backups when multiple
     uvicorn workers are running.
 
-    Cancellation handling: each loop iteration is wrapped in an explicit
+    Failure handling: a failing backup logs ``scheduled_backup_failed`` with
+    its database's name and leaves the other databases' backups alone;
+    any other failure in a cycle (the settings read, the interval lookup,
+    releasing the lock) logs ``backup_scheduler_cycle_failed`` and the
+    loop retries after the regular check interval, so one bad cycle never
+    ends the scheduler for the rest of the process.
+
+    Cancellation handling: the loop is wrapped in an explicit
     ``except asyncio.CancelledError`` block that emits the
     ``backup_scheduler_cancelled`` breadcrumb and re-raises so the task
     unwinds cleanly.
@@ -81,7 +125,6 @@ async def _backup_scheduler(settings: Settings) -> None:
     """
     from chaoscypher_core import policy
     from chaoscypher_core.app_config import get_settings as _get_settings
-    from chaoscypher_core.services.backup import BackupService
 
     try:
         import fcntl
@@ -94,76 +137,60 @@ async def _backup_scheduler(settings: Settings) -> None:
     # Longest wait between checks: the shortest preset interval.
     check_every = min(policy.BACKUP_INTERVAL_PRESETS.values())
 
-    while True:
-        try:
-            current = _get_settings()
-            interval = policy.BACKUP_INTERVAL_PRESETS.get(
-                current.backup.interval, policy.SECONDS_PER_DAY
-            )
+    try:
+        while True:
             wait = float(check_every)
-            if current.backup.enabled:
-                acquired = False
-                lock_file = None
-                try:
-                    if fcntl is not None:
-                        lock_file = await asyncio.to_thread(open, lock_path, "w")
-                        try:
-                            await asyncio.to_thread(
-                                fcntl.flock,
-                                lock_file,
-                                fcntl.LOCK_EX | fcntl.LOCK_NB,
-                            )
-                            acquired = True
-                        except OSError:
-                            logger.debug("backup_scheduler_skipped_lock_held")
-                            await asyncio.to_thread(lock_file.close)
-                            lock_file = None
-                    else:
-                        acquired = True  # type: ignore[unreachable]  # Windows dev — single worker, no lock needed
-
-                    if acquired:
-                        backup_service = BackupService(
-                            str(current.data_dir),
-                            current.backup.backup_dir,
-                        )
-                        # Read under the lock, so a backup another worker
-                        # just made counts as this interval's run.
-                        due_in = await asyncio.to_thread(
-                            backup_service.seconds_until_due,
-                            current.current_database,
-                            interval,
-                        )
-                        if due_in > 0:
-                            wait = min(wait, due_in)
-                        else:
-                            result = await asyncio.to_thread(
-                                backup_service.create_backup, current.current_database
-                            )
-                            removed = await asyncio.to_thread(
-                                backup_service.cleanup_old_backups,
-                                current.current_database,
-                                current.backup.retention_count,
-                            )
-                            logger.info(
-                                "scheduled_backup_completed",
-                                removed_old=removed,
-                                **result,
-                            )
-                except Exception:
-                    logger.exception("scheduled_backup_failed")
-                finally:
-                    if lock_file is not None:
+            try:
+                current = _get_settings()
+                interval = policy.BACKUP_INTERVAL_PRESETS.get(
+                    current.backup.interval, policy.SECONDS_PER_DAY
+                )
+                if current.backup.enabled:
+                    acquired = False
+                    lock_file = None
+                    try:
                         if fcntl is not None:
-                            await asyncio.to_thread(
-                                fcntl.flock,
-                                lock_file,
-                                fcntl.LOCK_UN,
-                            )
-                        await asyncio.to_thread(lock_file.close)
+                            lock_file = await asyncio.to_thread(open, lock_path, "w")
+                            try:
+                                await asyncio.to_thread(
+                                    fcntl.flock,
+                                    lock_file,
+                                    fcntl.LOCK_EX | fcntl.LOCK_NB,
+                                )
+                                acquired = True
+                            except OSError:
+                                logger.debug("backup_scheduler_skipped_lock_held")
+                                await asyncio.to_thread(lock_file.close)
+                                lock_file = None
+                        else:
+                            acquired = True  # type: ignore[unreachable]  # Windows dev — single worker, no lock needed
+
+                        if acquired:
+                            # Read under the lock, so a backup another worker
+                            # just made counts as this interval's run.
+                            wait = min(wait, await _back_up_due_databases(current, interval))
+                    except Exception:
+                        logger.exception("scheduled_backup_failed")
+                    finally:
+                        if lock_file is not None:
+                            if fcntl is not None:
+                                await asyncio.to_thread(
+                                    fcntl.flock,
+                                    lock_file,
+                                    fcntl.LOCK_UN,
+                                )
+                            await asyncio.to_thread(lock_file.close)
+            except Exception:
+                # Anything outside the backup itself (the settings read, the
+                # interval lookup, releasing the lock) costs one cycle, not
+                # the scheduler: log it and retry after the regular check
+                # interval, so a persistent failure never spins.
+                wait = float(check_every)
+                logger.exception("backup_scheduler_cycle_failed", retry_in_seconds=wait)
             await asyncio.sleep(wait)
-        except asyncio.CancelledError:
-            logger.info("backup_scheduler_cancelled")
-            raise
+    except asyncio.CancelledError:
+        logger.info("backup_scheduler_cancelled")
+        raise
 
 
 async def _cortex_reconcile_safety_net_loop(
@@ -464,6 +491,18 @@ def _start_health_monitor(
     return task, shutdown_flag, _h_adapter
 
 
+async def _start_mcp() -> MCPServiceManager:
+    """Start the MCP server; Cortex runs without it when that fails."""
+    from chaoscypher_cortex.features.mcp.service import get_mcp_manager
+
+    manager = get_mcp_manager()
+    try:
+        await manager.start()
+    except Exception as e:
+        logger.warning("mcp_startup_failed", error=str(e))
+    return manager
+
+
 @asynccontextmanager
 async def lifespan_full(app: FastAPI) -> AsyncIterator[None]:
     """Lifespan context manager for Full mode.
@@ -477,8 +516,10 @@ async def lifespan_full(app: FastAPI) -> AsyncIterator[None]:
     logger.info("cortex_api_starting", mode="full", architecture="VSA")
 
     from chaoscypher_core.app_config import get_settings
+    from chaoscypher_core.app_config.stop_window import shutdown_in_use, warn_about_stop_window
 
     settings = get_settings()
+    warn_about_stop_window(settings)
 
     await _connect_queue(settings)
     logger.info("shared_services_initialized")
@@ -498,15 +539,7 @@ async def lifespan_full(app: FastAPI) -> AsyncIterator[None]:
             error_message=str(e),
         )
 
-    # Start MCP server
-    from chaoscypher_cortex.features.mcp.service import get_mcp_manager
-
-    mcp_manager = get_mcp_manager()
-
-    try:
-        await mcp_manager.start()
-    except Exception as e:
-        logger.warning("mcp_startup_failed", error=str(e))
+    mcp_manager = await _start_mcp()
 
     backup_task = asyncio.create_task(_backup_scheduler(settings))
     backup_task.add_done_callback(log_task_exception)
@@ -538,10 +571,12 @@ async def lifespan_full(app: FastAPI) -> AsyncIterator[None]:
     logger.info(
         "cortex_api_ready",
         mode="full",
-        host="0.0.0.0",
         port=settings.ports.web_ui_api,
         url=f"http://localhost:{settings.ports.web_ui_api}",
     )
+
+    # A new container that will ask for the setup code shows it without being asked.
+    await asyncio.to_thread(app.state.setup_gate.at_start)
 
     # Expose shutdown state on app.state so dispatch endpoints can guard
     # against new work during shutdown.
@@ -555,7 +590,7 @@ async def lifespan_full(app: FastAPI) -> AsyncIterator[None]:
     logger.info(
         "cortex_api_shutting_down",
         mode="full",
-        grace_seconds=settings.shutdown.cortex_shutdown_grace_seconds,
+        grace_seconds=shutdown_in_use(settings.shutdown).cortex_shutdown_grace_seconds,
     )
 
     _safety_net_shutdown["value"] = True

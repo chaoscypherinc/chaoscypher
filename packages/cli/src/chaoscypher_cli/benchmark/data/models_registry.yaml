@@ -134,7 +134,7 @@ ollama/gemma4:26b:
   license: gemma
   vram_gb: 17.0
   tools: true
-  why: "Google Gemma 4 26B; best quality in the Gemma family that fits ≤24 GB."
+  why: "Google Gemma 4 26B; the second largest Gemma 4, about 3 GB smaller than the 31B."
 
 ollama/qwen3:8b:
   provider: ollama
@@ -211,7 +211,7 @@ ollama/qwen3.8:27b:
   license: apache-2.0
   vram_gb: 17.0
   tools: true
-  why: "Qwen3.8 27B dense; highest-scoring open-weight model that fits a single 32 GB GPU."
+  why: "Qwen3.8 27B dense; newest rung of the 27B Qwen ladder."
 
 ollama/gpt-oss:20b:
   provider: ollama
@@ -244,7 +244,7 @@ ollama/gemma4:31b:
   license: apache-2.0
   vram_gb: 20.0
   tools: true
-  why: "Google Gemma 4 31B; highest-scoring open-weight model that still fits a single 32 GB GPU."
+  why: "Google Gemma 4 31B; the largest Gemma 4 that fits a single 32 GB GPU."
 
 ollama/glm-4.7-flash:
   provider: ollama
@@ -279,6 +279,19 @@ ollama/muse-glimmer:30b:
   tools: true
   notes: "Apache 2.0 per the Ollama library page (2026-09-25); no license text ships with the model itself."
   why: "Meta's locally deployable model for tool use and long tasks; 27.9B params, 131K context."
+
+ollama/muse-glimmer-1.5:30b:
+  provider: ollama
+  model: "muse-glimmer-1.5:30b"
+  label: "Muse Glimmer 1.5 30B (local)"
+  tier: mid
+  released: "2026-12"
+  open_weight: true
+  license: apache-2.0
+  vram_gb: 19.0
+  tools: true
+  notes: "Apache 2.0 per the license text in the Ollama model (2026-12-24). It reasons even when thinking is off."
+  why: "Meta's update of Muse Glimmer; the same 27.9B size, 1M context."
 
 ollama/nemotron-3.5-lightning:30b-a3b:
   provider: ollama
@@ -362,7 +375,7 @@ ollama/phi4:14b:
   license: mit
   vram_gb: 9.1
   tools: false
-  why: "Microsoft Phi-4; the 16/20 GB preset default, never measured before 2026-09-24."
+  why: "Microsoft Phi-4; a 14B at 9 GB, small enough for 16 GB cards."
 
 ollama/qwen2.5:14b-instruct:
   provider: ollama

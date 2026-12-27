@@ -20,11 +20,14 @@ import type { Settings, VRAMPreset, OllamaVerifyResponse, LLMVerifyResponse } fr
 // ---------------------------------------------------------------------------
 
 // We mock the entire settings service module to control verifyLLM resolution.
-const mockVerifyLLM = vi.fn<(provider: string, apiKey: string) => Promise<LLMVerifyResponse>>();
+const mockVerifyLLM =
+  vi.fn<
+    (provider: string, apiKey: string, openaiBaseUrl?: string) => Promise<LLMVerifyResponse>
+  >();
 
 vi.mock('../../../../services/api/settings', () => ({
   settingsApi: {
-    verifyLLM: (...args: [string, string]) => mockVerifyLLM(...args),
+    verifyLLM: (...args: [string, string, string?]) => mockVerifyLLM(...args),
   },
 }));
 
@@ -66,7 +69,6 @@ function makeSettings(overrides: Partial<Settings['llm']> = {}): Settings {
   return {
     app_name: 'ChaosCypher',
     current_database: 'test.db',
-    data_dir: '/data',
     dark_mode: true,
     auto_enable: false,
     setup_completed: true,
@@ -100,7 +102,7 @@ function makeSettings(overrides: Partial<Settings['llm']> = {}): Settings {
       ...overrides,
     },
     queue: { queue_host: 'localhost', queue_port: 6379, queue_database: 0, queue_ssl: false },
-    embedding: { provider: 'ollama', model: 'nomic-embed-text', ollama_instance_id: '1', max_text_length: 8192 },
+    embedding: { provider: 'ollama', model: 'nomic-embed-text', ollama_instance_id: '1' },
     search: { max_search_results: 10, enable_vector_search: true, vector_dimensions: 768, fulltext_language: 'english', enable_auto_embedding: true },
     source_processing: { max_file_size_gb: 1, auto_analyze: true, analysis_depth: 'standard', chunk_overlap: 0.1, chunking_strategy: 'sentence', relationship_confidence_threshold: 0.7 },
     chunking: { small_chunk_size: 512, small_chunk_overlap: 50, min_chunk_size: 100, max_chunk_size: 2000, respect_boundaries: true, group_size: 4, group_overlap: 1, output_tokens_per_chunk: 2000 },
@@ -636,7 +638,40 @@ describe('CloudKeyTester async flows', () => {
       expect(screen.getByText('API key valid')).toBeInTheDocument();
     });
 
-    expect(mockVerifyLLM).toHaveBeenCalledWith('openai', 'sk-real-key');
+    expect(mockVerifyLLM).toHaveBeenCalledWith(
+      'openai',
+      'sk-real-key',
+      'https://api.openai.com/v1',
+    );
+  });
+
+  it('tests an OpenAI key against the server typed in the form', async () => {
+    mockVerifyLLM.mockResolvedValue({
+      success: true,
+      message: 'API key valid',
+      provider: 'openai',
+    });
+    const own = 'http://127.0.0.1:8000/v1';
+    const props = (openai_base_url: string) =>
+      defaultProps({
+        settings: makeSettings({
+          chat_provider: 'openai',
+          openai_api_key: 'local-key', // pragma: allowlist secret
+          openai_base_url,
+        }),
+      });
+
+    const { rerender } = render(<ProviderSelector {...props(own)} />);
+    fireEvent.click(screen.getByRole('button', { name: /test connection/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('API key valid')).toBeInTheDocument();
+    });
+    expect(mockVerifyLLM).toHaveBeenCalledWith('openai', 'local-key', own);
+
+    // The verdict was about that server, not the next one typed.
+    rerender(<ProviderSelector {...props('http://127.0.0.1:9000/v1')} />);
+    expect(screen.queryByText('API key valid')).not.toBeInTheDocument();
   });
 
   it('shows error message when verifyLLM returns success=false', async () => {
@@ -661,7 +696,7 @@ describe('CloudKeyTester async flows', () => {
       expect(screen.getByText('Invalid API key')).toBeInTheDocument();
     });
 
-    expect(mockVerifyLLM).toHaveBeenCalledWith('anthropic', 'sk-ant-bad');
+    expect(mockVerifyLLM).toHaveBeenCalledWith('anthropic', 'sk-ant-bad', undefined);
   });
 
   it('shows "Test request failed" when verifyLLM throws', async () => {
@@ -681,7 +716,7 @@ describe('CloudKeyTester async flows', () => {
       expect(screen.getByText('Test request failed')).toBeInTheDocument();
     });
 
-    expect(mockVerifyLLM).toHaveBeenCalledWith('gemini', 'AIza-realkey');
+    expect(mockVerifyLLM).toHaveBeenCalledWith('gemini', 'AIza-realkey', undefined);
   });
 
   it('Test button is disabled while testing', async () => {

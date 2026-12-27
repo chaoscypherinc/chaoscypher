@@ -15,7 +15,7 @@ preserve its existing endpoint contract.
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class CountsResponse(BaseModel):
@@ -50,10 +50,37 @@ class SystemPauseStatusResponse(BaseModel):
     paused_by: str | None = None
 
 
+class QueueStatsByName(BaseModel):
+    """Statistics of one queue.
+
+    Shape comes from ``QueueMonitor.get_queue_stats`` — queued/running
+    are live counts of the pending sorted set and running set;
+    ``workers`` is 1 when the health key is present, otherwise 0. The
+    ``completed_recent`` / ``failed_recent`` counters are currently
+    always 0 (placeholder for future windowed stats).
+    """
+
+    queue: str = Field(description="Queue name.")
+    queued: int = Field(description="Tasks currently waiting in the pending sorted set.")
+    running: int = Field(description="Tasks currently being processed by a worker.")
+    completed_recent: int = Field(
+        default=0,
+        description="Tasks completed in the recent window (placeholder — always 0 today).",
+    )
+    failed_recent: int = Field(
+        default=0,
+        description="Tasks failed in the recent window (placeholder — always 0 today).",
+    )
+    workers: int = Field(
+        default=0,
+        description="1 if a worker health key is present for this queue, else 0.",
+    )
+
+
 class QueueStatsResponse(BaseModel):
     """Queue statistics response."""
 
-    queues: list[dict[str, Any]]
+    queues: list[QueueStatsByName]
     note: str | None = None
 
 

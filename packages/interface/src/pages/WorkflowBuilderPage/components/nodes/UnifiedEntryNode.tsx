@@ -4,9 +4,8 @@
 /**
  * UnifiedEntryNode: Combined workflow start node
  *
- * Displays both workflow input fields and event trigger data sources
- * in a single entry point node. Shows output ports for each available
- * field that downstream steps can connect to.
+ * Displays the workflow's input fields, with an output port for each that
+ * downstream steps can connect to.
  */
 
 import React, { memo } from 'react';
@@ -19,12 +18,7 @@ import {
 } from '@mui/material';
 import PlayArrowIcon from '@mui/icons-material/PlayArrow';
 import InputIcon from '@mui/icons-material/Input';
-import BoltIcon from '@mui/icons-material/Bolt';
 import type { UnifiedEntryNodeData, FieldSchema } from '../../types';
-import {
-  EVENT_SOURCE_INFO,
-  type EventSource,
-} from '../../constants/eventSchemas';
 import { getFieldTypeColor, createPortId } from '../../types/dataflow';
 import { CardColors } from '../../../../theme/cardStyles';
 
@@ -168,15 +162,10 @@ export const UnifiedEntryNode: React.FC<NodeProps<Node<UnifiedEntryNodeData>>> =
     const {
       label = 'Start',
       workflowInputs = [],
-      eventSource,
-      eventFields = [],
     } = data;
 
-    // Get event source info
-    const eventInfo = eventSource ? EVENT_SOURCE_INFO[eventSource as EventSource] : null;
-
     // Calculate total fields for port positioning
-    const totalFields = workflowInputs.length + eventFields.length;
+    const totalFields = workflowInputs.length;
 
     return (
       <Box
@@ -219,81 +208,6 @@ export const UnifiedEntryNode: React.FC<NodeProps<Node<UnifiedEntryNodeData>>> =
             fields={workflowInputs}
             nodeId={id}
             startIndex={0}
-            totalFields={totalFields}
-          />
-        )}
-        {/* Event Trigger Section */}
-        <Box sx={{ px: 1, py: 1 }}>
-          <Box
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.5,
-              mb: 1,
-            }}
-          >
-            <BoltIcon sx={{ fontSize: 14, color: 'warning.main' }} />
-            <Typography
-              variant="caption"
-              sx={{
-                fontWeight: 600,
-                color: "text.secondary"
-              }}>
-              EVENT TRIGGER
-            </Typography>
-          </Box>
-
-          {/* Event source display */}
-          {eventInfo ? (
-            <Box
-              sx={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 1,
-                p: 1,
-                bgcolor: 'warning.main',
-                color: 'warning.contrastText',
-                borderRadius: 1,
-                mb: 1,
-              }}
-            >
-              <BoltIcon fontSize="small" />
-              <Box>
-                <Typography variant="caption" sx={{
-                  fontWeight: 600
-                }}>
-                  {eventInfo.label}
-                </Typography>
-                <Typography
-                  variant="caption"
-                  sx={{
-                    display: "block",
-                    opacity: 0.8,
-                    fontSize: '0.6rem'
-                  }}>
-                  {eventInfo.description}
-                </Typography>
-              </Box>
-            </Box>
-          ) : (
-            <Typography
-              variant="caption"
-              sx={{
-                color: "text.secondary",
-                px: 1
-              }}>
-              Manual trigger (no event data)
-            </Typography>
-          )}
-        </Box>
-        {/* Event Fields */}
-        {eventFields.length > 0 && (
-          <FieldSection
-            title="EVENT DATA"
-            icon={<BoltIcon sx={{ fontSize: 14, color: 'warning.main' }} />}
-            fields={eventFields}
-            nodeId={id}
-            startIndex={workflowInputs.length}
             totalFields={totalFields}
           />
         )}

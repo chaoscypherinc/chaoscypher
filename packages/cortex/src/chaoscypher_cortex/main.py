@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 import click
 import structlog
@@ -28,6 +29,9 @@ from chaoscypher_cortex.app_factory import create_app
 # structlog processors.
 from chaoscypher_cortex.boot import _SCHEMA_ONLY
 
+
+if TYPE_CHECKING:
+    from chaoscypher_core.app_config import Settings
 
 logger = structlog.get_logger(__name__)
 
@@ -62,10 +66,14 @@ def cli() -> None:
 
 
 @cli.command()
-@click.option("--host", default="0.0.0.0", help="Host to bind to")
+@click.option(
+    "--host",
+    default=None,
+    help="Address to listen on (default: what setup answered about network access)",
+)
 @click.option("--port", default=None, type=int, help="Port to bind to (default: from settings)")
 @click.option("--reload", is_flag=True, help="Enable auto-reload")
-def start(host: str, port: int | None, reload: bool) -> None:
+def start(host: str | None, port: int | None, reload: bool) -> None:
     """Start Cortex API server.
 
     Examples:
@@ -74,9 +82,11 @@ def start(host: str, port: int | None, reload: bool) -> None:
         cc-cortex start --reload           # Auto-reload for development
     """
     from chaoscypher_core.app_config import get_settings
+    from chaoscypher_core.app_config.stop_window import shutdown_in_use
 
     settings = get_settings()
     port = port or settings.ports.web_ui_api
+    host = _listen_on(host, settings)
 
     logger.info(
         "cortex_cli_starting",
@@ -125,7 +135,78 @@ def start(host: str, port: int | None, reload: bool) -> None:
         log_level="info",
         workers=workers,
         server_header=False,
+        # Without a limit an open stream (a browser tab on the progress feed) holds the
+        # shutdown until the container is killed, and the lifespan cleanup never runs.
+        timeout_graceful_shutdown=shutdown_in_use(settings.shutdown).cortex_shutdown_grace_seconds,
     )
+
+
+def _listen_on(named: str | None, settings: Settings) -> str:
+    """The address to listen on: the named one, else what the network-access setting says."""
+    from chaoscypher_core.services.local_auth import CredentialsFile
+    from chaoscypher_core.utils.network_access import (
+        ALL_ADDRESSES,
+        LOOPBACK_BIND,
+        NetworkAccess,
+        bind_address,
+        in_container,
+        is_loopback,
+    )
+
+    access = settings.security.network_access
+    if named is not None:
+        if access is NetworkAccess.THIS_COMPUTER and not is_loopback(named) and not in_container():
+            click.echo(
+                f"Note: listening on {named}, but only this computer is let in. "
+                "Change that with: cc-cortex network-access home-network",
+                err=True,
+            )
+        return named
+    if in_container():
+        return ALL_ADDRESSES  # the published port decides, and this must be reachable by it
+    if settings.dev_mode and access is NetworkAccess.HOME_NETWORK:
+        click.echo(
+            "Note: DEV_MODE switches the sign-in check off, so only this computer can reach "
+            "the server. Name an address with --host to change that.",
+            err=True,
+        )
+        return LOOPBACK_BIND
+    account = CredentialsFile(settings.local_auth.credentials_path)
+    return bind_address(access, account_exists=account.is_initialized())
+
+
+@cli.command("setup-code")
+def setup_code() -> None:
+    """Show the code that lets another device create the account."""
+    from chaoscypher_core.app_config import get_settings
+    from chaoscypher_core.services.local_auth import SETUP_CODE_ENV, CredentialsFile, SetupCode
+
+    path = get_settings().local_auth.credentials_path
+    if CredentialsFile(path).is_initialized():
+        click.echo("The account exists already, so there is no setup code.")
+        return
+    code = SetupCode(path).read()
+    if code is None:
+        # Not made here: `docker exec` runs as root, and the server could not read its file.
+        click.echo(
+            "There is no setup code yet. Open Chaos Cypher in a browser, then run this again. "
+            f"If the server was started with {SETUP_CODE_ENV}, that is the code.",
+            err=True,
+        )
+        raise SystemExit(1)
+    click.echo(code)
+
+
+@cli.command("network-access")
+@click.argument("who", required=False, type=click.Choice(["this-computer", "home-network"]))
+def network_access(who: str | None) -> None:
+    """Show or change who may reach this installation.
+
+    The way back for a person who locked out the device they are on.
+    """
+    from chaoscypher_core.app_config.network_access import run_network_access_command
+
+    raise SystemExit(run_network_access_command(who, click.echo, start_again="the server"))
 
 
 @cli.command()

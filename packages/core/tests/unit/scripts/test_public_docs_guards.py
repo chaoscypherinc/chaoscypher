@@ -11,6 +11,12 @@
   the glossary said "36 MCP tools (21 read, 15 write)" while the registry had
   44, outside the hand-kept list of surfaces and in a phrasing the pattern
   did not read.
+  Blog drafts are scanned too (#977): a draft waits weeks to publish while the
+  registry moves, and one said "25 read tools" with 26 registered. A published
+  post is dated history, like the changelog, and is left alone.
+* A blog draft's "N% fewer failed answers" is the rounded ``median_pct`` of a
+  headline that holds on the leaderboard, the suite's or a corpus's (#977): a
+  draft quoted 33% and 50% after two board rebuilds had made them 29% and 36%.
 * The domain-config keys the 2026-10-07 restructure removed (``REMOVED_KEYS``)
   or reserved for the floor (``FLOOR_ONLY_KEYS``) must not be shown as keys to
   declare in the domain docs: the 2026-10-15 docs audit found five pages still
@@ -43,18 +49,30 @@
   the guides were corrected (2026-11).
 * A tag or summary given to ``source add`` reaches a document already there only
   with ``--skip-duplicates``; the CLI reference said it did "on a re-add".
-* The reset endpoints do not claim to delete uploaded files: they never did (the
-  ``imports/`` folder they remove is not where uploads are staged).
+* Each reset that removes sources says it deletes their uploaded files too: the
+  page said otherwise for as long as the resets left the files behind.
+* A CLI example that names a template names one that ships: the commands take a
+  template ID, and the examples said ``-t Person``, which is refused.
+* Every variable ``docker-compose.yml`` reads has a row on the configuration page.
+* No example calls the API on port 8080 of the all-in-one container: nginx
+  serves it on port 80, and 8080 is only published by the development stack.
+* A ``curl`` address with a ``&`` in it is quoted: unquoted, the shell cuts the
+  address there and runs the command in the background (three examples did).
+* The install pages pull the models the setup wizard picks: they pulled one model
+  the wizard had stopped choosing, and the app adds no document while a chosen
+  model is missing. The preset table of ``setup.md`` follows the preset files.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 import pytest
 
 from chaoscypher_core.constants import INCLUDE_WORKFLOWS_HELP
+from chaoscypher_core.embedding_registry import CURATED_EMBEDDING_MODELS
 from chaoscypher_core.mcp import get_tools
 from chaoscypher_core.models import PropertyType
 from chaoscypher_core.services.quality.counters import QualityCounter
@@ -62,10 +80,26 @@ from chaoscypher_core.services.sources.engine.extraction.domains.config_schema i
     FLOOR_ONLY_KEYS,
     REMOVED_KEYS,
 )
+from chaoscypher_core.templates.default_templates import get_all_default_templates
 
 
 _ROOT = Path(__file__).resolve().parents[5]
 _DOCS = _ROOT / "packages" / "docs" / "docs"
+
+_BLOG = _ROOT / "packages" / "docs" / "blog"
+_FRONT_MATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---", re.S)
+_LEADERBOARD = _ROOT / "packages" / "docs" / "src" / "data" / "leaderboard.json"
+
+
+def _draft_posts() -> list[Path]:
+    """The blog posts whose front matter says ``draft: true`` (not yet dated history)."""
+    drafts = []
+    for post in sorted(_BLOG.glob("*.md")):
+        front = _FRONT_MATTER_RE.match(post.read_text(encoding="utf-8"))
+        if front and re.search(r"^draft:\s*true\s*$", front.group(1), re.M):
+            drafts.append(post)
+    return drafts
+
 
 # Public surfaces that must quote the tool count (SECTION_MAP § mcp / § docs).
 _TOOL_COUNT_SURFACES = (
@@ -117,7 +151,7 @@ def test_every_public_surface_quotes_the_registry_tool_count() -> None:
     read = len(get_tools("read"))
     allowed = {total, read, total - read}
     pages = sorted(_DOCS.rglob("*.md")) if _DOCS.exists() else []
-    scanned = dict.fromkeys([*_TOOL_COUNT_SURFACES, *pages])
+    scanned = dict.fromkeys([*_TOOL_COUNT_SURFACES, *pages, *_draft_posts()])
     for path in scanned:
         if path in _HISTORY:
             continue
@@ -129,6 +163,47 @@ def test_every_public_surface_quotes_the_registry_tool_count() -> None:
             f"{path.relative_to(_ROOT)} quotes {sorted(wrong)} tools; the registry has "
             f"{total} ({read} read + {total - read} write-only)"
         )
+
+
+# "29% fewer failed answers", as the exporter's headline text words it.
+_FEWER_FAILED_RE = re.compile(r"\b(\d+(?:\.\d+)?)% fewer failed answers\b", re.IGNORECASE)
+
+
+def _holding_headline_pcts() -> set[str]:
+    """Each holding headline's ``median_pct``, rounded as its text rounds it, on every board.
+
+    The suites' boards and each corpus's board (reported on its own, never
+    pooled) carry ``<suite>.comparison.value.headlines``; the scorer views are
+    a cross-check, not what the board shows.
+    """
+    board = json.loads(_read(_LEADERBOARD))
+    suites = [
+        *board.get("suites", {}).values(),
+        *(s for corpus in board.get("corpora", []) for s in corpus.values() if isinstance(s, dict)),
+    ]
+    return {
+        f"{h['values']['median_pct']:.0f}"
+        for suite in suites
+        for h in (suite.get("comparison") or {}).get("value", {}).get("headlines", [])
+        if h.get("holds") is True and "median_pct" in h.get("values", {})
+    }
+
+
+def test_every_blog_draft_quotes_a_holding_leaderboard_headline() -> None:
+    """A rebuilt board fails the draft that quotes the old figure, not the publish run."""
+    allowed = _holding_headline_pcts()
+    assert allowed, "leaderboard.json has no holding headline with a median_pct"
+    offenders = []
+    for post in _draft_posts():
+        text = post.read_text(encoding="utf-8")
+        for m in _FEWER_FAILED_RE.finditer(text):
+            if m.group(1) not in allowed:
+                line = text.count("\n", 0, m.start()) + 1
+                offenders.append(f"{post.name}:{line} quotes {m.group(1)}%")
+    assert not offenders, (
+        f"blog drafts quote a 'fewer failed answers' figure no holding headline gives "
+        f"(the board's are {sorted(allowed, key=float)}%):\n" + "\n".join(offenders)
+    )
 
 
 def test_domain_docs_never_show_a_removed_or_floor_only_key_as_declarable() -> None:
@@ -199,8 +274,25 @@ def test_the_memory_profile_docs_say_which_tools_each_mode_serves() -> None:
         )
 
 
-_BLOG = _ROOT / "packages" / "docs" / "blog"
-_FRONT_MATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---", re.S)
+def test_the_memory_pages_count_the_memory_tools_right() -> None:
+    """The pages say "the six tools" in words, which the digit guard above does not read."""
+    words = ("two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+    counts = {word: n for n, word in enumerate(words, start=2)}
+    every, read = (len(get_tools(mode, "memory")) for mode in ("write", "read"))
+    said = {
+        path.name: [
+            counts[word.lower()]
+            for word in re.findall(
+                rf"\b({'|'.join(words)}) (?:memory |read |write )?tools\b",
+                path.read_text(encoding="utf-8"),
+                re.IGNORECASE,
+            )
+        ]
+        for path in (_DOCS / "user-guide" / "memory.md", _DOCS / "user-guide" / "mcp.md")
+    }
+    assert said["memory.md"], "the page no longer counts its tools: drop this guard"
+    wrong = {name: got for name, got in said.items() if set(got) - {every, read, every - read}}
+    assert not wrong, f"{wrong}: {every} memory tools, {read} in read mode"
 
 
 def test_every_blog_post_declares_draft_as_a_boolean() -> None:
@@ -252,6 +344,30 @@ def test_every_public_docker_run_of_the_image_reaches_ollama_on_the_host() -> No
             assert marker in run, (
                 f"{path.relative_to(_ROOT)}: a `docker run` of the image lacks {_HOST_GATEWAY}:\n{run}"
             )
+
+
+def test_a_public_run_command_says_where_it_publishes_the_port() -> None:
+    """``-p 127.0.0.1:…`` and the statement of it stand together, or neither does.
+
+    The statement spares the setup code. Beside an open port it would let the first device on
+    the network create the account.
+    """
+    for path in _DOCKER_RUN_SURFACES:
+        text = _read(path)
+        runs = re.findall(
+            r"(?:docker|podman) run(?:(?!(?:docker|podman) run).)*?(?:"
+            + re.escape(_IMAGE)
+            + r"|\$\{IMAGE\})",
+            text.replace("${PUBLISHED_ON}", "-e CHAOSCYPHER_PUBLISHED_ON=127.0.0.1"),
+            re.S,
+        )
+        runs = [run for run in runs if " -p " in run]
+        assert runs, path.name
+        for run in runs:
+            ports = re.findall(r"-p (\S+)", run)
+            closed = [port.startswith("127.0.0.1:") for port in ports]
+            assert all(closed) or not any(closed), run
+            assert ("CHAOSCYPHER_PUBLISHED_ON=127.0.0.1" in run) is all(closed), run
 
 
 def test_the_quality_counters_architecture_page_says_where_every_counter_fires() -> None:
@@ -322,6 +438,103 @@ def test_source_add_labels_reach_an_existing_document_only_with_skip_duplicates(
     assert "on a re-add" not in page.lower()
 
 
-def test_the_reset_reference_does_not_promise_to_delete_uploaded_files() -> None:
+def test_every_reset_that_removes_sources_says_it_deletes_their_uploaded_files() -> None:
     page = _read(_DOCS / "reference" / "api" / "settings.md")
-    assert "uploaded import files" not in page
+    for heading in ("Reset Source Processing", "Reset Knowledge", "Reset All"):
+        section = page.split(f"### {heading}\n", 1)[1].split("\n### ", 1)[0]
+        [deletes] = re.findall(r"^\*\*Deletes:\*\* .*$", section, re.MULTILINE)
+        assert "(#uploaded-files-and-resets)" in deletes, heading
+
+
+# ``link delete -t`` is the target node, so there only ``--type`` names a template.
+_TEMPLATE_ARGUMENTS = (
+    re.compile(r"\bnode (?:create|list)\b.*?\s(?:-t|--template)[ =](\S+)"),
+    re.compile(r"\blink create\b.*?\s(?:-t|--type)[ =](\S+)"),
+    re.compile(r"\blink delete\b.*?\s--type[ =](\S+)"),
+)
+
+
+def _template_arguments(text: str) -> list[str]:
+    commands = [line for line in text.splitlines() if "chaoscypher graph" in line]
+    return [
+        value
+        for line in commands
+        for pattern in _TEMPLATE_ARGUMENTS
+        for value in pattern.findall(line)
+    ]
+
+
+def test_every_cli_example_names_a_template_that_ships() -> None:
+    shipped = {template["id"] for template in get_all_default_templates()}
+    commands = _ROOT / "packages" / "cli" / "src" / "chaoscypher_cli" / "commands"
+    pages = [*sorted(_DOCS.rglob("*.md")), *sorted(commands.rglob("*.py"))]
+    found = {page: _template_arguments(_read(page)) for page in pages}
+    assert sum(map(len, found.values())) > 10, "the examples are no longer read"
+    offenders = {
+        str(page.relative_to(_ROOT)): bad
+        for page, values in found.items()
+        if (bad := [value for value in values if value not in shipped])
+    }
+    assert not offenders, offenders
+
+
+def test_the_configuration_page_has_a_row_for_every_compose_variable() -> None:
+    compose = _read(_ROOT / "packages" / "docker" / "docker-compose.yml")
+    code = "\n".join(line for line in compose.splitlines() if not line.lstrip().startswith("#"))
+    variables = set(re.findall(r"\$\{([A-Z_]+)", code))
+    assert variables
+    page = _read(_DOCS / "getting-started" / "configuration.md")
+    rows = set(re.findall(r"^\| `([A-Z_]+)`", page, re.MULTILINE))
+    assert not variables - rows, sorted(variables - rows)
+
+
+# installation.md: the development stack's own address. production.md: a port the
+# page has the reader publish.
+_MAY_NAME_THE_DEV_PORT = {"getting-started/installation.md", "getting-started/production.md"}
+
+
+def test_no_example_calls_the_api_on_the_development_port() -> None:
+    offenders = [
+        str(page.relative_to(_DOCS))
+        for page in sorted(_DOCS.rglob("*.md"))
+        if "localhost:8080/api" in _read(page)
+    ]
+    assert not set(offenders) - _MAY_NAME_THE_DEV_PORT, offenders
+
+
+def test_every_curl_address_with_an_ampersand_is_quoted() -> None:
+    unquoted = re.compile(r"""^\s*curl [^'"\n]*https?://[^\s'"]*&""", re.MULTILINE)
+    offenders = {
+        str(page.relative_to(_DOCS)): found
+        for page in sorted(_DOCS.rglob("*.md"))
+        if (found := unquoted.findall(_read(page)))
+    }
+    assert not offenders, offenders
+
+
+_PRESETS = _ROOT / "packages/core/src/chaoscypher_core/services/presets/plugins"
+
+
+def _preset_models(preset: str) -> list[str]:
+    models = json.loads(_read(_PRESETS / f"{preset}.json"))["ollama_settings"]
+    return [models[f"ollama_{role}_model"] for role in ("chat", "extraction", "vision")]
+
+
+def test_the_install_pages_pull_the_models_the_setup_wizard_picks() -> None:
+    wizard = _read(
+        _ROOT / "packages" / "interface" / "src" / "pages" / "SetupPage" / "useSetupWizard.ts"
+    )
+    [preset] = re.findall(r"^const DEFAULT_OLLAMA_PRESET_ID = '(\w+)';$", wizard, re.MULTILINE)
+    [embedding] = [model.ollama for model in CURATED_EMBEDDING_MODELS if model.default]
+    for page in ("quickstart.md", "installation.md"):
+        pulled = re.findall(r"^ollama pull (\S+)", _read(_DOCS / "getting-started" / page), re.M)
+        assert pulled == [*_preset_models(preset), embedding], page
+
+
+def test_the_setup_page_lists_every_preset_with_its_models() -> None:
+    page = _read(_DOCS / "reference" / "cli" / "setup.md")
+    for path in sorted(_PRESETS.glob("vram_*.json")):
+        gigabytes = json.loads(_read(path))["vram_gb"]
+        [row] = re.findall(rf"^\| {gigabytes} GB \|.*$", page, re.MULTILINE)
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
+        assert cells[2:5] == _preset_models(path.stem), row

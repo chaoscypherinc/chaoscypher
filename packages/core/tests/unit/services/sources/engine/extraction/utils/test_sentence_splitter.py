@@ -7,8 +7,15 @@ Covers split_into_sentences_with_offsets offset accuracy, edge cases,
 and consistency with split_into_sentences.
 """
 
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
 from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter import (
     GROUP_TEXT_SEPARATOR,
+    MAX_SENT_REF_SENTENCES,
     evidence_snippet,
     merge_evidence,
     parse_sent_ref,
@@ -16,6 +23,15 @@ from chaoscypher_core.services.sources.engine.extraction.utils.sentence_splitter
     sentences_at,
     split_into_sentences,
     split_into_sentences_with_offsets,
+)
+
+
+# The interface's ``parseSentRef`` test reads the same file.
+_SAMPLES: dict[str, Any] = json.loads(
+    (
+        Path(__file__).resolve().parents[9]
+        / "packages/interface/src/utils/__tests__/sentRefSamples.json"
+    ).read_text(encoding="utf-8")
 )
 
 
@@ -210,8 +226,28 @@ class TestParseSentRef:
         """Sentences are 1-indexed; ``S0`` is malformed."""
         assert parse_sent_ref("S0") is None
 
-    def test_inverted_range_rejected(self) -> None:
-        assert parse_sent_ref("S5-S2") is None
+    def test_a_range_written_backwards_is_the_same_range(self) -> None:
+        assert parse_sent_ref("S5-S2") == [2, 3, 4, 5]
+
+    def test_spaces_around_the_dash_and_a_number_without_its_s(self) -> None:
+        assert parse_sent_ref("S4 - S6") == [4, 5, 6]
+        assert parse_sent_ref("S1,2") == [1, 2]
+
+    def test_a_runaway_range_is_unreadable(self) -> None:
+        assert parse_sent_ref("S1-S999999999") is None
+        assert parse_sent_ref("S" + "9" * 5000) is None
+
+    @pytest.mark.parametrize("sample", _SAMPLES["samples"], ids=lambda s: s["ref"][:20] or "empty")
+    def test_the_samples_the_interface_reads_too(self, sample: dict[str, Any]) -> None:
+        """One table for both readers of a reference (``chunkHighlight.tsx`` runs it as well)."""
+        assert parse_sent_ref(sample["ref"]) == sample["cites"]
+
+    def test_many_ranges_together_are_capped_like_one(self) -> None:
+        """Each range under the cap, the sum far past it: 1.3 GB of indices before."""
+        assert _SAMPLES["max_sentences"] == MAX_SENT_REF_SENTENCES
+        assert len(parse_sent_ref(f"S1-S{MAX_SENT_REF_SENTENCES}") or []) == MAX_SENT_REF_SENTENCES
+        spans = ",".join(f"S{i * 10_000 + 1}-S{i * 10_000 + 9_000}" for i in range(50))
+        assert parse_sent_ref(spans) is None
 
     def test_semicolon_separator_accepted(self) -> None:
         """The LLM occasionally emits ``S1;S15`` instead of ``S1, S15``.

@@ -79,6 +79,17 @@ export default tseslint.config(
           ],
         },
       ],
+      // The server's times are UTC and most carry no zone, which `new Date`
+      // reads as browser-local time: every "ago" is then off by the person's
+      // distance from UTC.
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "NewExpression[callee.name='Date'][arguments.length=1]",
+          message:
+            "Read a server time with parseServerTime (utils/formatters). For a value that is no server time, disable this rule on the line and say what it is.",
+        },
+      ],
       'react-hooks/exhaustive-deps': 'warn',
       // React Compiler rules (new in react-hooks v7) - warn for now, fix gradually
       'react-hooks/immutability': 'warn',

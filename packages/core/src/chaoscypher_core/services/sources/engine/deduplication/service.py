@@ -22,10 +22,11 @@ import structlog
 
 if TYPE_CHECKING:
     from chaoscypher_core.services.sources.engine.extraction.utils.filtering_log import (
+        FilteredItem,
         FilteringLog,
     )
 
-from chaoscypher_core.services.quality.counters import QualityCounter, increment_quality_counter
+from chaoscypher_core.services.quality.counters import QualityCounter
 from chaoscypher_core.services.sources.engine.deduplication import name_identity
 from chaoscypher_core.services.sources.engine.deduplication.embedding_generator import (
     MAX_EMBEDDING_TEXT_LENGTH,
@@ -323,6 +324,34 @@ def merge_edge_properties(
     return merged
 
 
+REMAP_STAGE = "relationship_remap"
+"""The filtering-log stage of the relationships :meth:`EntityProcessor.remap_relationship_indices` drops."""
+
+
+def _dropped_relationship(
+    rel: Mapping[str, Any], entities: Sequence[Mapping[str, Any]], reason: str
+) -> FilteredItem:
+    """The log's item for a relationship the remap drops, its justification kept in the details."""
+    from chaoscypher_core.services.sources.engine.extraction.utils.filtering_log import (
+        FilteredItem,
+    )
+
+    def _name(endpoint: Any) -> str:
+        """The endpoint's entity name, or the endpoint as written."""
+        if isinstance(endpoint, int) and 0 <= endpoint < len(entities):
+            return str(entities[endpoint].get("name") or f"Entity {endpoint}")
+        return str(endpoint)
+
+    justification = rel.get("justification")
+    return FilteredItem(
+        item_type="relationship",
+        name=f"{_name(rel.get('source'))} -> {_name(rel.get('target'))}",
+        entity_type=str(rel.get("type") or "?"),
+        reason=reason,
+        details={"justification": justification} if justification else None,
+    )
+
+
 class EntityProcessor:
     """Processes entities for import operations.
 
@@ -397,9 +426,8 @@ class EntityProcessor:
         require_type_compatibility: bool = False,
         filtering_log: FilteringLog | None = None,
         *,
-        adapter: Any = None,
+        quality_counts: dict[QualityCounter, int] | None = None,
         source_id: str | None = None,
-        database_name: str | None = None,
         precomputed_embeddings: list[list[float]] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[int, int | None], list[list[float]]]:
         """Remove duplicate entities using semantic similarity (embeddings).
@@ -414,12 +442,10 @@ class EntityProcessor:
             require_type_compatibility: When True, skip merging entities
                 of different core types (:func:`are_types_compatible`).
             filtering_log: Optional log collector for pipeline diagnostics.
-            adapter: Optional storage adapter for quality counter writes.
-                When ``None``, counter increments are skipped.
-            source_id: Source row ID for quality counter writes. When
-                ``None``, counter increments are skipped.
-            database_name: Database name for quality counter writes.
-                Defaults to ``"default"`` when ``None``.
+            quality_counts: Counts the caller writes to the source's counters once
+                the result is stored; a failed semantic pass adds one
+                ``SEMANTIC_DEDUP_FALLBACKS`` to it.
+            source_id: Source row ID, for the log.
             precomputed_embeddings: Caller-supplied embedding vectors aligned
                 with ``entities``. When provided, the embedding step is
                 skipped; when ``None``, the service embeds entities via
@@ -514,13 +540,9 @@ class EntityProcessor:
 
         except Exception as e:
             logger.warning("semantic_deduplication_failed_fallback", error_message=str(e))
-            if adapter is not None and source_id is not None:
-                await increment_quality_counter(
-                    adapter=adapter,
-                    source_id=source_id,
-                    database_name=database_name or "default",
-                    counter=QualityCounter.SEMANTIC_DEDUP_FALLBACKS,
-                )
+            if quality_counts is not None:
+                fallbacks = quality_counts.get(QualityCounter.SEMANTIC_DEDUP_FALLBACKS, 0)
+                quality_counts[QualityCounter.SEMANTIC_DEDUP_FALLBACKS] = fallbacks + 1
             # Fallback to exact matching (no embeddings available)
             unique_entities_res, index_mapping_res = self.deduplicate_entities_with_mapping(
                 entities,
@@ -647,8 +669,8 @@ class EntityProcessor:
                     if adjusted_similarity >= 0.85 or base_sim >= 0.85:
                         logger.debug(
                             "similarity_check",
-                            entity1_name=entity.get("name"),
-                            entity2_name=entities[j].get("name"),
+                            entity1_index=i,
+                            entity2_index=j,
                             base_similarity=round(base_sim, 3),
                             adjusted_similarity=round(adjusted_similarity, 3),
                             threshold=similarity_threshold,
@@ -665,8 +687,8 @@ class EntityProcessor:
                             if adjusted_similarity < boosted_threshold:
                                 logger.debug(
                                     "semantic_merge_skipped_no_name_overlap",
-                                    entity1_name=entity.get("name"),
-                                    entity2_name=entities[j].get("name"),
+                                    entity1_index=i,
+                                    entity2_index=j,
                                     similarity=round(adjusted_similarity, 3),
                                     boosted_threshold=round(boosted_threshold, 3),
                                 )
@@ -679,8 +701,8 @@ class EntityProcessor:
                         ):
                             logger.debug(
                                 "semantic_merge_skipped_type_incompatible",
-                                entity1_name=entity.get("name"),
-                                entity2_name=entities[j].get("name"),
+                                entity1_index=i,
+                                entity2_index=j,
                                 type1=entity.get("type"),
                                 type2=entities[j].get("type"),
                                 similarity=round(adjusted_similarity, 3),
@@ -692,8 +714,8 @@ class EntityProcessor:
                         if not names_index.allows_merge(cluster[new_idx], [j]):
                             logger.debug(
                                 "semantic_merge_skipped_names_apart",
-                                entity1_name=entity.get("name"),
-                                entity2_name=entities[j].get("name"),
+                                entity1_index=i,
+                                entity2_index=j,
                                 base_similarity=round(base_sim, 3),
                             )
                             continue
@@ -720,11 +742,11 @@ class EntityProcessor:
                         unique_entities[new_idx] = merged
                         logger.info(
                             "semantic_duplicate_removed",
-                            duplicate_entity=entities[j].get("name"),
-                            kept_entity=entity.get("name"),
+                            duplicate_index=j,
+                            kept_index=i,
                             base_similarity=round(base_sim, 3),
                             adjusted_similarity=round(adjusted_similarity, 3),
-                            merged_aliases=merged.get("aliases", []),
+                            merged_aliases_count=len(merged.get("aliases", [])),
                         )
 
         # Each cluster keeps the label the one survivor ranking picks, never the first
@@ -962,7 +984,7 @@ class EntityProcessor:
                     else:
                         logger.info(
                             "type_incompatible_entity_kept_separate",
-                            name=entities[b].get("name"),
+                            entity_index=b,
                             existing_type=entities[a].get("type", ""),
                             new_type=entities[b].get("type", ""),
                         )
@@ -990,9 +1012,8 @@ class EntityProcessor:
             ):
                 logger.info(
                     "alias_matched_existing_entity",
-                    new_entity=entities[giver].get("name"),
-                    matched_alias=normalize_name_key(alias),
-                    matched_entity=entities[named].get("name"),
+                    entity_index=giver,
+                    matched_index=named,
                 )
                 _union(giver, named)
 
@@ -1063,19 +1084,33 @@ class EntityProcessor:
 
     @staticmethod
     def remap_relationship_indices(
-        relationships: list[dict[str, Any]], index_mapping: dict[int, int | None]
+        relationships: list[dict[str, Any]],
+        index_mapping: dict[int, int | None],
+        *,
+        entities: Sequence[Mapping[str, Any]] = (),
+        filtering_log: FilteringLog | None = None,
     ) -> list[dict[str, Any]]:
         """Remap relationship indices after entity deduplication.
 
         Args:
             relationships: List of relationships with source/target indices.
             index_mapping: Mapping from old entity indices to new indices.
+            entities: The entities the old indices number (the log names the
+                endpoints by them).
+            filtering_log: Gets a :data:`REMAP_STAGE` stage with every
+                relationship dropped here, when one was.
 
         Returns:
             List of relationships with remapped indices (invalid ones filtered out).
 
         """
         remapped = []
+        dropped: list[FilteredItem] = []
+
+        def _drop(rel: dict[str, Any], reason: str) -> None:
+            """Keep what the dropped relationship said for the filtering log."""
+            if filtering_log is not None:
+                dropped.append(_dropped_relationship(rel, entities, reason))
 
         for rel in relationships:
             old_source_val = rel.get("source")
@@ -1087,16 +1122,18 @@ class EntityProcessor:
             except (ValueError, TypeError):  # fmt: skip
                 logger.debug(
                     "relationship_skipped_invalid_source",
-                    source_value=old_source_val,
+                    value_type=type(old_source_val).__name__,
                 )
+                _drop(rel, "Non-integer source index")
                 continue
             try:
                 old_target = int(old_target_val) if old_target_val is not None else None
             except (ValueError, TypeError):  # fmt: skip
                 logger.debug(
                     "relationship_skipped_invalid_target",
-                    target_value=old_target_val,
+                    value_type=type(old_target_val).__name__,
                 )
+                _drop(rel, "Non-integer target index")
                 continue
 
             # Get new indices
@@ -1110,6 +1147,7 @@ class EntityProcessor:
                     old_source=old_source,
                     old_target=old_target,
                 )
+                _drop(rel, "An endpoint was removed")
                 continue
 
             # Skip self-loops
@@ -1121,6 +1159,8 @@ class EntityProcessor:
                     old_source=old_source,
                     old_target=old_target,
                 )
+                merged = " after the merge" if old_source != old_target else ""
+                _drop(rel, f"Self-loop: both endpoints are one entity{merged}")
                 continue
 
             # Create remapped relationship
@@ -1136,6 +1176,13 @@ class EntityProcessor:
                 filtered_count=removed_count,
                 reason="entities_removed_or_self_loops",
             )
+            if filtering_log is not None:
+                filtering_log.add_stage(
+                    REMAP_STAGE,
+                    input_count=len(relationships),
+                    removed_count=removed_count,
+                    items=dropped,
+                )
 
         return remapped
 
@@ -1227,11 +1274,7 @@ class EntityProcessor:
         if dup_name and dup_name.lower() != kept_name:
             dup_name_lower = dup_name.strip().lower()
             if dup_name_lower in self._title_words:
-                logger.debug(
-                    "title_word_alias_skipped",
-                    kept_name=kept_name,
-                    skipped_alias=dup_name,
-                )
+                logger.debug("title_word_alias_skipped")
                 # Phase 6: record skipped title-word alias in provenance
                 provenance.setdefault("aliases_skipped", []).append(dup_name)
             else:
@@ -1291,8 +1334,7 @@ class EntityProcessor:
                 if new_keys:
                     logger.debug(
                         "properties_merged_new_keys",
-                        entity=kept_name,
-                        new_keys=new_keys,
+                        new_key_count=len(new_keys),
                     )
 
         # === CONFIDENCE: Keep higher, apply optional penalty ===
@@ -1312,8 +1354,8 @@ class EntityProcessor:
 
         # === TYPE: the core type stays; another only from a more confident duplicate ===
         # Lazy: the extraction package imports this module at load time.
-        from chaoscypher_core.services.sources.engine.extraction.utils.constants import (
-            UNKNOWN_ENTITY_TYPE,
+        from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import (
+            is_untyped,
         )
 
         # The parser's placeholder for an empty type column is no type: a stated one wins
@@ -1321,10 +1363,8 @@ class EntityProcessor:
         # the four mentions merged under it were no person, so no reference).
         # An unplaced mention's Concept (``unplaced_type``: no core type answered to its
         # written type) is no type either: a stated one wins, and it never replaces one.
-        placeholder = kept.get("type") in (None, "", UNKNOWN_ENTITY_TYPE) or _unplaced(kept)
-        stated = duplicate.get("type") not in (None, "", UNKNOWN_ENTITY_TYPE) and not _unplaced(
-            duplicate
-        )
+        placeholder = is_untyped(kept.get("type")) or _unplaced(kept)
+        stated = not is_untyped(duplicate.get("type")) and not _unplaced(duplicate)
         if placeholder and stated:
             merged["type"] = duplicate["type"]
         elif (
@@ -1337,7 +1377,6 @@ class EntityProcessor:
             merged["type"] = duplicate["type"]
             logger.debug(
                 "type_updated_from_higher_confidence",
-                entity=kept_name,
                 old_type=kept.get("type"),
                 new_type=duplicate["type"],
                 confidence_diff=round(dup_conf - kept_conf, 3),
@@ -1400,8 +1439,6 @@ class EntityProcessor:
 
         logger.debug(
             "entities_merged",
-            kept_name=kept_name,
-            duplicate_name=dup_name,
             merged_aliases_count=len(merged.get("aliases", [])),
             merged_properties_count=len(merged.get("properties", {})),
             source_chunks=merged.get("source_chunk_indices", []),
@@ -1646,11 +1683,10 @@ class EntityProcessor:
                     parent[rb] = ra
                 logger.info(
                     "hierarchical_merge_candidate",
-                    name_a=_label(a),
-                    name_b=_label(b),
+                    entity1_index=a,
+                    entity2_index=b,
                     entity_type=entity_type,
                     evidence=evidence.kind,
-                    why=evidence.why,
                 )
 
         groups: dict[int, list[int]] = {}
@@ -1709,7 +1745,7 @@ class EntityProcessor:
 
         # Remap relationships
         remapped_relationships = EntityProcessor.remap_relationship_indices(
-            relationships, index_mapping
+            relationships, index_mapping, entities=entities, filtering_log=filtering_log
         )
 
         logger.info(

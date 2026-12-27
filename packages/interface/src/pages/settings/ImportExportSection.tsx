@@ -35,6 +35,7 @@ import DownloadIcon from '@mui/icons-material/Download';
 import UploadIcon from '@mui/icons-material/Upload';
 import ImportExportIcon from '@mui/icons-material/ImportExport';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
+import type { ExportOptions } from '../../services/api/data';
 import type { Settings } from '../../types';
 import { accordionSummarySx, accordionBtnSx, accentAccordionSx } from '../../theme/settings';
 import { accentPaperSx, ACCENT_COLORS } from '../../theme/accentStyles';
@@ -46,15 +47,6 @@ import {
   ghostErrorAlertSx,
 } from '../../theme/ghostStyles';
 import { ChaosCypherPalette } from '../../theme/palette';
-
-interface ExportOptions {
-  includeTemplates: boolean;
-  includeKnowledge: boolean;
-  includeLenses: boolean;
-  includeWorkflows: boolean;
-  includeSources: boolean;
-  includeEmbeddings: boolean;
-}
 
 interface ImportExportSectionProps {
   settings: Settings;
@@ -197,17 +189,6 @@ export default function ImportExportSection({
               <FormControlLabel
                 control={
                   <Checkbox
-                    checked={exportOptions.includeLenses}
-                    onChange={(e) =>
-                      setExportOptions({ ...exportOptions, includeLenses: e.target.checked })
-                    }
-                  />
-                }
-                label="Lenses - Interpretation and transformation rules"
-              />
-              <FormControlLabel
-                control={
-                  <Checkbox
                     checked={exportOptions.includeWorkflows}
                     onChange={(e) =>
                       setExportOptions({ ...exportOptions, includeWorkflows: e.target.checked })
@@ -261,7 +242,7 @@ export default function ImportExportSection({
                 size="small"
                 startIcon={exporting ? <CircularProgress size={14} sx={{ color: 'primary.main' }} /> : <DownloadIcon />}
                 onClick={handleExport}
-                disabled={exporting || (!exportOptions.includeTemplates && !exportOptions.includeKnowledge && !exportOptions.includeLenses && !exportOptions.includeWorkflows && !exportOptions.includeSources)}
+                disabled={exporting || (!exportOptions.includeTemplates && !exportOptions.includeKnowledge && !exportOptions.includeWorkflows && !exportOptions.includeSources)}
                 sx={ghostButtonSx(ChaosCypherPalette.primary)}
               >
                 Export Now

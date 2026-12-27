@@ -20,19 +20,38 @@ const unwrap = <T>(payload: unknown): T => {
   return payload as T;
 };
 
+/** What the server knows about how this browser reached it. */
+export interface AccessHint {
+  request_host: string;
+  is_loopback: boolean;
+  in_container: boolean;
+  /** Where the container's port is published, as the start command says. */
+  published_on: 'this_computer' | 'network' | 'unknown';
+  /** With "only this computer", this browser could not come back. */
+  would_lose_access: boolean;
+}
+
 export const settingsApi = {
   get: async (): Promise<Settings> => {
     const response = await apiClient.get<Settings | { data: Settings }>('/settings');
     return unwrap<Settings>(response.data);
   },
-  update: async (updates: Partial<Settings>): Promise<SettingsUpdateResponse> => {
-    const response = await apiClient.patch<SettingsUpdateResponse | { data: SettingsUpdateResponse }>('/settings', updates);
+  /**
+   * 409 `WOULD_LOSE_ACCESS` when this browser could not come back after the change;
+   * `acceptLosingAccess` saves it all the same.
+   */
+  update: async (
+    updates: Partial<Settings>,
+    acceptLosingAccess = false,
+  ): Promise<SettingsUpdateResponse> => {
+    const response = await apiClient.patch<SettingsUpdateResponse | { data: SettingsUpdateResponse }>(
+      acceptLosingAccess ? '/settings?accept_losing_access=true' : '/settings',
+      updates,
+    );
     return unwrap<SettingsUpdateResponse>(response.data);
   },
-  getAccessHint: async (): Promise<{ request_host: string; is_loopback: boolean }> => {
-    const response = await apiClient.get<{ request_host: string; is_loopback: boolean }>(
-      '/settings/host',
-    );
+  getAccessHint: async (): Promise<AccessHint> => {
+    const response = await apiClient.get<AccessHint>('/settings/host');
     return response.data;
   },
   reset: async (): Promise<Settings> => {
@@ -125,10 +144,15 @@ export const settingsApi = {
   },
 
   // Cloud LLM verification (openai / anthropic / gemini)
-  verifyLLM: async (provider: LLMProvider, apiKey: string): Promise<LLMVerifyResponse> => {
+  // An OpenAI key is tested against the server typed in the form, never another.
+  verifyLLM: async (
+    provider: LLMProvider,
+    apiKey: string,
+    openaiBaseUrl?: string
+  ): Promise<LLMVerifyResponse> => {
     const response = await apiClient.post<LLMVerifyResponse | { data: LLMVerifyResponse }>(
       '/settings/llm/verify',
-      { provider, api_key: apiKey }
+      { provider, api_key: apiKey, openai_base_url: openaiBaseUrl }
     );
     return unwrap<LLMVerifyResponse>(response.data);
   },

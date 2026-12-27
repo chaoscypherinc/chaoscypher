@@ -30,12 +30,9 @@ def _make_detector() -> Any:
     )
 
     cfg = MagicMock(
-        loop_max_out_of_bounds=10,
         loop_max_source_type_repeat=10,
         loop_max_property_repeat=10,
         loop_max_entity_count=10000,
-        loop_invalid_relationship_rate_warmup=10000,
-        loop_invalid_relationship_rate_threshold=1.0,
     )
     return _StreamLoopDetector(extraction_cfg=cfg)
 
@@ -140,18 +137,15 @@ async def test_aborted_flag_propagated_from_detector() -> None:
     )
 
     cfg = MagicMock(
-        loop_max_out_of_bounds=1,
         loop_max_source_type_repeat=10,
         loop_max_property_repeat=10,
-        loop_max_entity_count=2,  # trip the entity-count cap immediately
-        loop_invalid_relationship_rate_warmup=10000,
-        loop_invalid_relationship_rate_threshold=1.0,
+        loop_max_entity_count=2,
     )
     detector = _StreamLoopDetector(extraction_cfg=cfg)
 
     stream = _stream(
         [
-            {"type": "content", "delta": "E|0|A|T|||\nE|1|B|T|||\nE|2|C|T|||\n"},
+            {"type": "content", "delta": "E|A|T||1.0|S1|a guest\n" * 8},
             {"type": "done", "content": "...", "usage": {}, "finish_reason": "stop"},
         ]
     )
@@ -172,12 +166,9 @@ async def test_call_llm_returns_call_llm_result_dataclass() -> None:
     extractor.settings = MagicMock(
         llm=MagicMock(extraction_temperature=0.1, extraction_max_tokens=1024),
         extraction=MagicMock(
-            loop_max_out_of_bounds=10,
             loop_max_source_type_repeat=10,
             loop_max_property_repeat=10,
             loop_max_entity_count=1000,
-            loop_invalid_relationship_rate_warmup=10000,
-            loop_invalid_relationship_rate_threshold=1.0,
         ),
     )
 

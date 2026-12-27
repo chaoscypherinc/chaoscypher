@@ -60,3 +60,15 @@ def test_the_workflow_adapter_hands_the_executor_a_callback_over_the_llm_queue()
     assert adapter.tool_executor.graphrag_handlers.chat_callback is chat
     none = BackendToolExecutorAdapter(MagicMock(), MagicMock(), llm_provider=None)
     assert none.tool_executor.llm_chat_callback is None
+
+
+def test_the_workflow_adapter_reads_the_packs_of_its_own_databases_sources() -> None:
+    """With no storage a workflow's ``graphrag_search`` read names by the universal tables, unsaid."""
+    graph, storage = MagicMock(), MagicMock()
+    graph.member_source_ids.return_value = {"s1"}
+    storage.get_source_pack_rows.return_value = []
+    adapter = BackendToolExecutorAdapter(
+        graph, MagicMock(), llm_provider=None, source_storage=storage, database_name="work"
+    )
+    assert adapter.tool_executor.graphrag_handlers.name_conventions is not None
+    storage.get_source_pack_rows.assert_called_once_with(["s1"], "work")

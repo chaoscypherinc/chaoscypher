@@ -62,6 +62,8 @@ class ErrorCode:
 
     VALIDATION_FAILED = "VALIDATION_FAILED"
     OPERATION_FAILED = "OPERATION_FAILED"
+    #: The chat turn is stored but no worker will run it; retry the turn.
+    CHAT_NOT_QUEUED = "CHAT_NOT_QUEUED"
 
 
 # ============================================================================

@@ -36,7 +36,9 @@ class ExtractionQueueStorageProtocol(Protocol):
         """
         ...
 
-    def try_claim_extraction(self, source_id: str, database_name: str, depth: str = "full") -> bool:
+    def try_claim_extraction(
+        self, source_id: str, database_name: str, depth: str = "full", *, resume: bool = False
+    ) -> bool:
         """Atomically claim extraction slot if no other source is extracting.
 
         Uses a single UPDATE ... WHERE query to avoid TOCTOU race conditions
@@ -46,17 +48,21 @@ class ExtractionQueueStorageProtocol(Protocol):
             source_id: Source to claim extraction for
             database_name: Database context
             depth: Extraction depth level
+            resume: Claim again for a source that is extracting already, whose
+                run a crash cut off. A first claim refuses it: another worker
+                claimed the source a moment ago.
 
         Returns:
             True if this source claimed the extraction slot, False if another
-            source is already extracting.
+            source, or another task of this one, is already extracting.
         """
         ...
 
     def mark_extraction_waiting(self, source_id: str, file_info: dict[str, Any]) -> None:
         """Mark a source as waiting for extraction.
 
-        Sets extraction_queued_at timestamp to track queue order.
+        Sets extraction_queued_at timestamp to track queue order: the time it
+        has, else the one ``file_info`` carries (``WAITING_SINCE_KEY``), else now.
         Stores file_info for later use when extraction starts.
 
         Args:
@@ -71,12 +77,29 @@ class ExtractionQueueStorageProtocol(Protocol):
         Finds sources that:
         - Have status='indexed' (ready for extraction)
         - Have extraction_queued_at set (waiting in queue)
+        - Are not paused
 
         Args:
             database_name: Database context
 
         Returns:
             Source dict with file_info or None if no waiting sources
+        """
+        ...
+
+    def take_waiting_extraction(self, source_id: str) -> bool:
+        """Take a waiting source out of the line; True for the one caller that got it.
+
+        Args:
+            source_id: Source ID to take
+        """
+        ...
+
+    def clear_taken_extraction(self, source_id: str) -> None:
+        """Remove the mark a taken waiter keeps until its extraction is queued.
+
+        Args:
+            source_id: Source ID that was taken
         """
         ...
 

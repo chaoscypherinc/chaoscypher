@@ -13,6 +13,7 @@ const STAGE_META: Record<string, { label: string; color: 'info' | 'error' | 'war
   structural_entity_filter: { label: 'Structural Filter', color: 'warning' },
   exact_entity_dedup: { label: 'Exact Dedup', color: 'warning' },
   semantic_entity_dedup: { label: 'Semantic Dedup', color: 'warning' },
+  relationship_remap: { label: 'Merged Endpoints', color: 'error' },
   relationship_dedup: { label: 'Relationship Dedup', color: 'warning' },
   descriptor_alias_cleaning: { label: 'Alias Cleaning', color: 'warning' },
 };

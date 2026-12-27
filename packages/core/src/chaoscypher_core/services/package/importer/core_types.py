@@ -13,8 +13,8 @@ with the one mapping table and the one placing the commit uses
   under its core type, the old name kept as ``properties.entity_subtype``
   (unless the node carries one); the table is read with the packs the
   bundle's sources were extracted with (their pack-qualified rows first,
-  :func:`bundle_packs`), then plain. A name the table does not hold is kept
-  as ``Concept`` flagged ``unplaced_type`` with ``written_type``;
+  :func:`bundle_packs`), then plain, then the packs' own subtypes. A name
+  none of them holds is kept as ``Concept`` flagged ``unplaced_type`` with ``written_type``;
 * a node template of the bundle named by an old type (``Character``) is not
   created: its nodes take their core type's template (one per core type,
   ``commit.template.template_from_suggestion`` over the floor's
@@ -32,20 +32,30 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from chaoscypher_core.constants import SYSTEM_TEMPLATE_IDS
 from chaoscypher_core.services.export import ccx_identity
 from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
     UNPLACED_TYPE_KEY,
+    pipeline_flag,
 )
+from chaoscypher_core.services.sources.engine.extraction.domain_resolver import packs_stack
 from chaoscypher_core.services.sources.engine.extraction.domains.core_types import is_core_type
 from chaoscypher_core.services.sources.engine.extraction.domains.packs import (
     ordered_packs,
     stored_packs,
 )
-from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import core_typed
+from chaoscypher_core.services.sources.engine.extraction.utils.type_rescue import (
+    FLOOR_TYPE_VOCABULARY,
+    TypeVocabulary,
+    core_typed,
+)
 from chaoscypher_core.templates.default_templates import get_all_default_templates
+
+
+if TYPE_CHECKING:
+    from chaoscypher_core.settings import EngineSettings
 
 
 SOURCE_TYPE = "ccx:Source"
@@ -88,6 +98,18 @@ def bundle_packs(records: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
     return ordered_packs(names)
 
 
+def bundle_vocabulary(packs: tuple[str, ...], settings: EngineSettings | None) -> TypeVocabulary:
+    """The vocabulary a bundle of ``packs`` is placed by: their rows of the mapping table, and their subtypes.
+
+    The rows are read in the bundle's order, a pack not registered here included.
+    The subtypes are the registered packs', so a ``Person/character`` is placed as
+    the extraction places it.
+    """
+    stack = packs_stack(packs, settings)
+    subtypes = TypeVocabulary.from_stack(stack).subtypes if stack is not None else {}
+    return TypeVocabulary(packs=packs, subtypes=subtypes)
+
+
 def is_old_type_template(member: Mapping[str, Any]) -> bool:
     """Whether a bundle's template member is a node template named by an old type (not created; re-pointed).
 
@@ -115,7 +137,7 @@ class CoreTypeMapping:
     """One import's mapping onto the core types: the bundle's packs, its re-pointed templates, the counts.
 
     Attributes:
-        packs: The bundle's packs (:func:`bundle_packs`), read first.
+        vocabulary: What the types are read by (:func:`bundle_vocabulary`).
         old_template_names: Template IRI -> name of the bundle's node
             templates named by an old type (:func:`is_old_type_template`).
         mapped: Old ``entity_type`` -> ``{"core_type", "count"}`` (and
@@ -123,7 +145,7 @@ class CoreTypeMapping:
         templates: Old template name -> the core type its nodes take.
     """
 
-    packs: tuple[str, ...] = ()
+    vocabulary: TypeVocabulary = FLOOR_TYPE_VOCABULARY
     old_template_names: dict[str, str] = field(default_factory=dict)
     mapped: dict[str, dict[str, Any]] = field(default_factory=dict)
     templates: dict[str, str] = field(default_factory=dict)
@@ -134,26 +156,26 @@ class CoreTypeMapping:
             return False
         name = str(member["name"])
         self.old_template_names[str(member["@id"])] = name
-        self.templates[name] = str(core_typed({"type": name}, self.packs)["type"])
+        self.templates[name] = str(core_typed({"type": name}, self.vocabulary)["type"])
         return True
 
     def place(self, node_kwargs: Mapping[str, Any]) -> dict[str, Any]:
         """``node_kwargs`` (``jsonld_entity_to_node``) with the node on its core type; the move counted.
 
         The node's ``entity_type`` and ``properties`` as ``core_typed`` places
-        them with the bundle's packs. A node on a core type, or with no type,
+        them with the bundle's vocabulary. A node on a core type, or with no type,
         comes back as it was.
         """
         written = node_kwargs.get("entity_type")
         if not written or is_core_type(str(written)):
             return dict(node_kwargs)
         placed = core_typed(
-            {"type": written, "properties": node_kwargs.get("properties") or {}}, self.packs
+            {"type": written, "properties": node_kwargs.get("properties") or {}}, self.vocabulary
         )
         core = str(placed["type"])
         row = self.mapped.setdefault(str(written), {"core_type": core, "count": 0})
         row["count"] += 1
-        if placed["properties"].get(UNPLACED_TYPE_KEY) is True:
+        if pipeline_flag(placed["properties"], UNPLACED_TYPE_KEY):
             row["unplaced"] = True
         return {**node_kwargs, "entity_type": core, "properties": placed["properties"]}
 
@@ -188,5 +210,6 @@ __all__ = [
     "DEFAULT_NODE_TEMPLATE_NAME",
     "CoreTypeMapping",
     "bundle_packs",
+    "bundle_vocabulary",
     "is_old_type_template",
 ]

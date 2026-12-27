@@ -20,7 +20,9 @@ Consumed by:
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -28,6 +30,7 @@ import structlog
 from sqlalchemy import text
 
 from chaoscypher_core.adapters.sqlite.engine import get_engine
+from chaoscypher_core.database.backup import connect_read_only
 
 
 if TYPE_CHECKING:
@@ -47,14 +50,28 @@ CREATE TABLE IF NOT EXISTS chaoscypher_upgrade_state (
     last_backup TEXT,
     message TEXT NOT NULL DEFAULT '',
     last_applied TEXT NOT NULL DEFAULT '[]',
-    data_changing INTEGER NOT NULL DEFAULT 0
+    data_changing INTEGER NOT NULL DEFAULT 0,
+    put_back INTEGER NOT NULL DEFAULT 0
 )
 """
 
 
+PUT_BACK_MESSAGE = (
+    "The database was put back to a backup from before an upgrade, so it was not "
+    "upgraded again. To stay on the older version, install that version and start it. "
+    "To go on with this version, apply the upgrade; a backup is taken first."
+)
+"""What a database blocked by a restore says (see ``UpgradeState.put_back``)."""
+
+
 @dataclass(frozen=True)
 class UpgradeState:
-    """Typed projection of the chaoscypher_upgrade_state row."""
+    """Typed projection of the chaoscypher_upgrade_state row.
+
+    ``put_back``: a person restored a backup from before the pending migrations (an
+    upgrade rollback, or an old backup). No start applies them; the block ends when
+    the older version runs again, or when a person chooses to upgrade.
+    """
 
     ready: bool
     blocked_on: list[str] = field(default_factory=list)
@@ -62,6 +79,43 @@ class UpgradeState:
     message: str = ""
     last_applied: list[str] = field(default_factory=list)
     data_changing: bool = False
+    put_back: bool = False
+
+
+_RECORD_DEFAULTS = {
+    "ready": 1,
+    "blocked_on": "[]",
+    "last_backup": None,
+    "message": "",
+    "last_applied": "[]",
+    "data_changing": 0,
+    "put_back": 0,
+}
+
+
+def read_record(db_path: Path) -> dict[str, object] | None:
+    """The database's revision and upgrade record as stored, without changing the file.
+
+    Read before and after a restore, it tells whether the restore happened. A missing
+    database, table or column reads as its default, so making the table is no change.
+    None when the database cannot be read.
+    """
+    revision = None
+    record: dict[str, object] = dict(_RECORD_DEFAULTS)
+    if db_path.exists():
+        try:
+            with contextlib.closing(connect_read_only(db_path)) as conn:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+                if "alembic_version" in tables:
+                    row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+                    revision = row[0] if row else None
+                if "chaoscypher_upgrade_state" in tables:
+                    cursor = conn.execute("SELECT * FROM chaoscypher_upgrade_state WHERE id = 1")
+                    names = [column[0] for column in cursor.description]
+                    record |= dict(zip(names, cursor.fetchone() or (), strict=False))
+        except sqlite3.Error:
+            return None
+    return {"revision": revision, **{name: record[name] for name in _RECORD_DEFAULTS}}
 
 
 def _ensure_columns(conn: Connection) -> None:
@@ -79,6 +133,10 @@ def _ensure_columns(conn: Connection) -> None:
         conn.exec_driver_sql(
             "ALTER TABLE chaoscypher_upgrade_state "
             "ADD COLUMN data_changing INTEGER NOT NULL DEFAULT 0"
+        )
+    if "put_back" not in existing:
+        conn.exec_driver_sql(
+            "ALTER TABLE chaoscypher_upgrade_state ADD COLUMN put_back INTEGER NOT NULL DEFAULT 0"
         )
 
 
@@ -100,7 +158,7 @@ def get_upgrade_state(db_path: Path) -> UpgradeState:
         row = conn.execute(
             text(
                 "SELECT ready, blocked_on, last_backup, message, "
-                "       last_applied, data_changing "
+                "       last_applied, data_changing, put_back "
                 "FROM chaoscypher_upgrade_state WHERE id = 1"
             )
         ).fetchone()
@@ -113,6 +171,8 @@ def get_upgrade_state(db_path: Path) -> UpgradeState:
         message=row[3] or "",
         last_applied=json.loads(row[4] or "[]"),
         data_changing=bool(row[5]),
+        # An older version clears a block without knowing this column.
+        put_back=bool(row[6]) and not row[0],
     )
 
 
@@ -125,6 +185,7 @@ def set_upgrade_state(
     message: str,
     last_applied: list[str] | None = None,
     data_changing: bool = False,
+    put_back: bool = False,
 ) -> None:
     """Upsert the upgrade-state row."""
     _ensure_table(db_path)
@@ -135,7 +196,8 @@ def set_upgrade_state(
                 "UPDATE chaoscypher_upgrade_state "
                 "SET ready = :ready, blocked_on = :blocked_on, "
                 "    last_backup = :last_backup, message = :message, "
-                "    last_applied = :last_applied, data_changing = :data_changing "
+                "    last_applied = :last_applied, data_changing = :data_changing, "
+                "    put_back = :put_back "
                 "WHERE id = 1"
             ),
             {
@@ -145,6 +207,7 @@ def set_upgrade_state(
                 "message": message,
                 "last_applied": json.dumps(last_applied or []),
                 "data_changing": 1 if data_changing else 0,
+                "put_back": 1 if put_back else 0,
             },
         )
     logger.info(
@@ -153,6 +216,7 @@ def set_upgrade_state(
         blocked_on=blocked_on,
         last_backup=last_backup,
         data_changing=data_changing,
+        put_back=put_back,
     )
 
 
@@ -232,11 +296,13 @@ def record_successful_upgrade(
 
 
 __all__ = [
+    "PUT_BACK_MESSAGE",
     "SCHEMA_AHEAD_OF_STAMP_SIGNATURES",
     "UpgradeState",
     "clear_upgrade_state",
     "describe_apply_failure",
     "get_upgrade_state",
+    "read_record",
     "record_successful_upgrade",
     "set_upgrade_state",
 ]

@@ -10,11 +10,31 @@ from unittest.mock import patch
 
 from chaoscypher_core.services.graph.resolution import resolution_recipe
 from chaoscypher_core.services.graph.resolution.plan import Merge, ResolutionPlan
+from chaoscypher_core.services.sources.engine.extraction.domain_resolver import (
+    registered_name_conventions,
+)
+from chaoscypher_core.services.sources.engine.extraction.domains.registry import DomainRegistry
 
 
 def test_recipe_is_a_stable_twelve_hex_hash() -> None:
     assert re.fullmatch(r"[0-9a-f]{12}", resolution_recipe())
     assert resolution_recipe() == resolution_recipe()
+
+
+def test_no_shipped_pack_left_out_of_the_sweep_has_naming_tables_of_its_own() -> None:
+    """The recipe, and the retrieval recipe's naming part, sweep the detectable packs only.
+
+    A pack that is chosen by name alone (``personal``) is left out, so a naming
+    table it declared would move neither key for a corpus resolved under it.
+    One that does fails here: pass the corpus's domain to
+    ``registered_name_conventions`` first, as the extraction recipe does.
+    """
+    registry = DomainRegistry()
+    swept = registered_name_conventions()
+    left_out = sorted(set(registry.names()) - set(registry.recipe_domain_names()))
+    assert left_out
+    for name in left_out:
+        assert registered_name_conventions(domain=name) == swept, name
 
 
 def test_recipe_changes_when_the_planner_would_do_something_else() -> None:

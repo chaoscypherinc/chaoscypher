@@ -18,10 +18,23 @@
 import type { components } from './generated/api';
 import type { PaginationMetadata } from '../services/crudApiFactory';
 
+/** Every status a source can have. */
+type SourceStatus = components['schemas']['SourceStatus'];
+
 type StageProgressRecord = components['schemas']['StageProgressRecord'];
+
+/** How thoroughly an extraction reads a source. */
+export type AnalysisDepth = components['schemas']['TriggerExtractionRequest']['analysis_depth'];
 
 /** Full source detail (GET /api/v1/sources/{id}). */
 export type Source = components['schemas']['SourceResponse'];
+
+type QualityMetrics = components['schemas']['QualityMetrics'];
+
+/** Every plain counter of what the import skipped, merged or flagged. */
+export type QualityCounterKey = {
+  [K in keyof QualityMetrics]-?: QualityMetrics[K] extends number ? K : never;
+}[keyof QualityMetrics];
 
 /** List-view projection (GET /api/v1/sources). Excludes large payload fields. */
 export type SourceSummary = components['schemas']['SourceSummaryResponse'];
@@ -60,6 +73,8 @@ export interface UnifiedSource {
   source_type: string;
   size: number;
   status: string;
+  /** False: an indexed source is finished (its upload asked for no extraction). */
+  auto_analyze?: boolean;
   created_at: string;
   tags?: { id: string; name: string; color?: string }[];
   /** The model-written summary, shown under the title; null when there is none. */
@@ -92,7 +107,6 @@ export interface UnifiedSource {
   detection_confidence?: number;
   detection_low_confidence?: boolean;
   proposed_extraction_options?: {
-    analysis_depth?: 'quick' | 'full';
     /** The proposed packs, by score (`[]` = the floor alone). */
     packs?: string[];
     /** Why: `no_pack_above_floor`, `one_pack_above_floor`, `packs_above_floor`, `packs_within_margin`, `no_text`. */
@@ -100,12 +114,6 @@ export interface UnifiedSource {
     /** The first proposed pack (or `generic`); what a proposal written before packs carries alone. */
     detected_domain?: string;
     domain?: string;
-    filtering_mode?: string;
-    content_filtering?: boolean;
-    enable_direction_correction?: boolean;
-    protect_orphans?: boolean;
-    enable_inverse_relationships?: boolean;
-    max_entity_degree_override?: number | null;
     // The eager-detection proposal blob (set verbatim by the backend) also
     // carries the heuristic's verdict fields. `no_text` is true for the
     // image-only / <50-char short-circuit, letting the confirm UI show
@@ -120,8 +128,8 @@ export interface UnifiedSource {
   recovery_attempts?: number;
 
   // Vector-search visibility (Workstream 10).  Surfaced flat from
-  // SourceSummaryResponse so the source list can render
-  // SearchStatusBadge without loading the full QualityMetrics object.
+  // SourceSummaryResponse so the source list can show the search state
+  // without loading the full QualityMetrics object.
   vector_indexing_status?: string;
   vector_indexed_at?: string | null;
 
@@ -220,7 +228,7 @@ export interface InferredRelationship {
  * `mcp_extracting`, an MCP client) holds it. `pending` is excluded: it is
  * still queued.
  */
-export const ACTIVE_PROCESSING_STATUSES: ReadonlySet<string> = new Set([
+export const ACTIVE_PROCESSING_STATUSES: ReadonlySet<string> = new Set<SourceStatus>([
   'indexing',
   'vision_pending',
   'extracting',
@@ -243,7 +251,7 @@ const PROCESSING_STATUSES: ReadonlySet<string> = new Set([
  * `packages/cortex/src/chaoscypher_cortex/features/sources/service.py` by
  * `test_abort_transitions_collapsed.py`.
  */
-const STOPPABLE_STATUSES: ReadonlySet<string> = new Set([
+const STOPPABLE_STATUSES: ReadonlySet<string> = new Set<SourceStatus>([
   'pending',
   'indexing',
   'vision_pending',
@@ -259,17 +267,44 @@ export const isSourceProcessing = (source: Source | SourceSummary): boolean => {
   return PROCESSING_STATUSES.has(source.status);
 };
 
+/**
+ * Whether the source will move on by itself: work holds it, or its next step
+ * is queued. False at rest: finished, failed, paused, waiting for a person, or
+ * indexed when its upload asked for no extraction (the backend's `_is_done` in
+ * `services/sources/web/site_progress.py`).
+ */
+export const isSourceInFlight = (source: {
+  status: string;
+  is_paused?: boolean;
+  auto_analyze?: boolean;
+}): boolean => {
+  if (source.is_paused) return false;
+  if (source.status === 'indexed') return source.auto_analyze ?? true;
+  return PROCESSING_STATUSES.has(source.status) || source.status === 'extracted';
+};
+
 /** Whether Stop / Pause apply to the source (see {@link STOPPABLE_STATUSES}). */
 export const isSourceStoppable = (source: { status: string; is_paused?: boolean }): boolean => {
   return STOPPABLE_STATUSES.has(source.status) && !source.is_paused;
 };
 
+const INDEXED_STATUSES: ReadonlySet<string> = new Set<SourceStatus>([
+  'indexed',
+  'awaiting_confirmation',
+  'extracting',
+  'mcp_extracting',
+  'extracted',
+  'committing',
+  'committed',
+]);
+
 /**
- * Helper to check if source has completed indexing (chunks available).
+ * Helper to check if source has completed indexing (chunks available, and
+ * searchable: a source waiting for its packs to be confirmed is).
  * Works with both Source (detail) and SourceSummary (list).
  */
 export const isSourceIndexed = (source: Source | SourceSummary): boolean => {
-  return ['indexed', 'extracting', 'mcp_extracting', 'extracted', 'committing', 'committed'].includes(source.status);
+  return INDEXED_STATUSES.has(source.status);
 };
 
 /**
@@ -304,7 +339,7 @@ export const isSourceCommitted = (source: Source | SourceSummary): boolean => {
  * `packages/cortex/src/chaoscypher_cortex/features/sources/service.py`
  * by `test_reextract_endpoint.py`.
  */
-export const REEXTRACTABLE_STATUSES: ReadonlySet<string> = new Set([
+export const REEXTRACTABLE_STATUSES: ReadonlySet<string> = new Set<SourceStatus>([
   'indexed',
   'extracted',
   'extracting',

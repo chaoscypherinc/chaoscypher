@@ -42,7 +42,8 @@ from chaoscypher_core.mcp.memory_link import (
 from chaoscypher_core.mcp.memory_seed import memory_rows
 from chaoscypher_core.models import MEMORY_SOURCE_TYPE, MemoryLinkState
 from chaoscypher_core.services.graph.memory import supersession
-from tests.unit.mcp.memory_world import WORLD_SCRIPT, build_world, call, store_pending, until
+from chaoscypher_core.testing.waiting import until
+from tests.unit.mcp.memory_world import WORLD_SCRIPT, build_world, call, store_pending
 
 
 if TYPE_CHECKING:
@@ -378,12 +379,17 @@ async def test_a_cancel_during_the_claim_gives_the_claim_back(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await until(finished.is_set)  # the claim's thread ran to its end
-    await asyncio.sleep(0.05)
-    row = _row(world, source_id)
-    assert row is not None
-    assert row.memory_link_claim is None
-    assert row.memory_link_state == MemoryLinkState.PENDING.value
+    await until(finished.is_set)  # the claim's thread ran to its end: the row was claimed
+
+    def given_back() -> bool:
+        row = _row(world, source_id)
+        assert row is not None
+        return (row.memory_link_claim, row.memory_link_state) == (
+            None,
+            MemoryLinkState.PENDING.value,
+        )
+
+    await until(given_back)
 
 
 async def test_a_claim_that_raises_writes_no_failure_reason(

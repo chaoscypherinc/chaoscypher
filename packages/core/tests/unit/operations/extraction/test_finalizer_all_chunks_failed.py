@@ -174,14 +174,13 @@ async def test_all_chunks_failed_routes_to_error_not_committed(
     # Fail all tasks directly — simulate Ollama 404 exhausting retries
     error_msg = "LLMError: model 'qwen3:30b-instruct' not found"
     for task_id in task_ids:
-        # Set retry_count to max_retries so task is not retryable
         sqlite_adapter.update_chunk_task(task_id, {"max_retries": 3})
-        for _ in range(3):
-            sqlite_adapter.fail_chunk_task(
-                task_id=task_id,
-                error_message=error_msg,
-                error_type="model_error",
-            )
+        sqlite_adapter.fail_chunk_task(
+            task_id=task_id,
+            error_message=error_msg,
+            error_type="model_error",
+            attempt=0,
+        )
 
     service = ChunkExtractionOperationsService(source_repository=sqlite_adapter)
     graph_repo = GraphRepository(sqlite_adapter.session, "default")

@@ -3,7 +3,8 @@
 """One question to the extraction model, retried once when its answer is unusable.
 
 The first try asks with the pinned decoding (temperature 0, the configured seed), so its
-answer is reproducible and the completion cache may serve it again. An unusable answer is
+answer is reproducible. The completion cache never stores it: a memory is linked inside
+``private_text()``, and a kept answer would outlive the memory's forget. An unusable answer is
 asked again once, on the extraction retry ladder's temperature rung
 (:func:`~chaoscypher_core.services.sources.engine.extraction.chunk_failures.decode_fallback`,
 step 2 and up: a small temperature, the next seed, a repeat penalty):
@@ -11,9 +12,8 @@ step 2 and up: a small temperature, the next seed, a repeat penalty):
 - the ladder's first rung (same temperature, next seed) would give the same answer, since a
   model decoding at temperature 0 decodes greedily and the seed has no effect
   (``utils/decoding.py``);
-- a corrective prompt would be pinned too, and its failure cached for good;
-- a call above temperature 0 is sampled, so the cache never stores it
-  (``cache/policy.py``), and its seed moves on with each failed link of the memory
+- a corrective prompt would be pinned too, and fail the same way every time;
+- a call above temperature 0 is sampled, and its seed moves on with each failed link of the memory
   (``recovery_attempts``), so every relink asks afresh.
 
 The retry's answer is read when ``accept_retry`` takes it (an extraction answer with any

@@ -306,10 +306,10 @@ async def test_url_fetch_handler_routes_binary_through_staging(
             ".txt",
             "plain text body that is long enough to pass the 50-byte minimum content check easily.",
         ),
-        # text/xml / application/xml → .xml.
+        # No loader reads XML: like any other text the table does not know, .md.
         (
             "application/xml",
-            ".xml",
+            ".md",
             "<root>" + ("<item>x</item>" * 20) + "</root>",
         ),
         # text/html stays on .md because trafilatura emits markdown.
@@ -419,9 +419,12 @@ def test_textual_extension_map_covers_expected_content_types() -> None:
     assert _textual_extension_for("text/plain") == ".txt"
     assert _textual_extension_for("text/html") == ".md"
     assert _textual_extension_for("text/markdown") == ".md"
-    assert _textual_extension_for("text/xml") == ".xml"
-    assert _textual_extension_for("application/xml") == ".xml"
-    assert _textual_extension_for("application/xhtml+xml") == ".html"
+    assert _textual_extension_for("text/xml") == ".md"
+    assert _textual_extension_for("application/xml") == ".md"
+    # Named by the shared table, so each reaches the loader that reads it.
+    assert _textual_extension_for("application/xhtml+xml") == ".xhtml"
+    assert _textual_extension_for("text/x-rst") == ".rst"
+    assert _textual_extension_for("application/x-ndjson") == ".jsonl"
     # Case-insensitive match.
     assert _textual_extension_for("Application/JSON") == ".json"
     # Unknown textual type → markdown fallback (legacy default).

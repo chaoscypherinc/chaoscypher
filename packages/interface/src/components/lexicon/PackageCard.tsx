@@ -14,7 +14,7 @@ import {
   Button,
   CircularProgress,
 } from '@mui/material';
-import { formatCompactNumber } from '../../utils/formatters';
+import { formatCompactNumber, parseServerTime } from '../../utils/formatters';
 import Download from '@mui/icons-material/Download';
 import Person from '@mui/icons-material/Person';
 import Update from '@mui/icons-material/Update';
@@ -32,7 +32,7 @@ interface PackageCardProps {
 export function PackageCard({ package_info, importing, onImport }: PackageCardProps) {
   const formatDate = (timestamp: number) => {
     if (!timestamp) return 'Unknown';
-    return new Date(timestamp).toLocaleDateString();
+    return parseServerTime(timestamp).toLocaleDateString();
   };
 
   const formatNumber = formatCompactNumber;

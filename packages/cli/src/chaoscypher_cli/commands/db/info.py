@@ -9,15 +9,14 @@ import json
 import sys
 
 import click
-from rich.console import Console
 from rich.panel import Panel
 
 from chaoscypher_cli.commands.db.list import format_size, get_database_info, get_databases_dir
 from chaoscypher_cli.context import get_context, get_database_name
-from chaoscypher_cli.utils.console import print_json, print_unwrapped
+from chaoscypher_cli.utils.console import CommandConsole, print_json, print_unwrapped
 
 
-console = Console()
+console = CommandConsole()
 
 
 @click.command()

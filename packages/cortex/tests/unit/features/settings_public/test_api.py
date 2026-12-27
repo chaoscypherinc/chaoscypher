@@ -73,3 +73,25 @@ def test_access_hint_strips_port(test_client: TestClient) -> None:
     r = test_client.get("/api/v1/settings/host", headers={"Host": "localhost:9999"})
     assert r.status_code == 200
     assert r.json()["request_host"] == "localhost"
+
+
+def test_access_hint_says_what_is_known() -> None:
+    from chaoscypher_core.utils.network_access import (
+        PublishedOn,
+        Surroundings,
+        read_surroundings,
+    )
+
+    place = Surroundings(container=True, published_on=PublishedOn.THIS_COMPUTER)
+    app = FastAPI()
+    app.dependency_overrides[read_surroundings] = lambda: place
+    app.dependency_overrides[get_settings] = lambda: Settings()
+    app.include_router(router)
+    laptop = TestClient(app, client=("192.168.1.77", 1))
+    assert laptop.get("/api/v1/settings/host", headers={"Host": "192.168.1.5"}).json() == {
+        "request_host": "192.168.1.5",
+        "is_loopback": False,
+        "in_container": True,
+        "published_on": "this_computer",
+        "would_lose_access": True,
+    }

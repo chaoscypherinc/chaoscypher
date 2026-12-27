@@ -41,6 +41,7 @@ from sqlmodel import SQLModel
 
 from chaoscypher_core.adapters.sqlite.adapter import SqliteAdapter
 from chaoscypher_core.adapters.sqlite.engine import get_engine
+from chaoscypher_core.testing.waiting import WAIT_SECONDS
 from chaoscypher_core.utils.id import generate_id
 
 
@@ -260,7 +261,7 @@ async def test_two_concurrent_run_commits_do_not_block_on_writer_lock(
             # commit() await, the second task is blocked entering its
             # own outer txn and never reaches this point — the barrier
             # never opens and the wait_for times out.
-            await asyncio.wait_for(barrier.wait(), timeout=3.0)
+            await asyncio.wait_for(barrier.wait(), timeout=WAIT_SECONDS)
             return {
                 "created_nodes": [],
                 "created_edges": [],
@@ -296,7 +297,7 @@ async def test_two_concurrent_run_commits_do_not_block_on_writer_lock(
         try:
             await asyncio.wait_for(
                 asyncio.gather(drive(source_a), drive(source_b)),
-                timeout=8.0,
+                timeout=2 * WAIT_SECONDS,
             )
         except TimeoutError:
             pytest.fail(

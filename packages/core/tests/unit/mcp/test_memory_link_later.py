@@ -147,7 +147,7 @@ async def test_a_pending_memory_is_listed_recalled_counted_and_forgettable(
     preview = await call(world.server, "forget", {"query": "Lyon"})
     handle = preview.splitlines()[0].split()[1]
     gone = await call(world.server, "forget", {"handle": handle, "confirm": True})
-    assert gone == f"Forgotten {handle}: 0 facts removed, 0 kept."
+    assert gone.splitlines()[0] == f"Forgotten {handle}: 0 facts removed, 0 kept."
     assert memory_sources(world.storage) == []
 
 

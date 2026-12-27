@@ -184,6 +184,13 @@ class DocumentListing(TypedDict):
     added: str
 
 
+class DocumentTagCount(TypedDict):
+    """One tag in use and how many documents carry it."""
+
+    tag: str
+    documents: int
+
+
 class StageProgressDict(TypedDict, total=False):
     """Dict shape returned by StageProgressStorageProtocol._fetch_stage_progress().
 
@@ -259,6 +266,7 @@ class TriggerDict(TypedDict, total=False):
     workflow_inputs: dict[str, Any] | None
     enabled: bool
     priority: int
+    switched_off_by_update: bool
     created_at: str
     updated_at: str
 

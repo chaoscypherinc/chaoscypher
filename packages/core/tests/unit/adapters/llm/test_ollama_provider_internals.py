@@ -27,10 +27,15 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+from langchain_core.messages import AIMessageChunk
 from ollama._types import ResponseError
+from pydantic import SecretStr
 
 from chaoscypher_core.exceptions import LLMError, ToolCallingNotSupportedError
+from chaoscypher_core.testing.checked_answers import checked_answers
+from chaoscypher_core.utils.stream_errors import UNREADABLE_TOOL_CALL
 
 
 # ---------------------------------------------------------------------------
@@ -86,15 +91,15 @@ class _FakeChatOllama(MagicMock):
         return self
 
 
-def _make_provider() -> Any:
-    """Construct an OllamaProvider with ChatOllama patched to a fake."""
+def _make_provider(**config: Any) -> Any:
+    """Construct an OllamaProvider with ChatOllama patched to a fake; ``config`` over the base."""
     with patch(
         "chaoscypher_core.adapters.llm.providers.ollama_provider.ChatOllama",
         side_effect=_FakeChatOllama,
     ):
         from chaoscypher_core.adapters.llm.providers.ollama_provider import OllamaProvider
 
-        return OllamaProvider(_BASE_CONFIG)
+        return OllamaProvider({**_BASE_CONFIG, **config})
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +129,35 @@ async def test_check_health_200_returns_true() -> None:
     mk_client.assert_called_once()
     assert provider._health_client is fake_client
     fake_client.get.assert_awaited_once_with("http://localhost:11434/api/tags")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server", "sent"),
+    [("https://ollama.example.com", "Bearer made-up"), ("https://other.example.com", None)],
+)
+async def test_check_health_sends_the_key_the_calls_send(
+    server: str, sent: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without it a keyed Ollama fails every re-check, and the pool leaves it out for good.
+
+    A server without a key of its own gets none, whatever the variable says.
+    """
+    monkeypatch.setenv("OLLAMA_API_KEY", "not-to-be-sent")
+    seen: list[str | None] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"models": []})
+
+    keys = {"https://ollama.example.com": SecretStr("made-up")}
+    provider = _make_provider(base_url=server, ollama_api_keys=keys)
+
+    with checked_answers(answer):
+        assert await provider.check_health() is True
+
+    assert seen == [sent]
+    await provider.close()
 
 
 @pytest.mark.asyncio
@@ -563,6 +597,44 @@ async def test_stream_chat_yields_content_thinking_and_done() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["stream", "fallback"])
+async def test_every_tool_call_of_a_stream_is_kept(path: str) -> None:
+    """Ollama sends each call whole, in a chunk of its own; the last used to win."""
+    provider = _make_provider()
+    calls = [
+        {"name": "search", "args": {"q": "a", "n": 1}, "id": "1"},
+        {"name": "search", "args": {"q": "b"}, "id": "2"},
+        {"name": "read", "args": {}, "id": "3"},
+    ]
+    chunks = [
+        AIMessageChunk(content="", tool_calls=calls[:1]),
+        AIMessageChunk(content="", tool_calls=calls[1:]),
+        AIMessageChunk(content="", response_metadata={"done_reason": "stop"}),
+    ]
+    fake_llm = _async_iter(chunks)
+    with (
+        patch.object(provider, "_get_llm_for_request", return_value=fake_llm),
+        patch(
+            "chaoscypher_core.adapters.llm.providers.ollama_provider.ChatOllama",
+            return_value=fake_llm,
+        ),
+    ):
+        stream = (
+            provider._stream_chat(lc_messages=[MagicMock()], tools=None, enable_thinking=False)
+            if path == "stream"
+            else provider._stream_with_fallback([MagicMock()], None, None, None, "", None, {})
+        )
+        events = [event async for event in stream]
+
+    found = events[-1]["tool_calls"]
+    assert [(c["function"]["name"], c["id"]) for c in found] == [
+        ("search", "1"),
+        ("search", "2"),
+        ("read", "3"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_stream_chat_response_error_delegates_to_fallback() -> None:
     """A 'does not support thinking' ResponseError mid-stream delegates to
     _stream_with_fallback (whose chunks are surfaced).
@@ -684,13 +756,69 @@ def test_init_llm_passes_request_timeout_to_the_http_client() -> None:
 
     provider = OllamaProvider({**_BASE_CONFIG, "llm_request_timeout": 42.0})
     llm = provider._init_llm(temperature=0.0, max_tokens=None, reasoning=False)
-    assert llm.client_kwargs == {"timeout": 42.0}
+    assert llm.client_kwargs.items() >= {"timeout": 42.0, "auth": provider.auth}.items()
 
 
 def test_init_llm_without_request_timeout_leaves_the_client_alone() -> None:
-    """No setting, no client kwargs - the default client is unchanged."""
+    """No setting, no timeout - the default client gets only the servers' keys."""
     from chaoscypher_core.adapters.llm.providers.ollama_provider import OllamaProvider
 
     config = {k: v for k, v in _BASE_CONFIG.items() if k != "llm_request_timeout"}
-    llm = OllamaProvider(config)._init_llm(temperature=0.0, max_tokens=None, reasoning=False)
-    assert not llm.client_kwargs
+    provider = OllamaProvider(config)
+    llm = provider._init_llm(temperature=0.0, max_tokens=None, reasoning=False)
+    assert llm.client_kwargs["auth"] is provider.auth
+    assert "timeout" not in llm.client_kwargs
+
+
+# ---------------------------------------------------------------------------
+# _stream_chat: a tool call Ollama could not read
+# ---------------------------------------------------------------------------
+
+_TOOLS = [{"type": "function", "function": {"name": "search", "parameters": {}}}]
+
+
+async def _end_of_failed_stream(error: Exception, tools: list[dict] | None) -> dict[str, Any]:
+    provider = _make_provider()
+
+    async def failing(*_a: Any, **_k: Any) -> Any:
+        yield AIMessageChunk(content="Let me look.", additional_kwargs={"reasoning_content": "Hm."})
+        raise error
+
+    with (
+        patch.object(provider, "_get_llm_for_request", return_value=MagicMock()),
+        patch.object(provider, "_astream_with_timeout", failing),
+    ):
+        return [chunk async for chunk in provider._stream_chat([], tools, True)][-1]
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "expected 'call:' prefix",
+        "expected '{' in tool call",
+        'invalid arguments in call to tool "search": unexpected end of JSON input\n'
+        "repair failed to produce valid JSON arguments",
+    ],
+)
+@pytest.mark.parametrize("status", [-1, 500])
+async def test_an_unreadable_tool_call_ends_the_stream_without_an_answer(
+    words: str, status: int
+) -> None:
+    last = await _end_of_failed_stream(ResponseError(words, status), _TOOLS)
+    assert (last["type"], last["finish_reason"]) == ("done", UNREADABLE_TOOL_CALL)
+    assert (last["content"], last["thinking"]) == ("", "Hm.")
+
+
+@pytest.mark.parametrize(
+    ("words", "tools"),
+    [("unexpected end of JSON input", _TOOLS), ("expected '{' in tool call", None)],
+)
+async def test_every_other_failure_stays_an_error(words: str, tools: list[dict] | None) -> None:
+    assert (await _end_of_failed_stream(ResponseError(words, 500), tools))["type"] == "error"
+
+
+def test_thinking_can_be_turned_off_until_the_model_says_it_has_none() -> None:
+    provider = _make_provider()
+    assert provider.can_turn_thinking_off is True
+    provider._model_supports_reasoning = False
+    assert provider.can_turn_thinking_off is False

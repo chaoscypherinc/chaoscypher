@@ -133,11 +133,10 @@ async def handle_lexicon_import(
         Result dictionary with import statistics and errors.
 
     """
-    from chaoscypher_core.app_config import get_settings
     from chaoscypher_core.services.lexicon import (
-        DictLexiconStorage,
         LexiconDownloadRequest,
         LexiconService,
+        SettingsLexiconStorage,
     )
     from chaoscypher_core.services.package import CcxImporter, ImportOptions
 
@@ -146,7 +145,6 @@ async def handle_lexicon_import(
     version = data.get("version", "latest")
     database_name = data["database_name"]
 
-    settings = get_settings()
     package_key = f"{owner_username}/{repo_name}"
 
     logger.info(
@@ -159,14 +157,7 @@ async def handle_lexicon_import(
 
     try:
         # 1. Download from Lexicon
-        storage_data = {
-            "url": settings.lexicon.api_url,
-            "token": settings.lexicon.token,
-            "refresh_token": settings.lexicon.refresh_token,
-            "username": settings.lexicon.username,
-        }
-        storage = DictLexiconStorage(storage_data)
-        lexicon_service = LexiconService(storage)
+        lexicon_service = LexiconService(SettingsLexiconStorage())
 
         download_request = LexiconDownloadRequest(
             owner_username=owner_username,

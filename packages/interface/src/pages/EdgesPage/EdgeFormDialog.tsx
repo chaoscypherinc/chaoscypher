@@ -20,20 +20,27 @@ import {
   MenuItem,
   FormControl,
   InputLabel,
-  Autocomplete,
 } from '@mui/material';
 import PropertyEditPanel from '../../components/PropertyEditPanel';
-import type { Edge, Node, Template, EdgeCreateRequest } from '../../types';
+import type { Edge, EdgeEndpoint, Template } from '../../types';
 import type { UsePropertyEditorReturn } from '../../hooks/usePropertyEditor';
+import { EntityPicker } from './EntityPicker';
+
+/** What the dialog edits; the properties live in the property editor. */
+export interface EdgeFormData {
+  template_id: string;
+  source: EdgeEndpoint | null;
+  target: EdgeEndpoint | null;
+  label: string;
+}
 
 interface EdgeFormDialogProps {
   open: boolean;
   editing: Edge | null;
-  formData: Partial<EdgeCreateRequest>;
+  formData: EdgeFormData;
   templates: Template[];
-  nodes: Node[];
   propEditor: UsePropertyEditorReturn;
-  onFormChange: (data: Partial<EdgeCreateRequest>) => void;
+  onFormChange: (data: EdgeFormData) => void;
   onSave: () => void;
   onClose: () => void;
 }
@@ -44,7 +51,6 @@ export function EdgeFormDialog({
   editing,
   formData,
   templates,
-  nodes,
   propEditor,
   onFormChange,
   onSave,
@@ -58,7 +64,7 @@ export function EdgeFormDialog({
           <FormControl fullWidth sx={{ mb: 2 }}>
             <InputLabel>Template</InputLabel>
             <Select
-              value={formData.template_id || ''}
+              value={formData.template_id}
               onChange={(e) =>
                 onFormChange({ ...formData, template_id: e.target.value })
               }
@@ -72,37 +78,23 @@ export function EdgeFormDialog({
             </Select>
           </FormControl>
 
-          <Autocomplete
-            options={nodes}
-            getOptionLabel={(node) => node.label || node.id}
-            value={nodes.find((n) => n.id === formData.source_node_id) || null}
-            onChange={(_, node) =>
-              onFormChange({ ...formData, source_node_id: node?.id || '' })
-            }
+          <EntityPicker
+            label="Source Entity"
+            value={formData.source}
+            onChange={(source) => onFormChange({ ...formData, source })}
             disabled={!!editing}
-            sx={{ mb: 2 }}
-            renderInput={(params) => (
-              <TextField {...params} label="Source Entity" required />
-            )}
           />
 
-          <Autocomplete
-            options={nodes}
-            getOptionLabel={(node) => node.label || node.id}
-            value={nodes.find((n) => n.id === formData.target_node_id) || null}
-            onChange={(_, node) =>
-              onFormChange({ ...formData, target_node_id: node?.id || '' })
-            }
+          <EntityPicker
+            label="Target Entity"
+            value={formData.target}
+            onChange={(target) => onFormChange({ ...formData, target })}
             disabled={!!editing}
-            sx={{ mb: 2 }}
-            renderInput={(params) => (
-              <TextField {...params} label="Target Entity" required />
-            )}
           />
 
           <TextField
             label="Label"
-            value={formData.label || ''}
+            value={formData.label}
             onChange={(e) => onFormChange({ ...formData, label: e.target.value })}
             fullWidth
             required
@@ -115,7 +107,7 @@ export function EdgeFormDialog({
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
-        <Button onClick={onSave} variant="outlined">
+        <Button onClick={onSave} variant="outlined" disabled={propEditor.json.error !== null}>
           Save
         </Button>
       </DialogActions>

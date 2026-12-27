@@ -261,6 +261,17 @@ def test_the_cloud_providers_share_the_status_rules() -> None:
     assert classify_provider_error(ValueError("odd"), "gpt", _PATTERNS).is_retryable is True
 
 
+@pytest.mark.parametrize("status", [529, None])
+def test_an_overloaded_anthropic_is_a_busy_server_not_a_rate_limit(status: int | None) -> None:
+    """The word stood in both lists, and the rate limit's is read first."""
+    from chaoscypher_core.adapters.llm.providers.anthropic_provider import _PATTERNS
+
+    text = "{'type': 'overloaded_error', 'message': 'Overloaded'}"
+    error = ValueError(text) if status is None else _StatusError(text, status)
+    verdict = classify_provider_error(error, "claude", _PATTERNS)
+    assert isinstance(verdict, LLMServiceError) and verdict.is_retryable
+
+
 @pytest.mark.parametrize(
     ("status", "kind", "retryable"),
     [
@@ -387,3 +398,88 @@ def test_a_regex_indicator_is_a_regex() -> None:
         patterns=_PATTERNS,
     )
     assert isinstance(err, LLMContextLengthError)
+
+
+def _limited(provider: str, text: str) -> LLMRateLimitError:
+    """The error a 429 with ``text`` classifies as, by the provider's own patterns."""
+    from chaoscypher_core.adapters.llm.providers import gemini_provider, openai_provider
+    from chaoscypher_core.utils.stream_errors import classify_llm_failure
+
+    module = {"gemini": gemini_provider, "openai": openai_provider}[provider]
+    error = classify_llm_failure(
+        text, provider=provider, model="m", patterns=module._PATTERNS, status=429
+    )
+    assert isinstance(error, LLMRateLimitError)
+    return error
+
+
+@pytest.mark.parametrize(
+    ("provider", "text", "spent"),
+    [
+        ("gemini", "429 Resource has been exhausted (e.g. check quota).", False),
+        (
+            "gemini",
+            "You exceeded your current quota, please check your plan and billing details. "
+            "quota_id: GenerateRequestsPerMinutePerProjectPerModel-FreeTier. "
+            "Please retry in 33.6s.",
+            False,
+        ),
+        (
+            "gemini",
+            "You exceeded your current quota. quota_id: "
+            "GenerateRequestsPerDayPerProjectPerModel-FreeTier. Please retry in 33.6s.",
+            True,
+        ),
+        ("openai", "Error code: 429 - {'code': 'insufficient_quota'}", True),
+        (
+            "openai",  # Gemini's own endpoint, through the OpenAI-compatible provider
+            "You exceeded your current quota, please check your plan and billing details.\n"
+            "Quota exceeded for metric: generate_content_free_tier_requests, limit: 15\n"
+            "Please retry in 33.6s.",
+            False,
+        ),
+        (
+            "openai",
+            "You exceeded your current quota.\nquotaId: "
+            "GenerateRequestsPerDayPerProjectPerModel-FreeTier\nPlease retry in 33.6s.",
+            True,
+        ),
+        ("openai", "You exceeded your current quota, please check your plan.", True),
+        (
+            "openai",
+            "Rate limit reached for gpt-4o on requests per day (RPD). Please try again in 8m2s.",
+            False,
+        ),
+        (
+            "openai",
+            "Rate limit reached for gpt-4o on requests per min. Please try again in 20s. "
+            "Add a payment method at https://platform.openai.com/account/billing",
+            False,
+        ),
+    ],
+)
+def test_each_provider_says_what_a_spent_quota_is(provider: str, text: str, spent: bool) -> None:
+    """A per-minute 429 that mentions the quota or billing is waited out, not fatal."""
+    error = _limited(provider, text)
+    assert error.quota_exceeded is spent
+    assert error.is_retryable is not spent
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds"),
+    [
+        ("Please retry in 33.6s.", 34),
+        ("retry_delay { seconds: 12 }", 12),
+        ("Please try again in 20ms.", 1),
+        ("Please try again in 1m30s.", 90),
+        ("Please try again in 1h2m3s.", 3723),
+        ("Please try again in 6m0s.", 360),
+        ("Please try again in 2 minutes.", 120),
+        ("Try again in 1 hour and 30 minutes, or upgrade", 5400),
+        ("Try again in 45 seconds. Limit 15 per minute.", 45),
+        ("Retry-After: 7", 7),
+        ("slow down", None),
+    ],
+)
+def test_the_wait_a_rate_limit_names_is_read(text: str, seconds: int | None) -> None:
+    assert _limited("gemini", text).retry_after == seconds

@@ -1,10 +1,10 @@
 # Copyright (C) 2024-2026 Chaos Cypher, Inc.
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Validate that every staged ``*.png`` file starts with the PNG magic bytes.
+r"""Validate that every staged ``*.png`` file starts with the PNG magic bytes.
 
 Guards against the class of corruption seen in commit ``c9e47c918`` where a
-text-mode pipe stripped the leading ``0x89`` sentinel and every ``\\r`` byte
+text-mode pipe stripped the leading ``0x89`` sentinel and every ``\r`` byte
 from binary assets, leaving files that 200-OK over HTTP but fail to decode.
 
 Usage:

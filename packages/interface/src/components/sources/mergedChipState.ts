@@ -35,6 +35,7 @@ import ErrorOutlinedIcon from '@mui/icons-material/ErrorOutlined';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
 import WarningAmberIcon from '@mui/icons-material/WarningAmber';
 import type { SvgIconComponent } from '@mui/icons-material';
+import { parseServerTime } from '../../utils/formatters';
 
 interface MergedChipState {
   label: string;
@@ -87,7 +88,7 @@ export function deriveMergedChipState(
   let indexLine = '';
   if (vectorStatus === 'indexed') {
     indexLine = vectorIndexedAt
-      ? ` Vector index is current (last indexed ${new Date(vectorIndexedAt).toLocaleString()}).`
+      ? ` Vector index is current (last indexed ${parseServerTime(vectorIndexedAt).toLocaleString()}).`
       : ' Vector index is current.';
   } else if (vectorStatus === 'pending') {
     indexLine = ' The vector index is being built; search will be ready shortly.';

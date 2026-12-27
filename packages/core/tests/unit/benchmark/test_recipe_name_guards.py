@@ -46,6 +46,7 @@ from chaoscypher_core.services.sources.engine.extraction.domains.core_types impo
     subtype_key,
 )
 from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.testing.recipe_watch import RecipeWatch
 from chaoscypher_core.testing.repo_files import repo_file_or_skip
 
 
@@ -62,22 +63,36 @@ def _clear_name_caches() -> None:
             clear()
 
 
-def _recipes() -> tuple[str, ...]:
-    """Both recipes, the extraction one under no domain, the literary and the generic domain."""
+def _extraction(domain: str | None) -> str:
+    """The extraction recipe under ``domain``, read past every cached name verdict."""
     _clear_name_caches()
-    settings = EngineSettings()
-    return (
-        extraction_recipe(settings),
-        extraction_recipe(settings, domain="literary"),
-        extraction_recipe(settings, domain="generic"),
-        resolution_recipe(),
-    )
+    return extraction_recipe(EngineSettings(), domain=domain)
+
+
+class Baseline:
+    """Both recipes with every guard on, the extraction one under no domain, the literary and the generic one."""
+
+    def __init__(self) -> None:
+        """Compute the four recipes whole."""
+        self.extraction = tuple(
+            RecipeWatch(lambda d=domain: _extraction(d)) for domain in (None, "literary", "generic")
+        )
+        _clear_name_caches()
+        self.resolution = resolution_recipe()
+
+    def moved(self) -> tuple[bool, ...]:
+        """Which of the four are another recipe now: the extraction ones in order, then the resolver's."""
+        extraction = [watch.moved() for watch in self.extraction]
+        _clear_name_caches()
+        return (*extraction, resolution_recipe() != self.resolution)
 
 
 @pytest.fixture(scope="module")
-def baseline() -> tuple[str, ...]:
-    """The four recipes with every guard on."""
-    return _recipes()
+def baseline() -> Iterator[Baseline]:
+    """The four recipes with every guard on; after the last case, with every guard on again, the same."""
+    before = Baseline()
+    yield before
+    assert before.moved() == (False,) * 4, "a recipe is not itself with every guard on again"
 
 
 @pytest.fixture
@@ -91,7 +106,7 @@ def clean_caches() -> Iterator[None]:
 @pytest.mark.parametrize("guard", NAME_GUARDS, ids=[g.name for g in NAME_GUARDS])
 def test_turning_a_guard_off_moves_both_recipes(
     monkeypatch: pytest.MonkeyPatch,
-    baseline: tuple[str, ...],
+    baseline: Baseline,
     clean_caches: None,
     guard: Any,
 ) -> None:
@@ -99,7 +114,6 @@ def test_turning_a_guard_off_moves_both_recipes(
     owner, attr = guard_target(guard)
     assert hasattr(owner, attr), guard.target
     monkeypatch.setattr(owner, attr, guard.off)
-    after = _recipes()
     names = (
         ("extraction", "extraction (no domain)"),
         ("extraction", "extraction (literary)"),
@@ -108,8 +122,8 @@ def test_turning_a_guard_off_moves_both_recipes(
     )
     unmoved = [
         name
-        for (recipe, name), before, now in zip(names, baseline, after, strict=True)
-        if recipe in guard.recipes and before == now
+        for (recipe, name), moved in zip(names, baseline.moved(), strict=True)
+        if recipe in guard.recipes and not moved
     ]
     assert unmoved == []
 
@@ -217,13 +231,12 @@ def test_every_module_holding_a_guard_is_scanned() -> None:
 
 
 def test_the_semantic_steps_withholding_guards_move_the_extraction_recipe(
-    monkeypatch: pytest.MonkeyPatch, baseline: tuple[str, ...], clean_caches: None
+    monkeypatch: pytest.MonkeyPatch, baseline: Baseline, clean_caches: None
 ) -> None:
     """``NameIndex.withheld`` (what a merge without name evidence needs) is seen by the semantic sample."""
     monkeypatch.setattr(ni.NameIndex, "withheld", lambda self, i, j: None)
-    after = _recipes()
-    assert after[1] != baseline[1]
-    assert after[2] != baseline[2]
+    _, literary, generic, _ = baseline.moved()
+    assert literary and generic
 
 
 _V4_PACKS = (
@@ -242,7 +255,7 @@ def test_every_guard_sample_is_a_core_type() -> None:
     assert {(s.type, s.subtype) for s in person_guard.samples} == {("Work", "literary_work")}
 
 
-def test_the_guards_and_both_recipes_move(baseline: tuple[str, ...]) -> None:
+def test_the_guards_and_both_recipes_move(baseline: Baseline) -> None:
     """The resolution recipe and both extraction recipes differ from the v4 packs' (pinned in their manifests).
 
     A graph built before the core types (types compared as strings,
@@ -253,21 +266,21 @@ def test_the_guards_and_both_recipes_move(baseline: tuple[str, ...]) -> None:
         yaml.safe_load(repo_file_or_skip(path).read_text(encoding="utf-8")) for path in _V4_PACKS
     )
     assert (literary["extraction_domain"], generic["extraction_domain"]) == ("literary", "generic")
-    _, now_literary, now_generic, now_resolution = baseline
+    _, now_literary, now_generic = (watch.recipe for watch in baseline.extraction)
+    now_resolution = baseline.resolution
     assert now_literary != literary["extraction_recipe"]
     assert now_generic != generic["extraction_recipe"]
     assert now_resolution not in {literary["resolution"], generic["resolution"]}
 
 
 def test_the_subtype_merge_moves_both_recipes(
-    monkeypatch: pytest.MonkeyPatch, baseline: tuple[str, ...], clean_caches: None
+    monkeypatch: pytest.MonkeyPatch, baseline: Baseline, clean_caches: None
 ) -> None:
     """A merge keeps both subtypes (``merge_subtypes``): the dedup and the resolver samples see it."""
     from chaoscypher_core.services.sources.engine.deduplication import service
 
     monkeypatch.setattr(service, "merge_subtypes", lambda merged, kept, duplicate: None)
-    after = _recipes()
-    assert [now != before for now, before in zip(after, baseline, strict=True)] == [True] * 4
+    assert baseline.moved() == (True,) * 4
 
 
 def test_the_recipe_samples_write_the_rescues_subtype_property() -> None:

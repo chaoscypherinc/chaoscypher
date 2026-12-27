@@ -57,7 +57,7 @@ llm:
 embedding:
   provider: ollama
   model: fake-embed:latest
-  api_base: http://fake-ollama:11434
+  ollama_api_base: http://fake-ollama:11434
   is_configured: true
 
 rate_limit:

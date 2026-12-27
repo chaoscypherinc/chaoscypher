@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
@@ -30,8 +31,19 @@ if TYPE_CHECKING:
 console = Console()
 
 
+def _resolve_package(_ctx: click.Context, _param: click.Parameter, value: str) -> str:
+    """The package file: a path, or the file name of a pulled package."""
+    from chaoscypher_cli.utils.packages import find_package_file
+
+    found = find_package_file(value)
+    if found is None:
+        msg = f"Path {value!r} does not exist, and no pulled package has that file name."
+        raise click.BadParameter(msg)
+    return str(found)
+
+
 @click.command("load")
-@click.argument("package", type=click.Path(exists=True))
+@click.argument("package", type=click.Path(), callback=_resolve_package)
 @click.option(
     "--merge/--replace",
     default=False,
@@ -74,6 +86,9 @@ def load(
     fresh ID. Pass --merge to reuse local templates that share a name with
     a template inside the package.
 
+    PACKAGE is a path, or the file name of a package fetched with
+    `chaoscypher pull`.
+
     \b
     Examples:
         chaoscypher graph package load my-knowledge.ccx
@@ -110,7 +125,7 @@ def load(
 
         archive_path = Path(package)
 
-        console.print(f"[cyan]Importing:[/cyan] {archive_path.name}")
+        console.print(f"[cyan]Importing:[/cyan] {escape(archive_path.name)}")
         if merge:
             console.print("[dim]Mode: Merge (reuse local templates by name)[/dim]")
         else:
@@ -206,7 +221,7 @@ def _display_import_results(stats: ImportStats) -> None:
     table.add_row("Citations imported", str(stats.citations_imported))
     # A bundle from before the core entity types: what moved onto them.
     for old_type, row in stats.core_types_mapped.items():
-        table.add_row(f"Mapped {old_type} -> {row['core_type']}", str(row["count"]))
+        table.add_row(f"Mapped {escape(old_type)} -> {row['core_type']}", str(row["count"]))
 
     console.print(table)
 
@@ -216,12 +231,12 @@ def _display_import_results(stats: ImportStats) -> None:
     if stats.warnings:
         console.print("\n[yellow]Warnings:[/yellow]")
         for warning in stats.warnings:
-            console.print(f"  • {warning}")
+            console.print(f"  • {escape(warning)}")
 
     if stats.errors:
         console.print("\n[red]Errors:[/red]")
         for error in stats.errors:
-            console.print(f"  • {error}")
+            console.print(f"  • {escape(error)}")
 
     if stats.is_success:
         console.print(f"\n[green]✓ Imported {stats.total_items} items[/green]")

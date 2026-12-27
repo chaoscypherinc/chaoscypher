@@ -15,6 +15,8 @@ import httpx
 import structlog
 
 from chaoscypher_core.services.events.health.models import ProbeResult
+from chaoscypher_core.utils.checked_http import checked_client
+from chaoscypher_core.utils.url_safety import OLLAMA_URL_SETTING, refused_address
 
 
 logger = structlog.get_logger(__name__)
@@ -32,13 +34,15 @@ class OllamaProbe:
         auto_recoverable: Always True (Ollama may come back online).
     """
 
-    def __init__(self, base_url: str, timeout: float) -> None:
+    def __init__(self, base_url: str, timeout: float, auth: httpx.Auth | None = None) -> None:
         """Initialize the Ollama probe.
 
         Args:
             base_url: Ollama server base URL (e.g. "http://localhost:11434").
             timeout: HTTP request timeout in seconds.
+            auth: Gives each request its server's API key (``ollama_auth(settings.llm)``).
         """
+        self._auth = auth
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._installed_models: list[str] = []
@@ -71,7 +75,9 @@ class OllamaProbe:
             list of installed models in details.
         """
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with checked_client(
+                OLLAMA_URL_SETTING, timeout=self._timeout, auth=self._auth
+            ) as client:
                 # Root endpoint
                 root_resp = await client.get(self._base_url)
                 if "ollama" not in root_resp.text.lower():
@@ -117,7 +123,7 @@ class OllamaProbe:
                     details={"base_url": self._base_url, "version": version},
                 )
 
-        except httpx.ConnectError:
+        except httpx.ConnectError as exc:
             self._installed_models = []
             return ProbeResult(
                 name=self.name,
@@ -127,7 +133,7 @@ class OllamaProbe:
                 auto_recoverable=self.auto_recoverable,
                 details={
                     "base_url": self._base_url,
-                    "tooltip": f"Not reachable at {self._base_url}",
+                    "tooltip": refused_address(exc) or f"Not reachable at {self._base_url}",
                 },
             )
         except httpx.TimeoutException:

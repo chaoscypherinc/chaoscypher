@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -12,12 +13,16 @@ from typing import Any
 import pytest
 
 from chaoscypher_core.benchmark.extraction_recipe import (
+    RETIRED_FIELDS,
+    _loop_guard_sample,
     extraction_code_digest,
     extraction_prompts_digest,
     extraction_recipe,
     extraction_recipe_payload,
+    output_guard_recipe,
 )
 from chaoscypher_core.settings import EngineSettings
+from chaoscypher_core.testing.recipe_watch import RecipeWatch
 
 
 def test_the_app_and_engine_views_of_one_configuration_give_one_recipe() -> None:
@@ -30,13 +35,25 @@ def test_the_app_and_engine_views_of_one_configuration_give_one_recipe() -> None
 
 
 def test_a_dedup_threshold_and_the_pinned_thinking_move_it_and_the_domain_is_optional() -> None:
+    base = RecipeWatch(lambda: extraction_recipe(EngineSettings(), thinking=False))
     settings = EngineSettings()
-    base = extraction_recipe(settings, thinking=False)
     settings.extraction.semantic_dedup_threshold -= 0.05
-    assert extraction_recipe(settings, thinking=False) != base
-    assert extraction_recipe(EngineSettings(), thinking=True) != base
-    assert extraction_recipe(EngineSettings(), thinking=False, domain="literary") != base
+    assert base.moved(lambda: extraction_recipe(settings, thinking=False))
+    assert base.moved(lambda: extraction_recipe(EngineSettings(), thinking=True))
+    assert base.moved(
+        lambda: extraction_recipe(EngineSettings(), thinking=False, domain="literary")
+    )
     assert "resolve_identities" not in extraction_recipe_payload(EngineSettings())["graph"]
+
+
+def test_a_removed_setting_that_shaped_no_graph_stays_in_the_recipe() -> None:
+    """Without it every cached graph would be asked for again, for nothing."""
+    settings = EngineSettings()
+    payload = json.dumps(extraction_recipe_payload(settings))
+    for section, fields in RETIRED_FIELDS.items():
+        for name, value in fields.items():
+            assert name not in type(getattr(settings, section)).model_fields
+            assert f'"{name}": {json.dumps(value)}' in payload
 
 
 def test_the_prompts_digest_moves_with_the_system_prompt() -> None:
@@ -53,8 +70,6 @@ def test_a_pack_no_detection_proposes_moves_only_the_recipe_that_names_it(
     recipe of a caller that names no domain alone; a forced ``domain=`` names it and is
     covered, and the same pack with detection moves every recipe (2026-12-15).
     """
-    import json
-
     from chaoscypher_core.services.sources.engine.extraction.domains import (
         clear_domain_registry_cache,
     )
@@ -90,18 +105,18 @@ def test_a_pack_no_detection_proposes_moves_only_the_recipe_that_names_it(
         **pack,
         "detection": {"keywords": {"main": {"terms": ["keepsake"], "weight": 1.0}}},
     }
-    base = recipe(None)
-    assert recipe(pack) == base
-    assert recipe(pack, domain="keepsake") != recipe(None, domain="keepsake")
-    assert recipe(detected) != base
+    base = RecipeWatch(lambda: recipe(None))
+    assert not base.moved(lambda: recipe(pack))
+    named = RecipeWatch(lambda: recipe(None, domain="keepsake"))
+    assert named.moved(lambda: recipe(pack, domain="keepsake"))
+    assert base.moved(lambda: recipe(detected))
 
 
 @pytest.mark.parametrize("field", ["llm_backoff_max_seconds", "llm_healthy_pause_seconds"])
-def test_retry_timing_is_not_part_of_the_graph(field: str) -> None:
+def test_retry_timing_is_not_part_of_the_graph(extraction_watch: RecipeWatch, field: str) -> None:
     settings = EngineSettings()
-    before = extraction_recipe(settings)
     setattr(settings.extraction, field, getattr(settings.extraction, field) + 1)
-    assert extraction_recipe(settings) == before
+    assert not extraction_watch.moved(lambda: extraction_recipe(settings))
 
 
 _KNOWN = "chaoscypher_core.services.sources.engine.extraction.utils.known_entities"
@@ -175,12 +190,11 @@ _KNOWN = "chaoscypher_core.services.sources.engine.extraction.utils.known_entiti
     ],
 )
 def test_a_change_to_the_code_that_shapes_the_graph_moves_the_recipe(
-    monkeypatch: pytest.MonkeyPatch, module: str, name: str
+    extraction_watch: RecipeWatch, monkeypatch: pytest.MonkeyPatch, module: str, name: str
 ) -> None:
     """Computed from behaviour: EXT_PIPELINE_VERSION never needs a bump for a code change (H7)."""
     import importlib
 
-    before = extraction_recipe(EngineSettings())
     target: Any = importlib.import_module(module)
     attr = name
     if "." in name:  # ``Class.method``: the method on the class
@@ -240,24 +254,23 @@ def test_a_change_to_the_code_that_shapes_the_graph_moves_the_recipe(
             m.setattr(target, attr, lambda edges: edges)
         else:
             m.setattr(target, attr, lambda *a, **kw: ("changed", original(*a, **kw)))
-        assert extraction_recipe(EngineSettings()) != before, name
-    assert extraction_recipe(EngineSettings()) == before, name
+        assert extraction_watch.moved(), name
 
 
 def test_the_recipe_moves_with_the_commit_orientation_and_a_domain_file(
+    extraction_watch: RecipeWatch,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from chaoscypher_core.services.sources.engine.commit.relation import RelationshipCommitHandler
     from chaoscypher_core.services.sources.engine.extraction.domains import get_domain_registry
 
-    before = extraction_recipe(EngineSettings())
     with monkeypatch.context() as m:
         m.setattr(
             RelationshipCommitHandler,
             "orient_relationships_for_commit",
             staticmethod(lambda relationships, **kw: list(reversed(relationships))),
         )
-        assert extraction_recipe(EngineSettings()) != before
+        assert extraction_watch.moved()
     registry = get_domain_registry(EngineSettings())
     real = registry.get_domain_fingerprint
 
@@ -268,7 +281,7 @@ def test_the_recipe_moves_with_the_commit_orientation_and_a_domain_file(
         return type(fp)(version=fp.version, content_hash="edited")
 
     monkeypatch.setattr(registry, "get_domain_fingerprint", edited)
-    assert extraction_recipe(EngineSettings()) != before
+    assert extraction_watch.moved()
 
 
 # --- Audit W2-12: the recipe samples the parser, the dedup, the cleaner, the chunker,
@@ -344,6 +357,7 @@ def _mark_first(result: Any) -> Any:
     ids=[m[2] for m in _sync_mutations()],
 )
 def test_each_sampled_component_moves_the_recipe(
+    extraction_watch: RecipeWatch,
     monkeypatch: pytest.MonkeyPatch,
     module: str,
     owner: str,
@@ -353,23 +367,21 @@ def test_each_sampled_component_moves_the_recipe(
     """A change to the parser, dedup, cleaner, splitter or group packer moves the key (W2-12)."""
     import importlib
 
-    before = extraction_recipe(EngineSettings())
     target: Any = importlib.import_module(module)
     if owner:
         target = getattr(target, owner)
     monkeypatch.setattr(target, attr, make(getattr(target, attr)))
-    assert extraction_recipe(EngineSettings()) != before
+    assert extraction_watch.moved()
 
 
 def test_the_semantic_dedup_the_pipeline_and_the_chunker_move_the_recipe(
+    extraction_watch: RecipeWatch,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The async components: semantic dedup, ``run_deduplication`` and the chunker."""
     from chaoscypher_core.services.sources.engine.deduplication.service import EntityProcessor
     from chaoscypher_core.services.sources.engine.extraction import extractor
     from chaoscypher_core.utils.chunk import ChunkingService
-
-    before = extraction_recipe(EngineSettings())
 
     semantic = EntityProcessor.deduplicate_entities_semantic
 
@@ -379,7 +391,7 @@ def test_the_semantic_dedup_the_pipeline_and_the_chunker_move_the_recipe(
 
     with monkeypatch.context() as m:
         m.setattr(EntityProcessor, "deduplicate_entities_semantic", marked_semantic)
-        assert extraction_recipe(EngineSettings()) != before
+        assert extraction_watch.moved()
 
     pipeline = extractor.run_deduplication
 
@@ -390,7 +402,7 @@ def test_the_semantic_dedup_the_pipeline_and_the_chunker_move_the_recipe(
 
     with monkeypatch.context() as m:
         m.setattr(extractor, "run_deduplication", fewer_edges)
-        assert extraction_recipe(EngineSettings()) != before
+        assert extraction_watch.moved()
 
     chunker = ChunkingService.create_chunks
 
@@ -402,23 +414,24 @@ def test_the_semantic_dedup_the_pipeline_and_the_chunker_move_the_recipe(
 
     with monkeypatch.context() as m:
         m.setattr(ChunkingService, "create_chunks", edited_chunks)
-        assert extraction_recipe(EngineSettings()) != before
+        assert extraction_watch.moved()
 
 
-def test_the_vector_size_the_chunking_and_the_domain_move_the_recipe() -> None:
+def test_the_vector_size_the_chunking_and_the_domain_move_the_recipe(
+    extraction_watch: RecipeWatch,
+) -> None:
     """Semantic dedup embeds at ``search.vector_dimensions``; the domain picks the plan and titles."""
     base = EngineSettings()
-    before = extraction_recipe(base)
     smaller = EngineSettings()
     smaller.search.vector_dimensions = 768
-    assert extraction_recipe(smaller) != before
+    assert extraction_watch.moved(lambda: extraction_recipe(smaller))
     assert extraction_recipe_payload(smaller)["search"] == {"vector_dimensions": 768}
     chunked = EngineSettings()
     chunked.chunking.target_group_tokens = 400
-    assert extraction_recipe(chunked) != before
-    literary = extraction_code_digest(base, domain="literary")
-    assert literary != extraction_code_digest(base, domain="generic")
-    assert literary != extraction_code_digest(base)
+    assert extraction_watch.moved(lambda: extraction_recipe(chunked))
+    literary = RecipeWatch(lambda: extraction_code_digest(base, domain="literary"))
+    assert literary.moved(lambda: extraction_code_digest(base, domain="generic"))
+    assert literary.moved(lambda: extraction_code_digest(base))
 
 
 @pytest.mark.asyncio
@@ -472,17 +485,11 @@ def test_editing_a_format_example_moves_the_recipe(
     """The digest renders every domain's prompts from its plan, examples included (audit wave 5)."""
     from chaoscypher_core.services.sources.engine.extraction.utils import prompts
 
-    before = (
-        extraction_prompts_digest(EngineSettings()),
-        extraction_recipe(EngineSettings(), domain=domain),
-    )
+    digest = extraction_prompts_digest(EngineSettings())
+    recipe = RecipeWatch(lambda: extraction_recipe(EngineSettings(), domain=domain))
     monkeypatch.setattr(prompts, name, edit(getattr(prompts, name)))
-    after = (
-        extraction_prompts_digest(EngineSettings()),
-        extraction_recipe(EngineSettings(), domain=domain),
-    )
-    assert after[0] != before[0]
-    assert after[1] != before[1]
+    assert extraction_prompts_digest(EngineSettings()) != digest
+    assert recipe.moved()
 
 
 def test_the_prompts_digest_renders_each_domains_examples() -> None:
@@ -510,14 +517,13 @@ def test_the_prompts_digest_renders_each_domains_examples() -> None:
     ("name", "value"), [("FALLBACK_TEMPERATURE", 0.5), ("REPEAT_PENALTY", 1.3)]
 )
 def test_the_ladder_constants_move_the_recipe(
-    monkeypatch: pytest.MonkeyPatch, name: str, value: float
+    extraction_watch: RecipeWatch, monkeypatch: pytest.MonkeyPatch, name: str, value: float
 ) -> None:
     """A rung's decoding is the settings part of the recipe: a rescued group was extracted at it."""
     from chaoscypher_core.services.sources.engine.extraction import chunk_failures
 
-    before = extraction_recipe(EngineSettings())
     monkeypatch.setattr(chunk_failures, name, value)
-    assert extraction_recipe(EngineSettings()) != before
+    assert extraction_watch.moved()
     assert extraction_recipe_payload(EngineSettings())["ladder"][name.lower()] == value
 
 
@@ -531,15 +537,16 @@ def test_the_ladder_rungs_are_the_ones_the_failure_policy_sends() -> None:
     assert ladder["rungs"][2]["repeat_penalty"] == ladder["repeat_penalty"]
 
 
-def test_the_known_entities_limit_is_in_the_recipe() -> None:
+def test_the_known_entities_limit_is_in_the_recipe(extraction_watch: RecipeWatch) -> None:
     base = EngineSettings()
     assert base.extraction.known_entities_limit == 80
     moved = base.model_copy(deep=True)
     moved.extraction.known_entities_limit = 0
-    assert extraction_recipe(moved) != extraction_recipe(base)
+    assert extraction_watch.moved(lambda: extraction_recipe(moved))
 
 
 def test_where_the_known_entities_block_sits_in_pass_one_moves_the_recipe(
+    extraction_watch: RecipeWatch,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The prompts digest renders a block: its slot and its wrapper are what group 2 on is sent.
@@ -552,7 +559,6 @@ def test_where_the_known_entities_block_sits_in_pass_one_moves_the_recipe(
         AIEntityExtractor,
     )
 
-    before = extraction_recipe(EngineSettings())
     template = AIEntityExtractor.ENTITY_HARVEST_TEMPLATE
     assert template.count("{known_entities}OUTPUT FORMAT:") == 1
     moved = template.replace("{known_entities}OUTPUT FORMAT:", "OUTPUT FORMAT:").replace(
@@ -560,17 +566,16 @@ def test_where_the_known_entities_block_sits_in_pass_one_moves_the_recipe(
     )
     with monkeypatch.context() as m:
         m.setattr(AIEntityExtractor, "ENTITY_HARVEST_TEMPLATE", moved)
-        assert extraction_recipe(EngineSettings()) != before
-    assert extraction_recipe(EngineSettings()) == before
+        assert extraction_watch.moved()
 
 
 def test_listing_a_record_the_alias_guard_repaired_is_in_the_recipe(
+    extraction_watch: RecipeWatch,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A crossed alias is no doubt (spec D3): reading it as doubt again moves the recipe."""
     from chaoscypher_core.services.sources.engine.extraction.utils import known_entities
 
-    before = extraction_recipe(EngineSettings())
     original = known_entities.is_doubted_record
     with monkeypatch.context() as m:
         m.setattr(
@@ -578,5 +583,113 @@ def test_listing_a_record_the_alias_guard_repaired_is_in_the_recipe(
             "is_doubted_record",
             lambda p: original(p) or bool((p or {}).get("alias_crossed_known")),
         )
-        assert extraction_recipe(EngineSettings()) != before
-    assert extraction_recipe(EngineSettings()) == before
+        assert extraction_watch.moved()
+
+
+_REPETITION = "chaoscypher_core.services.sources.engine.extraction.utils.repetition"
+
+
+def _never(*_a: Any, **_kw: Any) -> None:
+    return None
+
+
+@pytest.mark.parametrize(
+    ("owner", "attr", "changed"),
+    [
+        # each rule switched off
+        ("RepeatWindow", "repeating", False),
+        ("PropertyRun", "add", _never),
+        ("RelationshipRepeatGuard", "check", _never),
+        # each sign another
+        (None, "LIST_REPEATS", 4),
+        (None, "LIST_SHARE", 0.11),
+        (None, "RUN_REPEATS", 2),
+        (None, "RUN_SHARE", 0.51),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_every_repetition_rule_is_in_the_recipe_and_in_the_guard_version(
+    extraction_watch: RecipeWatch,
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str | None,
+    attr: str,
+    changed: Any,
+) -> None:
+    """The entity and property rules moved no recipe until 2026-12-24: no sample reached them."""
+    import importlib
+
+    module: Any = importlib.import_module(_REPETITION)
+    before = output_guard_recipe(EngineSettings(), 50)
+    with monkeypatch.context() as m:
+        m.setattr(getattr(module, owner) if owner else module, attr, changed)
+        assert extraction_watch.moved()
+        assert output_guard_recipe(EngineSettings(), 50) != before
+    assert output_guard_recipe(EngineSettings(), 50) == before
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "loop_max_source_type_repeat",
+        "loop_max_property_repeat",
+        "loop_max_relationship_multiplier",
+        "loop_max_same_pair",
+    ],
+)
+def test_the_guard_version_moves_with_every_limit(limit: str) -> None:
+    settings = EngineSettings()
+    before = output_guard_recipe(settings, 50)
+    assert output_guard_recipe(settings, 51) != before
+    setattr(settings.extraction, limit, getattr(settings.extraction, limit) + 1)
+    assert output_guard_recipe(settings, 50) != before
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "moves"),
+    [
+        ('line.startswith("E|")', 'line.lstrip("- ").startswith("E|")', True),
+        ("split_fields(line[2:], 5)", "[line]", True),
+        ("Only an answer", "No other answer", False),  # a docstring is no rule
+        ("        # The rule that stopped", "        # What stopped", False),
+    ],
+)
+def test_the_guard_version_moves_with_its_code_and_not_with_its_words(
+    monkeypatch: pytest.MonkeyPatch, old: str, new: str, moves: bool
+) -> None:
+    """Changes no sample shows, such as looking at bulleted lines."""
+    from chaoscypher_core.benchmark import extraction_recipe as module
+
+    before = output_guard_recipe(EngineSettings(), 50)
+    read = module.inspect.getsource
+    seen: list[bool] = []
+
+    def edited(part: Any) -> str:
+        source = read(part)
+        seen.append(old in source)
+        return source.replace(old, new)
+
+    monkeypatch.setattr(module.inspect, "getsource", edited)
+    assert (output_guard_recipe(EngineSettings(), 50) != before) is moves
+    assert any(seen) or not moves
+
+
+def test_the_samples_show_each_rule_from_both_sides() -> None:
+    """Which answers are stopped, and by what: a rule no sample reaches could change unseen."""
+    verdicts, signs = json.loads(_loop_guard_sample(EngineSettings()))
+    assert len(signs) == 4
+    assert {name: verdict[2] for name, verdict in verdicts.items()} == {
+        "roster": None,
+        "cycling_roster": "repeated_roster",
+        "identical_line": "repeated_pair",
+        "near_loop": "repeated_pair",
+        "pair_with_new_evidence": None,
+        "varied_pair": None,
+        "numbers_out_of_range": None,
+        "varied_list": None,
+        "list_starts_over": "repeated_list",
+        "dense_list": None,
+        "varied_entities": None,
+        "entities_start_over": "repeated_entities",
+        "varied_values": None,
+        "value_comes_back": "repeated_property_value",
+    }

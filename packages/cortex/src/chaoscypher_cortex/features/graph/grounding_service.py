@@ -122,16 +122,10 @@ class GroundingService:
         else:
             total = self.graph_repository.count_nodes()
 
-        total_pages = (total + effective_page_size - 1) // effective_page_size if total > 0 else 1
         return GroundingNodeListResponse(
             data=nodes,
-            pagination=PaginationMetadata(
-                total=total,
-                page=page,
-                page_size=effective_page_size,
-                total_pages=total_pages,
-                has_next=page < total_pages,
-                has_prev=page > 1,
+            pagination=PaginationMetadata.for_page(
+                total=total, page=page, page_size=effective_page_size
             ),
         )
 
@@ -178,8 +172,13 @@ class GroundingService:
             node=node,
             outgoing_edges=outgoing_edges,
             incoming_edges=incoming_edges,
-            total_outgoing=len(outgoing_edges),
-            total_incoming=len(incoming_edges),
+            # The lists stop at ``edge_limit``; the totals do not.
+            total_outgoing=self.graph_repository.count_edges(
+                source_node_id=node_id, include_disabled_sources=False
+            ),
+            total_incoming=self.graph_repository.count_edges(
+                target_node_id=node_id, include_disabled_sources=False
+            ),
         )
 
     def search_edges(
@@ -230,16 +229,10 @@ class GroundingService:
             target_node_id=target_node_id,
         )
 
-        total_pages = (total + effective_page_size - 1) // effective_page_size if total > 0 else 1
         return GroundingEdgeListResponse(
             data=edges,
-            pagination=PaginationMetadata(
-                total=total,
-                page=page,
-                page_size=effective_page_size,
-                total_pages=total_pages,
-                has_next=page < total_pages,
-                has_prev=page > 1,
+            pagination=PaginationMetadata.for_page(
+                total=total, page=page, page_size=effective_page_size
             ),
         )
 

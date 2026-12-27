@@ -1,5 +1,5 @@
 # Chaos Cypher Interface - Development with Vite hot-reload
-FROM node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
+FROM node:22.24.0-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ COPY packages/interface ./
 EXPOSE 3000
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
-    CMD wget --quiet --tries=1 --spider http://localhost:3000 || exit 1
+    CMD wget --quiet --tries=1 --spider http://127.0.0.1:3000 || exit 1
 
 # Start Vite dev server with hot-reload
 CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "3000"]

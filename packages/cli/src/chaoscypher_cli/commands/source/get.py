@@ -8,6 +8,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -261,8 +262,8 @@ def _show_extraction_pipeline(
     if stage_counts:
         console.print("\n  [dim]Filtering stages:[/dim]")
         for name, data in sorted(stage_counts.items()):
-            label = name.replace("_", " ")
-            console.print(f"    {label}: [yellow]{data['removed']}[/yellow] removed")
+            stage = name.replace("_", " ")
+            console.print(f"    {stage}: [yellow]{data['removed']}[/yellow] removed")
 
 
 def _format_domain_row(
@@ -279,9 +280,9 @@ def _format_domain_row(
     """
     version_suffix = f" [dim]v{domain_version}[/dim]" if domain_version else ""
     if forced_domain:
-        value = f"[cyan]{forced_domain}[/cyan] (forced){version_suffix}"
+        value = f"[cyan]{escape(forced_domain)}[/cyan] (forced){version_suffix}"
     elif detected_domain:
-        value = f"[dim]{detected_domain}[/dim] (auto-detected){version_suffix}"
+        value = f"[dim]{escape(detected_domain)}[/dim] (auto-detected){version_suffix}"
     else:
         value = "[dim]auto[/dim]"
     detail = "[yellow]⚠ changed since extraction[/yellow]" if changed else None
@@ -299,7 +300,8 @@ def _domain_changed(ctx: Any, file_record: dict[str, Any]) -> bool:
             get_domain_registry,
         )
 
-        fp = get_domain_registry(database_name=ctx.database_name).get_domain_fingerprint(domain)
+        registry = get_domain_registry(ctx.settings, database_name=ctx.database_name)
+        fp = registry.get_domain_fingerprint(domain)
     except Exception:
         return False
     return fp is not None and fp.content_hash != stored
@@ -328,7 +330,7 @@ def get(source_id: str, database: str) -> None:
         file_record = ctx.storage_adapter.get_source(source_id, ctx.database_name)
 
         if not file_record:
-            console.print(f"[red]File not found:[/red] {source_id}")
+            console.print(f"[red]File not found:[/red] {escape(source_id)}")
             sys.exit(1)
 
         # Format file size
@@ -347,7 +349,8 @@ def get(source_id: str, database: str) -> None:
         # Display file details
         console.print(
             Panel(
-                f"[bold]{file_record.get('filename', 'Unknown')}[/bold]\n[dim]ID: {source_id}[/dim]",
+                f"[bold]{escape(file_record.get('filename') or 'Unknown')}[/bold]\n"
+                f"[dim]ID: {source_id}[/dim]",
                 title="Source File",
                 border_style="cyan",
             )
@@ -360,7 +363,7 @@ def get(source_id: str, database: str) -> None:
         table.add_row("Status", f"[{status_color}]{status}[/{status_color}]")
         table.add_row("File Type", file_record.get("file_type", ""))
         table.add_row("File Size", size_display)
-        table.add_row("File Path", file_record.get("filepath", ""))
+        table.add_row("File Path", escape(file_record.get("filepath") or ""))
         table.add_row("Created", str(file_record.get("created_at", "")))
         table.add_row("Updated", str(file_record.get("updated_at", "")))
 
@@ -390,9 +393,7 @@ def get(source_id: str, database: str) -> None:
         if detail:
             table.add_row("", detail)
 
-        # ``auto_analyze`` is the real column, but ``get_file``'s load_only
-        # projection does not carry it yet — render only when present so an
-        # absent key never prints a fabricated Yes/No.
+        # No line when the row was read without the column, rather than a made-up Yes or No.
         auto_analyze = file_record.get("auto_analyze")
         if auto_analyze is not None:
             table.add_row(
@@ -462,7 +463,7 @@ def get(source_id: str, database: str) -> None:
         stage_progress = file_record.get("stage_progress") or {}
         stage_block = _format_stage_progress(stage_progress)
         if stage_block:
-            console.print(f"\n[cyan]{stage_block}[/cyan]")
+            console.print(f"\n[cyan]{escape(stage_block)}[/cyan]")
 
         # Show LLM metrics if available (per-call level detail)
         llm_total = file_record.get("llm_total_calls", 0)
@@ -511,7 +512,7 @@ def get(source_id: str, database: str) -> None:
         error_message = file_record.get("error_message")
         if error_message:
             error_stage = file_record.get("error_stage")
-            stage_suffix = f" [dim](stage: {error_stage})[/dim]" if error_stage else ""
+            stage_suffix = f" (stage: {error_stage})" if error_stage else ""
             console.print()
             print_error(f"{error_message}{stage_suffix}", console=console)
 

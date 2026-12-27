@@ -8,7 +8,7 @@ import rehypeSanitize from 'rehype-sanitize';
 import { IconButton, Tooltip } from '@mui/material';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import CheckIcon from '@mui/icons-material/Check';
-import type { ChunkCitationMap, ChunkCitationSummary, EntityReferenceMap, EntityReferenceSummary } from '../../types';
+import type { ChunkCitationMap, ChunkCitationSummary, ElementKind, EntityReferenceMap, EntityReferenceSummary } from '../../types';
 import { copyToClipboard } from '../../utils/clipboard';
 import EntityReference from './EntityReference';
 import ChunkCitation from './ChunkCitation';
@@ -156,7 +156,7 @@ function renderTextWithPlaceholders(
     if (data?.kind === 'entity' && data.id) {
       const fullEntityData: EntityReferenceSummary = referencedEntities?.[data.id] || {
         id: data.id,
-        type: (data.type || 'node') as 'node' | 'edge',
+        type: (data.type || 'node') as ElementKind,
         label: data.label || '',
       };
 

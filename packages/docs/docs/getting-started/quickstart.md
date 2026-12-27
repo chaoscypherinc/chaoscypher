@@ -1,7 +1,7 @@
 ---
 id: quickstart
 title: Quick Start
-description: Import and search your first document in about 5 minutes. Entity extraction and AI chat come online as soon as the one-time chat-model download finishes.
+description: Start Chaos Cypher, let the setup wizard pick the models, and import, search and chat with your first document once they are downloaded.
 ---
 
 import Tabs from '@theme/Tabs';
@@ -9,42 +9,43 @@ import TabItem from '@theme/TabItem';
 
 # Quick Start
 
-In about 5 minutes you'll have Chaos Cypher running, your first document imported, and search working. Entity extraction and AI chat need a one-time chat-model download (~18–20 GB) — you'll kick that off in step 1 and come back to it while it runs.
+Start the container, answer three questions in the setup wizard, and download the models it picks. The clicks take a few minutes; with Ollama the one-time model download takes longest, so start it first and come back.
 
-| Works within ~5 minutes | Comes online after the chat-model pull |
-|-------------------------|----------------------------------------|
-| Start the container and sign in | Entity extraction (the knowledge graph) |
-| Upload + index a document (~30s per 100 pages) | AI chat with citations |
-| Search — keyword + semantic | |
-
-The small models used for indexing and search (an embedding model and a reranker, ~600 MB each) download automatically on first use.
-
-## 1. Start the services — and the model download
+## 1. Start the services and get the models
 
 Start the all-in-one container from the published image:
 
 ```bash
-docker run -d --name chaoscypher \
-  -p 80:80 \
-  -p 443:443 \
+docker run -d --name chaoscypher --stop-timeout 60 \
+  -p 127.0.0.1:80:80 \
+  -p 127.0.0.1:443:443 \
+  -e CHAOSCYPHER_PUBLISHED_ON=127.0.0.1 \
   -v chaoscypher-data:/data \
   --add-host=host.docker.internal:host-gateway \
   ghcr.io/chaoscypherinc/chaoscypher:latest
 ```
 
-**While that starts, kick off the chat-model download in a second terminal:**
+This way only this computer can reach it. For other computers on your home network, see
+[Who can reach it](installation.md#who-can-reach-it).
+
+Wait for the container to become healthy, then open [http://localhost](http://localhost). The [setup wizard](first-login.md) asks for a username and password, who may reach the installation, your LLM provider, and the embedding provider.
+
+With Ollama (the default) the wizard sets the models by your GPU memory. It starts with the 16 GB choice; pick yours if it is another one. Download what it chose, either with the download button beside each model in the wizard, or in a terminal. For the 16 GB choice:
 
 ```bash
-ollama pull qwen3:30b-instruct
+ollama pull qwen3.5:9b               # chat
+ollama pull gemma4:12b               # extraction
+ollama pull qwen3-vl:8b              # images and scanned pages
+ollama pull qwen3-embedding:4b       # search
 ```
 
-:::warning[The model pull is the long pole]
+:::warning[Adding documents waits for the models]
 
-`qwen3:30b-instruct` is a **~18–20 GB** download — the single longest part of setup. Importing and searching documents (steps 2–3) do **not** wait on it; entity extraction and chat (steps 4–5) do. Starting the pull now means the graph features are ready by the time you want them. Ollama must be installed and running — see [Installation](installation.md) for details or alternative providers.
+[Ollama's library](https://ollama.com/library) lists these four at 6.6, 7.6, 6.2 and 2.5 GB, about 23 GB together: the longest part of setup. Until every chat, extraction and vision model you chose is there, **Add Source** and chat stay off and a banner names what is missing. To start sooner, choose smaller models, set the vision model to **None (Disabled)**, or use a cloud provider. Ollama must be installed and running; see [Installation](installation.md#llm-provider-setup).
 
 :::
 
-Wait for the container to become healthy, then open [http://localhost](http://localhost). After signing in (first run prompts you to set a username and password), you land on the **Dashboard** — a live overview of your graph with entity, relationship, source, and quality counts plus a recent-activity feed.
+When the wizard is done you land on the **Dashboard**, a live overview of your graph with entity, relationship, source, and quality counts plus a recent-activity feed.
 
 ![Dashboard with entities, relationships, quality and density meters, and recent activity feed](/img/screenshots/dashboard.png)
 
@@ -62,7 +63,7 @@ When the container first starts, your browser shows a startup page with live hea
 
 :::note[Development mode]
 
-If you're using the multi-container dev setup (`make docker-dev`), the UI is at [http://localhost:3000](http://localhost:3000) and the API at [http://localhost:8080](http://localhost:8080) instead.
+If you're using the multi-container dev setup (`make docker-dev`), the UI is at [http://localhost:3000](http://localhost:3000) instead.
 
 :::
 
@@ -80,15 +81,15 @@ Every API request is authenticated: mint an API key in **Settings → General �
 
 1. Navigate to **Sources** in the sidebar
 2. Click **Add Source** — in the dialog, drag-and-drop a PDF, Word document, or text file (or paste a URL to import a web page)
-3. The file uploads and indexing starts immediately. Once the text is analyzed, a **Review** dialog proposes an extraction **domain** (technical, medical, legal, …) detected from the content — click **Confirm** to queue entity extraction
+3. The file uploads and indexing starts immediately. Once the text is analyzed, the **Confirm extraction packs** dialog proposes the packs (technical, medical, legal, …) that fit the content. Confirm to queue entity extraction
 
 ![Sources page with the Add Source dialog and drag-and-drop](/img/screenshots/sources-upload-dialog.png)
 
-![Review dialog proposing an extraction domain once indexing finishes](/img/screenshots/domain-confirmation-dialog.png)
+![Dialog proposing the extraction packs once indexing finishes](/img/screenshots/domain-confirmation-dialog.png)
 
 :::note[Confirm later if you prefer]
 
-If you close the Review dialog, the source simply waits at **awaiting confirmation** — indexing and search are unaffected. Confirm the domain any time from the source's action menu.
+If you close the dialog, the source waits at **awaiting confirmation**. It can already be searched. Confirm the packs any time from the source's action menu.
 
 :::
 
@@ -100,7 +101,7 @@ If you close the Review dialog, the source simply waits at **awaiting confirmati
 chaoscypher source add document.pdf
 ```
 
-The CLI runs the full pipeline (upload → index → extract → commit) and shows a progress bar for each stage. It proposes the detected extraction domain and asks you to confirm before extracting — pass `--no-confirm` to accept the proposal automatically.
+The CLI runs the full pipeline (upload → index → extract → commit) and shows a progress bar for each stage. It proposes the detected extraction packs and asks you to confirm before extracting — pass `--no-confirm` to accept the proposal automatically.
 
 </TabItem>
 <TabItem value="python" label="Python">
@@ -146,9 +147,9 @@ The processing pipeline has three stages:
 
 | Stage | What happens | Time |
 |-------|-------------|------|
-| **Indexing** | Chunking + embedding for search | ~30s per 100 pages (the very first run adds a one-time ~600 MB embedding-model download) |
-| **Domain confirmation** | You confirm the proposed extraction domain | One click |
-| **Entity Extraction** | AI extracts entities and relationships | ~5min per 100 pages — needs the chat model from step 1 |
+| **Indexing** | Chunking + embedding for search | ~30s per 100 pages |
+| **Confirmation** | You confirm the proposed extraction packs | One click |
+| **Entity Extraction** | AI extracts entities and relationships | ~5min per 100 pages, depending on your GPU |
 
 :::info[Status indicators]
 
@@ -236,7 +237,7 @@ Available `search_type` values: `keyword`, `semantic`, `hybrid`. Add `&limit=10`
 
 ## 4. Explore the knowledge graph
 
-Once extraction is **committed** (this is the stage that needs the chat model from step 1), entities and relationships appear in the graph:
+Once a source is **committed**, entities and relationships appear in the graph:
 
 <Tabs>
 <TabItem value="web-ui" label="Web UI">
@@ -318,8 +319,6 @@ Use [`GET /api/v1/counts`](../reference/api/counts.md) for a quick summary of no
 
 
 ## 5. Chat with your documents
-
-Chat uses the same model as extraction — if the pull from step 1 is still running, give it a few more minutes.
 
 <Tabs>
 <TabItem value="web-ui" label="Web UI">

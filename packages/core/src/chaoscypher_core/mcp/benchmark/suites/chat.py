@@ -50,11 +50,11 @@ from chaoscypher_core.benchmark.chat_run import (
 )
 from chaoscypher_core.benchmark.pins import (
     PINS_DIR,
+    ROUTER_MODEL_MODES,
     PinError,
     QueryVectorCache,
     RetrievalPins,
     dir_digest,
-    file_sha256,
     find_pins,
     index_digest,
     new_pins,
@@ -96,6 +96,7 @@ from chaoscypher_core.mcp.benchmark.suites.base import (
     SuiteContext,
     TaskRef,
 )
+from chaoscypher_core.utils.file_hash import file_sha256
 from chaoscypher_core.utils.query_text import normalize_query
 
 
@@ -158,7 +159,8 @@ class ChatSuite:
         (``pin_retrieval.py``) passes the CLI's, so a ``rules_then_llm`` pin
         asks the model where the rules abstain. Without one the router decides
         by the rules alone and an abstention is lookup (``shape_source``
-        ``default``); the MCP bridge passes none today. ``router_model`` is
+        ``default``); the MCP bridge passes none, so a run that would need one
+        live is refused (:meth:`_require_live_router`). ``router_model`` is
         what a graphrag pin file's header records about that model
         (:func:`~chaoscypher_core.benchmark.pins.router_model_record`, from the
         same place as the callback: ``orchestrator.pin_router``), so a build
@@ -235,10 +237,9 @@ class ChatSuite:
 
     async def aclose(self) -> None:
         """Close the pack's engine if it was opened."""
-        if self._stack is not None:
-            await self._stack.aclose()
-        self._stack = None
-        self._engine = None
+        stack, self._stack, self._engine = self._stack, None, None  # also when closing fails
+        if stack is not None:
+            await stack.aclose()
 
     async def _handlers(self) -> GraphRAGToolHandlers:
         """The product's retrieval handlers over the pack's engine, wired as the CLI's chat stage wires them.
@@ -386,6 +387,25 @@ class ChatSuite:
             )
         return pins
 
+    def _require_live_router(self, settings: EngineSettings) -> None:
+        """Refuse a live graphrag run whose router would ask a model this suite was not given.
+
+        Raises:
+            BenchmarkError: ``INVALID_ARGUMENT``: the rules would decide alone, and
+                nothing on the row would say its shapes are not the pinned rows'.
+        """
+        router = settings.graphrag.router
+        if (
+            self.retrieval == "graphrag"
+            and self._chat_callback is None
+            and router in ROUTER_MODEL_MODES
+        ):
+            raise BenchmarkError(
+                ERR_INVALID_ARGUMENT,
+                f"graphrag.router is {router!r}, which asks a chat model, and this harness has "
+                "none: set graphrag.router to 'rules', or serve this pack's pinned retrieval",
+            )
+
     def pin_router_model(self) -> dict[str, Any] | None:
         """The router model a pin file of this suite records: the graphrag rung's, with a callback; else None."""
         if self.retrieval != "graphrag" or self._chat_callback is None:
@@ -510,6 +530,7 @@ class ChatSuite:
                         "the pins with pin_retrieval.py",
                     )
             else:
+                self._require_live_router(settings)
                 self._live_graphrag = settings.graphrag
                 try:
                     retrieved = await self.retrieve(q.question)

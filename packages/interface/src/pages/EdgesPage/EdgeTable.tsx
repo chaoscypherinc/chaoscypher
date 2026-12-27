@@ -30,27 +30,26 @@ import EditIcon from '@mui/icons-material/Edit';
 import TemplateIcon from '../../components/TemplateIcon';
 import { InfoTooltip } from '../../components/InfoTooltip';
 import GhostPagination from '../../components/GhostPagination';
+import { rowActionSx } from '../../theme/ghostStyles';
 import { getColorForTemplate } from '../../utils/colorUtils';
-import type { ChangeEvent } from 'react';
-import type { Edge, Template } from '../../types';
-
-type EdgeSortField = 'label' | 'source' | 'target';
+import type { Edge, EdgeEndpoint, Template } from '../../types';
+import { parseServerTime } from '../../utils/formatters';
+import type { EdgeSort } from '../../services/api/edges';
+import { edgeEnds } from './edgeEnds';
 
 interface EdgeTableProps {
   edges: Edge[];
-  allEdges: Edge[];
+  /** Every template: the entities' as well as the relationships'. */
   templates: Template[];
   selectedEdges: Set<string>;
-  sortField: EdgeSortField;
+  sortField: EdgeSort;
   sortDirection: 'asc' | 'desc';
   page: number;
   totalPages: number;
   total: number;
   pageSize: number;
-  getNodeLabel: (nodeId: string) => string;
-  getNodeTemplate: (nodeId: string) => { template: Template | undefined; fallbackId: string };
-  onToggleSort: (field: EdgeSortField) => void;
-  onSelectAll: (event: ChangeEvent<HTMLInputElement>) => void;
+  onToggleSort: (field: EdgeSort) => void;
+  onSelectAll: () => void;
   onSelectEdge: (id: string) => void;
   onEdit: (edge: Edge) => void;
   onDelete: (id: string) => void;
@@ -58,10 +57,23 @@ interface EdgeTableProps {
   onPageChange: (page: number) => void;
 }
 
+function EntityName({ entity, templates }: { entity: EdgeEndpoint; templates: Template[] }) {
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+      <TemplateIcon
+        template={templates.find((t) => t.id === entity.template_id)}
+        fallbackTemplateId={entity.template_id}
+        size={16}
+        containerSize={16}
+      />
+      <Typography variant="body2" noWrap>{entity.label}</Typography>
+    </Box>
+  );
+}
+
 /** Paginated table of relationship rows with sorting and bulk selection. */
 export function EdgeTable({
   edges,
-  allEdges,
   templates,
   selectedEdges,
   sortField,
@@ -70,8 +82,6 @@ export function EdgeTable({
   totalPages,
   total,
   pageSize,
-  getNodeLabel,
-  getNodeTemplate,
   onToggleSort,
   onSelectAll,
   onSelectEdge,
@@ -88,8 +98,8 @@ export function EdgeTable({
             <TableRow>
               <TableCell padding="checkbox">
                 <Checkbox
-                  indeterminate={selectedEdges.size > 0 && selectedEdges.size < allEdges.length}
-                  checked={allEdges.length > 0 && selectedEdges.size === allEdges.length}
+                  indeterminate={selectedEdges.size > 0 && selectedEdges.size < edges.length}
+                  checked={edges.length > 0 && selectedEdges.size === edges.length}
                   onChange={onSelectAll}
                 />
               </TableCell>
@@ -145,30 +155,15 @@ export function EdgeTable({
                   />
                 </TableCell>
                 <TableCell>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-                    {(() => {
-                      const { template, fallbackId } = getNodeTemplate(edge.source_node_id);
-                      return (
-                        <>
-                          <TemplateIcon
-                            template={template}
-                            fallbackTemplateId={fallbackId}
-                            size={16}
-                            containerSize={16}
-                          />
-                          <Typography variant="body2" noWrap>{getNodeLabel(edge.source_node_id)}</Typography>
-                        </>
-                      );
-                    })()}
-                  </Box>
+                  <EntityName entity={edgeEnds(edge).source} templates={templates} />
                 </TableCell>
                 <TableCell>
                   <Tooltip
                     title={
                       <InfoTooltip items={[
                         { label: 'ID', value: edge.id, sx: { fontFamily: 'monospace', mb: 0.5 } },
-                        { label: 'Created', value: new Date(edge.created_at).toLocaleString() },
-                        ...(edge.updated_at ? [{ label: 'Updated', value: new Date(edge.updated_at).toLocaleString() }] : []),
+                        { label: 'Created', value: parseServerTime(edge.created_at).toLocaleString() },
+                        ...(edge.updated_at ? [{ label: 'Updated', value: parseServerTime(edge.updated_at).toLocaleString() }] : []),
                       ]} />
                     }
                     arrow
@@ -194,29 +189,14 @@ export function EdgeTable({
                   </Tooltip>
                 </TableCell>
                 <TableCell>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-                    {(() => {
-                      const { template, fallbackId } = getNodeTemplate(edge.target_node_id);
-                      return (
-                        <>
-                          <TemplateIcon
-                            template={template}
-                            fallbackTemplateId={fallbackId}
-                            size={16}
-                            containerSize={16}
-                          />
-                          <Typography variant="body2" noWrap>{getNodeLabel(edge.target_node_id)}</Typography>
-                        </>
-                      );
-                    })()}
-                  </Box>
+                  <EntityName entity={edgeEnds(edge).target} templates={templates} />
                 </TableCell>
                 <TableCell align="right" onClick={(e) => e.stopPropagation()}>
                   <IconButton
                     aria-label="Edit edge"
                     size="small"
                     onClick={() => onEdit(edge)}
-                    sx={{ color: 'rgba(255,255,255,0.25)', '&:hover': { color: 'primary.main' }, transition: 'color 0.15s' }}
+                    sx={rowActionSx('primary.main')}
                   >
                     <EditIcon fontSize="small" />
                   </IconButton>
@@ -224,7 +204,7 @@ export function EdgeTable({
                     aria-label="Delete edge"
                     size="small"
                     onClick={() => onDelete(edge.id)}
-                    sx={{ color: 'rgba(255,255,255,0.25)', '&:hover': { color: 'error.main' }, transition: 'color 0.15s' }}
+                    sx={rowActionSx('error.main')}
                   >
                     <DeleteIcon fontSize="small" />
                   </IconButton>

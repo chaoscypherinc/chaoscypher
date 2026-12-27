@@ -22,6 +22,7 @@ from chaoscypher_core.models import (
     EdgeCreate,
     EdgeUpdate,
 )
+from chaoscypher_core.ports.graph import EdgeSort
 from chaoscypher_core.queue import queue_client
 from chaoscypher_core.repo_factories import get_graph_repository
 from chaoscypher_core.services.graph.management.edge import EdgeService
@@ -32,6 +33,7 @@ from chaoscypher_cortex.features.edges.models import (
 from chaoscypher_cortex.shared.api.dependencies import (
     PageParams,
 )
+from chaoscypher_cortex.shared.api.models import SortOrder
 from chaoscypher_cortex.shared.api.responses import (
     AUTH_ERROR_RESPONSES,
     COMMON_ERROR_RESPONSES,
@@ -67,6 +69,7 @@ def get_edge_service(
     response_model=PaginatedEdgesResponse,
     responses={
         **COMMON_ERROR_RESPONSES,
+        **AUTH_ERROR_RESPONSES,
     },
 )
 async def list_edges(
@@ -74,20 +77,35 @@ async def list_edges(
     edge_service: Annotated[EdgeService, Depends(get_edge_service)],
     pagination: PageParams,
     source_node_id: str | None = Query(None, description="Filter by source node ID"),
+    target_node_id: str | None = Query(None, description="Filter by target node ID"),
     source_ids: list[str] | None = Query(None, description="Filter by source document IDs"),
     minimal: bool = Query(
         False, description="Load minimal fields only (better performance for large graphs)"
     ),
+    with_nodes: bool = Query(
+        False, description="Include the id, label and template of each edge's two nodes"
+    ),
+    sort_by: EdgeSort | None = Query(
+        None, description="Sort the whole list, not one page of it (default: in id order)"
+    ),
+    sort_order: SortOrder = Query("asc", description="Sort order, with sort_by"),
 ) -> PaginatedEdgesResponse:
     """List all edges with pagination.
 
     **Query Parameters:**
     - `source_node_id`: Filter edges by source node (optional)
+    - `target_node_id`: Filter edges by target node (optional)
     - `source_ids`: Filter by source document IDs (optional)
     - `page`: Page number (default: 1)
     - `page_size`: Items per page
     - `minimal`: If true, only loads essential fields (id, source_node_id, target_node_id, label, template_id).
                  Excludes properties for better performance with large graphs.
+    - `with_nodes`: If true, each edge also has `source_node` and `target_node`
+                    (id, label, template_id), so a list can name them without
+                    loading the nodes.
+    - `sort_by`: label, source or target (by the node's label). The whole list is
+                 sorted before it is cut into pages.
+    - `sort_order`: asc (default) or desc
 
     **Returns:**
     - Paginated list of edges with metadata
@@ -95,10 +113,14 @@ async def list_edges(
     page, page_size = pagination
     result = edge_service.list_edges(
         source_node_id=source_node_id,
+        target_node_id=target_node_id,
         source_ids=source_ids,
         page=page,
         page_size=page_size,
         minimal=minimal,
+        with_nodes=with_nodes,
+        sort_by=sort_by,
+        descending=sort_order == "desc",
     )
     # Convert dict results to Pydantic models
     return PaginatedEdgesResponse(
@@ -143,6 +165,7 @@ async def create_edge(
     response_model=EdgeResponse,
     responses={
         **COMMON_ERROR_RESPONSES,
+        **AUTH_ERROR_RESPONSES,
         **NOT_FOUND_RESPONSE,
     },
 )
@@ -304,7 +327,10 @@ async def batch_edges_operation(
         operation="bulk_edges",
         data={"operations": [op.model_dump() for op in request.operations]},
         priority=settings.priorities.background,
-        metadata={"operation_type": "bulk_edges"},
+        metadata={
+            "operation_type": "bulk_edges",
+            "database_name": settings.current_database,
+        },
     )
 
     return BulkResponse(

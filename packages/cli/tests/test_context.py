@@ -27,10 +27,12 @@ real filesystem, network, or LLM. Covers:
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from chaoscypher_cli import context as ctx_mod
@@ -215,7 +217,7 @@ class TestConnectDisconnect:
             patch.object(CLIContext, "_create_engine_settings", return_value=MagicMock()),
         ):
             ctx.connect()
-        mock_log.assert_called_once_with(log_level="DEBUG", stream=None, extra_processors=())
+        mock_log.assert_called_once_with(log_level="DEBUG", stream=sys.stderr, extra_processors=())
 
     def test_connect_is_idempotent(self, tmp_path: Path) -> None:
         ctx = CLIContext(database_name="proj", data_dir=tmp_path)
@@ -455,24 +457,21 @@ class TestValidateLLMAvailable:
         engine.settings.llm.ollama_chat_model = "qwen3"
         engine.settings.cli.ollama_connect_timeout = 2
 
-        resp = MagicMock()
-        resp.read.return_value = b'{"models": [{"name": "qwen3"}]}'
-        resp.__enter__ = lambda s: resp
-        resp.__exit__ = MagicMock(return_value=False)
+        resp = httpx.Response(200, content=b'{"models": [{"name": "qwen3"}]}')
 
-        with patch("urllib.request.urlopen", return_value=resp):
+        with patch(
+            "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request", return_value=resp
+        ):
             assert ctx._validate_llm_available("ollama") is True
 
     def test_ollama_unreachable_returns_false(self) -> None:
-        import urllib.error
-
         ctx, engine = _connected_context()
         engine.settings.llm.primary_ollama_url = "http://localhost:11434"
         engine.settings.cli.ollama_connect_timeout = 2
 
         with patch(
-            "urllib.request.urlopen",
-            side_effect=urllib.error.URLError("refused"),
+            "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+            side_effect=httpx.ConnectError("refused"),
         ):
             assert ctx._validate_llm_available("ollama") is False
 
@@ -482,13 +481,13 @@ class TestValidateLLMAvailable:
         engine.settings.llm.ollama_chat_model = "not-installed"
         engine.settings.cli.ollama_connect_timeout = 2
 
-        resp = MagicMock()
-        resp.read.return_value = b'{"models": [{"name": "other-model"}]}'
-        resp.__enter__ = lambda s: resp
-        resp.__exit__ = MagicMock(return_value=False)
+        resp = httpx.Response(200, content=b'{"models": [{"name": "other-model"}]}')
 
         with (
-            patch("urllib.request.urlopen", return_value=resp),
+            patch(
+                "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+                return_value=resp,
+            ),
             patch("rich.prompt.Confirm.ask", return_value=False),
         ):
             assert ctx._validate_llm_available("ollama") is False
@@ -499,13 +498,13 @@ class TestValidateLLMAvailable:
         engine.settings.llm.ollama_chat_model = "not-installed"
         engine.settings.cli.ollama_connect_timeout = 2
 
-        resp = MagicMock()
-        resp.read.return_value = b'{"models": []}'
-        resp.__enter__ = lambda s: resp
-        resp.__exit__ = MagicMock(return_value=False)
+        resp = httpx.Response(200, content=b'{"models": []}')
 
         with (
-            patch("urllib.request.urlopen", return_value=resp),
+            patch(
+                "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+                return_value=resp,
+            ),
             patch("rich.prompt.Confirm.ask", return_value=True),
             patch.object(CLIContext, "_pull_ollama_model", return_value=True) as mock_pull,
         ):
@@ -538,25 +537,22 @@ class TestPullOllamaModel:
             b"not-json\n",  # JSON decode error -> skipped
             b'{"status": "success"}\n',
         ]
-        resp = MagicMock()
-        resp.__iter__ = lambda s: iter(lines)
-        resp.__enter__ = lambda s: resp
-        resp.__exit__ = MagicMock(return_value=False)
+        resp = httpx.Response(200, content=b"".join(lines))
 
-        with patch("urllib.request.urlopen", return_value=resp):
+        with patch(
+            "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request", return_value=resp
+        ):
             result = ctx._pull_ollama_model("qwen3", "http://localhost:11434")
 
         assert result is True
 
     def test_pull_failure_returns_false(self) -> None:
-        import urllib.error
-
         ctx, engine = _connected_context()
         engine.settings.cli.ollama_pull_timeout = 60
 
         with patch(
-            "urllib.request.urlopen",
-            side_effect=urllib.error.URLError("connection refused"),
+            "chaoscypher_core.utils.checked_http.CheckedTransport.handle_request",
+            side_effect=httpx.ConnectError("connection refused"),
         ):
             result = ctx._pull_ollama_model("qwen3", "http://localhost:11434")
 

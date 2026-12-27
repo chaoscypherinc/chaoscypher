@@ -12,8 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.adapters.sqlite.repos import remove_corrupt_nodes
-from chaoscypher_core.exceptions import ValidationError
+from chaoscypher_core.exceptions import OperationError, ValidationError
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.services.sources.engine.deduplication.name_identity import (
     EDGE_FLAG_DETAIL_KEYS,
@@ -78,7 +77,7 @@ class GraphService:
         """
         if self.settings is None:
             msg = "GraphService.get_canvas_data requires settings to be set"
-            raise RuntimeError(msg)
+            raise OperationError(msg, operation="graph_canvas")
 
         repo = self.graph_repository
         max_nodes = self.settings.pagination.canvas_max_nodes
@@ -108,24 +107,26 @@ class GraphService:
                 },
             )
 
-        node_count = min(repo.count_nodes(), max_nodes)
-        edge_count = min(repo.count_edges(), max_edges)
-
+        # One row past each cap, through the same filters as the rows shown: its
+        # presence is what "truncated" means.
         nodes = repo.list_nodes(
             source_ids=source_ids,
             skip=0,
-            limit=max(node_count, 1),
+            limit=max_nodes + 1,
             minimal=True,
         )
         edges = repo.list_edges(
             source_ids=source_ids,
             skip=0,
-            limit=max(edge_count, 1),
+            limit=max_edges + 1,
             minimal=True,
         )
+        truncated = len(nodes) > max_nodes or len(edges) > max_edges
+        nodes = nodes[:max_nodes]
+        edges = edges[:max_edges]
         templates = repo.list_templates()
         # The pipeline's flags (orphan, reference), which the minimal projection does not
-        # load: the canvas groups the flagged nodes in its "Unresolved" region.
+        # load: the canvas groups the flagged nodes under its "Unresolved" hub.
         # Read for the listed ids only: a whole-database scan grows with the graph, not the canvas.
         flags = repo.nodes_with_true_properties(PIPELINE_FLAG_KEYS, ids=[n.id for n in nodes])
         # The edge flags and the detail beside each (the reason, or the label the model wrote):
@@ -135,8 +136,6 @@ class GraphService:
             carry=tuple(EDGE_FLAG_DETAIL_KEYS.values()),
             ids=[e.id for e in edges],
         )
-
-        truncated = node_count >= max_nodes or edge_count >= max_edges
 
         return {
             "truncated": truncated,
@@ -177,19 +176,6 @@ class GraphService:
             "total_edges": len(edges),
         }
 
-    async def cleanup_corrupt_nodes(self) -> dict[str, int]:
-        """Remove corrupt nodes from the graph.
-
-        Corrupt nodes are those missing required fields (template_id or label).
-        With SQLite storage, corrupt nodes should not exist due to schema constraints,
-        but this operation is provided for safety.
-
-        Returns:
-            Dict with counts: {"nodes_removed": int, "edges_removed": int}
-
-        """
-        return remove_corrupt_nodes(self.graph_repository)
-
     def get_source_groups(self) -> list[dict[str, Any]]:
         """Get source groups for graph visualization.
 
@@ -200,7 +186,7 @@ class GraphService:
         offload it with ``asyncio.to_thread``, as the canvas sibling on the
         same router already does.
 
-        Returns image-type sources that have been committed and have
+        Returns sources of every type that have been committed and have
         extracted entities in the graph, grouped for visual display.
 
         Note: list_sources() returns tuple[list[dict], int] (results, total).
@@ -214,27 +200,34 @@ class GraphService:
         if not self.adapter:
             return []
 
-        # list_sources returns (list[dict], total_count) tuple
+        # list_sources returns (list[dict], total_count) tuple; every page is read.
         page_size = (
             self.settings.pagination.graph_list_page_size if self.settings is not None else 1000
         )
-        sources, _total = self.adapter.list_sources(
-            status=SourceStatus.COMMITTED,
-            page_size=page_size,
-        )
-
-        if not sources:
-            return []
-
-        source_ids = [s["id"] for s in sources]
-
-        grouped = self.adapter.get_entity_uris_grouped_by_source(
-            database_name=self.database_name,
-            source_ids=source_ids,
-        )
+        sources: dict[str, dict[str, Any]] = {}
+        grouped: dict[str, list[str]] = {}
+        page = 1
+        while True:
+            rows, total = self.adapter.list_sources(
+                status=SourceStatus.COMMITTED,
+                page=page,
+                page_size=page_size,
+            )
+            new = {row["id"]: row for row in rows if row["id"] not in sources}
+            sources.update(new)
+            if new:
+                grouped.update(
+                    self.adapter.get_entity_uris_grouped_by_source(
+                        database_name=self.database_name,
+                        source_ids=list(new),
+                    )
+                )
+            if not rows or page * page_size >= total:
+                break
+            page += 1
 
         groups = []
-        for source in sources:
+        for source in sources.values():
             sid = source["id"]
             entity_uris = grouped.get(sid, [])
             if not entity_uris:

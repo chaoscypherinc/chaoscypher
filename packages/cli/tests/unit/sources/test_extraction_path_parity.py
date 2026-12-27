@@ -51,7 +51,6 @@ from chaoscypher_core.services.sources.engine.extraction.domains.stack import Do
 from chaoscypher_core.services.sources.engine.extraction.extraction_plan import (
     CHUNK_KWARG_NAMES,
     chunk_kwargs_from_config,
-    domain_guidance,
     plan_filtering_config_from_config,
 )
 from chaoscypher_core.services.sources.engine.extraction.utils import ai_entities
@@ -190,7 +189,9 @@ def _cli_extract(
     extraction_service.finalize_distributed_extraction = AsyncMock(
         return_value={"entities": [], "relationships": [], "metadata": {}}
     )
-    entity_guidance, relationship_guidance = domain_guidance(domain)
+    entity_guidance, relationship_guidance = DomainStack(
+        _registry().get_domain("generic"), (domain,)
+    ).guidance()
     domain_result = {
         "domain": domain,
         "detected_domain": "literary",

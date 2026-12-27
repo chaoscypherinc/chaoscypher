@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chaoscypher_core import policy
 from chaoscypher_cortex.shared.api.models import PaginationMetadata
-from chaoscypher_cortex.shared.models.summaries import QueueStatsResponse
+from chaoscypher_cortex.shared.models.summaries import QueueStatsByName, QueueStatsResponse
 
 
 __all__ = [
@@ -53,24 +53,6 @@ class QueueTaskResponse(BaseModel):
     """Response from queueing a task."""
 
     task_id: str
-
-
-class TaskListResponse(BaseModel):
-    """Paginated list of tasks (canonical {data, pagination} envelope).
-
-    ``total_in_queue`` is a sibling of the pagination block, not a
-    pagination metric: it counts active tasks (queued + running) across
-    every matched queue regardless of which page is shown. The UI uses
-    it for the "N tasks in queue" indicator. ``None`` means the count is
-    UNKNOWN (queue stats unavailable) — never substitute a fabricated
-    number for it: a page-length stand-in once made a 2,000-deep backlog
-    read as "50 tasks in queue" during a Valkey hiccup.
-    """
-
-    data: list[dict[str, Any]]
-    pagination: PaginationMetadata
-    total_in_queue: int | None = 0
-    queues: list[str] | None = None
 
 
 class TaskResultResponse(BaseModel):
@@ -122,41 +104,40 @@ class TaskDetailResponse(BaseModel):
     )
     error: str | None = Field(
         default=None,
-        description=(
-            "Public-safe error message (the client redacts raw exception text to 'Task failed')."
-        ),
+        description=("Why the task failed, with any key, password or token in the message masked."),
     )
     error_type: str | None = Field(
         default=None,
         description="Short error classification (e.g. 'ValidationError', 'TimeoutError').",
     )
+    waiting_reason: str | None = Field(
+        default=None,
+        description=(
+            "Why a queued task is put off, e.g. its database waits for an upgrade. "
+            "It is tried again every few minutes without using up its attempts."
+        ),
+    )
 
 
-class QueueStatsByName(BaseModel):
-    """Per-queue statistics returned by GET /queue/stats/{queue_name}.
+class TaskListResponse(BaseModel):
+    """Paginated list of tasks (canonical {data, pagination} envelope).
 
-    Shape comes from ``QueueMonitor.get_queue_stats`` — queued/running
-    are live counts of the pending sorted set and running set;
-    ``workers`` is 1 when the health key is present, otherwise 0. The
-    ``completed_recent`` / ``failed_recent`` counters are currently
-    always 0 (placeholder for future windowed stats).
+    Each task's ``data`` holds only the few fields a list shows; the
+    single-task endpoint has the whole payload.
+
+    ``total_in_queue`` is a sibling of the pagination block, not a
+    pagination metric: it counts active tasks (queued + running) across
+    every matched queue regardless of which page is shown. The UI uses
+    it for the "N tasks in queue" indicator. ``None`` means the count is
+    UNKNOWN (queue stats unavailable) — never substitute a fabricated
+    number for it: a page-length stand-in once made a 2,000-deep backlog
+    read as "50 tasks in queue" during a Valkey hiccup.
     """
 
-    queue: str = Field(description="Queue name.")
-    queued: int = Field(description="Tasks currently waiting in the pending sorted set.")
-    running: int = Field(description="Tasks currently being processed by a worker.")
-    completed_recent: int = Field(
-        default=0,
-        description="Tasks completed in the recent window (placeholder — always 0 today).",
-    )
-    failed_recent: int = Field(
-        default=0,
-        description="Tasks failed in the recent window (placeholder — always 0 today).",
-    )
-    workers: int = Field(
-        default=0,
-        description="1 if a worker health key is present for this queue, else 0.",
-    )
+    data: list[TaskDetailResponse]
+    pagination: PaginationMetadata
+    total_in_queue: int | None = 0
+    queues: list[str] | None = None
 
 
 class CancelTaskResponse(BaseModel):
@@ -258,4 +239,8 @@ class ReconcileResponse(BaseModel):
     )
     failed_unrecoverable: int = Field(
         description="Tasks abandoned that exhausted retries or had retry_on_crash=False.",
+    )
+    recovered_stranded: int = Field(
+        default=0,
+        description="Queued tasks found in neither the pending nor the running set, put back in the queue.",
     )

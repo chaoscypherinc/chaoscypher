@@ -3,7 +3,7 @@
 
 """Pause/resume orchestration service.
 
-Wraps PauseRepository with three behaviors the repository layer
+Wraps PauseRepository with four behaviors the repository layer
 doesn't own:
 
 1. Resume-triggered immediate recovery — calling recover_source on
@@ -12,7 +12,8 @@ doesn't own:
 2. Observability logs — structured structlog events on every
    pause/resume action so the operational timeline is visible in
    production dashboards.
-3. Bulk resume's per-source error isolation — one failing
+3. The extraction line moves on: a resume queues the next waiting source.
+4. Bulk resume's per-source error isolation — one failing
    recover_source call should not abort the bulk operation.
 """
 
@@ -23,10 +24,14 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from chaoscypher_core.exceptions import NotFoundError
+from chaoscypher_core.exceptions import ConflictError, NotFoundError
+from chaoscypher_core.operations.extraction.extraction_finalizer import (
+    dispatch_next_waiting_extraction,
+)
 
 
 if TYPE_CHECKING:
+    from chaoscypher_core.app_config import Settings
     from chaoscypher_cortex.features.pause.repository import PauseRepository
 
 
@@ -47,6 +52,7 @@ class PauseService:
         repository: PauseRepository,
         source_recovery: Any,
         adapter: Any,
+        settings: Settings,
     ) -> None:
         """Initialize the service.
 
@@ -60,10 +66,12 @@ class PauseService:
                 ``adapter.session_scope()`` so gathered recoveries never
                 interleave on the shared fallback session (the
                 2026-05-20 silent-data-loss race).
+            settings: Application settings, for the extraction a resume queues.
         """
         self.repository = repository
         self.source_recovery = source_recovery
         self.adapter = adapter
+        self.settings = settings
 
     # --- Per-source --------------------------------------------------------
 
@@ -78,8 +86,8 @@ class PauseService:
 
         Raises:
             NotFoundError: When no source row matches ``source_id`` in
-                ``database_name`` — previously this returned success for
-                nonexistent sources.
+                ``database_name``.
+            ConflictError: When an MCP client is extracting the source.
         """
         updated = self.repository.pause_source(
             source_id=source_id,
@@ -87,7 +95,12 @@ class PauseService:
             reason=reason,
         )
         if updated == 0:
-            raise NotFoundError("Source", source_id)
+            if not self.repository.source_exists(source_id=source_id, database_name=database_name):
+                raise NotFoundError("Source", source_id)
+            raise ConflictError(
+                "An MCP client is extracting this source, so it cannot be paused.",
+                details={"source_id": source_id},
+            )
         logger.info(
             "source_paused",
             source_id=source_id,
@@ -110,6 +123,8 @@ class PauseService:
         updated = self.repository.resume_source(source_id=source_id, database_name=database_name)
         if updated == 0:
             raise NotFoundError("Source", source_id)
+        # Before the recovery, which queues no second task for a source that has one.
+        await dispatch_next_waiting_extraction(self.adapter, database_name, self.settings)
         await self.source_recovery.recover_source(source_id=source_id, database_name=database_name)
         logger.info(
             "source_resumed",
@@ -147,6 +162,7 @@ class PauseService:
         sources — partial progress is preferable to zero progress.
         """
         count = self.repository.resume_sources(source_ids=source_ids, database_name=database_name)
+        await dispatch_next_waiting_extraction(self.adapter, database_name, self.settings)
 
         async def _recover_one(sid: str) -> None:
             """Recover a single source, logging and swallowing per-source failures."""
@@ -184,9 +200,14 @@ class PauseService:
         Intentionally does NOT walk every non-terminal source and
         call recover_source. The next periodic reconciler pass will
         pick them up. Walking the table from an API handler would
-        scale poorly and hold the request open for too long.
+        scale poorly and hold the request open for too long. The one
+        source next in line for an extraction is queued here: the
+        reconciler leaves it alone when its ``auto_analyze`` is off.
         """
         self.repository.resume_system()
+        await dispatch_next_waiting_extraction(
+            self.adapter, self.settings.current_database, self.settings
+        )
         logger.info("system_resumed", scope="system")
 
     async def list_events(

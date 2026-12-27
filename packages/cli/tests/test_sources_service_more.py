@@ -30,9 +30,11 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from chaoscypher_cli.sources.service import CLISourceProcessingService
 from chaoscypher_core.models import ReleasedRows
+from chaoscypher_core.services.quality.counters import QualityCounter
 from chaoscypher_core.services.sources.engine.extraction.domains.registry import DomainRegistry
 
 
@@ -262,7 +264,7 @@ class TestUploadURL:
     def test_short_content_raises(self, mock_cli_context: MagicMock) -> None:
         with _patch_scraper(_fetch_result(content="tiny")):
             service = CLISourceProcessingService(mock_cli_context)
-            with pytest.raises(ValueError, match="too short or empty"):
+            with pytest.raises(ValueError, match="too little text"):
                 service.upload_url("https://example.com")
             service.close()
 
@@ -686,6 +688,29 @@ class TestGenerateEmbeddings:
         assert dims == 0
         batch_spy.assert_not_called()
         single_row_spy.assert_not_called()
+
+    def test_a_chunk_too_long_for_the_model_costs_its_own_vector_only(
+        self, mock_cli_context: MagicMock
+    ) -> None:
+        from chaoscypher_core.testing.embedding import FakeEmbeddingProvider
+
+        ctx = self._ctx_with_embedding(mock_cli_context)
+        ctx.embedding_service = FakeEmbeddingProvider(dimensions=4, max_chars=2048)
+        ctx.settings.batching.embedding_api_batch_size = 5
+        batch_spy = MagicMock(return_value=[])
+        ctx.storage_adapter.update_chunk_embeddings_batch = batch_spy
+        chunks = [{"id": f"c{i}", "content": f"text {i}"} for i in range(5)]
+        chunks[2]["content"] = "long " * 1000
+        service = CLISourceProcessingService(ctx)
+        try:
+            with capture_logs() as logs:
+                _, _, failed = service._generate_embeddings("file-1", chunks)
+        finally:
+            service.close()
+        assert failed == 1
+        assert sorted(batch_spy.call_args.args[0]) == ["c0", "c1", "c3", "c4"]
+        (told,) = [e for e in logs if e["event"] == "texts_too_long_to_embed"]
+        assert "2,048 tokens" in told["reason"]
 
     def test_missing_chunk_ids_from_batch_counted_as_failed(
         self, mock_cli_context: MagicMock
@@ -1392,6 +1417,10 @@ class TestExtractEntities:
             "entities": [{"name": "A"}, {"name": "B"}],
             "relationships": [{"src": "A", "dst": "B"}],
             "metadata": {"filtering_log": {"dropped": 0}},
+            "quality_counts": {
+                QualityCounter.DEDUP_ENTITIES_MERGED: 2,
+                QualityCounter.RELATIONSHIPS_DROPPED_CAPPED: 0,
+            },
         }
 
         domain = _domain_obj()
@@ -1441,6 +1470,48 @@ class TestExtractEntities:
         # The source records the packs it was extracted with (none forced here).
         assert complete_kwargs["forced_packs"] is None
         assert complete_kwargs["detected_packs"] == ("technical",)
+        # What the queue's finalizer counts, written only once the result is stored.
+        written = [
+            (name, kwargs.get("column"), kwargs.get("n"))
+            for name, _args, kwargs in ctx.storage_adapter.mock_calls
+            if name in ("complete_extraction", "increment_source_counter")
+        ]
+        assert written == [
+            ("complete_extraction", None, None),
+            ("increment_source_counter", "dedup_entities_merged", 2),
+        ]
+        assert "quality_counts" not in results
+
+    def test_a_failed_store_counts_nothing(
+        self, mock_cli_context_with_llm: MagicMock, sample_text_file: Path
+    ) -> None:
+        """The run is started again whole, and would count it all twice."""
+        ctx = _llm_ctx(mock_cli_context_with_llm)
+        service = CLISourceProcessingService(ctx)
+        file_id = service.upload_file(sample_text_file)
+        ctx.storage_adapter._files[file_id]["status"] = "indexed"
+        ctx.storage_adapter.complete_extraction.side_effect = RuntimeError("disk")
+        finalized = {
+            "entities": [],
+            "relationships": [],
+            "quality_counts": {QualityCounter.DEDUP_ENTITIES_MERGED: 2},
+        }
+        patches = _patch_extract_orchestration(_domain_obj())
+        try:
+            for p in patches:
+                p.start()
+            with (
+                patch.object(
+                    service, "_extract_and_finalize", new=AsyncMock(return_value=finalized)
+                ),
+                pytest.raises(RuntimeError, match="disk"),
+            ):
+                service.extract_entities(file_id)
+        finally:
+            for p in patches:
+                p.stop()
+            service.close()
+        ctx.storage_adapter.increment_source_counter.assert_not_called()
 
     def test_forced_packs_drive_detection_the_plan_and_the_row(
         self, mock_cli_context_with_llm: MagicMock, sample_text_file: Path
@@ -1992,7 +2063,7 @@ class TestExtractAndFinalize:
         finalize_kwargs = extraction_service.finalize_distributed_extraction.call_args.kwargs
         assert [e["name"] for e in finalize_kwargs["raw_entities"]] == ["E1"]
 
-        # no retry left: the group completes empty and counts as zero yield
+        # no retry left: the group completes empty and counts as zero yield, with the lines lost
         seen.clear()
         mock_cli_context_with_llm.settings.retries.extraction_chunk_max = 0
         outcome, extractor, extraction_service, counters = self._drive(
@@ -2000,7 +2071,10 @@ class TestExtractAndFinalize:
         )
         assert not isinstance(outcome, Exception), outcome
         assert seen == [42]
-        assert counters == [QualityCounter.LLM_CHUNKS_ZERO_YIELD]
+        assert counters == [
+            QualityCounter.PARSER_LINES_DROPPED,
+            QualityCounter.LLM_CHUNKS_ZERO_YIELD,
+        ]
         finalize_kwargs = extraction_service.finalize_distributed_extraction.call_args.kwargs
         assert finalize_kwargs["raw_entities"] == []
 
@@ -2141,7 +2215,9 @@ class TestExtractAndFinalize:
     def test_the_plan_kwargs_and_the_source_reach_every_group(
         self, mock_cli_context_with_llm: MagicMock, stub_extraction_plan: Any
     ) -> None:
-        """Each group runs with the plan's kwargs plus the adapter/source for evidence counters."""
+        """Each group runs with the plan's kwargs, the source, and a tally of its own for the counters."""
+        from chaoscypher_core.services.quality.counters import CounterTally
+
         good = ([], [], 10, 5, {})
         _outcome, extractor, _svc, _counters = self._drive(
             mock_cli_context_with_llm, stub_extraction_plan, [good, good], groups=2
@@ -2152,7 +2228,9 @@ class TestExtractAndFinalize:
             for name, value in stub_extraction_plan.chunk_kwargs.items():
                 assert kwargs[name] == value, name
             assert kwargs["source_id"] == "fid"
-            assert kwargs["adapter"] is mock_cli_context_with_llm.storage_adapter
+            assert isinstance(kwargs["adapter"], CounterTally)
+        calls = extractor.extract_single_chunk.await_args_list
+        assert len({id(call.kwargs["adapter"]) for call in calls}) == len(calls) >= 2
 
 
 # ===========================================================================

@@ -13,11 +13,19 @@ from typing import Any, cast
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from chaoscypher_cli.context import get_context
 from chaoscypher_cli.utils.console import print_caught_error
 from chaoscypher_core.app_config import get_settings
+from chaoscypher_core.utils.network_access import (
+    ALL_ADDRESSES,
+    NetworkAccess,
+    Refusal,
+    in_container,
+    is_loopback,
+)
 
 
 # FastAPI Query() defaults must be evaluated at module import (they go into the
@@ -40,12 +48,19 @@ console = Console()
     show_default="settings cli.api_port",
     help="API port",
 )
-@click.option("--host", "-h", "host_addr", default="localhost", help="Host to bind to")
+@click.option(
+    "--host",
+    "-h",
+    "host_addr",
+    default=None,
+    show_default="this computer only, or all addresses after `network-access home-network`",
+    help="Address to listen on",
+)
 @click.option("--database", "-d", default="default", help="Database to serve")
 @click.option("--reload", is_flag=True, help="Auto-reload on file changes (dev mode)")
 def serve(
     port: int,
-    host_addr: str,
+    host_addr: str | None,
     database: str,
     reload: bool,
 ) -> None:
@@ -62,13 +77,27 @@ def serve(
     try:
         # Initialize context to verify database and get paths
         ctx = get_context(database_name=database)
+        # The database that was opened: ``database`` is Click's "default" when no flag was
+        # given, and the context resolves that to the current database (``db switch``).
+        database = ctx.database_name
+
+        # Check if Cortex is installed
+        cortex_available = False
+        try:
+            import importlib.util
+
+            cortex_available = importlib.util.find_spec("chaoscypher_cortex") is not None
+        except ImportError:
+            pass
+        shown = host_addr or "localhost"
+        host_addr = _listen_on(host_addr, has_sign_in=cortex_available)
 
         # Display startup info
         console.print(
             Panel(
                 f"[bold]ChaosCypher Local Server[/bold]\n\n"
                 f"[dim]Database:[/dim] {database}\n"
-                f"[dim]API URL:[/dim] http://{host_addr}:{port}\n"
+                f"[dim]API URL:[/dim] http://{shown}:{port}\n"
                 f"[dim]Data dir:[/dim] {ctx.database_dir}",
                 title="Server",
                 border_style="cyan",
@@ -86,17 +115,9 @@ def serve(
         env = os.environ.copy()
         # ``current_database`` is the top-level setting; ``CHAOSCYPHER_DATABASE`` read as
         # the ``database:`` section and emptied it in the child (2026-10-19 audit).
+        env.pop("CHAOSCYPHER_DATABASE", None)
         env["CHAOSCYPHER_CURRENT_DATABASE"] = database
         env["CHAOSCYPHER_DATA_DIR"] = str(ctx.data_dir)
-
-        # Check if Cortex is installed
-        cortex_available = False
-        try:
-            import importlib.util
-
-            cortex_available = importlib.util.find_spec("chaoscypher_cortex") is not None
-        except ImportError:
-            pass
 
         if cortex_available:
             console.print("\n[green]Starting Cortex...[/green]")
@@ -147,6 +168,38 @@ def serve(
         sys.exit(1)
 
 
+def _listen_on(named: str | None, *, has_sign_in: bool) -> str:
+    """The address to listen on: the named one, else what the network-access setting says.
+
+    The fallback server has no sign-in, and DEV_MODE switches Cortex's off. Both stay on
+    this computer whatever the setting: only a person who names another address opens them.
+    """
+    settings = get_settings()
+    access = settings.security.network_access
+    if named is not None:
+        if access is NetworkAccess.THIS_COMPUTER and not is_loopback(named):
+            console.print(
+                f"[yellow]Listening on {escape(named)}. In a container the published port decides "
+                "who can reach the server, not the network-access setting.[/yellow] "
+                "For this computer only, publish the port on 127.0.0.1."
+                if in_container()
+                else f"[yellow]Listening on {escape(named)}, but only this computer is let in."
+                "[/yellow] Change that with: chaoscypher network-access home-network"
+            )
+        return named
+    if access is not NetworkAccess.HOME_NETWORK:
+        return "localhost"
+    if has_sign_in and not settings.dev_mode:
+        return ALL_ADDRESSES
+    console.print(
+        "[yellow]Only this computer can reach the server: DEV_MODE switches the sign-in "
+        "off.[/yellow]"
+        if has_sign_in
+        else "[yellow]Only this computer can reach the fallback server: it has no sign-in.[/yellow]"
+    )
+    return "localhost"
+
+
 def _build_fallback_app(database: str) -> Any:
     """The fallback's read-only FastAPI app (no auth: the Host check is its only guard).
 
@@ -159,7 +212,7 @@ def _build_fallback_app(database: str) -> Any:
     from fastapi.responses import JSONResponse
 
     from chaoscypher_cli.context import get_context
-    from chaoscypher_core.utils.host_header import host_allowed
+    from chaoscypher_core.utils.network_access import read_caller, read_surroundings, refusal
 
     # Create minimal FastAPI app
     app = FastAPI(
@@ -178,21 +231,29 @@ def _build_fallback_app(database: str) -> Any:
     )
 
     # Added last, so it runs first: a request for another host is refused before CORS.
-    # Cortex's rule (security.allowed_hosts / allow_external_access, re-read per request),
-    # without Cortex's pre-setup bypass: a CLI install has no setup wizard to close it.
+    # Cortex's rule (utils.network_access, settings re-read per request), without Cortex's
+    # pre-setup bypass: a CLI install has no setup wizard to close it.
     @app.middleware("http")
-    async def check_host(request: Request, call_next: Any) -> Response:
-        """Answer only a request whose Host header the allow-list names; else a 421."""
+    async def check_access(request: Request, call_next: Any) -> Response:
+        """Answer only a request the network-access setting lets in; else a 421 or 403."""
         security = get_settings().security
-        if host_allowed(
-            request.headers.get("host", ""),
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        reason = refusal(
+            read_caller(
+                request.client.host if request.client else "unknown",
+                headers,
+                through_our_nginx=False,
+            ),
+            read_surroundings(),
+            access=security.network_access,
             allowed_hosts=security.allowed_hosts,
             allow_external_access=security.allow_external_access,
-        ):
+        )
+        if reason is None:
             return cast("Response", await call_next(request))
         return JSONResponse(
-            {"error": "host_not_allowed", "allowed_hosts": list(security.allowed_hosts)},
-            status_code=421,
+            {"error": reason, "allowed_hosts": list(security.allowed_hosts)},
+            status_code=421 if reason is Refusal.HOST else 403,
         )
 
     # Health check endpoint

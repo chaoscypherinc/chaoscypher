@@ -19,7 +19,7 @@ down_revision: str | Sequence[str] | None = ${repr(down_revision)}
 branch_labels: str | Sequence[str] | None = ${repr(branch_labels)}
 depends_on: str | Sequence[str] | None = ${repr(depends_on)}
 
-# ChaosCypher migration metadata — consumed by the runner's tier classifier.
+# ChaosCypher migration metadata, consumed by the runner's tier classifier.
 # Tier values: "safe_auto" | "needs_confirmation" | "manual"
 CC_TIER: str = "safe_auto"
 CC_DESCRIPTION: str = ${repr(message)}

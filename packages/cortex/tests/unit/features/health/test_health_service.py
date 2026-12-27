@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from chaoscypher_core.app_config import ShutdownSettings
 from chaoscypher_core.ports.embedding import EmbeddingHealthStatus
 from chaoscypher_core.services.events.health.probes import EmbeddingProbe
 from chaoscypher_cortex.features.health.service import HealthService
@@ -51,6 +52,7 @@ def mock_settings() -> MagicMock:
     settings.embedding.model = "Qwen/Qwen3-Embedding-0.6B"
     settings.current_database = "default"
     settings.timeouts.ollama_verify_timeout = 5
+    settings.shutdown = ShutdownSettings()
     return settings
 
 

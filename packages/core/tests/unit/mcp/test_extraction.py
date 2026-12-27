@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from chaoscypher_core.mcp.extraction import ExtractionOrchestrator
+from chaoscypher_core.services.quality.counters import QualityCounter
 from chaoscypher_core.settings import EngineSettings
 
 
@@ -192,6 +193,20 @@ class TestGetTasks:
             await orchestrator.get_tasks("src_001")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status", "force"), [("indexed", False), ("committed", True)])
+    async def test_a_paused_source_is_refused_before_anything_changes(
+        self, orchestrator, mock_engine, status, force
+    ):
+        """A client that claimed a paused source left a pause nothing cleared."""
+        storage = mock_engine.storage_adapter
+        storage.get_source.return_value = _make_source(status=status) | {"is_paused": True}
+
+        with pytest.raises(ValueError, match=r"src_001 is paused\. Resume it"):
+            await orchestrator.get_tasks("src_001", force=force)
+
+        assert [call[0] for call in storage.method_calls] == ["get_source"]
+
+    @pytest.mark.asyncio
     async def test_force_allows_committed_source(self, orchestrator, mock_engine):
         """Force=True allows re-extraction of committed source."""
         mock_engine.storage_adapter.get_source.return_value = _make_source(
@@ -214,6 +229,27 @@ class TestGetTasks:
         mock_engine.storage_adapter.delete_extraction_submissions.assert_called_once_with(
             "src_001", "default"
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("won", [True, False])
+    async def test_a_start_from_indexed_drops_an_earlier_sessions_submissions(
+        self, orchestrator, mock_engine, won
+    ):
+        """They would count toward this session; a start that lost the race deletes nothing."""
+        adapter = mock_engine.storage_adapter
+        adapter.get_source.return_value = _make_source()
+        adapter.get_chunks_for_extraction.return_value = [
+            {"id": "c1", "chunk_index": 0, "content": "chunk"},
+        ]
+        adapter.transition_source_status.return_value = won
+
+        if won:
+            await orchestrator.get_tasks("src_001")
+            adapter.delete_extraction_submissions.assert_called_once_with("src_001", "default")
+        else:
+            with pytest.raises(ValueError, match="another client"):
+                await orchestrator.get_tasks("src_001")
+            adapter.delete_extraction_submissions.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_source_not_found_raises(self, orchestrator, mock_engine):
@@ -1239,6 +1275,78 @@ class TestFinalizeDomain:
         complete = mock_engine.storage_adapter.complete_extraction.call_args.kwargs
         assert complete["forced_domain"] == "legal"
         assert complete["detected_domain"] is None
+
+
+class TestFinalizeCounters:
+    """finalize() counts on the source what the worker's finalize and parser count."""
+
+    @staticmethod
+    def _ready(mock_engine) -> None:
+        """A source whose one submission holds one bad line and one edge to nowhere."""
+        mock_engine.storage_adapter.get_source.return_value = _make_source(status="mcp_extracting")
+        _finalize_ready(mock_engine)
+        submission = mock_engine.storage_adapter.list_extraction_submissions.return_value[0]
+        submission["entities_text"] += "\nE|only"
+        finalize = mock_engine.extraction_service.finalize_distributed_extraction
+        finalize.return_value["quality_counts"] = {
+            QualityCounter.DEDUP_ENTITIES_MERGED: 2,
+            QualityCounter.RELATIONSHIPS_DROPPED_CAPPED: 0,
+        }
+
+    @staticmethod
+    def _counted(mock_engine) -> dict[str, int]:
+        """Counter column -> n, each written once."""
+        calls = mock_engine.storage_adapter.increment_source_counter.call_args_list
+        counted = {c.kwargs["column"]: c.kwargs["n"] for c in calls}
+        assert len(counted) == len(calls)
+        return counted
+
+    @pytest.mark.asyncio
+    async def test_counts_the_parser_the_patterns_and_the_filters(self, orchestrator, mock_engine):
+        """Zeros write nothing; the counts never reach the commit."""
+        self._ready(mock_engine)
+        build = orchestrator._build_source_groups
+
+        def _slow_pattern(source_id: str) -> list[dict]:
+            """Every build of the groups meets the same three pattern timeouts."""
+            groups = build(source_id)
+            orchestrator._regex_timeouts[source_id] = 3
+            return groups
+
+        orchestrator._build_source_groups = _slow_pattern
+        _slow_pattern("src_001")  # get_tasks and get_chunks build them too
+
+        await orchestrator.finalize("src_001")
+
+        assert self._counted(mock_engine) == {
+            "parser_lines_dropped": 1,
+            "user_regex_timeout_hits": 3,
+            "dedup_entities_merged": 2,
+        }
+        committed = mock_engine.commit_service.commit.call_args.kwargs["commit_data"]
+        assert "quality_counts" not in committed
+
+    @pytest.mark.asyncio
+    async def test_a_finalize_tried_again_counts_once(self, orchestrator, mock_engine):
+        """A failure before the results are stored rolls back, so it counts nothing."""
+        self._ready(mock_engine)
+        finalize = mock_engine.extraction_service.finalize_distributed_extraction
+        finalize.return_value["quality_counts"][QualityCounter.SEMANTIC_DEDUP_FALLBACKS] = 1
+        with patch(
+            "chaoscypher_core.operations.extraction.extraction_finalizer._store_entity_embeddings",
+            side_effect=RuntimeError("disk"),
+        ):
+            with pytest.raises(RuntimeError, match="disk"):
+                await orchestrator.finalize("src_001")
+        assert self._counted(mock_engine) == {}
+        finalize.return_value["quality_counts"] = {
+            QualityCounter.DEDUP_ENTITIES_MERGED: 2,
+            QualityCounter.SEMANTIC_DEDUP_FALLBACKS: 1,
+        }
+        await orchestrator.finalize("src_001")
+        counted = self._counted(mock_engine)
+        assert counted["dedup_entities_merged"] == 2
+        assert counted["semantic_dedup_fallbacks"] == 1
 
 
 class TestFinalizeStateSafety:

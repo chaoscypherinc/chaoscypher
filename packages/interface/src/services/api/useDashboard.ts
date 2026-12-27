@@ -5,11 +5,8 @@
  * TanStack Query hooks for dashboard-scoped reads.
  *
  * `/counts` and `/quality/summary` are one-shot reads — refreshed at the
- * normal `cache_default_stale_time_ms` cadence, not polled. `/llm/stats`
- * is polled at the activity-log cadence so total-cost-USD updates while
- * jobs run. Polling here is opt-in via `refetchInterval` because the
- * three values surface in different parts of the dashboard with
- * different freshness expectations.
+ * normal `cache_default_stale_time_ms` cadence, not polled. The polled
+ * LLM cost comes from `useLlmStats` (`useLlm.ts`).
  */
 
 import { useQuery } from '@tanstack/react-query';
@@ -20,7 +17,6 @@ import type { components } from '../../types/generated/api';
 
 const COUNTS_QUERY_KEY = ['dashboard', 'counts'] as const;
 const QUALITY_SUMMARY_QUERY_KEY = ['quality', 'summary'] as const;
-const LLM_STATS_QUERY_KEY = ['llm', 'stats'] as const;
 const CURRENT_DATABASE_QUERY_KEY = ['databases', 'current'] as const;
 
 type CountsResponse = components['schemas']['CountsResponse'];
@@ -40,21 +36,6 @@ export function useQualitySummary() {
   return useQuery({
     queryKey: QUALITY_SUMMARY_QUERY_KEY,
     queryFn: (): Promise<QualitySummary> => qualityApi.getSummary(),
-  });
-}
-
-interface LLMStatsPayload {
-  data: { total_cost_usd?: number };
-}
-
-export function useLLMStats(opts: { refetchInterval?: number | false } = {}) {
-  return useQuery({
-    queryKey: LLM_STATS_QUERY_KEY,
-    queryFn: async (): Promise<LLMStatsPayload> => {
-      const response = await apiClient.get<LLMStatsPayload>('/llm/stats');
-      return response.data;
-    },
-    refetchInterval: opts.refetchInterval ?? false,
   });
 }
 

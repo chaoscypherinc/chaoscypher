@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chaoscypher_core.exceptions import OperationError
+from chaoscypher_core.llm_queue.provider_utils import get_provider_config
 
 
 if TYPE_CHECKING:
@@ -69,7 +70,7 @@ def chunk_text(text: str, max_tokens: int) -> list[str]:
 def merge_json_results(results: list[dict[str, Any]]) -> dict[str, Any]:
     """Merge JSON results from multiple chunks.
 
-    Lists are extended, dicts are updated, scalars use first value.
+    Lists are extended, dicts are updated, scalars use the first value that is not null.
 
     Args:
         results: List of result dictionaries
@@ -86,12 +87,13 @@ def merge_json_results(results: list[dict[str, Any]]) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     for result in results:
         for key, value in result.items():
+            kept = merged.get(key)
             if isinstance(value, list):
-                merged.setdefault(key, []).extend(value)
+                merged[key] = [*kept, *value] if isinstance(kept, list) else value
             elif isinstance(value, dict):
-                merged.setdefault(key, {}).update(value)
-            else:
-                merged.setdefault(key, value)
+                merged[key] = {**kept, **value} if isinstance(kept, dict) else value
+            elif kept is None:
+                merged[key] = value
 
     return merged
 
@@ -183,8 +185,7 @@ class PromptPlugin:
             "type": "object",
             "properties": {
                 "result": {
-                    "type": "string",
-                    "description": "Generated text response from the LLM",
+                    "description": "The reply: text, or the parsed JSON when JSON was asked for",
                 },
                 "model": {
                     "type": "string",
@@ -499,7 +500,7 @@ class PromptPlugin:
         # Parse output
         output = self._parse_llm_output(chunk_result, output_format)
 
-        return (chunk_index, output, chunk_result.get("model", "unknown"))
+        return (chunk_index, output, get_provider_config(llm_service.settings).model)
 
     def _merge_chunk_results(
         self,
@@ -527,21 +528,23 @@ class PromptPlugin:
             chunk_results_with_metadata[-1][2] if chunk_results_with_metadata else "unknown"
         )
 
-        # Merge results
-        merged_output: dict[str, Any] | str
-        if output_format == "json":
-            merged_output = merge_json_results(chunk_results)
-            logger.info(
-                "chunk_results_merged",
-                entity_count=len(merged_output.get("entities", [])),
-                summary_length=len(merged_output.get("summary", "")),
-            )
-        else:
+        # Merge results. Replies that are not all JSON objects are kept as a list,
+        # a reply that is itself a list adding its items.
+        merged_output: Any
+        if output_format != "json":
             merged_output = "\n\n---\n\n".join(str(r) for r in chunk_results)
+        elif all(isinstance(r, dict) for r in chunk_results):
+            merged_output = merge_json_results(chunk_results)
+        else:
+            merged_output = [
+                item for r in chunk_results for item in (r if isinstance(r, list) else [r])
+            ]
+        logger.info("chunk_results_merged", chunk_count=chunk_count)
 
         # Return merged result
         if output_format == "json" and isinstance(merged_output, dict):
             return {
+                "result": merged_output,
                 **merged_output,
                 "_metadata": {
                     "model": last_model,
@@ -600,20 +603,17 @@ class PromptPlugin:
         # Parse output
         output = self._parse_llm_output(result, output_format)
 
+        model = get_provider_config(llm_service.settings).model
+        tokens_used = (result.get("usage") or {}).get("total_tokens", 0)
+
         # Format response
         if output_format == "json" and isinstance(output, dict):
             return {
+                "result": output,
                 **output,
-                "_metadata": {
-                    "model": result.get("model", "unknown"),
-                    "tokens_used": result.get("tokens_used", 0),
-                },
+                "_metadata": {"model": model, "tokens_used": tokens_used},
             }
-        return {
-            "result": output,
-            "model": result.get("model", "unknown"),
-            "tokens_used": result.get("tokens_used", 0),
-        }
+        return {"result": output, "model": model, "tokens_used": tokens_used}
 
     def _parse_llm_output(self, result: dict[str, Any], output_format: str) -> Any:
         """Parse LLM output, extracting JSON if needed (including from thinking section)."""

@@ -124,6 +124,22 @@ class TestNodeToJsonld:
         assert "cc:template" not in result
         assert result["year"] == 1603
 
+    def test_a_persons_correction_travels_as_the_value_only(self):
+        """The row's own text already reads as corrected; which fields were is not exported."""
+        node = {
+            "id": "n7",
+            "label": "Corrected",
+            "entity_type": "Person",
+            "template_id": None,
+            "properties": {"rank": "count"},
+            "person_edits": {"label": "Corrected", "removed": ["a removed key"]},
+        }
+        result = ccx_mapping.node_to_jsonld(node, {})
+        assert result["rank"] == "count"
+        assert "Corrected" in str(result)
+        assert "person_edits" not in str(result)
+        assert "a removed key" not in str(result)
+
     def test_prefers_persisted_ccx_iri(self):
         """A persisted ccx_iri is used for @id over a minted one."""
         node = {
@@ -586,6 +602,17 @@ class TestSourceRecords:
         assert "extractedBy" not in src
         assert "chunking" not in src
         assert "text" not in src
+
+    def test_an_untitled_upload_is_named_by_its_file(self):
+        """Without a title the importer could only name the source by its id."""
+        upload = {"id": "s8", "title": None, "filename": "book.txt", "source_type": "upload"}
+        assert ccx_mapping.source_records(upload, [], None)[0]["title"] == "book.txt"
+        titled = {**upload, "title": "The Book"}
+        assert ccx_mapping.source_records(titled, [], None)[0]["title"] == "The Book"
+
+    def test_a_memory_is_not_named_by_its_made_up_file(self):
+        memory = {"id": "s9", "filename": "memory-1a2b3c4d.txt", "source_type": "memory"}
+        assert "title" not in ccx_mapping.source_records(memory, [], None)[0]
 
     def test_chunk_with_offsets_uses_selector(self):
         """With full_text and offsets, the chunk uses a TextPositionSelector."""

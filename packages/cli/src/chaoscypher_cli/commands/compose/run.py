@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 import click
+from rich.markup import escape
 
 from chaoscypher_cli.utils.console import get_console, print_error
 from chaoscypher_core.services.compose import ComposeConfig, ComposeError, ComposeService
@@ -56,8 +57,8 @@ def run(command: tuple[str, ...], config: str) -> None:
         print_error(f"Failed to load config: {e}")
         sys.exit(1)
 
-    console.print(f"[cyan]Running in composition:[/cyan] {compose_config.name}")
-    console.print(f"  [dim]Command:[/dim] {' '.join(command)}")
+    console.print(f"[cyan]Running in composition:[/cyan] {escape(compose_config.name)}")
+    console.print(f"  [dim]Command:[/dim] {escape(' '.join(command))}")
     console.print()
 
     async def do_run() -> int:

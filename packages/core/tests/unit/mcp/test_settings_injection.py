@@ -147,7 +147,10 @@ async def test_get_tasks_autodetect_branch_samples_like_the_import_path() -> Non
             "chaoscypher_core.services.sources.engine.extraction.orchestration.build_extraction_groups",
             return_value=[],
         ),
-        patch("chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry"),
+        patch(  # the shipped floor
+            "chaoscypher_core.services.sources.engine.extraction.domains.get_domain_registry",
+            return_value=DomainRegistry(),
+        ),
         # The plan's stack reads the shipped floor (the detected domain is "generic").
         patch("chaoscypher_core.mcp.extraction.get_domain_registry", return_value=DomainRegistry()),
         patch(
@@ -196,7 +199,8 @@ async def test_fetch_url_source_truncates_filename_by_engine_setting() -> None:
 
     fake_page = MagicMock()
     fake_page.is_binary = False
-    fake_page.content = "hello body"
+    fake_page.error = None
+    fake_page.content = "A page body long enough to clear the minimum content length check."
     fake_page.title = long_title
     fake_page.content_type = "text/html"
 

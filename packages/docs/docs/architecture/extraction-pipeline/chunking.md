@@ -34,7 +34,7 @@ flowchart TD
     F -->|No| H["Skip"]
     G --> I["Protect Quoted Text"]
     H --> I
-    I --> J["RecursiveCharacterTextSplitter\n~900 chars, sentence boundaries"]
+    I --> J["Recursive splitter\n~900 chars, sentence boundaries"]
     J --> K["Restore Quoted Text"]
     K --> L["Small Chunks\n~225 tokens each"]
     L --> M["Sliding Window Grouping\n4 chunks per group, overlap=1"]
@@ -144,7 +144,7 @@ After splitting, placeholders are restored to their original characters. The pla
 
 ## Sentence-Aware Splitting
 
-The actual splitting uses LangChain's `RecursiveCharacterTextSplitter` with a carefully ordered separator hierarchy:
+The actual splitting is recursive (`split_recursively`, the same rules and results as LangChain's `RecursiveCharacterTextSplitter`), with a carefully ordered separator hierarchy:
 
 ```python
 separators=[
@@ -202,7 +202,7 @@ chunking:
 These three knobs were defined on `ChunkingSettings` for some time but
 were silently ignored — the splitter used hardcoded defaults regardless
 of what was configured. As of May 2026 they are threaded through to
-`RecursiveCharacterTextSplitter` so changing them in `settings.yaml`
+the splitter so changing them in `settings.yaml`
 actually changes splitting behaviour.
 
 :::
@@ -252,25 +252,25 @@ after encoding fixes, whitespace collapse, and OCR artifact removal.
 ### How it works
 
 When `ChunkingSettings.preserve_original_text_for_citations` is `True`
-(the default), the indexing handler persists the raw pre-normalization
-text to:
+(the default), the indexing handler holds on to the raw pre-normalization
+text while it indexes, and then keeps it with the source in the database
+(`sources.full_text`). A resumed or retried run reads the upload again.
+Versions up to 0.8.0 also wrote a copy to
+`<data_dir>/sources/<source_id>/original.txt`, which nothing read; such a
+file is deleted with its source.
 
-```
-<data_dir>/sources/<source_id>/original.txt
-```
-
-The chunker then **recomputes** character offsets by locating each chunk
-in `original.txt` using a cascading search (revised 2026-06-05 — the
+The chunker **recomputes** character offsets by locating each chunk
+in the raw text using a cascading search (revised 2026-06-05 — the
 recovered span is allowed to be **longer** than the cleaned chunk, so the
 text the cleaner removed stays inside it; the earlier two-step cascade
 used a fuzzy window capped at the cleaned length, which slid past removed
 text and misaligned `raw_content` for every chunk of a CRLF file):
 
 1. **Exact substring match** — the chunk text is searched as a literal
-   substring of `original.txt`. When found, `char_start` / `char_end`
+   substring of the raw text. When found, `char_start` / `char_end`
    are set and `citation_offset_method` is tagged `exact`.
 2. **Whitespace-collapsed exact match** — both the chunk text and
-   `original.txt` are collapsed to single-space whitespace runs (with an
+   the raw text are collapsed to single-space whitespace runs (with an
    index map back to original coordinates) and searched again. This
    resolves chunks whose only divergence is line endings, indentation, or
    blank-line collapse, and maps back to the full raw span including the
@@ -299,7 +299,7 @@ chunk to an earlier occurrence.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `ChunkingSettings.preserve_original_text_for_citations` | `True` | Persist `original.txt` and recompute offsets against it. Set `False` to revert to offset-against-normalized-text behaviour (smaller disk footprint, less accurate citations). |
+| `ChunkingSettings.preserve_original_text_for_citations` | `True` | Recompute offsets against the raw text and keep that text in the database. Set `False` to revert to offset-against-normalized-text behaviour (smaller database, less accurate citations). |
 
 ### Schema change
 

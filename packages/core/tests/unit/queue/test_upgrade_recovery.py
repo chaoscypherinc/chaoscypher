@@ -33,6 +33,7 @@ from chaoscypher_core.constants import (
     OP_IMPORT_COMMIT,
     OP_IMPORT_INDEXING,
     OP_INDEX_DOCUMENT,
+    OP_INDEX_IMPORTED_SOURCE,
     OP_VISION_FINALIZE,
     OP_VISION_PAGE,
     OPERATION_QUEUE_ROUTING,
@@ -40,6 +41,7 @@ from chaoscypher_core.constants import (
 from chaoscypher_core.models import SourceStatus
 from chaoscypher_core.queue.upgrade_recovery import (
     OPERATION_RECOVERY_CATEGORY,
+    SOURCE_STATUSES_WAITING_ON,
     apply_upgrade_recovery,
 )
 
@@ -234,7 +236,11 @@ def test_source_bound_recovery_producer_payload_metadata_source_id(
                 filename="d.pdf",
                 filepath="/tmp/d.pdf",
                 file_type="pdf",
-                status=SourceStatus.EXTRACTING,
+                status=(
+                    SourceStatus.PENDING
+                    if operation == OP_INDEX_DOCUMENT
+                    else SourceStatus.EXTRACTING
+                ),
             )
         )
 
@@ -424,3 +430,101 @@ def test_an_upgrade_interrupted_site_import_fails_its_site(
     assert site is not None
     assert site["status"] == "failed"
     assert site["error_message"] == SITE_RUN_INTERRUPTED_MESSAGE
+
+
+# ---------------------------------------------------------------------------
+# A leftover task leaves a resource that moved on alone
+# ---------------------------------------------------------------------------
+
+
+def _source(db_adapter: SqliteAdapter, status: str, **columns: object) -> None:
+    with db_adapter.transaction():
+        assert db_adapter.session is not None
+        db_adapter.session.add(
+            SourceRow(
+                id="src",
+                database_name="default",
+                filename="a.pdf",
+                filepath="/tmp/a.pdf",
+                file_type="pdf",
+                status=status,
+                **columns,
+            )
+        )
+
+
+def _recover(operation: str, **data: str) -> None:
+    apply_upgrade_recovery(
+        operation=operation,
+        data={"database_name": "default", **data},
+        metadata={},
+        task_id="tsk_old",
+        payload_version=0,
+    )
+
+
+def test_every_source_bound_op_names_the_statuses_that_wait_for_it() -> None:
+    """A new source-bound op says when its source still waits, in real statuses."""
+    bound = {op for op, cat in OPERATION_RECOVERY_CATEGORY.items() if cat == "source_bound"}
+    assert set(SOURCE_STATUSES_WAITING_ON) == bound
+    named = frozenset().union(*SOURCE_STATUSES_WAITING_ON.values())
+    assert named <= {status.value for status in SourceStatus}
+
+
+@pytest.mark.parametrize(
+    ("operation", "status"),
+    [
+        (OP_EXTRACT_CHUNK, "committed"),
+        (OP_EXTRACT_CHUNK, "extracted"),
+        (OP_INDEX_DOCUMENT, "extracting"),
+        (OP_IMPORT_ANALYSIS, "awaiting_confirmation"),
+        (OP_IMPORT_ANALYSIS, "extracting"),
+        (OP_IMPORT_COMMIT, "committed"),
+    ],
+)
+def test_a_leftover_task_leaves_a_healthy_source_alone(
+    db_adapter: SqliteAdapter, patched_adapter_factory: None, operation: str, status: str
+) -> None:
+    _source(db_adapter, status)
+    _recover(operation, source_id="src")
+
+    row = db_adapter.get_source("src", "default")
+    assert row is not None
+    assert (row["status"], row["error_message"]) == (status, None)
+
+
+@pytest.mark.parametrize(("job_id", "status"), [("old", "extracting"), ("new", "error")])
+def test_a_chunk_task_of_a_replaced_job_leaves_the_new_one_running(
+    db_adapter: SqliteAdapter, patched_adapter_factory: None, job_id: str, status: str
+) -> None:
+    _source(db_adapter, "extracting", current_extraction_job_id="new")
+    _recover(OP_EXTRACT_CHUNK, source_id="src", job_id=job_id)
+
+    row = db_adapter.get_source("src", "default")
+    assert row is not None and row["status"] == status
+
+
+def test_an_imported_source_stays_committed_and_shows_its_search_is_degraded(
+    db_adapter: SqliteAdapter, patched_adapter_factory: None
+) -> None:
+    _source(db_adapter, "committed")
+    _recover(OP_INDEX_IMPORTED_SOURCE, source_id="src")
+
+    row = db_adapter.get_source("src", "default")
+    assert row is not None
+    assert (row["status"], row["vector_indexing_status"]) == ("committed", "degraded")
+
+
+@pytest.mark.parametrize("status", ["active", "completed"])
+def test_a_leftover_chat_task_leaves_an_answered_chat_alone(
+    db_adapter: SqliteAdapter, patched_adapter_factory: None, status: str
+) -> None:
+    with db_adapter.transaction():
+        assert db_adapter.session is not None
+        db_adapter.session.add(Chat(id="chat", database_name="default", title="t", status=status))
+    _recover(OP_CHAT_BACKGROUND, chat_id="chat")
+
+    with db_adapter.transaction():
+        assert db_adapter.session is not None
+        row = db_adapter.session.get(Chat, "chat")
+        assert row is not None and row.status == status

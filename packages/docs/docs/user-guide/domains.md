@@ -4,15 +4,13 @@ title: Extraction Domains
 description: Every source extracts with the floor — eight core entity types and the core relationships — plus the packs it chooses. Built-in packs (literary, legal, medical, scientific, personal, and more) add subtypes, relationships and guidance.
 ---
 
+import CallingTheApi from '../_partials/_calling-the-api.md';
+
 # Extraction Domains
 
 Extraction domains configure how the AI extracts entities and relationships from your documents. Every source extracts with the **floor** — the eight core entity types and the core relationship labels — plus the **packs** it chooses. A pack adds to the floor: subtypes of the core types, relationship labels the core lacks, guidance, examples and exclusions for its kind of document. Nothing a pack declares replaces something of the floor's. Each domain is a `.jsonld` file -- **no Python code required**.
 
-:::note[API port]
-
-The `curl` examples on this page use `http://localhost:8080`, which is the API port for the multi-container development stack. The all-in-one container (the primary install) serves the API on port **80** instead — use `http://localhost/api/v1/...` there.
-
-:::
+<CallingTheApi />
 
 ## The Floor
 
@@ -117,12 +115,12 @@ Detection is a hint: by default extraction waits until you confirm the packs (se
 
 ```bash
 # Reclassify src_abc123 under two packs (every source also has the floor)
-curl -X POST http://localhost:8080/api/v1/sources/src_abc123/reclassify \
+curl -X POST http://localhost/api/v1/sources/src_abc123/reclassify \
   -H "Content-Type: application/json" \
   -d '{"packs": ["historical", "literary"]}'
 
 # The floor alone
-curl -X POST http://localhost:8080/api/v1/sources/src_abc123/reclassify \
+curl -X POST http://localhost/api/v1/sources/src_abc123/reclassify \
   -H "Content-Type: application/json" \
   -d '{"packs": []}'
 ```
@@ -164,7 +162,7 @@ Hard caps keep the model from over-connecting a graph:
 | `max_entity_degree` | Max relationships per entity (in + out combined); the floor's is 80 |
 | `max_same_source_type` | Max relationships with the same (source entity, relationship type) pair; the floor's is 20 |
 | `max_relationship_ratio` | Max relationships as a multiplier of entity count (the built-in packs set 5.0 to 8.0) |
-| `loop_max_entity_count` | Max entities per chunk before the LLM stream is aborted (the built-in packs set 25 to 50) |
+| `loop_max_entity_count` | Entities in one answer from which it is checked for entities written again; only an answer that repeats itself is stopped (the built-in packs set 25 to 50) |
 
 A relationship past a cap is kept, flagged `capped`, and drawn thin. A pack sets its own values on top of the filtering preset, except that its `loop_max_entity_count` (and `minimum_alias_length`) moves with a [filtering mode](../reference/filtering-modes.md#domain-packs-and-the-slider) you choose away from `balanced`; for the two floor limits it may only raise the floor's value.
 

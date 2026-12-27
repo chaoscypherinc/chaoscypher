@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { Site, Source, UrlImportOptions, UrlImportResponse } from '../../types';
+import type { AnalysisDepth, Site, Source, UrlImportOptions, UrlImportResponse } from '../../types';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -18,7 +18,7 @@ import type { Site, Source, UrlImportOptions, UrlImportResponse } from '../../ty
 type UploadFn = (
   file: File,
   extractEntities?: boolean,
-  analysisDepth?: 'quick' | 'full',
+  analysisDepth?: AnalysisDepth,
   enableNormalization?: boolean,
   packs?: string[] | null,
   onUploadProgress?: (progress: number) => void,
@@ -40,7 +40,7 @@ interface BatchResult {
 type UploadBatchFn = (
   files: File[],
   extractEntities?: boolean,
-  analysisDepth?: 'quick' | 'full',
+  analysisDepth?: AnalysisDepth,
   enableNormalization?: boolean,
   packs?: string[] | null,
   enableVision?: boolean | null,
@@ -49,16 +49,7 @@ type UploadBatchFn = (
   skipDuplicates?: boolean,
 ) => Promise<BatchResult>;
 
-type ImportUrlFn = (
-  url: string,
-  extractEntities?: boolean,
-  analysisDepth?: 'quick' | 'full',
-  enableNormalization?: boolean,
-  packs?: string[] | null,
-  filteringMode?: string,
-  contentFiltering?: boolean,
-  skipDuplicates?: boolean,
-) => Promise<UrlImportResponse>;
+type ImportUrlFn = (url: string, options: UrlImportOptions) => Promise<UrlImportResponse>;
 
 type CreateSiteFn = (
   url: string,
@@ -737,16 +728,22 @@ describe('useSourcesUpload', () => {
     it('calls importUrl with current settings and refreshes on success', async () => {
       const cb = makeCallbacks();
       const { result } = renderUploadHook(cb);
-      act(() => result.current.setSelectedPacks(['legal']));
+      act(() => {
+        result.current.setSelectedPacks(['legal']);
+        result.current.setEnableVision(false);
+      });
 
       await act(async () => {
         await result.current.handleUrlImport('https://example.com/doc');
       });
 
       expect(mockImportUrl).toHaveBeenCalledTimes(1);
-      const args = mockImportUrl.mock.calls[0];
-      expect(args[0]).toBe('https://example.com/doc');
-      expect(args[4]).toEqual(['legal']); // packs
+      expect(mockImportUrl).toHaveBeenCalledWith(
+        'https://example.com/doc',
+        // The dialog's vision switch travels too: it was dropped, so a page
+        // imported with vision off still ran the vision model.
+        expect.objectContaining({ packs: ['legal'], enable_vision: false }),
+      );
       expect(cb.onUploadComplete).toHaveBeenCalledTimes(1);
     });
 

@@ -7,31 +7,69 @@
  * Introduced with the Sources-list migration off raw fetch+useState+usePolling.
  * `useSourcesList` is the unified list query (server-state for the table) and
  * accepts the same filter params the page already had; the others back the
- * upload dialog's domain chips, the processing-queue completion estimates,
- * and the per-source quality scores. While any source is still processing the
- * page bumps the `refetchInterval` so the list/queue poll like the old
- * `usePolling` loop did, then settles to no polling once everything is active.
+ * upload dialog's domain chips and the per-source quality scores. While any
+ * source is still processing the page bumps the `refetchInterval` so the list
+ * polls like the old `usePolling` loop did, then settles to no polling once
+ * everything is active.
  *
- * Detail-page source queries (the `['source', id]` keys) live elsewhere — the
- * list uses the `['sources']` key so it never collides with them.
+ * Detail queries use the `['source', id]` key (`sourceDetailQueryKey`, shared
+ * by the source page and `useSourcesByIds`) — the list uses the `['sources']`
+ * key so it never collides with them.
  */
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  useQuery,
+  useQueries,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query';
+import type { QueryClient } from '@tanstack/react-query';
 
 import { sourcesApi } from './sources';
 import type { ExtractionDomain } from './sources';
-import type { ConfirmExtractionOptions } from './sourceProcessing';
+import type { ConfirmExtractionOptions, UnifiedSourceList } from './sourceProcessing';
+import { useAppConfig } from '../../contexts/useAppConfig';
 import { settingsApi } from './settings';
 import { qualityApi } from './quality';
-import type { UnifiedSource, SourceQualityScore, SourceSummary, SourceTagFilter } from '../../types';
+import type {
+  PaginatedSourcesResponse,
+  Source,
+  UnifiedSource,
+  SourceQualityScore,
+  SourceTagFilter,
+} from '../../types';
 
+/** Every list of sources, whatever its filters. */
 const SOURCES_QUERY_KEY = ['sources'] as const;
 const SOURCE_DOMAINS_QUERY_KEY = ['sources', 'domains'] as const;
-const LLM_STATS_QUERY_KEY = ['llm', 'stats'] as const;
+/** Outside `['sources']`: a changed source does not change what the server reads. */
+const UPLOAD_FORMATS_QUERY_KEY = ['upload-formats'] as const;
 const EXTRACTION_CAPACITY_QUERY_KEY = ['sources', 'extraction-capacity'] as const;
 
-function sourceSummariesQueryKey(pageSize: number) {
-  return ['sources', 'summaries', { pageSize }] as const;
+function sourceSummariesQueryKey(pageSize: number, search: string) {
+  return ['sources', 'summaries', { pageSize, search }] as const;
+}
+
+/** One source's detail query key; the source page and `useSourcesByIds` share its cache. */
+export function sourceDetailQueryKey(id: string) {
+  return ['source', id] as const;
+}
+
+/**
+ * A source changed: refresh its page and every list it is in. Any write to a
+ * source calls this, so no list is left showing the source as it was.
+ */
+export async function invalidateSource(queryClient: QueryClient, id: string): Promise<void> {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: sourceDetailQueryKey(id) }),
+    invalidateSourceLists(queryClient),
+  ]);
+}
+
+/** Refresh every list of sources (one was deleted, or many changed). */
+export function invalidateSourceLists(queryClient: QueryClient): Promise<void> {
+  return queryClient.invalidateQueries({ queryKey: SOURCES_QUERY_KEY });
 }
 
 export interface SourcesListFilters extends SourceTagFilter {
@@ -41,10 +79,6 @@ export interface SourcesListFilters extends SourceTagFilter {
   search?: string;
   /** false: only sources outside any imported site (the sites are rows of their own). */
   in_site?: boolean;
-}
-
-export interface QueueStats {
-  estimated_completion_times_human?: { llm: string; operations: string };
 }
 
 export interface ExtractionCapacitySettings {
@@ -73,10 +107,6 @@ interface UseSourcesListOptions {
   shouldPoll?: (sources: UnifiedSource[] | undefined) => boolean;
 }
 
-interface UseLlmQueueStatsOptions {
-  refetchInterval?: number | false;
-}
-
 /**
  * Unified source list. `listUnified` maps the paginated source summaries to
  * `UnifiedSource` and applies the stage filter client-side, so the query key
@@ -87,8 +117,9 @@ export function useSourcesList(
   options: UseSourcesListOptions = {},
 ) {
   const { pollInterval, shouldPoll } = options;
-  return useQuery<UnifiedSource[]>({
-    queryKey: [...SOURCES_QUERY_KEY, filters],
+  const { batch_graph_source_page_size: pageSize } = useAppConfig();
+  return useQuery<UnifiedSourceList>({
+    queryKey: [...SOURCES_QUERY_KEY, filters, pageSize],
     queryFn: () =>
       sourcesApi.listUnified({
         stage: filters.stage === 'all' ? undefined : filters.stage,
@@ -98,10 +129,11 @@ export function useSourcesList(
         in_site: filters.in_site,
         tags: filters.tags,
         match: filters.match,
+        page_size: pageSize,
       }),
     refetchInterval:
       pollInterval && shouldPoll
-        ? (query) => (shouldPoll(query.state.data) ? pollInterval : false)
+        ? (query) => (shouldPoll(query.state.data?.sources) ? pollInterval : false)
         : false,
   });
 }
@@ -109,26 +141,49 @@ export function useSourcesList(
 interface UseSourceSummariesOptions {
   /** Defer the fetch until truthy (e.g. only when a filter menu is open). */
   enabled?: boolean;
+  /** Server-side title/filename search, so a match past the first page is found. */
+  search?: string;
 }
 
 /**
- * Raw paginated source summaries (`SourceSummary[]`) at a caller-supplied page
- * size. Unlike `useSourcesList` this does no stage filtering or `UnifiedSource`
- * mapping — it backs the graph-canvas filter dropdown, which needs the
- * summary projection (title/filename) verbatim. `enabled` lets the popover
- * caller defer the fetch until it opens.
+ * One page of source summaries at a caller-supplied page size, with its
+ * pagination (so a caller can say "first N of M" when `pagination.total`
+ * exceeds the page). Unlike `useSourcesList` this does no stage filtering or
+ * `UnifiedSource` mapping — it backs the graph-canvas filter dropdown and the
+ * chat scope panel, which need the summary projection (title/filename)
+ * verbatim. `enabled` lets a popover defer the fetch until it opens.
  */
 export function useSourceSummaries(
   pageSize: number,
   options: UseSourceSummariesOptions = {},
 ) {
-  return useQuery<SourceSummary[]>({
-    queryKey: sourceSummariesQueryKey(pageSize),
-    queryFn: async () => {
-      const response = await sourcesApi.list({ page_size: pageSize });
-      return response.data;
-    },
+  const search = options.search?.trim() ?? '';
+  return useQuery<PaginatedSourcesResponse>({
+    queryKey: sourceSummariesQueryKey(pageSize, search),
+    queryFn: () => sourcesApi.list({ page_size: pageSize, ...(search ? { search } : {}) }),
     enabled: options.enabled ?? true,
+    // The last page stays up while the next search loads (`isPlaceholderData`).
+    placeholderData: keepPreviousData,
+  });
+}
+
+/**
+ * The full records of the given source ids, fetched in parallel through the
+ * shared `['source', id]` cache (a badge and a panel showing the same scope
+ * ask once). Ids that fail to load are left out; `isLoading` is true until
+ * every query has settled.
+ */
+export function useSourcesByIds(ids: string[], enabled = true) {
+  return useQueries({
+    queries: ids.map((id) => ({
+      queryKey: sourceDetailQueryKey(id),
+      queryFn: () => sourcesApi.get(id),
+      enabled,
+    })),
+    combine: (results) => ({
+      sources: results.flatMap((r) => (r.data ? [r.data as Source] : [])),
+      isLoading: results.some((r) => r.isPending && r.fetchStatus !== 'idle'),
+    }),
   });
 }
 
@@ -139,16 +194,13 @@ export function useExtractionDomains() {
   });
 }
 
-export function useLlmQueueStats(options: UseLlmQueueStatsOptions = {}) {
-  const { refetchInterval = false } = options;
-  return useQuery<QueueStats>({
-    queryKey: LLM_STATS_QUERY_KEY,
-    queryFn: async () => {
-      const res = await sourcesApi.getLlmStats();
-      return res.data as QueueStats;
-    },
-    refetchInterval,
-  });
+/** The file extensions the server takes as uploads; undefined until read (or when the read failed). */
+export function useUploadFormats(enabled: boolean): string[] | undefined {
+  return useQuery<string[]>({
+    queryKey: UPLOAD_FORMATS_QUERY_KEY,
+    queryFn: () => sourcesApi.listFormats(),
+    enabled,
+  }).data;
 }
 
 /**
@@ -206,10 +258,7 @@ export function useSourceQualityScores(sources: UnifiedSource[]) {
 
 /**
  * Confirm the domain + extraction options for a parked source. On success
- * invalidates the whole sources list family so the row drops out of the
- * awaiting filter and the badge count refreshes. The list query key is
- * `[...SOURCES_QUERY_KEY, filters]` (see useSourcesList:88) — invalidating
- * the SOURCES_QUERY_KEY prefix matches every filter variant.
+ * the row drops out of the awaiting filter and the badge count refreshes.
  */
 export function useConfirmExtraction() {
   const qc = useQueryClient();
@@ -220,8 +269,8 @@ export function useConfirmExtraction() {
   >({
     mutationFn: ({ sourceId, options }) =>
       sourcesApi.confirmExtraction(sourceId, options),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: SOURCES_QUERY_KEY });
+    onSuccess: (_answer, { sourceId }) => {
+      void invalidateSource(qc, sourceId);
     },
   });
 }

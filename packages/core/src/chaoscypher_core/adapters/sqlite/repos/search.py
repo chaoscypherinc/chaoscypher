@@ -32,6 +32,7 @@ import json
 import math
 import re
 import struct
+import time
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -41,6 +42,14 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import structlog
 
 from chaoscypher_core.adapters.embedding.vectors import normalize_vector
+from chaoscypher_core.adapters.sqlite import erasure
+from chaoscypher_core.adapters.sqlite.engine import begin_write, refresh_statistics
+from chaoscypher_core.adapters.sqlite.repos.search_rebuild import (
+    VECTOR_SOURCES,
+    ReadAhead,
+    read_ahead,
+    replace_vectors,
+)
 from chaoscypher_core.adapters.sqlite.repos.source_tag_scope import tagged_sources_sql
 from chaoscypher_core.adapters.sqlite.repos.source_visibility import (
     ANY_SOURCE_HIDDEN_SQL,
@@ -54,7 +63,8 @@ from chaoscypher_core.adapters.sqlite.repos.text_indexer import extract_searchab
 from chaoscypher_core.embedding_registry import same_embedding_model
 from chaoscypher_core.exceptions import SchemaIntegrityError
 from chaoscypher_core.models import TagMatch
-from chaoscypher_core.ports.search import SearchHits
+from chaoscypher_core.ports.search import IndexCounts, SearchHits
+from chaoscypher_core.utils.logging.privacy import private_text
 from chaoscypher_core.utils.query_text import normalize_query
 from chaoscypher_core.utils.retrieval_faults import (
     NEEDS_FULL_REINDEX_UNREADABLE,
@@ -68,6 +78,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.engine import Connection, Engine
 
+    from chaoscypher_core.adapters.sqlite.erasure import ErasePart
     from chaoscypher_core.models import Node
     from chaoscypher_core.ports.transactional import TransactionalSession
 
@@ -192,6 +203,15 @@ _NODE_FTS_UPSERT = (
 every re-indexed node left its old words in ``fulltext_index`` as an orphan
 the plain integrity check does not see (audit wave 2).
 """
+
+
+def _node_vector_text(node: Any) -> str:
+    """The text a node's vector is made of, the one every other path embeds (it is capped)."""
+    from chaoscypher_core.services.sources.engine.deduplication.embedding_generator import (
+        node_embedding_text,
+    )
+
+    return node_embedding_text(node)
 
 
 def node_fulltext_row(node: Any) -> dict[str, str]:
@@ -346,7 +366,7 @@ _KEYWORD_SQL: dict[str, str] = {
     "node": (
         "SELECT c.node_id, -bm25(fulltext_index, 3.0, 1.0, 0.5) AS score "
         "FROM fulltext_index fi "
-        "JOIN fulltext_content c ON c.rowid = fi.rowid {scope_join}"
+        "CROSS JOIN fulltext_content c ON c.rowid = fi.rowid {scope_join}"
         "WHERE fulltext_index MATCH :query {scope_where}"
         "ORDER BY score DESC, c.node_id "
         "LIMIT :limit"
@@ -354,7 +374,7 @@ _KEYWORD_SQL: dict[str, str] = {
     "chunk": (
         f"SELECT r.item_id, -bm25({_CHUNK_FTS}) AS score "
         f"FROM {_CHUNK_FTS} fi "
-        f"JOIN {_CHUNK_FTS_ROWS} r ON r.id = fi.rowid {{scope_join}}"
+        f"CROSS JOIN {_CHUNK_FTS_ROWS} r ON r.id = fi.rowid {{scope_join}}"
         f"WHERE {_CHUNK_FTS} MATCH :query {{scope_where}}"
         "ORDER BY score DESC, r.item_id "
         "LIMIT :limit"
@@ -364,7 +384,9 @@ _KEYWORD_SQL: dict[str, str] = {
 
 Equal scores are ordered by item id: until 2026-10-06 they came in the
 index's row order, which another build of the same content need not share
-(audit wave 5). ``{scope_join}`` and ``{scope_where}`` take a source scope
+(audit wave 5). The tables are joined in the written order (``CROSS JOIN``): the
+text match first, never the rows with one probe of the index each.
+``{scope_join}`` and ``{scope_where}`` take a source scope
 (:func:`_scope_clause`), empty for an unscoped search.
 """
 
@@ -391,7 +413,7 @@ def _scope_condition(item_type: str, *, attested_only: bool) -> str:
 
 _SCOPE_SQL: dict[str, tuple[str, str, str]] = {
     item_type: (
-        f"JOIN {table} scope_item ON scope_item.id = {key} ",
+        f"CROSS JOIN {table} scope_item ON scope_item.id = {key} ",
         _scope_condition(item_type, attested_only=False),
         _scope_condition(item_type, attested_only=True),
     )
@@ -470,8 +492,9 @@ def _scope_clause(
     join, in_scope, in_tag_scope = _SCOPE_SQL[item_type]
     conditions: list[str] = []
     listed = sorted(set(source_ids or ()))
-    params: dict[str, str] = {f"scope_{i}": sid for i, sid in enumerate(listed)}
-    ids = ", ".join(f":{name}" for name in params)
+    # one JSON parameter, never one per source: SQLite binds at most 32,766 in a statement
+    params: dict[str, str] = {"scope_ids": json.dumps(listed)} if listed else {}
+    ids = "SELECT value FROM json_each(:scope_ids)" if listed else ""
     if tags:
         # the tagged sources (in the source list, when one is given): a node must be attested
         # by one of them, never in scope for being person-made or unattested
@@ -528,6 +551,55 @@ def _table_exists(conn: Any, name: str) -> bool:
         text("SELECT 1 FROM sqlite_master WHERE type='table' AND name=:name"), {"name": name}
     ).fetchone()
     return row is not None
+
+
+def _delete_rows(conn: Any, table: str, column: str, ids: Sequence[str]) -> int:
+    """Delete the rows of ``table`` whose ``column`` is one of ``ids``; how many went.
+
+    In batches of 500, to stay within SQLite's variable limit.
+    """
+    from sqlalchemy import text
+
+    removed = 0
+    for i in range(0, len(ids), 500):
+        batch = ids[i : i + 500]
+        placeholders = ", ".join(f":id_{j}" for j in range(len(batch)))
+        result = conn.execute(
+            text(f"DELETE FROM {table} WHERE {column} IN ({placeholders})"),
+            {f"id_{j}": item_id for j, item_id in enumerate(batch)},
+        )
+        removed += result.rowcount
+    return removed
+
+
+def drop_node_rows(conn: Any, node_ids: Sequence[str]) -> None:
+    """Take nodes out of the keyword and vector indexes, in the caller's transaction.
+
+    For the graph repository's own deletes: the graph and the index share a
+    database file, so the rows go or stay together. A database no search
+    repository has opened yet has no index tables, and nothing to remove; it
+    may also hold only one of them.
+    """
+    _delete_rows_if_table(conn, "fulltext_content", "node_id", node_ids)
+    _delete_rows_if_table(conn, _vec_table_for("node"), "item_id", node_ids)
+
+
+def drop_template_rows(conn: Any, template_ids: Sequence[str]) -> None:
+    """Take templates out of the vector index; see :func:`drop_node_rows`."""
+    _delete_rows_if_table(
+        conn, _vec_table_for("template"), "item_id", [_template_item_id(t) for t in template_ids]
+    )
+
+
+def _delete_rows_if_table(conn: Any, table: str, column: str, ids: Sequence[str]) -> None:
+    """:func:`_delete_rows`, unless the database has no such table."""
+    if ids and _table_exists(conn, table):
+        _delete_rows(conn, table, column, ids)
+
+
+def _template_item_id(template_id: str) -> str:
+    """The id a template's vector is stored under."""
+    return f"template:{template_id}"
 
 
 def install_chunk_source_triggers(conn: Any) -> bool:
@@ -723,6 +795,10 @@ def _serialize_float32(vector: list[float]) -> bytes:
     return struct.pack(f"<{len(unit)}f", *unit)
 
 
+_INDEXED_NAME_TABLES = ("source_entities", "source_tags")
+"""The tables with an ordinary index on a name a memory can give."""
+
+
 class SearchRepository:
     """Unified search repository using sqlite-vec and FTS5 in app.db.
 
@@ -776,6 +852,7 @@ class SearchRepository:
             self._check_model_change()
             self._assert_vec_table_dim_consistency()
         self._repair_fulltext_indexes()
+        self._pay_owed_erase()
         with self._engine.connect() as conn:
             self._hides_sources(conn)  # looks for the visibility tables once, up front
 
@@ -873,14 +950,7 @@ class SearchRepository:
             install_chunk_source_triggers(conn)
 
             # Search metadata (tracks active model config)
-            conn.execute(
-                text(
-                    "CREATE TABLE IF NOT EXISTS search_metadata ("
-                    "key TEXT PRIMARY KEY,"
-                    "value TEXT NOT NULL"
-                    ")"
-                )
-            )
+            conn.execute(text(erasure.SEARCH_METADATA_DDL))
             if not self.vectors and created_vec_tables:
                 self._store_vector_config(conn)
 
@@ -970,16 +1040,13 @@ class SearchRepository:
         and stamped in a third: a node committed in between was deleted from
         the index and the broken state was stamped as checked, so every later
         open skipped it (audit wave 5). Commits on a clean exit, rolls back
-        on an exception.
+        on an exception. The commit is ``engine.begin()``'s, not a ``COMMIT``
+        statement: only that asks the engine whether the database file was
+        replaced meanwhile (``refuse_lost_commit``).
         """
-        with self._engine.connect() as conn:
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-            try:
-                yield conn
-            except BaseException:
-                conn.exec_driver_sql("ROLLBACK")
-                raise
-            conn.exec_driver_sql("COMMIT")
+        with self._engine.begin() as conn:
+            begin_write(conn)
+            yield conn
 
     def _sync_chunk_fulltext(self, *, triggers_were_present: bool = False) -> None:
         """Refill the chunk full-text index when its content differs from ``document_chunks``.
@@ -1168,14 +1235,17 @@ class SearchRepository:
             if session is not None:
                 # a write first: a caller's deferred transaction takes the lock before the read
                 conn.exec_driver_sql(_fts_rebuild("fulltext_index"))
-            graph = _graph_node_records(conn)
-            if graph:
-                if given is not None:
-                    _log_node_list_drift(given, graph)
-                count = self._write_node_fulltext(conn, [node_fulltext_row(n) for n in graph])
-                _metadata_set(conn, _NODE_FTS_CHECKED, self._node_fulltext_stamp(conn))
-            else:
-                count = self._write_node_fulltext(conn, [node_fulltext_row(n) for n in given or []])
+            return self._rewrite_node_fulltext(conn, given)
+
+    def _rewrite_node_fulltext(self, conn: Any, given: list[Any] | None) -> int:
+        """:meth:`rebuild_node_fulltext` on a connection that holds the write lock."""
+        graph = _graph_node_records(conn)
+        if not graph:
+            return self._write_node_fulltext(conn, [node_fulltext_row(n) for n in given or []])
+        if given is not None:
+            _log_node_list_drift(given, graph)
+        count = self._write_node_fulltext(conn, [node_fulltext_row(n) for n in graph])
+        _metadata_set(conn, _NODE_FTS_CHECKED, self._node_fulltext_stamp(conn))
         return count
 
     def refresh_node_fulltext(
@@ -1610,6 +1680,78 @@ class SearchRepository:
         except DatabaseError:
             logger.warning("search_index_stamp_not_written", index=fx.fts, exc_info=True)
 
+    @property
+    def erase_owed(self) -> bool:
+        """Whether a memory's delete left words that are not cleared yet (see :mod:`.erasure`)."""
+        with self._engine.connect() as conn:
+            return erasure.owed(conn) is not None
+
+    def erase_deleted_text(self, *, wait_ms: int | None = None) -> tuple[ErasePart, ...]:
+        """Clear a deleted memory's words from where its delete does not reach; what could not be.
+
+        Runs after the delete has committed, and never raises: the memory is gone. The node
+        rows the graph no longer has go first (the refresh after the delete may not have run),
+        then the deleted terms, then the log both wrote to. FTS5 deletes a row by adding a
+        tombstone: its terms stay readable in the older segments until those merge, which
+        may be never. ``optimize`` merges everything now.
+        The ordinary indexes on names are rebuilt too: ``secure_delete`` misses the stale
+        cells a page split leaves in them. The cost grows with the database, not with the
+        memory: 0.1 to 0.4 s for 20,000 chunks, 1 to 3 s under the write lock for 150,000
+        chunks and 400,000 ``source_entities`` rows.
+        FTS5's own ``secure-delete`` option was tried instead (2026-12-23): it still left a
+        term in the segment index, and made every delete 2 ms slower.
+
+        Args:
+            wait_ms: How long to wait for another process's writes, and for its reads of the
+                log; the database's own waits when None.
+        """
+        from sqlalchemy import text
+
+        if wait_ms is not None and not erasure.writable(self._engine, wait_ms):
+            return ("index", "log")
+        left: list[ErasePart] = []
+        with self._engine.connect() as conn:
+            token = erasure.owed(conn)
+        try:
+            self._sync_node_fulltext()
+            with self._write_transaction() as conn:
+                # the sync leaves an empty graph's index alone
+                conn.execute(
+                    text(
+                        "DELETE FROM fulltext_content "
+                        "WHERE node_id NOT IN (SELECT id FROM graph_nodes)"
+                    )
+                )
+                for table in _INDEXED_NAME_TABLES:
+                    conn.execute(text(f"REINDEX {table}"))
+                for fx in FULLTEXT_INDEXES:
+                    conn.execute(text(f"INSERT INTO {fx.fts}({fx.fts}) VALUES ('optimize')"))
+        except Exception as error:
+            logger.warning("erase_index_failed", error_type=type(error).__name__)
+            left.append("index")
+        if not erasure.truncate_log(self._engine, wait_ms):
+            left.append("log")
+        if not left:
+            try:
+                with self._write_transaction() as conn:
+                    erasure.settle(conn, token)
+                    erasure.log_emptied(conn)
+            except Exception as error:  # erased all the same: it is done once more later
+                logger.warning("erase_settle_failed", error_type=type(error).__name__)
+        with self._engine.connect() as conn:
+            old = erasure.old_text_left(conn)
+        if old is not None:
+            left.append(old)
+        return tuple(left)
+
+    def _pay_owed_erase(self) -> None:
+        """On open: finish the erase a process that died after a memory's delete left."""
+        try:
+            if self.erase_owed:
+                self.erase_deleted_text()
+        except Exception as error:  # the index still opens; the debt stays
+            logger.warning("erase_owed_failed", error_type=type(error).__name__)
+
     def _repair_fulltext_indexes(self) -> None:
         """Rebuild, on open, each full-text index that does not hold its content table.
 
@@ -1684,7 +1826,6 @@ class SearchRepository:
 
         try:
             row = node_fulltext_row(node)
-            searchable_text = row["searchable_text"]
 
             with self._acquire_conn(session) as conn:
                 # FTS5: upsert content
@@ -1693,7 +1834,7 @@ class SearchRepository:
                 # Vector: index embedding if present
                 if node.embedding:
                     if len(node.embedding) != self.vector_dim:
-                        self.schedule_reindex(node.id, searchable_text, "node")
+                        self.schedule_reindex(node.id, _node_vector_text(node), "node")
                     else:
                         self._upsert_vector(conn, node.id, node.embedding, "node")
         except Exception as e:
@@ -1738,8 +1879,7 @@ class SearchRepository:
                 for node in nodes:
                     if node.embedding:
                         if len(node.embedding) != self.vector_dim:
-                            node_text = extract_searchable_text(node)
-                            self.schedule_reindex(node.id, node_text, "node")
+                            self.schedule_reindex(node.id, _node_vector_text(node), "node")
                         else:
                             valid_embeddings.append((node.id, node.embedding))
                 self._upsert_vectors_bulk(conn, valid_embeddings, "node")
@@ -1917,24 +2057,10 @@ class SearchRepository:
         if not item_ids:
             return 0
 
-        from sqlalchemy import text
-
         table = _vec_table_for(item_type)
         try:
             with self._acquire_conn(session) as conn:
-                # SQLite handles IN clauses efficiently; batch in groups of 500
-                # to stay within SQLite's variable limit
-                removed = 0
-                for i in range(0, len(item_ids), 500):
-                    batch = item_ids[i : i + 500]
-                    placeholders = ", ".join(f":id_{j}" for j in range(len(batch)))
-                    params = {f"id_{j}": item_id for j, item_id in enumerate(batch)}
-                    result = conn.execute(
-                        text(f"DELETE FROM {table} WHERE item_id IN ({placeholders})"),
-                        params,
-                    )
-                    removed += result.rowcount
-            return removed
+                return _delete_rows(conn, table, "item_id", item_ids)
         except Exception as e:
             if session is not None:
                 raise
@@ -1999,25 +2125,11 @@ class SearchRepository:
             Number of nodes removed
 
         """
-        from sqlalchemy import text
-
-        nodes_table = _vec_table_for("node")
         removed = 0
         try:
             with self._acquire_conn(session) as conn:
-                for i in range(0, len(node_ids), 500):
-                    batch = node_ids[i : i + 500]
-                    placeholders = ", ".join(f":id_{j}" for j in range(len(batch)))
-                    params = {f"id_{j}": nid for j, nid in enumerate(batch)}
-                    conn.execute(
-                        text(f"DELETE FROM fulltext_content WHERE node_id IN ({placeholders})"),
-                        params,
-                    )
-                    conn.execute(
-                        text(f"DELETE FROM {nodes_table} WHERE item_id IN ({placeholders})"),
-                        params,
-                    )
-                    removed += len(batch)
+                drop_node_rows(conn, node_ids)
+            removed = len(node_ids)
         except Exception as e:
             if session is not None:
                 raise
@@ -2113,6 +2225,7 @@ class SearchRepository:
             return []
         try:
             with self._engine.connect() as conn:
+                refresh_statistics(conn)
                 join, condition, scope = _scope_clause(
                     item_type,
                     _KEYWORD_ID[item_type],
@@ -2204,6 +2317,7 @@ class SearchRepository:
             merged: list[tuple[str, float]] = []
             types = (item_type,) if item_type is not None else _CONTENT_ITEM_TYPES
             with self._engine.connect() as conn:
+                refresh_statistics(conn)
                 hide = self._hides_sources(conn)
                 for table, table_type in zip(tables, types, strict=True):
                     if table_type in _SCOPE_SQL and (source_ids or tags or hide):
@@ -2455,7 +2569,7 @@ class SearchRepository:
         if self.is_rebuilding:
             logger.info(
                 "semantic_search_rebuilding_fallback_to_fts",
-                query=query_text,
+                query_length=len(query_text),
             )
             if item_type == "template":
                 return []
@@ -2672,7 +2786,7 @@ class SearchRepository:
             session: Optional caller session to share a transaction with.
 
         """
-        prefixed_id = f"template:{template_id}"
+        prefixed_id = _template_item_id(template_id)
         try:
             with self._acquire_conn(session) as conn:
                 self._upsert_vector(conn, prefixed_id, embedding, "template")
@@ -2725,34 +2839,93 @@ class SearchRepository:
     # Maintenance Operations
     # ========================================================================
 
-    def reindex_all_nodes(
-        self, nodes: list[Node], *, session: TransactionalSession | None = None
-    ) -> None:
-        """Reindex all nodes (useful after bulk import or index corruption).
+    def rebuild_all_indices(self) -> IndexCounts:
+        """Rebuild the node full-text index and every vector table from the database, or change nothing.
 
-        Delegates to :meth:`clear_all_indices` and :meth:`index_nodes_batch`;
-        the ``session`` kwarg flows through unchanged. A keyword-only
-        repository rebuilds the node full-text index alone
-        (:meth:`rebuild_node_fulltext`) and leaves the vector tables as they are.
+        One write transaction replaces the lot, so a reader sees the old
+        index until the new one is complete, and a failure raises with the
+        old one intact. Until 2026-12-23 the clear and each refill committed
+        on their own and swallowed their exceptions: a failed refill left an
+        empty index and reported success.
 
-        Args:
-            nodes: List of all nodes to reindex
-            session: Optional caller session to share a transaction with.
+        Decoding the stored vectors, most of the work, happens before the
+        lock is taken; under it they are read again, so a node or chunk
+        committed meanwhile is indexed (:mod:`.search_rebuild`). A stored
+        vector that is unreadable or of another dimension is skipped, counted
+        and queued for re-embedding with its text. The chunk full-text index
+        is not touched: triggers keep it in step.
 
+        A keyword-only repository rebuilds the node full-text index alone and
+        leaves the vector tables, which another process may own.
+
+        Returns:
+            What the indexes hold afterwards; the vector counts are 0 for a
+            keyword-only repository.
         """
-        logger.info("reindexing_nodes_started", node_count=len(nodes))
+        ahead: dict[str, ReadAhead] = {}
+        if self.vectors:
+            with self._engine.connect() as conn:
+                for source in VECTOR_SOURCES:
+                    if _table_exists(conn, source.owner):
+                        ahead[source.item_type] = ReadAhead(self.vector_dim, _serialize_float32)
+                        read_ahead(conn, source, ahead[source.item_type])
 
-        if not self.vectors:
-            # keyword-only: the full-text half; another process's vectors stay
-            self.rebuild_node_fulltext(nodes, session=session)
-            logger.info("reindexing_complete_keyword_only", node_count=len(nodes))
-            return
+        written: dict[str, int] = {}
+        skipped: dict[str, set[str]] = {}
+        with self._write_transaction() as conn:
+            started = time.monotonic()
+            has_graph = _table_exists(conn, "graph_nodes")
+            nodes = self._rewrite_node_fulltext(conn, None) if has_graph else 0
+            for source in VECTOR_SOURCES:
+                read = ahead.pop(source.item_type, None)  # its vectors are freed once written
+                if read is not None:
+                    table = _vec_table_for(source.item_type)
+                    written[source.item_type] = replace_vectors(conn, source, table, read)
+                    skipped[source.item_type] = read.skipped
+            locked_s = round(time.monotonic() - started, 2)
 
-        self.clear_all_indices(session=session)
+        for item_type, item_ids in skipped.items():
+            if item_ids:
+                self._schedule_skipped(item_type, item_ids)
+        logger.info("search_indices_rebuilt", nodes=nodes, vectors=written, locked_s=locked_s)
+        return IndexCounts(
+            nodes, written.get("node", 0), written.get("chunk", 0), sum(map(len, skipped.values()))
+        )
 
-        self.index_nodes_batch(nodes, session=session)
+    def _schedule_skipped(self, item_type: str, item_ids: set[str]) -> None:
+        """Queue items whose stored vector cannot be indexed, with the text to embed."""
+        from sqlalchemy import text
 
-        logger.info("Reindexing complete")
+        logger.warning(
+            "rebuild_vectors_skipped",
+            item_type=item_type,
+            count=len(item_ids),
+            expected=self.vector_dim,
+        )
+        if item_type == "template":
+            return  # no stored text to re-embed from; a template is embedded by its own writer
+        columns = (
+            "id, label, properties FROM graph_nodes"
+            if item_type == "node"
+            else "'chunk:' || id, content, NULL FROM document_chunks"
+        )
+        room = max(self._reindex_queue_max_size - len(self._reindex_queue), 0)
+        ids = sorted(item_ids)[:room]
+        with self._engine.connect() as conn:
+            for offset in range(0, len(ids), 500):
+                batch = [i.removeprefix("chunk:") for i in ids[offset : offset + 500]]
+                marks = ", ".join(f":id_{j}" for j in range(len(batch)))
+                for item_id, stored, props in conn.execute(
+                    text(f"SELECT {columns} WHERE id IN ({marks})"),
+                    {f"id_{j}": i for j, i in enumerate(batch)},
+                ):
+                    words = stored or ""
+                    if item_type == "node":
+                        words = _node_vector_text(
+                            SimpleNamespace(label=words, properties=_json_object(props))
+                        )
+                    if words:
+                        self.schedule_reindex(item_id, words, item_type)
 
     def get_index_stats(self) -> dict[str, Any]:
         """Get statistics about the search indexes.
@@ -2827,14 +3000,12 @@ class SearchRepository:
             conn.execute(text(f"DELETE FROM {table}"))
 
     def clear_all_indices(self, *, session: TransactionalSession | None = None) -> None:
-        """Clear all search indices (fulltext and vector).
+        """Clear the node full-text index and every vector table, in one transaction. Errors propagate.
 
-        WARNING: This operation cannot be undone!
-        Indices will need to be rebuilt by reindexing nodes. The chunk
-        full-text index is not cleared: it is derived from ``document_chunks``
-        by triggers (see :meth:`rebuild_chunk_fulltext`).
-
-        See :meth:`index_node` for the ``session`` contract.
+        For a reset, which deletes the rows behind them too. A rebuild is
+        :meth:`rebuild_all_indices`, which never leaves the index empty. The
+        chunk full-text index is not cleared: it is derived from
+        ``document_chunks`` by triggers (see :meth:`rebuild_chunk_fulltext`).
 
         Args:
             session: Optional caller session to share a transaction with.
@@ -2842,20 +3013,11 @@ class SearchRepository:
         """
         from sqlalchemy import text
 
-        try:
-            with self._acquire_conn(session) as conn:
-                conn.execute(text("DELETE FROM fulltext_content"))
-                for table in _VEC_TABLES:
-                    conn.execute(text(f"DELETE FROM {table}"))
-            logger.info("all_search_indices_cleared")
-        except Exception as e:
-            if session is not None:
-                raise
-            logger.warning(
-                "clear_indices_failed",
-                error_type=type(e).__name__,
-                error_message=str(e),
-            )
+        with self._acquire_conn(session) as conn:
+            conn.execute(text("DELETE FROM fulltext_content"))
+            for table in _VEC_TABLES:
+                conn.execute(text(f"DELETE FROM {table}"))
+        logger.info("all_search_indices_cleared")
 
     def close(self) -> None:
         """Close resources (no-op for app.db-backed repository).
@@ -3184,7 +3346,8 @@ class SearchRepository:
 
         try:
             texts = [item["text"] for item in items_with_text]
-            embeddings = await batch_embed_fn(texts)
+            with private_text():  # the queue does not say which text is a memory's: cache none
+                embeddings = await batch_embed_fn(texts)
 
             # Group valid embeddings by item_type for bulk upsert
             from collections import defaultdict
@@ -3250,7 +3413,9 @@ class SearchRepository:
 
         async def _batch_embed(texts: list[str]) -> list[list[float]]:
             """Adapt the embedding service to the bare list-of-vectors callback shape."""
-            result = await embedding_service.batch_embed(texts)
-            return result.embeddings  # type: ignore[no-any-return]
+            from chaoscypher_core.services.embedding_skips import embed_readable
+
+            vectors, _too_long = await embed_readable(embedding_service, texts)
+            return vectors  # ``[]`` for one too long: flush_reindex leaves it out and logs it
 
         return await self.flush_reindex(_batch_embed, session=session)

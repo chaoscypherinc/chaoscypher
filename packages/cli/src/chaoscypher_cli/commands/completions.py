@@ -18,6 +18,7 @@ Example:
     chaoscypher completions fish > ~/.config/fish/completions/chaoscypher.fish
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -34,6 +35,16 @@ error_console = Console(stderr=True)
 # Marker comments to identify our completion block
 _COMPLETION_START = "# >>> chaoscypher completions >>>"
 _COMPLETION_END = "# <<< chaoscypher completions <<<"
+
+# Our block: a start and the first end after it, with no other start between them.
+_BLOCK = re.compile(
+    rb"%(start)b(?:(?!%(start)b).)*?%(end)b"
+    % {
+        b"start": re.escape(_COMPLETION_START.encode()),
+        b"end": re.escape(_COMPLETION_END.encode()),
+    },
+    re.DOTALL,
+)
 
 
 @click.command()
@@ -107,24 +118,21 @@ def _install_rc_completions(shell: str, script: str) -> None:
     rc_file = Path.home() / (".bashrc" if shell == "bash" else ".zshrc")
 
     # Create the completion block with markers
-    completion_block = f"\n{_COMPLETION_START}\n{script}\n{_COMPLETION_END}\n"
+    block = f"{_COMPLETION_START}\n{script}\n{_COMPLETION_END}".encode()
 
-    # Check if already installed
+    # Check if already installed. The file is the user's: everything else in it stays byte for byte.
     if rc_file.exists():
-        content = rc_file.read_text()
-        if _COMPLETION_START in content:
+        content = rc_file.read_bytes()
+        if found := _BLOCK.search(content):
             # Already installed - update it
-            start_idx = content.index(_COMPLETION_START)
-            end_idx = content.index(_COMPLETION_END) + len(_COMPLETION_END)
-            new_content = content[:start_idx] + completion_block.strip() + content[end_idx:]
-            rc_file.write_text(new_content)
+            rc_file.write_bytes(content[: found.start()] + block + content[found.end() :])
             console.print(f"[green]Updated[/green] completions in {rc_file}")
             console.print(f"[dim]Run: source {rc_file}[/dim]")
             return
 
     # Append to file
-    with rc_file.open("a") as f:
-        f.write(completion_block)
+    with rc_file.open("ab") as f:
+        f.write(b"\n" + block + b"\n")
 
     console.print(f"[green]Installed[/green] completions to {rc_file}")
     console.print(f"[dim]Run: source {rc_file}[/dim]")
@@ -139,7 +147,7 @@ def _install_fish_completions(script: str) -> None:
     completions_dir.mkdir(parents=True, exist_ok=True)
 
     # Write the completion script (fish doesn't need markers - it's a standalone file)
-    completions_file.write_text(script)
+    completions_file.write_text(script, encoding="utf-8")
 
     console.print(f"[green]Installed[/green] completions to {completions_file}")
     console.print("[dim]Start a new fish shell to use completions[/dim]")
@@ -163,23 +171,18 @@ def _uninstall_completions(shell: str) -> None:
         console.print(f"[yellow]No {rc_file} found[/yellow]")
         return
 
-    content = rc_file.read_text()
-    if _COMPLETION_START not in content:
+    content = rc_file.read_bytes()
+    found = _BLOCK.search(content)
+    if found is None:
         console.print(f"[yellow]No chaoscypher completions found in {rc_file}[/yellow]")
         return
 
-    # Remove the completion block
-    start_idx = content.index(_COMPLETION_START)
-    end_idx = content.index(_COMPLETION_END) + len(_COMPLETION_END)
-
-    # Also remove surrounding newlines
-    while start_idx > 0 and content[start_idx - 1] == "\n":
-        start_idx -= 1
-    while end_idx < len(content) and content[end_idx] == "\n":
-        end_idx += 1
-
-    new_content = content[:start_idx] + content[end_idx:]
-    rc_file.write_text(new_content)
+    # The install put one newline before the block and one after it; those go with it, no others.
+    before = re.sub(rb"\r?\n\Z", b"", content[: found.start()])
+    after = re.sub(rb"\A\r?\n", b"", content[found.end() :])
+    if before and after and not before.endswith(b"\n"):
+        before = content[: found.start()]  # the newline that ends the user's own last line
+    rc_file.write_bytes(before + after)
 
     console.print(f"[green]Removed[/green] completions from {rc_file}")
     console.print(f"[dim]Run: source {rc_file}[/dim]")

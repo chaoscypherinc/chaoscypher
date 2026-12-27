@@ -9,6 +9,9 @@ EFFECTIVE decoding (the wrappers build :class:`~chaoscypher_core.cache.keys.Deco
 from ``chaoscypher_core.utils.decoding``'s ``effective_*``), so the retry
 ladder's pinned rungs cache under their own key and a sampled regenerate
 bypasses. Embeddings are deterministic and never consult the policy.
+Whatever the decoding, both wrappers keep a call that handles private text
+(a memory, :func:`~chaoscypher_core.utils.logging.privacy.private_text`) out
+of the store: a stored answer would outlive the memory's forget.
 """
 
 from __future__ import annotations

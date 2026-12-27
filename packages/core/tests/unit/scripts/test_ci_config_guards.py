@@ -35,10 +35,14 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 _ROOT = Path(__file__).resolve().parents[5]
@@ -157,7 +161,13 @@ def test_the_docker_test_tier_mounts_what_these_guards_read() -> None:
         "/app/.github",
         "/app/conftest.py",  # the repo-root pytest hooks (-n auto sizing, CI_TEST_SHARD)
         "/app/.nvmrc",
+        "/app/.pre-commit-config.yaml",
         "/app/packages/interface/package.json",
+        "/app/README.md",
+        "/app/packages/docs/docs",
+        "/app/packages/docs/blog",
+        "/app/packages/docs/src",
+        "/app/.secrets.baseline",
     } <= targets
 
 
@@ -199,6 +209,31 @@ def test_no_uv_setup_forces_the_actions_cache() -> None:
     assert steps
     forced = [(wf, job) for wf, job, w in steps if "enable-cache" in w or "prune-cache" in w]
     assert not forced, forced
+
+
+def test_every_ci_job_and_image_installs_the_same_named_uv() -> None:
+    """Without ``version`` setup-uv takes the newest: a uv release changed CI under one commit.
+
+    So does ``pip install uv`` in an image. The PyPI publish is left out: a change to it
+    needs a rehearsal first.
+    """
+    named = {
+        (wf, job): w.get("version")
+        for wf, job, w in _action_steps("astral-sh/setup-uv")
+        if wf != "publish-pypi.yml"
+    }
+    assert named
+    images = [
+        (str(path.relative_to(_ROOT)), pin)
+        for path in _dockerfiles()
+        for pin in re.findall(
+            r"(?:astral-sh/uv:|pip install uv\b(?:==)?)([\d.]*)", path.read_text(encoding="utf-8")
+        )
+    ]
+    assert "packages/docker/test/Dockerfile" in dict(images)
+    versions = {*named.values(), *(pin for _, pin in images)}
+    assert len(versions) == 1, (named, images)
+    assert versions != {None}, named
 
 
 def test_the_floor_is_the_packages_engine_and_the_matrix_floor() -> None:
@@ -393,6 +428,17 @@ _CORE_SRC = _ROOT / "packages" / "core" / "src" / "chaoscypher_core"
 _GRAPH_NAME = re.compile(r"\bGraph(?:Node|Edge|Template)\b|\bgraph_(?:nodes|edges|templates)\b")
 _SQL_DELETE = re.compile(r"\bDELETE\s+FROM\s+graph_(?:nodes|edges|templates)\b", re.IGNORECASE)
 _RELEASE_HOME = _CORE_SRC / "adapters" / "sqlite" / "repos" / "graph" / "sqlite_membership_ops.py"
+_NOTHING = ast.Module(body=[], type_ignores=[])
+
+
+def _tree(path: Path, names: Iterable[str]) -> ast.Module:
+    """``path`` parsed, or an empty module when its text holds none of ``names``.
+
+    Each guard below reads every source file for a few names. A file without them has nothing
+    for the guard to find, and parsing it is nearly all the time a guard takes.
+    """
+    text = path.read_text(encoding="utf-8")
+    return ast.parse(text) if any(name in text for name in names) else _NOTHING
 
 
 def _code(node: ast.AST) -> str:
@@ -491,7 +537,9 @@ def test_no_graph_delete_by_source_id_outside_membership_ops() -> None:
         f"{path.relative_to(_ROOT)}:{line}"
         for path in sorted(_CORE_SRC.rglob("*.py"))
         if path != _RELEASE_HOME
-        for line in _deletes_by_source_id(ast.parse(path.read_text(encoding="utf-8")))
+        # nearly every file names source_id; few delete anything
+        if "delete" in path.read_text(encoding="utf-8").lower()
+        for line in _deletes_by_source_id(_tree(path, ["source_id"]))
     ]
     assert not offenders, offenders
 
@@ -521,7 +569,7 @@ def _source_finders_feeding_id_deletes() -> set[str]:
     found: set[str] = set()
     for root in _SRC_ROOTS:
         for path in sorted(root.rglob("*.py")):
-            for func in _functions(path):
+            for func in _functions(path, _ID_DELETES):
                 names = {_called(n) for n in ast.walk(func) if isinstance(n, ast.Call)}
                 if names & set(_ID_DELETES):
                     found |= {n for n in names if n and re.fullmatch(r"find_\w+_by_source", n)}
@@ -538,7 +586,7 @@ def test_a_source_finder_feeding_a_graph_delete_excludes_what_a_source_holds() -
         bodies = [
             _code(func)
             for path in sorted(_CORE_SRC.joinpath("adapters").rglob("*.py"))
-            for func in _functions(path)
+            for func in _functions(path, [finder])
             if func.name == finder
         ]
         assert bodies, f"{finder} has no implementation"
@@ -691,7 +739,7 @@ def test_a_repository_on_an_adapters_session_is_built_only_by_the_factory() -> N
         f"{path.relative_to(_ROOT)}:{line}"
         for path in _guarded_files()
         if _REPO_FACTORIES not in path.parents
-        for line in _adapter_session_builds(ast.parse(path.read_text(encoding="utf-8")))
+        for line in _adapter_session_builds(_tree(path, _REPO_BUILDERS))
     ]
     assert not offenders, offenders
 
@@ -713,7 +761,7 @@ def test_only_the_factory_constructs_a_graph_repository() -> None:
         f"{path.relative_to(_ROOT)}:{line}"
         for path in _guarded_files()
         if _REPO_FACTORIES not in path.parents
-        for line in _constructions(ast.parse(path.read_text(encoding="utf-8")))
+        for line in _constructions(_tree(path, ["GraphRepository"]))
     ]
     assert not offenders, offenders
     factory = ast.parse((_REPO_FACTORIES / "graph_factory.py").read_text(encoding="utf-8"))
@@ -737,9 +785,6 @@ def test_only_the_factory_constructs_a_graph_repository() -> None:
 #: Callers of the whole-index rebuild, and why theirs is a full rebuild.
 _FULL_REBUILDERS = {
     "packages/core/src/chaoscypher_core/benchmark/reindex.py": "an explicit reindex of the whole graph",
-    "packages/core/src/chaoscypher_core/adapters/sqlite/repos/search.py": (
-        "reindex_all_nodes on a keyword-only repository: the full-text half of a full rebuild"
-    ),
 }
 
 
@@ -760,7 +805,7 @@ def test_the_whole_node_index_is_rebuilt_only_by_a_full_reindex() -> None:
     seen: set[str] = set()
     offenders: list[str] = []
     for path in _guarded_files():  # the roots the repository guards scan, scripts included
-        lines = _full_rebuild_calls(ast.parse(path.read_text(encoding="utf-8")))
+        lines = _full_rebuild_calls(_tree(path, ["rebuild_node_fulltext"]))
         if not lines:
             continue
         rel = path.relative_to(_ROOT).as_posix()
@@ -922,9 +967,13 @@ _SOURCE_DELETE_CALLERS = {
 }
 
 
-def _functions(path: Path) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
+def _functions(path: Path, names: Iterable[str]) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """The functions of a file whose text holds one of ``names`` (:func:`_tree`)."""
+    return [
+        n
+        for n in ast.walk(_tree(path, names))
+        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+    ]
 
 
 def _rel(path: Path) -> str:
@@ -956,7 +1005,7 @@ def test_every_function_that_deletes_source_rows_is_known() -> None:
         (_rel(path), func.name)
         for root in _SRC_ROOTS
         for path in sorted(root.rglob("*.py"))
-        for func in _functions(path)
+        for func in _functions(path, ["SourceRow"])
         if _deletes_source_rows(func)
     }
     assert found == _SOURCE_ROW_DELETERS
@@ -967,7 +1016,7 @@ def test_every_source_row_delete_is_preceded_by_a_release() -> None:
     callers: dict[tuple[str, str, str], tuple[ast.AST, int]] = {}
     for root in _SRC_ROOTS:
         for path in sorted(root.rglob("*.py")):
-            for func in _functions(path):
+            for func in _functions(path, _DELETING_CALLS):
                 if (_rel(path), func.name) in _SOURCE_ROW_DELETERS:
                     continue
                 for method, line in _deleting_calls(func):
@@ -1018,7 +1067,7 @@ def test_a_single_source_is_released_only_through_the_rebuilding_wrapper() -> No
         for root in _SRC_ROOTS
         for path in sorted(root.rglob("*.py"))
         if path not in {_RELEASE_WRAPPER, _RELEASE_HOME}
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        for node in ast.walk(_tree(path, ["release_source"]))
         if isinstance(node, ast.Call) and _called(node) == "release_source"
     ]
     assert not offenders, offenders
@@ -1034,7 +1083,7 @@ def test_a_single_source_is_released_only_through_the_rebuilding_wrapper() -> No
 
 #: Calls that hand back a release (``ReleasedRows``, or a ``SourceDeletion`` carrying one).
 _RELEASE_CARRIERS = frozenset(
-    {"release_source_graph", "force_re_extract", "_cleanup_previous_commit"}
+    {"release_source_graph", "force_re_extract", "_cleanup_previous_commit", "_replace_page"}
 )
 #: Calls that run the post-release refresh.
 _REFRESHES = frozenset(
@@ -1043,6 +1092,7 @@ _REFRESHES = frozenset(
         "refresh_after_release",
         "refresh_after_release_sync",
         "_refresh_released",
+        "_refresh_search",
     }
 )
 #: Functions that hand the release on to their callers instead (checked in turn by name).
@@ -1059,6 +1109,10 @@ _RELEASE_PASS_THROUGH = {
         "core/src/chaoscypher_core/services/sources/engine/commit/service.py",
         "_cleanup_previous_commit",
     ): "returns it in its stats: every _cleanup_previous_commit caller is checked",
+    (
+        "core/src/chaoscypher_core/operations/sources/page_reimport.py",
+        "_replace_page",
+    ): "returns it, committed: every _replace_page caller is checked",
 }
 
 
@@ -1078,7 +1132,7 @@ def test_every_release_reaches_the_post_release_refresh() -> None:
         for path in sorted(root.rglob("*.py")):
             if path == _RELEASE_WRAPPER:
                 continue
-            for func in _functions(path):
+            for func in _functions(path, _RELEASE_CARRIERS | {"delete_source"}):
                 calls = [n for n in ast.walk(func) if isinstance(n, ast.Call)]
                 if not any(_hands_back_a_release(c) for c in calls):
                     continue
@@ -1093,52 +1147,53 @@ def test_every_release_reaches_the_post_release_refresh() -> None:
 
 
 # ---------------------------------------------------------------------------
-# One reader of the vector switch (memory 0.6.0 item 1, D1 and D2)
+# One reader of the vector switch
 # ---------------------------------------------------------------------------
 #
 # ``embedding_provider_for(settings)`` is the only code that reads
-# ``search.enable_vector_search``: everything in the Engine's reach asks it for a
-# provider and treats None as keyword-only. A second reader would let one path
+# ``search.enable_vector_search``: the Engine and the Docker stack ask it for a
+# provider and treat None as keyword-only. A second reader would let one path
 # embed while the switch says off. Building a provider straight from the factory
 # skips the switch, so ``create_embedding_provider`` is called only where the
-# switch does not reach (the Docker stack, D2) or the caller picks its embedder
-# on purpose.
+# caller picks its embedder on purpose.
 
 _SWITCH_READER = "packages/core/src/chaoscypher_core/adapters/embedding/factory.py"
+
+#: Files that read the switch, and why each may.
+_SWITCH_READS = {
+    _SWITCH_READER: "embedding_provider_for, and provider_inputs beside it",
+    "packages/cortex/src/chaoscypher_cortex/features/settings/service.py": (
+        "the warning at a save that turns it on: compares two settings, embeds nothing"
+    ),
+}
 
 #: Callers of ``create_embedding_provider`` and why each may skip the switch.
 _FACTORY_CALLERS = {
     _SWITCH_READER: "embedding_provider_for, the switch's one reader",
-    "packages/core/src/chaoscypher_core/repo_factories/embedding_factory.py": (
-        "get_embedding_service, the process-wide provider; its callers are pinned below"
-    ),
-    "packages/cortex/src/chaoscypher_cortex/features/sources/service.py": "the Docker stack (D2)",
-    "packages/neuron/src/chaoscypher_neuron/handlers/template_embedding.py": (
-        "the Docker stack (D2)"
-    ),
-    "packages/neuron/src/chaoscypher_neuron/setup/ops_handlers.py": "the Docker stack (D2)",
     "packages/cli/src/chaoscypher_cli/benchmark/orchestrator.py": (
         "the benchmark picks its embedder explicitly"
     ),
 }
 
 
-#: Callers of ``get_embedding_service`` (the process-wide provider, which never asks the
-#: switch) and why each may: only the Docker stack's queue handlers and services reach it.
+#: Callers of ``get_embedding_service`` (the process-wide provider, built from the app's
+#: settings) and why each may: only the Docker stack's queue handlers and services reach it.
 _SHARED_PROVIDER_CALLERS = {
     "packages/core/src/chaoscypher_core/operations/extraction/extraction_finalizer.py": (
-        "the finalize_extraction queue handler (D2)"
+        "the finalize_extraction queue handler"
     ),
     "packages/core/src/chaoscypher_core/operations/extraction/chunk_extraction_service.py": (
-        "the extract_chunk queue handler (D2)"
+        "the extract_chunk queue handler"
     ),
     "packages/core/src/chaoscypher_core/streaming/chat/utils.py": (
-        "the chat worker's default (SHARED_EMBEDDER, D2); the CLI passes its own provider"
+        "the chat worker's default (SHARED_EMBEDDER); the CLI passes its own provider"
     ),
-    "packages/cortex/src/chaoscypher_cortex/features/health/service.py": "the Docker stack (D2)",
-    "packages/cortex/src/chaoscypher_cortex/features/search/service.py": "the Docker stack (D2)",
-    "packages/cortex/src/chaoscypher_cortex/features/nodes/service.py": "the Docker stack (D2)",
-    "packages/neuron/src/chaoscypher_neuron/worker.py": "the Docker stack (D2)",
+    "packages/cortex/src/chaoscypher_cortex/features/health/service.py": "the Docker stack",
+    "packages/cortex/src/chaoscypher_cortex/features/search/service.py": "the Docker stack",
+    "packages/cortex/src/chaoscypher_cortex/features/nodes/service.py": "the Docker stack",
+    "packages/neuron/src/chaoscypher_neuron/handlers/template_embedding.py": "the Docker stack",
+    "packages/neuron/src/chaoscypher_neuron/setup/ops_handlers.py": "the Docker stack",
+    "packages/neuron/src/chaoscypher_neuron/worker.py": "the Docker stack",
 }
 
 
@@ -1178,12 +1233,13 @@ def test_the_switch_guards_see_their_shapes() -> None:
     assert not _factory_calls(ast.parse("embedding_provider_for(s)\n"))
 
 
-def _offenders(find: Any, allowed: set[str]) -> tuple[list[str], set[str]]:
+def _offenders(find: Any, allowed: set[str], *names: str) -> tuple[list[str], set[str]]:
+    """What ``find`` finds outside ``allowed``, and where in it, in the files holding ``names``."""
     seen: set[str] = set()
     offenders: list[str] = []
     for root in _SRC_ROOTS:
         for path in sorted(root.rglob("*.py")):
-            lines = find(ast.parse(path.read_text(encoding="utf-8")))
+            lines = find(_tree(path, names))
             if not lines:
                 continue
             rel = path.relative_to(_ROOT).as_posix()
@@ -1194,21 +1250,25 @@ def _offenders(find: Any, allowed: set[str]) -> tuple[list[str], set[str]]:
     return offenders, seen
 
 
+def _calls_outside(name: str, allowed: set[str]) -> tuple[list[str], set[str]]:
+    return _offenders(_calls_to(name), allowed, name)
+
+
 def test_only_the_embedding_factory_reads_the_vector_switch() -> None:
-    offenders, seen = _offenders(_switch_reads, {_SWITCH_READER})
+    offenders, seen = _offenders(_switch_reads, set(_SWITCH_READS), "enable_vector_search")
     assert not offenders, f"ask embedding_provider_for(settings) instead: {offenders}"
-    assert seen == {_SWITCH_READER}
+    assert seen == set(_SWITCH_READS), sorted(set(_SWITCH_READS) - seen)
 
 
 def test_create_embedding_provider_is_called_only_where_allowed() -> None:
-    offenders, seen = _offenders(_factory_calls, set(_FACTORY_CALLERS))
+    offenders, seen = _calls_outside("create_embedding_provider", set(_FACTORY_CALLERS))
     assert not offenders, f"build through embedding_provider_for(settings) instead: {offenders}"
     assert seen == set(_FACTORY_CALLERS), sorted(set(_FACTORY_CALLERS) - seen)
 
 
 def test_the_shared_provider_is_called_only_where_allowed() -> None:
-    """``get_embedding_service`` never asks the switch: an Engine-based path must not reach it."""
-    offenders, seen = _offenders(_calls_to("get_embedding_service"), set(_SHARED_PROVIDER_CALLERS))
+    """An Engine-based path uses its engine's provider, never a second one of the app's settings."""
+    offenders, seen = _calls_outside("get_embedding_service", set(_SHARED_PROVIDER_CALLERS))
     assert not offenders, f"take the engine's provider (None = keyword-only) instead: {offenders}"
     assert seen == set(_SHARED_PROVIDER_CALLERS), sorted(set(_SHARED_PROVIDER_CALLERS) - seen)
 
@@ -1232,7 +1292,7 @@ _MIGRATION_RUNNERS = {
 
 def test_only_prepare_database_runs_the_startup_migrations() -> None:
     """A path that opens a database for writing calls ``prepare_database``, not the runner."""
-    offenders, seen = _offenders(_calls_to("run_startup_migrations"), set(_MIGRATION_RUNNERS))
+    offenders, seen = _calls_outside("run_startup_migrations", set(_MIGRATION_RUNNERS))
     assert not offenders, f"call prepare_database (migrate + shipped templates): {offenders}"
     assert seen == set(_MIGRATION_RUNNERS), sorted(set(_MIGRATION_RUNNERS) - seen)
 
@@ -1284,7 +1344,7 @@ def test_the_engine_guard_sees_its_shapes() -> None:
 
 
 def test_every_production_engine_hides_its_parameters() -> None:
-    offenders, _seen = _offenders(_engines_without_hidden_parameters, set())
+    offenders, _seen = _offenders(_engines_without_hidden_parameters, set(), *_ENGINE_BUILDERS)
     assert not offenders, f"pass hide_parameters=True: {offenders}"
 
 
